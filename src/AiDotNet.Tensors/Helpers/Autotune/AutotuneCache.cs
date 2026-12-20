@@ -636,14 +636,23 @@ public static class AutotuneCache
     /// segment (a key or fingerprint that looks like an absolute path) is refused instead of silently replacing the
     /// root, so an entry can never resolve outside the cache directory.
     /// </summary>
-    private static string CacheSubPath(string root, params string[] segments)
+    internal static string CacheSubPath(string root, params string[] segments)
     {
-        var path = new StringBuilder(root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        var path = new StringBuilder(root);
         foreach (string segment in segments)
         {
             if (segment.Length == 0 || Path.IsPathRooted(segment))
                 throw new ArgumentException("A cache path segment must be a non-empty relative name.", nameof(segments));
-            path.Append(Path.DirectorySeparatorChar).Append(segment);
+            // Same separator rule as Path.Combine: none after a trailing separator or a bare drive ("C:"), so a
+            // drive-relative root keeps resolving beneath that drive's current directory.
+            if (path.Length > 0)
+            {
+                char last = path[path.Length - 1];
+                if (last != Path.DirectorySeparatorChar && last != Path.AltDirectorySeparatorChar
+                    && last != Path.VolumeSeparatorChar)
+                    path.Append(Path.DirectorySeparatorChar);
+            }
+            path.Append(segment);
         }
         return path.ToString();
     }

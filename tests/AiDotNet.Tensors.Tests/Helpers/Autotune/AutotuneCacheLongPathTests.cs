@@ -100,6 +100,27 @@ public sealed class AutotuneCacheLongPathTests : IDisposable
         Assert.Null(AutotuneCache.Lookup(shortKernel, shortShape));
     }
 
+    [Theory]
+    [InlineData("C:")]
+    [InlineData(@"C:\")]
+    [InlineData("cache")]
+    [InlineData("cache/")]
+    [InlineData(@"cache\")]
+    [InlineData("/var/cache")]
+    public void CacheSubPath_KeepsPathCombineSemanticsForTheRoot(string root)
+    {
+        // A drive-relative root ("C:") must stay beneath that drive's current directory, as Path.Combine had it.
+        Assert.Equal(Path.Combine(root, "fp", "entry.json"), AutotuneCache.CacheSubPath(root, "fp", "entry.json"));
+    }
+
+    [Fact]
+    public void CacheSubPath_RefusesARootedOrEmptySegment()
+    {
+        string rooted = Path.Combine(Path.GetTempPath(), "elsewhere");
+        Assert.Throws<ArgumentException>(() => AutotuneCache.CacheSubPath(_tempRoot, rooted));
+        Assert.Throws<ArgumentException>(() => AutotuneCache.CacheSubPath(_tempRoot, "fp", ""));
+    }
+
     [Fact]
     public void LongKey_FileNameIsBounded_AndShortKeysKeepTheirName()
     {
