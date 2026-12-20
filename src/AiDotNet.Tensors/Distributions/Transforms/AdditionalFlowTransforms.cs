@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using AiDotNet.Tensors.Distributions.Constraints;
 
 namespace AiDotNet.Tensors.Distributions.Transforms;
@@ -50,16 +51,18 @@ public sealed class MaskedAutoregressiveFlowTransform : ITransform
         if (x.Length % D != 0) throw new ArgumentException($"x.Length must be a multiple of D={D}.");
         int batch = x.Length / D;
         var y = new float[x.Length];
-        var prefix = new float[D];
+        var slices = new float[D][];
+        slices[0] = Array.Empty<float>();
+        for (int i = 1; i < D; i++) slices[i] = new float[i];
         for (int b = 0; b < batch; b++)
         {
-            for (int i = 0; i < D; i++) prefix[i] = x[b * D + i];
+            int off = b * D;
             for (int i = 0; i < D; i++)
             {
-                var slice = new float[i];
-                Array.Copy(prefix, 0, slice, 0, i);
+                var slice = slices[i];
+                if (i > 0) Array.Copy(x, off, slice, 0, i);
                 var (mu, s) = Conditioner(i, slice);
-                y[b * D + i] = (prefix[i] - mu) * MathF.Exp(-s);
+                y[off + i] = (x[off + i] - mu) * MathF.Exp(-s);
             }
         }
         return y;
@@ -71,16 +74,18 @@ public sealed class MaskedAutoregressiveFlowTransform : ITransform
         if (y.Length % D != 0) throw new ArgumentException($"y.Length must be a multiple of D={D}.");
         int batch = y.Length / D;
         var x = new float[y.Length];
-        var prefix = new float[D];
+        var slices = new float[D][];
+        slices[0] = Array.Empty<float>();
+        for (int i = 1; i < D; i++) slices[i] = new float[i];
         for (int b = 0; b < batch; b++)
         {
+            int off = b * D;
             for (int i = 0; i < D; i++)
             {
-                var slice = new float[i];
-                Array.Copy(prefix, 0, slice, 0, i);
+                var slice = slices[i];
+                if (i > 0) Array.Copy(x, off, slice, 0, i);
                 var (mu, s) = Conditioner(i, slice);
-                prefix[i] = y[b * D + i] * MathF.Exp(s) + mu;
-                x[b * D + i] = prefix[i];
+                x[off + i] = y[off + i] * MathF.Exp(s) + mu;
             }
         }
         return x;
@@ -92,19 +97,23 @@ public sealed class MaskedAutoregressiveFlowTransform : ITransform
         if (x.Length % D != 0) throw new ArgumentException();
         var ldj = new float[x.Length];
         int batch = x.Length / D;
-        var prefix = new float[D];
+        var slices = new float[D][];
+        slices[0] = Array.Empty<float>();
+        for (int i = 1; i < D; i++) slices[i] = new float[i];
+        float invD = 1f / D;
         for (int b = 0; b < batch; b++)
         {
-            for (int i = 0; i < D; i++) prefix[i] = x[b * D + i];
+            int off = b * D;
             float per = 0f;
             for (int i = 0; i < D; i++)
             {
-                var slice = new float[i];
-                Array.Copy(prefix, 0, slice, 0, i);
+                var slice = slices[i];
+                if (i > 0) Array.Copy(x, off, slice, 0, i);
                 var (_, s) = Conditioner(i, slice);
                 per -= s;
             }
-            for (int i = 0; i < D; i++) ldj[b * D + i] = per / D;
+            float share = per * invD;
+            for (int i = 0; i < D; i++) ldj[off + i] = share;
         }
         return ldj;
     }
@@ -178,7 +187,28 @@ public sealed class NeuralSplineFlowTransform : ITransform
         Widths = (float[])widths.Clone();
         Heights = (float[])heights.Clone();
         Derivatives = (float[])derivatives.Clone();
+        _paramBatch = batch;
+        int stride = bins + 1;
+        _xKnots = new float[batch * stride];
+        _yKnots = new float[batch * stride];
+        for (int b = 0; b < batch; b++)
+        {
+            float xc = lower, yc = lower;
+            int kOff = b * stride;
+            _xKnots[kOff] = lower;
+            _yKnots[kOff] = lower;
+            for (int k = 0; k < bins; k++)
+            {
+                xc += Widths[b * bins + k];
+                yc += Heights[b * bins + k];
+                _xKnots[kOff + k + 1] = xc;
+                _yKnots[kOff + k + 1] = yc;
+            }
+        }
     }
+    private readonly int _paramBatch;
+    private readonly float[] _xKnots;
+    private readonly float[] _yKnots;
     /// <inheritdoc />
     public IConstraint Domain => RealConstraint.Instance;
     /// <inheritdoc />
@@ -194,27 +224,28 @@ public sealed class NeuralSplineFlowTransform : ITransform
     /// arrays were sized for (<c>Widths.Length / Bins</c>); other input lengths are rejected
     /// rather than silently wrapped via modulo, which previously hid a shape-mismatch.
     /// </summary>
-    private int ResolveBatchIndex(int elementIndex, int totalLength, string argName)
+    private void ValidateLength(int totalLength, string argName)
     {
-        int paramBatch = Widths.Length / Bins;
-        int expectedLen = paramBatch * D;
+        int expectedLen = _paramBatch * D;
         if (totalLength != expectedLen)
             throw new ArgumentException(
                 $"{argName}.Length ({totalLength}) must equal paramBatch · D = {expectedLen} " +
-                $"(paramBatch={paramBatch} from Widths/Bins, D={D}). Modulo wrapping is rejected.",
+                $"(paramBatch={_paramBatch} from Widths/Bins, D={D}). Modulo wrapping is rejected.",
                 argName);
-        return elementIndex / D;
     }
 
     /// <inheritdoc />
     public float[] Forward(float[] x)
     {
         if (x == null) throw new ArgumentNullException(nameof(x));
+        ValidateLength(x.Length, nameof(x));
         var y = new float[x.Length];
-        for (int i = 0; i < x.Length; i++)
+        int dim = D;
+        for (int b = 0; b < _paramBatch; b++)
         {
-            int batchIdx = ResolveBatchIndex(i, x.Length, nameof(x));
-            y[i] = ApplySpline(x[i], batchIdx, forward: true, out _);
+            int off = b * dim;
+            for (int d = 0; d < dim; d++)
+                y[off + d] = ApplySpline(x[off + d], b, forward: true, out _);
         }
         return y;
     }
@@ -222,11 +253,14 @@ public sealed class NeuralSplineFlowTransform : ITransform
     public float[] Inverse(float[] y)
     {
         if (y == null) throw new ArgumentNullException(nameof(y));
+        ValidateLength(y.Length, nameof(y));
         var x = new float[y.Length];
-        for (int i = 0; i < y.Length; i++)
+        int dim = D;
+        for (int b = 0; b < _paramBatch; b++)
         {
-            int batchIdx = ResolveBatchIndex(i, y.Length, nameof(y));
-            x[i] = ApplySpline(y[i], batchIdx, forward: false, out _);
+            int off = b * dim;
+            for (int d = 0; d < dim; d++)
+                x[off + d] = ApplySpline(y[off + d], b, forward: false, out _);
         }
         return x;
     }
@@ -234,12 +268,17 @@ public sealed class NeuralSplineFlowTransform : ITransform
     public float[] LogAbsDetJacobian(float[] x, float[] y)
     {
         if (x == null) throw new ArgumentNullException(nameof(x));
+        ValidateLength(x.Length, nameof(x));
         var ldj = new float[x.Length];
-        for (int i = 0; i < x.Length; i++)
+        int dim = D;
+        for (int b = 0; b < _paramBatch; b++)
         {
-            int batchIdx = ResolveBatchIndex(i, x.Length, nameof(x));
-            ApplySpline(x[i], batchIdx, forward: true, out float dlog);
-            ldj[i] = dlog;
+            int off = b * dim;
+            for (int d = 0; d < dim; d++)
+            {
+                ApplySpline(x[off + d], b, forward: true, out float dlog);
+                ldj[off + d] = dlog;
+            }
         }
         return ldj;
     }
@@ -249,24 +288,21 @@ public sealed class NeuralSplineFlowTransform : ITransform
         // Linear identity outside [Lower, Upper].
         if (input < Lower || input > Upper) { logDeriv = 0f; return input; }
 
-        // Compute cumulative knot positions for this batch.
-        float xCum = Lower, yCum = Lower;
-        int bin = -1;
-        float xWidth = 0f, yHeight = 0f;
-        for (int k = 0; k < Bins; k++)
+        int stride = Bins + 1;
+        int kOff = batchIdx * stride;
+        var knots = forward ? _xKnots : _yKnots;
+        int lo = 0, hi = Bins - 1;
+        while (lo < hi)
         {
-            float w = Widths[batchIdx * Bins + k];
-            float h = Heights[batchIdx * Bins + k];
-            float xNext = xCum + w;
-            float yNext = yCum + h;
-            // The forward bin contains input; the inverse bin contains input on y-axis.
-            bool hit = forward
-                ? input >= xCum && input <= xNext
-                : input >= yCum && input <= yNext;
-            if (hit) { bin = k; xWidth = w; yHeight = h; break; }
-            xCum = xNext; yCum = yNext;
+            int mid = (lo + hi) >> 1;
+            if (input > knots[kOff + mid + 1]) lo = mid + 1;
+            else hi = mid;
         }
-        if (bin < 0) { logDeriv = 0f; return input; }
+        int bin = lo;
+        float xCum = _xKnots[kOff + bin];
+        float yCum = _yKnots[kOff + bin];
+        float xWidth = Widths[batchIdx * Bins + bin];
+        float yHeight = Heights[batchIdx * Bins + bin];
 
         float dk  = Derivatives[batchIdx * (Bins + 1) + bin];
         float dk1 = Derivatives[batchIdx * (Bins + 1) + bin + 1];
