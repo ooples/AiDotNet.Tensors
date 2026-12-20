@@ -127,11 +127,11 @@ namespace AiDotNet.Tensors.Tests.Engines
                 ["SgemmA8W8RowScaledCachedB"] = (m, k, n) => WithGuardedOutputF(m, n, c =>
                     SimdGemm.SgemmA8W8RowScaledCachedB(
                         RandF(m * k, 773), RandI8(n * k, 774), RandF(n, 775), c, m, k, n)),
-#if NET5_0_OR_GREATER
+                // Unguarded: net471 now has its own scalar SgemmWithInt8RowScaledCachedB (SimdGemm.Int8RowScaled.cs), so
+                // the inventory discovers it there too and it needs this driver on every framework.
                 ["SgemmWithInt8RowScaledCachedB"] = (m, k, n) => WithGuardedOutputF(m, n, c =>
                     SimdGemm.SgemmWithInt8RowScaledCachedB(
                         RandF(m * k, 776), RandI8(n * k, 777), RandF(n, 778), c, m, k, n)),
-#endif
             };
 
         [Theory]
