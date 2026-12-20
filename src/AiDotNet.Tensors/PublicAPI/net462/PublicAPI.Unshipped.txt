@@ -54,3 +54,5 @@ static System.Half.operator +(System.Half left, System.Half right) -> System.Hal
 static System.Half.operator +(System.Half value) -> System.Half
 static System.Half.operator -(System.Half left, System.Half right) -> System.Half
 static System.Half.operator /(System.Half left, System.Half right) -> System.Half
+*REMOVED*static extern AiDotNet.Tensors.Engines.CuBlasNative.cublasSetWorkspace(System.IntPtr handle, System.IntPtr workspace, System.UIntPtr workspaceSizeInBytes) -> AiDotNet.Tensors.Engines.CublasStatus
+static AiDotNet.Tensors.Engines.CuBlasNative.cublasSetWorkspace(System.IntPtr handle, System.IntPtr workspace, System.UIntPtr workspaceSizeInBytes) -> AiDotNet.Tensors.Engines.CublasStatus
