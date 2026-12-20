@@ -1212,19 +1212,20 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             System.Collections.Generic.IEnumerable<string> names, bool skipCached = false)
         {
             var built = new System.Collections.Generic.List<(string, DirectOpenClKernel)>();
+            bool allBuilt = false;
             try
             {
-                foreach (var name in names)
-                {
-                    if (skipCached && _kernelCache.ContainsKey(name)) continue;
+                foreach (var name in names.Where(n => !skipCached || !_kernelCache.ContainsKey(n)))
                     built.Add((name, new DirectOpenClKernel(context, program, name)));
-                }
+                allBuilt = true;
             }
-            catch
+            finally
             {
-                foreach (var (_, kernel) in built) kernel.Dispose();
-                program.Dispose();
-                throw;
+                if (!allBuilt)
+                {
+                    foreach (var (_, kernel) in built) kernel.Dispose();
+                    program.Dispose();
+                }
             }
             _programs.Add(program);
             foreach (var (name, kernel) in built) _kernelCache[name] = kernel;

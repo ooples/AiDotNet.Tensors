@@ -1,4 +1,5 @@
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -557,7 +558,7 @@ public static class AutotuneCache
     {
         try
         {
-            string dir = ExtendedLengthDirectory(Path.Combine(DefaultCachePath, CurrentHardwareFingerprint));
+            string dir = ExtendedLengthDirectory(CacheSubPath(DefaultCachePath, CurrentHardwareFingerprint));
             if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
         }
         catch
@@ -610,11 +611,11 @@ public static class AutotuneCache
     /// honours; other runtimes have no such limit.
     /// </summary>
     private static string ResolvePath(string key)
-        => ExtendedLengthIfNeeded(Path.Combine(DefaultCachePath, CurrentHardwareFingerprint, FileNameFor(key)));
+        => ExtendedLengthIfNeeded(CacheSubPath(DefaultCachePath, CurrentHardwareFingerprint, FileNameFor(key)));
 
     /// <summary>Where a key was stored before long keys were hashed (its full stem as the file name).</summary>
     private static string LegacyPath(string key)
-        => ExtendedLengthIfNeeded(Path.Combine(DefaultCachePath, CurrentHardwareFingerprint, key + ".json"));
+        => ExtendedLengthIfNeeded(CacheSubPath(DefaultCachePath, CurrentHardwareFingerprint, key + ".json"));
 
     /// <summary>
     /// The extended-length form of a cache directory when an entry it can hold needs one. The decision is made for the
@@ -623,11 +624,28 @@ public static class AutotuneCache
     /// </summary>
     private static string ExtendedLengthDirectory(string directory)
     {
-        string probe = ExtendedLengthIfNeeded(Path.Combine(directory, new string('x', MaxDirectKeyLength + ".json".Length)));
+        string probe = ExtendedLengthIfNeeded(CacheSubPath(directory, new string('x', MaxDirectKeyLength + ".json".Length)));
         if (!probe.StartsWith(@"\\?\", StringComparison.Ordinal) || directory.StartsWith(@"\\?\", StringComparison.Ordinal))
             return directory;
         string full = Path.GetFullPath(directory);
         return full.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + full.Substring(2) : @"\\?\" + full;
+    }
+
+    /// <summary>
+    /// Joins cache path segments under <paramref name="root"/>. Unlike <see cref="Path.Combine(string[])"/>, a rooted
+    /// segment (a key or fingerprint that looks like an absolute path) is refused instead of silently replacing the
+    /// root, so an entry can never resolve outside the cache directory.
+    /// </summary>
+    private static string CacheSubPath(string root, params string[] segments)
+    {
+        var path = new StringBuilder(root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        foreach (string segment in segments)
+        {
+            if (segment.Length == 0 || Path.IsPathRooted(segment))
+                throw new ArgumentException("A cache path segment must be a non-empty relative name.", nameof(segments));
+            path.Append(Path.DirectorySeparatorChar).Append(segment);
+        }
+        return path.ToString();
     }
 
     internal static string ExtendedLengthIfNeeded(string path) => ExtendedLengthIfNeeded(path, _legacyPathLimits);
@@ -636,8 +654,12 @@ public static class AutotuneCache
     {
         if (!legacyPathLimits || path.StartsWith(@"\\?\", StringComparison.Ordinal)) return path;
         string full;
+        // A path legacy handling cannot resolve is left as is; the I/O that uses it reports the failure.
         try { full = Path.GetFullPath(path); }
-        catch { return path; }   // a host on legacy path handling: leave the path; the I/O reports the failure
+        catch (ArgumentException) { return path; }
+        catch (NotSupportedException) { return path; }
+        catch (PathTooLongException) { return path; }
+        catch (System.Security.SecurityException) { return path; }
         string? directory = Path.GetDirectoryName(full);
         int longestFile = directory is null ? full.Length
             : directory.Length + 1 + Math.Max(Path.GetFileName(full).Length, TempFileNameLength);
@@ -656,8 +678,8 @@ public static class AutotuneCache
         {
             writer.WriteStartObject();
             writer.WriteString(StoredKeyProperty, key);
-            foreach (JsonProperty property in doc.RootElement.EnumerateObject())
-                if (!property.NameEquals(StoredKeyProperty)) property.WriteTo(writer);
+            foreach (JsonProperty property in doc.RootElement.EnumerateObject().Where(p => !p.NameEquals(StoredKeyProperty)))
+                property.WriteTo(writer);
             writer.WriteEndObject();
         }
         return Encoding.UTF8.GetString(stream.ToArray());
