@@ -15,6 +15,8 @@
     <Compile Include="../AiDotNet.Tensors.Tests/Helpers/Autotune/**/*.cs" Link="Autotune/%(RecursiveDir)%(Filename)%(Extension)" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
     <PackageReference Include="xunit" Version="2.9.3" />
+    <!-- The linked Helpers/Autotune tests use [SkippableFact] for Windows-only path checks. -->
+    <PackageReference Include="Xunit.SkippableFact" Version="1.5.61" />
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" PrivateAssets="all" />
     <PackageReference Include="coverlet.collector" Version="6.0.4" PrivateAssets="all" />
   </ItemGroup>
