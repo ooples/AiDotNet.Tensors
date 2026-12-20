@@ -28,6 +28,8 @@
 // norms.
 
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Helpers;
 
@@ -106,18 +108,32 @@ internal static class FftAutograd
         }, new object[] { n, norm });
     }
 
-    private static Tensor<T> HalveInteriorBins<T>(Tensor<T> packed, int n)
+    // -1 (the default) names the trailing axis; any other negative axis counts back from the end, as the forward
+    // transform resolved it, so -2 on a rank-2 spectrum is axis 0 and not the trailing axis.
+    private static bool IsTrailingPackAxis<T>(Tensor<T> packed, int packAxis)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => ScaleInteriorBins(packed, n, scale: 0.5);
+    {
+        int rank = packed.Rank;
+        if (packAxis < -rank || packAxis >= rank)
+            throw new ArgumentOutOfRangeException(nameof(packAxis), $"Axis {packAxis} is out of range for rank {rank}.");
+        return (packAxis < 0 ? packAxis + rank : packAxis) == rank - 1;
+    }
 
-    private static Tensor<T> DoubleInteriorBins<T>(Tensor<T> packed, int n)
+    private static Tensor<T> HalveInteriorBins<T>(Tensor<T> packed, int n, int packAxis = -1)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => ScaleInteriorBins(packed, n, scale: 2.0);
+        => IsTrailingPackAxis(packed, packAxis)
+            ? ScaleInteriorBins(packed, n, scale: 0.5)
+            : ScaleInteriorBinsAxis(packed, n, scale: 0.5, packAxis);
+
+    private static Tensor<T> DoubleInteriorBins<T>(Tensor<T> packed, int n, int packAxis = -1)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => IsTrailingPackAxis(packed, packAxis)
+            ? ScaleInteriorBins(packed, n, scale: 2.0)
+            : ScaleInteriorBinsAxis(packed, n, scale: 2.0, packAxis);
 
     /// <summary>
     /// Scale the interior (non-DC, non-Nyquist-when-N-even) bins of a packed
-    /// RFft spectrum by <paramref name="scale"/>. Layout: last axis contains
-    /// 2·(N/2 + 1) interleaved re/im doubles.
+    /// RFft spectrum by <paramref name="scale"/> along the trailing axis.
     /// </summary>
     private static Tensor<T> ScaleInteriorBins<T>(Tensor<T> packed, int n, double scale)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -131,27 +147,162 @@ internal static class FftAutograd
         using var dstLease = result.LeaseArray();
         var dst = dstLease.Array;
         int last = packed.Shape[packed.Rank - 1];
+        int requiredPacked = 2 * K;
+        if (last < requiredPacked)
+            throw new ArgumentException($"Packed RFft trailing axis length ({last}) is smaller than required 2*(N/2+1) ({requiredPacked}).", nameof(packed));
         int batch = packed.Length / last;
         bool evenN = n % 2 == 0;
+        int interiorEnd = evenN ? K - 1 : K;
+
+        if (typeof(T) == typeof(float))
+        {
+            var srcF = MemoryMarshal.Cast<T, float>(srcLease.Memory.Span);
+            var dstF = MemoryMarshal.Cast<T, float>(dst.AsSpan());
+            float fScale = (float)scale;
+            for (int b = 0; b < batch; b++)
+            {
+                int off = b * last;
+                dstF[off] = srcF[off];
+                dstF[off + 1] = srcF[off + 1];
+                for (int k = 1; k < interiorEnd; k++)
+                {
+                    int idx = off + 2 * k;
+                    dstF[idx] = srcF[idx] * fScale;
+                    dstF[idx + 1] = srcF[idx + 1] * fScale;
+                }
+                if (evenN && K >= 2)
+                {
+                    int nyq = off + 2 * (K - 1);
+                    dstF[nyq] = srcF[nyq];
+                    dstF[nyq + 1] = srcF[nyq + 1];
+                }
+            }
+            return result;
+        }
+
+        if (typeof(T) == typeof(double))
+        {
+            var srcD = MemoryMarshal.Cast<T, double>(srcLease.Memory.Span);
+            var dstD = MemoryMarshal.Cast<T, double>(dst.AsSpan());
+            for (int b = 0; b < batch; b++)
+            {
+                int off = b * last;
+                dstD[off] = srcD[off];
+                dstD[off + 1] = srcD[off + 1];
+                for (int k = 1; k < interiorEnd; k++)
+                {
+                    int idx = off + 2 * k;
+                    dstD[idx] = srcD[idx] * scale;
+                    dstD[idx + 1] = srcD[idx + 1] * scale;
+                }
+                if (evenN && K >= 2)
+                {
+                    int nyq = off + 2 * (K - 1);
+                    dstD[nyq] = srcD[nyq];
+                    dstD[nyq + 1] = srcD[nyq + 1];
+                }
+            }
+            return result;
+        }
 
         for (int b = 0; b < batch; b++)
         {
             int off = b * last;
-            // DC bin (index 0): unchanged.
             dst[off] = src[off];
             dst[off + 1] = src[off + 1];
-            // Interior bins k = 1 .. K-2 (or K-1 when N is odd) → scaled.
-            int interiorEnd = evenN ? K - 1 : K;
             for (int k = 1; k < interiorEnd; k++)
             {
                 dst[off + 2 * k] = ops.FromDouble(scale * ops.ToDouble(src[off + 2 * k]));
                 dst[off + 2 * k + 1] = ops.FromDouble(scale * ops.ToDouble(src[off + 2 * k + 1]));
             }
-            // Nyquist bin (only exists when N is even) at index K-1: unchanged.
             if (evenN && K >= 2)
             {
                 dst[off + 2 * (K - 1)] = src[off + 2 * (K - 1)];
                 dst[off + 2 * (K - 1) + 1] = src[off + 2 * (K - 1) + 1];
+            }
+        }
+        return result;
+    }
+
+    [AiDotNet.Tensors.Helpers.ScalarKernel("Non-trailing packed RFft axis scaling fallback after float and double span fast paths.")]
+    private static Tensor<T> ScaleInteriorBinsAxis<T>(Tensor<T> packed, int n, double scale, int packAxis)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        int rank = packed.Rank;
+        int ax = packAxis < 0 ? packAxis + rank : packAxis;
+        if (ax == rank - 1) return ScaleInteriorBins(packed, n, scale);
+
+        int K = n / 2 + 1;
+        int axisLen = packed.Shape[ax];
+        int requiredPacked = 2 * K;
+        if (axisLen < requiredPacked)
+            throw new ArgumentException($"Packed RFft axis {ax} length ({axisLen}) is smaller than required 2*(N/2+1) ({requiredPacked}).", nameof(packed));
+
+        var result = new Tensor<T>((int[])packed._shape.Clone());
+        using var srcLease = packed.LeaseReadMemory();
+        using var dstLease = result.LeaseArray();
+        var dst = dstLease.Array;
+        srcLease.Memory.Span.CopyTo(dst.AsSpan());
+
+        bool evenN = n % 2 == 0;
+        int interiorEnd = evenN ? K - 1 : K;
+        int outer = 1;
+        for (int d = 0; d < ax; d++) outer *= packed.Shape[d];
+        int inner = 1;
+        for (int d = ax + 1; d < rank; d++) inner *= packed.Shape[d];
+
+        if (typeof(T) == typeof(float))
+        {
+            var dstF = MemoryMarshal.Cast<T, float>(dst.AsSpan());
+            float fScale = (float)scale;
+            for (int o = 0; o < outer; o++)
+            {
+                int oBase = o * axisLen * inner;
+                for (int k = 1; k < interiorEnd; k++)
+                {
+                    int reBase = oBase + (2 * k) * inner;
+                    int imBase = reBase + inner;
+                    for (int inn = 0; inn < inner; inn++)
+                    {
+                        dstF[reBase + inn] *= fScale;
+                        dstF[imBase + inn] *= fScale;
+                    }
+                }
+            }
+            return result;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            var dstD = MemoryMarshal.Cast<T, double>(dst.AsSpan());
+            for (int o = 0; o < outer; o++)
+            {
+                int oBase = o * axisLen * inner;
+                for (int k = 1; k < interiorEnd; k++)
+                {
+                    int reBase = oBase + (2 * k) * inner;
+                    int imBase = reBase + inner;
+                    for (int inn = 0; inn < inner; inn++)
+                    {
+                        dstD[reBase + inn] *= scale;
+                        dstD[imBase + inn] *= scale;
+                    }
+                }
+            }
+            return result;
+        }
+        var ops = AiDotNet.Tensors.Helpers.MathHelper.GetNumericOperations<T>();
+        for (int o = 0; o < outer; o++)
+        {
+            int oBase = o * axisLen * inner;
+            for (int k = 1; k < interiorEnd; k++)
+            {
+                int reBase = oBase + (2 * k) * inner;
+                int imBase = reBase + inner;
+                for (int inn = 0; inn < inner; inn++)
+                {
+                    dst[reBase + inn] = ops.FromDouble(scale * ops.ToDouble(dst[reBase + inn]));
+                    dst[imBase + inn] = ops.FromDouble(scale * ops.ToDouble(dst[imBase + inn]));
+                }
             }
         }
         return result;
@@ -169,7 +320,7 @@ internal static class FftAutograd
         // doesn't change the backward pass parameters.
         int outRank = output.Rank;
         int[] savedAxes = axes is null ? DefaultTrailingAxes(outRank, axesCount) : (int[])axes.Clone();
-        int[] savedS = s is null ? new int[] { } : (int[])s.Clone();
+        int[] savedS = s is null ? Array.Empty<int>() : (int[])s.Clone();
         string name = inverse ? "Fft.IFftN" : "Fft.FftN";
         DifferentiableOps.RecordUnary(name, output, input, static (gradOut, inputs, _, saved, engine, grads) =>
         {
@@ -191,7 +342,7 @@ internal static class FftAutograd
         if (!DifferentiableOps.AnyTapeActive()) return;
         int outRank = output.Rank;
         int[] savedAxes = axes is null ? DefaultTrailingAxes(outRank, axesCount) : (int[])axes.Clone();
-        int[] savedS = s is null ? new int[] { } : (int[])s.Clone();
+        int[] savedS = s is null ? Array.Empty<int>() : (int[])s.Clone();
         string name = inverse ? "Fft.IRFftN" : "Fft.RFftN";
         DifferentiableOps.RecordUnary(name, output, input, static (gradOut, inputs, _, saved, engine, grads) =>
         {
@@ -202,14 +353,15 @@ internal static class FftAutograd
             int lastSize = (int)saved[4];
             int[]? sArg = ss.Length == 0 ? null : ss;
             Tensor<T> gx;
+            int packAxis = axs.Length > 0 ? axs[axs.Length - 1] : -1;
             if (fwdWasInverse)
             {
                 var rfft = Fft.RFftN(gradOut, sArg, axs, dualNorm);
-                gx = DoubleInteriorLastAxis(rfft, lastSize);
+                gx = DoubleInteriorLastAxis(rfft, lastSize, packAxis);
             }
             else
             {
-                var halved = HalveInteriorLastAxis(gradOut, lastSize);
+                var halved = HalveInteriorLastAxis(gradOut, lastSize, packAxis);
                 gx = Fft.IRFftN(halved, sArg, axs, dualNorm);
             }
             DifferentiableOps.AccumulateGrad(grads, inputs[0], gx, engine);
@@ -241,7 +393,7 @@ internal static class FftAutograd
         if (!DifferentiableOps.AnyTapeActive()) return;
         int inRank = input.Rank;
         int[] savedAxes = axes is null ? DefaultTrailingAxes(inRank, axesCount) : (int[])axes.Clone();
-        int[] savedS = s is null ? new int[] { } : (int[])s.Clone();
+        int[] savedS = s is null ? Array.Empty<int>() : (int[])s.Clone();
         DifferentiableOps.RecordUnary("Fft.HFftN", output, input, static (gradOut, inputs, _, saved, engine, grads) =>
         {
             int[] ss = (int[])saved[0];
@@ -249,8 +401,9 @@ internal static class FftAutograd
             var savedNorm = (FftNorm)saved[2];
             int lastSize = (int)saved[3];
             int[]? sArg = ss.Length == 0 ? null : ss;
+            int packAxis = axs.Length > 0 ? axs[axs.Length - 1] : -1;
             var rfft = Fft.RFftN(gradOut, sArg, axs, savedNorm);
-            var doubled = DoubleInteriorLastAxis(rfft, lastSize);
+            var doubled = DoubleInteriorLastAxis(rfft, lastSize, packAxis);
             var gx = ConjugateLastAxis(doubled);
             DifferentiableOps.AccumulateGrad(grads, inputs[0], gx, engine);
         }, new object[] { savedS, savedAxes, norm, lastAxisSize });
@@ -262,7 +415,7 @@ internal static class FftAutograd
         if (!DifferentiableOps.AnyTapeActive()) return;
         int inRank = input.Rank;
         int[] savedAxes = axes is null ? DefaultTrailingAxes(inRank, axesCount) : (int[])axes.Clone();
-        int[] savedS = s is null ? new int[] { } : (int[])s.Clone();
+        int[] savedS = s is null ? Array.Empty<int>() : (int[])s.Clone();
         DifferentiableOps.RecordUnary("Fft.IHFftN", output, input, static (gradOut, inputs, _, saved, engine, grads) =>
         {
             int[] ss = (int[])saved[0];
@@ -270,8 +423,9 @@ internal static class FftAutograd
             var savedNorm = (FftNorm)saved[2];
             int lastSize = (int)saved[3];
             int[]? sArg = ss.Length == 0 ? null : ss;
+            int packAxis = axs.Length > 0 ? axs[axs.Length - 1] : -1;
             var conj = ConjugateLastAxis(gradOut);
-            var halved = HalveInteriorLastAxis(conj, lastSize);
+            var halved = HalveInteriorLastAxis(conj, lastSize, packAxis);
             var gx = Fft.IRFftN(halved, sArg, axs, savedNorm);
             DifferentiableOps.AccumulateGrad(grads, inputs[0], gx, engine);
         }, new object[] { savedS, savedAxes, norm, lastAxisSize });
@@ -308,13 +462,13 @@ internal static class FftAutograd
     }
 
     // ── ND versions of the scaling helpers used by RFftN backward ──────────
-    private static Tensor<T> HalveInteriorLastAxis<T>(Tensor<T> packed, int lastAxisSize)
+    private static Tensor<T> HalveInteriorLastAxis<T>(Tensor<T> packed, int lastAxisSize, int packAxis = -1)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => HalveInteriorBins(packed, lastAxisSize); // same rule — scales along last axis
+        => HalveInteriorBins(packed, lastAxisSize, packAxis);
 
-    private static Tensor<T> DoubleInteriorLastAxis<T>(Tensor<T> packed, int lastAxisSize)
+    private static Tensor<T> DoubleInteriorLastAxis<T>(Tensor<T> packed, int lastAxisSize, int packAxis = -1)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => DoubleInteriorBins(packed, lastAxisSize);
+        => DoubleInteriorBins(packed, lastAxisSize, packAxis);
 
     // Complex conjugate along the packed-complex last axis.
     private static Tensor<T> ConjugateLastAxis<T>(Tensor<T> packed)
@@ -328,6 +482,30 @@ internal static class FftAutograd
         var dst = dstLease.Array;
         int last = packed.Shape[packed.Rank - 1];
         int batch = packed.Length / last;
+        if (typeof(T) == typeof(float))
+        {
+            ref float srcRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(srcLease.Memory.Span));
+            ref float dstRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst.AsSpan()));
+            int total = batch * last;
+            for (int i = 0; i < total; i += 2)
+            {
+                Unsafe.Add(ref dstRef, i) = Unsafe.Add(ref srcRef, i);
+                Unsafe.Add(ref dstRef, i + 1) = -Unsafe.Add(ref srcRef, i + 1);
+            }
+            return result;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            ref double srcRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(srcLease.Memory.Span));
+            ref double dstRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst.AsSpan()));
+            int total = batch * last;
+            for (int i = 0; i < total; i += 2)
+            {
+                Unsafe.Add(ref dstRef, i) = Unsafe.Add(ref srcRef, i);
+                Unsafe.Add(ref dstRef, i + 1) = -Unsafe.Add(ref srcRef, i + 1);
+            }
+            return result;
+        }
         for (int b = 0; b < batch; b++)
         {
             int off = b * last;

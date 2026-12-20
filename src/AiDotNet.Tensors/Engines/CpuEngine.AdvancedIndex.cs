@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using AiDotNet.Tensors.Engines.Compilation;
 using System.Collections.Generic;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -56,69 +57,81 @@ public partial class CpuEngine
         }
 
         // Row-major strides of the source and the broadcast index values.
-        var stride = new long[rank];
+        Span<long> stride = rank <= 16 ? stackalloc long[rank] : new long[rank];
         for (int d = rank - 1, s = 1; d >= 0; d--) { stride[d] = s; s *= shape[d]; }
         int bCount = 1; foreach (int v in b) bCount *= v;
-        var advValues = new int[advanced.Count][];
-        for (int a = 0; a < advanced.Count; a++)
+        int advCount = advanced.Count;
+        int advTotal = advCount * bCount;
+        int[] advFlat = advTotal == 0 ? Array.Empty<int>() : ArrayPool<int>.Shared.Rent(advTotal);
+        try
         {
-            int d = advanced[a];
-            var idx = indices[d]!;
-            var src = (idx.IsContiguous ? idx : idx.Contiguous()).AsSpan();
-            var vals = new int[bCount];
-            var bIndex = new int[b.Length];
-            for (int i = 0; i < bCount; i++)
+            Span<int> bIndex = b.Length <= 16 ? stackalloc int[b.Length] : new int[b.Length];
+            for (int a = 0; a < advCount; a++)
             {
-                // position in the index tensor under broadcasting (its dims are right-aligned to B)
-                int off = 0, mul = 1;
-                for (int k = idx.Rank - 1, kb = b.Length - 1; k >= 0; k--, kb--)
+                int d = advanced[a];
+                var idx = indices[d];
+                if (idx is null) continue;
+                var src = (idx.IsContiguous ? idx : idx.Contiguous()).AsSpan();
+                int dstOff = a * bCount;
+                bIndex.Clear();
+                for (int i = 0; i < bCount; i++)
                 {
-                    int coord = idx._shape[k] == 1 ? 0 : bIndex[kb];
-                    off += coord * mul; mul *= idx._shape[k];
-                }
-                int v = src[off];
-                if (v < -shape[d] || v >= shape[d])
-                    throw new IndexOutOfRangeException($"Index {v} is out of bounds for dimension {d} of size {shape[d]}.");
-                vals[i] = v < 0 ? v + shape[d] : v;
-                for (int k = b.Length - 1; k >= 0; k--) { if (++bIndex[k] < b[k]) break; bIndex[k] = 0; }
-            }
-            advValues[a] = vals;
-        }
-
-        // Flat source index of every output element.
-        int outCount = 1; foreach (int v in outShape) outCount *= v;
-        var flat = new int[outCount];
-        int beforeCount = 1, afterCount = 1;
-        var beforeDims = new List<int>(); var afterDims = new List<int>();
-        foreach (int d in sliced)
-        {
-            if (adjacent && d < firstAdv) { beforeDims.Add(d); beforeCount *= shape[d]; }
-            else { afterDims.Add(d); afterCount *= shape[d]; }
-        }
-        int o = 0;
-        var before = new int[beforeDims.Count];
-        for (int bi = 0; bi < beforeCount; bi++)
-        {
-            long baseBefore = 0;
-            for (int k = 0; k < beforeDims.Count; k++) baseBefore += before[k] * stride[beforeDims[k]];
-            for (int i = 0; i < bCount; i++)
-            {
-                long baseAdv = baseBefore;
-                for (int a = 0; a < advanced.Count; a++) baseAdv += advValues[a][i] * stride[advanced[a]];
-                var after = new int[afterDims.Count];
-                for (int ai = 0; ai < afterCount; ai++)
-                {
-                    long pos = baseAdv;
-                    for (int k = 0; k < afterDims.Count; k++) pos += after[k] * stride[afterDims[k]];
-                    flat[o++] = checked((int)pos);
-                    for (int k = afterDims.Count - 1; k >= 0; k--) { if (++after[k] < shape[afterDims[k]]) break; after[k] = 0; }
+                    // position in the index tensor under broadcasting (its dims are right-aligned to B)
+                    int off = 0, mul = 1;
+                    for (int k = idx.Rank - 1, kb = b.Length - 1; k >= 0; k--, kb--)
+                    {
+                        int coord = idx._shape[k] == 1 ? 0 : bIndex[kb];
+                        off += coord * mul; mul *= idx._shape[k];
+                    }
+                    int v = src[off];
+                    if (v < -shape[d] || v >= shape[d])
+                        throw new IndexOutOfRangeException($"Index {v} is out of bounds for dimension {d} of size {shape[d]}.");
+                    advFlat[dstOff + i] = v < 0 ? v + shape[d] : v;
+                    for (int k = b.Length - 1; k >= 0; k--) { if (++bIndex[k] < b[k]) break; bIndex[k] = 0; }
                 }
             }
-            for (int k = beforeDims.Count - 1; k >= 0; k--) { if (++before[k] < shape[beforeDims[k]]) break; before[k] = 0; }
-        }
 
-        IEngine e = this;
-        return e.TensorTake(tensor, new Tensor<int>(flat, outShape.ToArray()));
+            // Flat source index of every output element.
+            int outCount = 1; foreach (int v in outShape) outCount *= v;
+            var flat = new int[outCount];
+            int beforeCount = 1, afterCount = 1;
+            var beforeDims = new List<int>(sliced.Count); var afterDims = new List<int>(sliced.Count);
+            foreach (int d in sliced)
+            {
+                if (adjacent && d < firstAdv) { beforeDims.Add(d); beforeCount *= shape[d]; }
+                else { afterDims.Add(d); afterCount *= shape[d]; }
+            }
+            int o = 0;
+            Span<int> before = beforeDims.Count <= 16 ? stackalloc int[beforeDims.Count] : new int[beforeDims.Count];
+            Span<int> after = afterDims.Count <= 16 ? stackalloc int[afterDims.Count] : new int[afterDims.Count];
+            before.Clear();
+            for (int bi = 0; bi < beforeCount; bi++)
+            {
+                long baseBefore = 0;
+                for (int k = 0; k < beforeDims.Count; k++) baseBefore += before[k] * stride[beforeDims[k]];
+                for (int i = 0; i < bCount; i++)
+                {
+                    long baseAdv = baseBefore;
+                    for (int a = 0; a < advCount; a++) baseAdv += advFlat[a * bCount + i] * stride[advanced[a]];
+                    after.Clear();
+                    for (int ai = 0; ai < afterCount; ai++)
+                    {
+                        long pos = baseAdv;
+                        for (int k = 0; k < afterDims.Count; k++) pos += after[k] * stride[afterDims[k]];
+                        flat[o++] = checked((int)pos);
+                        for (int k = afterDims.Count - 1; k >= 0; k--) { if (++after[k] < shape[afterDims[k]]) break; after[k] = 0; }
+                    }
+                }
+                for (int k = beforeDims.Count - 1; k >= 0; k--) { if (++before[k] < shape[beforeDims[k]]) break; before[k] = 0; }
+            }
+
+            IEngine e = this;
+            return e.TensorTake(tensor, new Tensor<int>(flat, outShape.ToArray()));
+        }
+        finally
+        {
+            if (advFlat.Length > 0) ArrayPool<int>.Shared.Return(advFlat);
+        }
     }
 
     /// <inheritdoc/>
@@ -134,16 +147,24 @@ public partial class CpuEngine
                 throw new ArgumentException($"Mask dimension {d} is {mask._shape[d]} but the tensor's is {tensor._shape[d]}.", nameof(mask));
         // A mask over k dimensions is its true positions as k index tensors (torch's nonzero), in row-major order.
         var m = (mask.IsContiguous ? mask : mask.Contiguous()).AsSpan();
-        var coords = new List<int>[k];
-        for (int d = 0; d < k; d++) coords[d] = new List<int>();
-        var at = new int[k];
+        int trueCount = 0;
+        for (int i = 0; i < m.Length; i++) if (m[i]) trueCount++;
+        var coords = new int[k][];
+        for (int d = 0; d < k; d++) coords[d] = new int[trueCount];
+        Span<int> at = k <= 16 ? stackalloc int[k] : new int[k];
+        at.Clear();
+        int pos = 0;
         for (int i = 0; i < m.Length; i++)
         {
-            if (m[i]) for (int d = 0; d < k; d++) coords[d].Add(at[d]);
+            if (m[i])
+            {
+                for (int d = 0; d < k; d++) coords[d][pos] = at[d];
+                pos++;
+            }
             for (int d = k - 1; d >= 0; d--) { if (++at[d] < mask._shape[d]) break; at[d] = 0; }
         }
         var idx = new Tensor<int>?[k];
-        for (int d = 0; d < k; d++) idx[d] = new Tensor<int>(coords[d].ToArray(), new[] { coords[d].Count });
+        for (int d = 0; d < k; d++) idx[d] = new Tensor<int>(coords[d], new[] { trueCount });
         return TensorIndex(tensor, idx);
     }
 

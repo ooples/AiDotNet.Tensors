@@ -9,9 +9,10 @@ namespace AiDotNet.Tensors.Engines;
 /// Device paths for the PyTorch-parity random ops (#1112 tier 7): a counter-based Philox generator per element, so a
 /// seed reproduces the same tensor on the device. The draws differ from the CPU's System.Random stream (as torch's CPU
 /// and CUDA generators differ); the distributions and their algorithms are the CPU's. Per-element parameter errors are
-/// detected on the device and raised as the CPU's exceptions after one 8-byte readback of the validation flag. Under a
-/// tape or graph recording these defer to the CPU, which records the backward; RReLU records its own device backward
-/// instead, so a compiled step's forward and its backward replay draw the same slopes.
+/// detected on the device and raised as the CPU's exceptions after one 8-byte readback of the validation flag. Under
+/// anomaly mode or graph recording these defer to the CPU; under a tape they stay on the device (samplers record no
+/// gradient on any input, dropouts differentiate through TensorMultiply/TensorAdd, and RReLU records its own device
+/// backward so a compiled step's forward and its backward replay draw the same slopes).
 /// </summary>
 public partial class DirectGpuTensorEngine
 {

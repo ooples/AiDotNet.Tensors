@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -41,7 +42,14 @@ internal sealed class RoIAlignPlan
     /// </summary>
     internal const long TapBudget = 1L << 22;
 
-    private RoIAlignPlan(int firstRoi, int rois, int bins, int[] batch, int[] tapStart, int[] offsets, double[] weights)
+    /// <summary>
+    /// The most taps a table plan rents up front, whatever the caller's run budget. A run's tap bound counts samples
+    /// outside the image, which add no taps, so a run with a larger bound (an unlimited budget, or a large sampling
+    /// ratio on a RoI off the image) grows its lists on demand instead of renting the whole bound before sampling.
+    /// </summary>
+    internal const long MaxEagerTapRental = 1L << 22;
+
+    private RoIAlignPlan(int firstRoi, int rois, int bins, int[] batch, int[] tapStart, int[] offsets, double[] weights, int tapCount = -1, bool pooled = false)
     {
         FirstRoi = firstRoi;
         Rois = rois;
@@ -50,12 +58,14 @@ internal sealed class RoIAlignPlan
         TapStart = tapStart;
         Offsets = offsets;
         Weights = weights;
+        _tapCount = tapCount >= 0 ? tapCount : offsets.Length;
+        _pooled = pooled;
     }
 
     // A single RoI sampled on the fly.
     private RoIAlignPlan(int roi, int image, RoiGrid grid, int outputHeight, int outputWidth, int height, int width)
         : this(roi, 1, outputHeight * outputWidth, new[] { image }, Array.Empty<int>(), Array.Empty<int>(),
-            Array.Empty<double>())
+            Array.Empty<double>(), 0, false)
     {
         IsDirect = true;
         _grid = grid;
@@ -66,6 +76,17 @@ internal sealed class RoIAlignPlan
 
     private readonly RoiGrid _grid;
     private readonly int _outputWidth, _height, _width;
+    private readonly int _tapCount;
+    private readonly bool _pooled;
+
+    private void ReturnPooledBuffers()
+    {
+        if (!_pooled) return;
+        ArrayPool<int>.Shared.Return(Batch);
+        ArrayPool<int>.Shared.Return(TapStart);
+        if (Offsets.Length > 0) ArrayPool<int>.Shared.Return(Offsets);
+        if (Weights.Length > 0) ArrayPool<double>.Shared.Return(Weights);
+    }
 
     /// <summary>The index, among all the call's RoIs, of this plan's first RoI.</summary>
     public int FirstRoi { get; }
@@ -93,32 +114,49 @@ internal sealed class RoIAlignPlan
         float spatialScale, int samplingRatio, bool aligned)
     {
         int images = input._shape[0], channels = input._shape[1], height = input._shape[2], width = input._shape[3];
-        var boxValues = ToDoubles(boxes);
-        var shape = new[] { boxValues.Length / 5, channels, outputHeight, outputWidth };
-        // The result is computed into an array this call owns and then wrapped, so no write goes through a tensor
-        // accessor that could hand back a copy; the input is only read, so a copy-on-write peer stays shared.
-        int outputLength = shape[0] * channels * outputHeight * outputWidth;
-        if (input is Tensor<float> floats)
+        var boxValues = RentDoubles(boxes, out int boxLen);
+        try
         {
-            var output = new float[outputLength];
-            using (new KeepAliveScope(floats))
-                Forward<float, FloatElement>(boxValues, images, height, width, outputHeight, outputWidth, spatialScale,
-                    samplingRatio, aligned, ReadOnlyKernelArray.Of(floats.ReadRealized()), channels, output, TapBudget);
-            return (Tensor<T>)(object)Tensor<float>.FromMemory(new Memory<float>(output), shape);
-        }
+            int rois = boxLen / 5;
+            var shape = new[] { rois, channels, outputHeight, outputWidth };
+            // The result is computed into an array this call owns and then wrapped, so no write goes through a tensor
+            // accessor that could hand back a copy; the input is only read, so a copy-on-write peer stays shared.
+            int outputLength = rois * channels * outputHeight * outputWidth;
+            if (input is Tensor<float> floats)
+            {
+                var output = new float[outputLength];
+                using (new KeepAliveScope(floats))
+                    Forward<float, FloatElement>(boxValues, rois, images, height, width, outputHeight, outputWidth, spatialScale,
+                        samplingRatio, aligned, ReadOnlyKernelArray.Of(floats.ReadRealized()), channels, output, TapBudget);
+                return (Tensor<T>)(object)Tensor<float>.FromMemory(new Memory<float>(output), shape);
+            }
 
-        if (input is Tensor<double> doubles)
+            if (input is Tensor<double> doubles)
+            {
+                var output = new double[outputLength];
+                using (new KeepAliveScope(doubles))
+                    Forward<double, DoubleElement>(boxValues, rois, images, height, width, outputHeight, outputWidth, spatialScale,
+                        samplingRatio, aligned, ReadOnlyKernelArray.Of(doubles.ReadRealized()), channels, output, TapBudget);
+                return (Tensor<T>)(object)Tensor<double>.FromMemory(new Memory<double>(output), shape);
+            }
+
+            var inputDoubles = RentDoubles(input, out _);
+            try
+            {
+                var output = new double[outputLength];
+                Forward<double, DoubleElement>(boxValues, rois, images, height, width, outputHeight, outputWidth, spatialScale,
+                    samplingRatio, aligned, inputDoubles, channels, output, TapBudget);
+                return FromDoubles<T>(output, shape);
+            }
+            finally
+            {
+                ArrayPool<double>.Shared.Return(inputDoubles);
+            }
+        }
+        finally
         {
-            var output = new double[outputLength];
-            using (new KeepAliveScope(doubles))
-                Forward<double, DoubleElement>(boxValues, images, height, width, outputHeight, outputWidth, spatialScale,
-                    samplingRatio, aligned, ReadOnlyKernelArray.Of(doubles.ReadRealized()), channels, output, TapBudget);
-            return (Tensor<T>)(object)Tensor<double>.FromMemory(new Memory<double>(output), shape);
+            ArrayPool<double>.Shared.Return(boxValues);
         }
-
-        var pooled = Forward(boxValues, images, height, width, outputHeight, outputWidth, spatialScale, samplingRatio,
-            aligned, ToDoubles(input), channels);
-        return FromDoubles<T>(pooled, shape);
     }
 
     /// <summary>The gradient, of shape <paramref name="inputShape"/>, of RoIAlign's input.</summary>
@@ -126,37 +164,55 @@ internal sealed class RoIAlignPlan
         int outputWidth, float spatialScale, int samplingRatio, bool aligned)
     {
         int images = inputShape[0], channels = inputShape[1], height = inputShape[2], width = inputShape[3];
-        var boxValues = ToDoubles(boxes);
-        int inputLength = images * channels * height * width;
-        if (gradOutput is Tensor<float> floats)
+        var boxValues = RentDoubles(boxes, out int boxLen);
+        try
         {
-            var gradInput = new float[inputLength];
-            using (new KeepAliveScope(floats))
-                Backward<float, FloatElement>(boxValues, images, height, width, outputHeight, outputWidth, spatialScale,
-                    samplingRatio, aligned, ReadOnlyKernelArray.Of(floats.ReadRealized()), channels, gradInput, TapBudget);
-            return (Tensor<T>)(object)Tensor<float>.FromMemory(new Memory<float>(gradInput), (int[])inputShape.Clone());
-        }
+            int rois = boxLen / 5;
+            int inputLength = images * channels * height * width;
+            if (gradOutput is Tensor<float> floats)
+            {
+                var gradInput = new float[inputLength];
+                using (new KeepAliveScope(floats))
+                    Backward<float, FloatElement>(boxValues, rois, images, height, width, outputHeight, outputWidth, spatialScale,
+                        samplingRatio, aligned, ReadOnlyKernelArray.Of(floats.ReadRealized()), channels, gradInput, TapBudget);
+                return (Tensor<T>)(object)Tensor<float>.FromMemory(new Memory<float>(gradInput), (int[])inputShape.Clone());
+            }
 
-        if (gradOutput is Tensor<double> doubles)
+            if (gradOutput is Tensor<double> doubles)
+            {
+                var gradInput = new double[inputLength];
+                using (new KeepAliveScope(doubles))
+                    Backward<double, DoubleElement>(boxValues, rois, images, height, width, outputHeight, outputWidth,
+                        spatialScale, samplingRatio, aligned, ReadOnlyKernelArray.Of(doubles.ReadRealized()), channels, gradInput, TapBudget);
+                return (Tensor<T>)(object)Tensor<double>.FromMemory(new Memory<double>(gradInput), (int[])inputShape.Clone());
+            }
+
+            var gradOutDoubles = RentDoubles(gradOutput, out _);
+            try
+            {
+                var gradients = new double[inputLength];
+                Backward<double, DoubleElement>(boxValues, rois, images, height, width, outputHeight, outputWidth, spatialScale,
+                    samplingRatio, aligned, gradOutDoubles, channels, gradients, TapBudget);
+                return FromDoubles<T>(gradients, inputShape);
+            }
+            finally
+            {
+                ArrayPool<double>.Shared.Return(gradOutDoubles);
+            }
+        }
+        finally
         {
-            var gradInput = new double[inputLength];
-            using (new KeepAliveScope(doubles))
-                Backward<double, DoubleElement>(boxValues, images, height, width, outputHeight, outputWidth,
-                    spatialScale, samplingRatio, aligned, ReadOnlyKernelArray.Of(doubles.ReadRealized()), channels, gradInput, TapBudget);
-            return (Tensor<T>)(object)Tensor<double>.FromMemory(new Memory<double>(gradInput), (int[])inputShape.Clone());
+            ArrayPool<double>.Shared.Return(boxValues);
         }
-
-        var gradients = Backward(boxValues, images, height, width, outputHeight, outputWidth, spatialScale,
-            samplingRatio, aligned, ToDoubles(gradOutput), channels);
-        return FromDoubles<T>(gradients, inputShape);
     }
 
     /// <summary>output[r, c, bin] for every RoI, building and gathering one budgeted run of RoIs at a time.</summary>
     public static double[] Forward(double[] boxes, int images, int height, int width, int outputHeight, int outputWidth,
         float spatialScale, int samplingRatio, bool aligned, double[] input, int channels, long tapBudget = TapBudget)
     {
-        var output = new double[(boxes.Length / 5) * channels * outputHeight * outputWidth];
-        Forward<double, DoubleElement>(boxes, images, height, width, outputHeight, outputWidth, spatialScale,
+        int rois = boxes.Length / 5;
+        var output = new double[rois * channels * outputHeight * outputWidth];
+        Forward<double, DoubleElement>(boxes, rois, images, height, width, outputHeight, outputWidth, spatialScale,
             samplingRatio, aligned, input, channels, output, tapBudget);
         return output;
     }
@@ -165,31 +221,98 @@ internal sealed class RoIAlignPlan
     public static double[] Backward(double[] boxes, int images, int height, int width, int outputHeight, int outputWidth,
         float spatialScale, int samplingRatio, bool aligned, double[] gradOutput, int channels, long tapBudget = TapBudget)
     {
+        int rois = boxes.Length / 5;
         var gradInput = new double[images * channels * height * width];
-        Backward<double, DoubleElement>(boxes, images, height, width, outputHeight, outputWidth, spatialScale,
+        Backward<double, DoubleElement>(boxes, rois, images, height, width, outputHeight, outputWidth, spatialScale,
             samplingRatio, aligned, gradOutput, channels, gradInput, tapBudget);
         return gradInput;
     }
 
-    private static void Forward<TNum, TElement>(double[] boxes, int images, int height, int width, int outputHeight,
+    private static void Forward<TNum, TElement>(double[] boxes, int rois, int images, int height, int width, int outputHeight,
         int outputWidth, float spatialScale, int samplingRatio, bool aligned, [ReadOnlyOperand] TNum[] input, int channels, TNum[] output,
         long tapBudget)
         where TElement : struct, IRoiElement<TNum>
     {
-        foreach (var plan in Plans(boxes, images, height, width, outputHeight, outputWidth, spatialScale, samplingRatio,
-            aligned, tapBudget))
-            plan.Gather<TNum, TElement>(input, channels, height * width, output);
+        int plane = height * width;
+        long bins = (long)outputHeight * outputWidth;
+        int first = 0;
+        long taps = 0;
+        for (int r = 0; r < rois; r++)
+        {
+            var grid = Grid(boxes, r, outputHeight, outputWidth, spatialScale, samplingRatio, aligned);
+            long roiTaps = 4L * grid.Ry * grid.Rx * bins;
+            if (r > first && taps + roiTaps > tapBudget)
+            {
+                var plan = BuildPooled(boxes, first, r - first, taps, images, height, width, outputHeight, outputWidth,
+                    spatialScale, samplingRatio, aligned);
+                try { plan.Gather<TNum, TElement>(input, channels, plane, output); }
+                finally { plan.ReturnPooledBuffers(); }
+                first = r;
+                taps = 0;
+            }
+
+            if (roiTaps > tapBudget)
+            {
+                var direct = new RoIAlignPlan(r, ImageOf(boxes, r, images), grid, outputHeight, outputWidth, height, width);
+                direct.Gather<TNum, TElement>(input, channels, plane, output);
+                first = r + 1;
+                continue;
+            }
+
+            taps += roiTaps;
+        }
+
+        if (rois > first)
+        {
+            var plan = BuildPooled(boxes, first, rois - first, taps, images, height, width, outputHeight, outputWidth,
+                spatialScale, samplingRatio, aligned);
+            try { plan.Gather<TNum, TElement>(input, channels, plane, output); }
+            finally { plan.ReturnPooledBuffers(); }
+        }
     }
 
     // gradInput must start zeroed: each plan adds its RoIs' contributions.
-    private static void Backward<TNum, TElement>(double[] boxes, int images, int height, int width, int outputHeight,
+    private static void Backward<TNum, TElement>(double[] boxes, int rois, int images, int height, int width, int outputHeight,
         int outputWidth, float spatialScale, int samplingRatio, bool aligned, [ReadOnlyOperand] TNum[] gradOutput, int channels,
         TNum[] gradInput, long tapBudget)
         where TElement : struct, IRoiElement<TNum>
     {
-        foreach (var plan in Plans(boxes, images, height, width, outputHeight, outputWidth, spatialScale, samplingRatio,
-            aligned, tapBudget))
-            plan.Scatter<TNum, TElement>(gradOutput, channels, height * width, gradInput);
+        int plane = height * width;
+        long bins = (long)outputHeight * outputWidth;
+        int first = 0;
+        long taps = 0;
+        for (int r = 0; r < rois; r++)
+        {
+            var grid = Grid(boxes, r, outputHeight, outputWidth, spatialScale, samplingRatio, aligned);
+            long roiTaps = 4L * grid.Ry * grid.Rx * bins;
+            if (r > first && taps + roiTaps > tapBudget)
+            {
+                var plan = BuildPooled(boxes, first, r - first, taps, images, height, width, outputHeight, outputWidth,
+                    spatialScale, samplingRatio, aligned);
+                try { plan.Scatter<TNum, TElement>(gradOutput, channels, plane, gradInput); }
+                finally { plan.ReturnPooledBuffers(); }
+                first = r;
+                taps = 0;
+            }
+
+            if (roiTaps > tapBudget)
+            {
+                var direct = new RoIAlignPlan(r, ImageOf(boxes, r, images), grid, outputHeight, outputWidth, height, width);
+                direct.Scatter<TNum, TElement>(gradOutput, channels, plane, gradInput);
+                first = r + 1;
+                continue;
+            }
+
+            taps += roiTaps;
+        }
+
+        if (rois > first)
+        {
+            var plan = BuildPooled(boxes, first, rois - first, taps, images, height, width, outputHeight, outputWidth,
+                spatialScale, samplingRatio, aligned);
+            try { plan.Scatter<TNum, TElement>(gradOutput, channels, plane, gradInput); }
+            finally { plan.ReturnPooledBuffers(); }
+        }
     }
 
     /// <summary>
@@ -285,7 +408,7 @@ internal sealed class RoIAlignPlan
         var batch = new int[rois];
         var tapStart = new int[(rois * bins) + 1];
         // The bound counts samples outside the image, which add no taps, so it sizes the lists only up to the budget.
-        int capacity = (int)Math.Min(tapBound, TapBudget);
+        int capacity = (int)Math.Min(tapBound, MaxEagerTapRental);
         var offsets = new System.Collections.Generic.List<int>(capacity);
         var weights = new System.Collections.Generic.List<double>(capacity);
 
@@ -318,6 +441,63 @@ internal sealed class RoIAlignPlan
 
         tapStart[rois * bins] = offsets.Count;
         return new RoIAlignPlan(firstRoi, rois, bins, batch, tapStart, offsets.ToArray(), weights.ToArray());
+    }
+
+    private static RoIAlignPlan BuildPooled(double[] boxes, int firstRoi, int rois, long tapBound, int images, int height,
+        int width, int outputHeight, int outputWidth, float spatialScale, int samplingRatio, bool aligned)
+    {
+        // The caller's budget only partitions RoIs into runs; the eager rental is bounded on its own.
+        if (tapBound > MaxEagerTapRental)
+            return Build(boxes, firstRoi, rois, tapBound, images, height, width, outputHeight, outputWidth, spatialScale, samplingRatio, aligned);
+
+        int bins = outputHeight * outputWidth;
+        var batch = ArrayPool<int>.Shared.Rent(rois);
+        var tapStart = ArrayPool<int>.Shared.Rent((rois * bins) + 1);
+        int capacity = (int)tapBound;
+        var offsets = capacity > 0 ? ArrayPool<int>.Shared.Rent(capacity) : Array.Empty<int>();
+        var weights = capacity > 0 ? ArrayPool<double>.Shared.Rent(capacity) : Array.Empty<double>();
+        int tapCount = 0;
+
+        try
+        {
+            for (int r = 0; r < rois; r++)
+            {
+                batch[r] = ImageOf(boxes, firstRoi + r, images);
+                var grid = Grid(boxes, firstRoi + r, outputHeight, outputWidth, spatialScale, samplingRatio, aligned);
+                double average = Average(grid);
+
+                for (int ph = 0; ph < outputHeight; ph++)
+                {
+                    for (int pw = 0; pw < outputWidth; pw++)
+                    {
+                        tapStart[(r * bins) + (ph * outputWidth) + pw] = tapCount;
+                        for (int iy = 0; iy < grid.Ry; iy++)
+                        {
+                            double sy = SampleY(grid, ph, iy);
+                            for (int ix = 0; ix < grid.Rx; ix++)
+                            {
+                                if (!Corners(sy, SampleX(grid, pw, ix), height, width, average, out var tap)) continue;
+                                offsets[tapCount] = tap.O0; weights[tapCount] = tap.W0; tapCount++;
+                                offsets[tapCount] = tap.O1; weights[tapCount] = tap.W1; tapCount++;
+                                offsets[tapCount] = tap.O2; weights[tapCount] = tap.W2; tapCount++;
+                                offsets[tapCount] = tap.O3; weights[tapCount] = tap.W3; tapCount++;
+                            }
+                        }
+                    }
+                }
+            }
+
+            tapStart[rois * bins] = tapCount;
+            return new RoIAlignPlan(firstRoi, rois, bins, batch, tapStart, offsets, weights, tapCount, pooled: true);
+        }
+        catch
+        {
+            ArrayPool<int>.Shared.Return(batch);
+            ArrayPool<int>.Shared.Return(tapStart);
+            if (offsets.Length > 0) ArrayPool<int>.Shared.Return(offsets);
+            if (weights.Length > 0) ArrayPool<double>.Shared.Return(weights);
+            throw;
+        }
     }
 
     private static double Average(RoiGrid grid) => 1.0 / Math.Max((long)grid.Ry * grid.Rx, 1);
@@ -422,85 +602,121 @@ internal sealed class RoIAlignPlan
     private void Scatter<TNum, TElement>([ReadOnlyOperand] TNum[] gradOutput, int channels, int plane, TNum[] gradInput)
         where TElement : struct, IRoiElement<TNum>
     {
+        if (Rois == 0) return;
         var element = default(TElement);
-        var images = new System.Collections.Generic.List<int>();
-        var slots = new System.Collections.Generic.Dictionary<int, int>();
-        var scratchBase = new int[Rois];
+        int maxImage = 0;
         for (int r = 0; r < Rois; r++)
         {
-            if (!slots.TryGetValue(Batch[r], out int slot))
-            {
-                slot = images.Count;
-                slots[Batch[r]] = slot;
-                images.Add(Batch[r]);
-            }
-
-            scratchBase[r] = slot * plane;
+            int img = Batch[r];
+            if (img > maxImage) maxImage = img;
         }
 
-        long work = (long)Rois * channels * Bins * TapsPerBin();
-        int scratchLength = images.Count * plane;
-        CpuParallelSettings.ParallelForOrSerial(0, channels, work, c =>
+        int imageSlotLen = maxImage + 1;
+        // A dense image -> slot array costs the image-index range per run; a run that references few images of a large
+        // batch (one RoI on image 999,999) maps them through a dictionary sized by the run instead.
+        bool denseSlots = imageSlotLen <= DenseSlotRange(Rois);
+        int[]? imageSlots = denseSlots ? ArrayPool<int>.Shared.Rent(imageSlotLen) : null;
+        var sparseSlots = denseSlots ? null : new System.Collections.Generic.Dictionary<int, int>();
+        int[] uniqueImages = ArrayPool<int>.Shared.Rent(Math.Min(Rois, imageSlotLen));
+        int[] scratchBase = ArrayPool<int>.Shared.Rent(Rois);
+        try
         {
-            // Pooled: a fresh plane per channel put images * plane doubles on the large object heap for every channel.
-            var scratch = System.Buffers.ArrayPool<double>.Shared.Rent(scratchLength);
-            try
+            if (imageSlots is not null) imageSlots.AsSpan(0, imageSlotLen).Fill(-1);
+            int imageCount = 0;
+            for (int r = 0; r < Rois; r++)
             {
-                Array.Clear(scratch, 0, scratchLength);
-                for (int r = 0; r < Rois; r++)
+                int img = Batch[r];
+                int slot;
+                bool found = imageSlots is not null
+                    ? (slot = imageSlots[img]) >= 0
+                    : sparseSlots!.TryGetValue(img, out slot);
+                if (!found)
                 {
-                    int planeBase = scratchBase[r];
-                    int gradBase = (((FirstRoi + r) * channels) + c) * Bins;
-                    for (int bin = 0; bin < Bins; bin++)
-                    {
-                        double g = element.ToDouble(gradOutput[gradBase + bin]);
-                        if (g == 0) continue;
-                        if (IsDirect)
-                        {
-                            int ph = bin / _outputWidth, pw = bin % _outputWidth;
-                            double average = Average(_grid);
-                            for (int iy = 0; iy < _grid.Ry; iy++)
-                            {
-                                double sy = SampleY(_grid, ph, iy);
-                                for (int ix = 0; ix < _grid.Rx; ix++)
-                                {
-                                    if (!Corners(sy, SampleX(_grid, pw, ix), _height, _width, average, out var tap)) continue;
-                                    scratch[planeBase + tap.O0] += tap.W0 * g;
-                                    scratch[planeBase + tap.O1] += tap.W1 * g;
-                                    scratch[planeBase + tap.O2] += tap.W2 * g;
-                                    scratch[planeBase + tap.O3] += tap.W3 * g;
-                                }
-                            }
-                        }
-                        else
-                        {
-                            int end = TapStart[(r * Bins) + bin + 1];
-                            for (int t = TapStart[(r * Bins) + bin]; t < end; t++)
-                                scratch[planeBase + Offsets[t]] += Weights[t] * g;
-                        }
-                    }
+                    slot = imageCount++;
+                    if (imageSlots is not null) imageSlots[img] = slot;
+                    else sparseSlots![img] = slot;
+                    uniqueImages[slot] = img;
                 }
 
-                for (int i = 0; i < images.Count; i++)
-                {
-                    int target = ((images[i] * channels) + c) * plane, source = i * plane;
-                    for (int p = 0; p < plane; p++)
-                        gradInput[target + p] = element.FromDouble(element.ToDouble(gradInput[target + p]) + scratch[source + p]);
-                }
+                scratchBase[r] = slot * plane;
             }
-            finally
+
+            long work = (long)Rois * channels * Bins * TapsPerBin();
+            int scratchLength = imageCount * plane;
+            CpuParallelSettings.ParallelForOrSerial(0, channels, work, c =>
             {
-                System.Buffers.ArrayPool<double>.Shared.Return(scratch);
-            }
-        }, deterministicSafe: true);
+                // Pooled: a fresh plane per channel put images * plane doubles on the large object heap for every channel.
+                var scratch = ArrayPool<double>.Shared.Rent(scratchLength);
+                try
+                {
+                    Array.Clear(scratch, 0, scratchLength);
+                    for (int r = 0; r < Rois; r++)
+                    {
+                        int planeBase = scratchBase[r];
+                        int gradBase = (((FirstRoi + r) * channels) + c) * Bins;
+                        for (int bin = 0; bin < Bins; bin++)
+                        {
+                            double g = element.ToDouble(gradOutput[gradBase + bin]);
+                            if (g == 0) continue;
+                            if (IsDirect)
+                            {
+                                int ph = bin / _outputWidth, pw = bin % _outputWidth;
+                                double average = Average(_grid);
+                                for (int iy = 0; iy < _grid.Ry; iy++)
+                                {
+                                    double sy = SampleY(_grid, ph, iy);
+                                    for (int ix = 0; ix < _grid.Rx; ix++)
+                                    {
+                                        if (!Corners(sy, SampleX(_grid, pw, ix), _height, _width, average, out var tap)) continue;
+                                        scratch[planeBase + tap.O0] += tap.W0 * g;
+                                        scratch[planeBase + tap.O1] += tap.W1 * g;
+                                        scratch[planeBase + tap.O2] += tap.W2 * g;
+                                        scratch[planeBase + tap.O3] += tap.W3 * g;
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                int end = TapStart[(r * Bins) + bin + 1];
+                                for (int t = TapStart[(r * Bins) + bin]; t < end; t++)
+                                    scratch[planeBase + Offsets[t]] += Weights[t] * g;
+                            }
+                        }
+                    }
+
+                    for (int i = 0; i < imageCount; i++)
+                    {
+                        int target = ((uniqueImages[i] * channels) + c) * plane, source = i * plane;
+                        for (int p = 0; p < plane; p++)
+                            gradInput[target + p] = element.FromDouble(element.ToDouble(gradInput[target + p]) + scratch[source + p]);
+                    }
+                }
+                finally
+                {
+                    ArrayPool<double>.Shared.Return(scratch);
+                }
+            }, deterministicSafe: true);
+        }
+        finally
+        {
+            if (imageSlots is not null) ArrayPool<int>.Shared.Return(imageSlots);
+            ArrayPool<int>.Shared.Return(uniqueImages);
+            ArrayPool<int>.Shared.Return(scratchBase);
+        }
     }
+
+    /// <summary>
+    /// The largest image-index range a run of <paramref name="rois"/> RoIs maps through a dense slot array: a small
+    /// multiple of the run size (plus a floor for tiny runs), so the array's clear stays proportional to the run.
+    /// </summary>
+    internal static long DenseSlotRange(int rois) => (4L * rois) + 64;
 
     // The work per (RoI, channel, bin), in multiply-adds, for the parallel cut-off: a direct plan computes its samples' four
     // taps (plus their positions), a table plan reads its average taps per bin.
     private long TapsPerBin()
         => IsDirect
             ? 8L * Math.Max((long)_grid.Ry * _grid.Rx, 1)
-            : Math.Max(Offsets.Length / Math.Max((long)Rois * Bins, 1), 1) + 1;
+            : Math.Max(_tapCount / Math.Max((long)Rois * Bins, 1), 1) + 1;
 
     /// <summary>Reads and writes one element type as double; a struct per type keeps the kernels typed.</summary>
     internal interface IRoiElement<TNum>
@@ -519,6 +735,30 @@ internal sealed class RoIAlignPlan
     {
         public double ToDouble(double value) => value;
         public double FromDouble(double value) => value;
+    }
+
+    private static double[] RentDoubles<T>(Tensor<T> tensor, out int length)
+    {
+        length = tensor.Length;
+        var result = ArrayPool<double>.Shared.Rent(length);
+        if (tensor is Tensor<float> floats)
+        {
+            using var lease = floats.Lease();
+            var values = lease.Span;
+            for (int i = 0; i < values.Length; i++) result[i] = values[i];
+        }
+        else if (tensor is Tensor<double> doubles)
+        {
+            using var lease = doubles.Lease();
+            lease.Span.CopyTo(result);
+        }
+        else
+        {
+            using var lease = tensor.Lease();
+            ConvertGeneric(lease.Span, result);
+        }
+
+        return result;
     }
 
     /// <summary>A tensor's values as doubles: a typed span read for float and double.</summary>

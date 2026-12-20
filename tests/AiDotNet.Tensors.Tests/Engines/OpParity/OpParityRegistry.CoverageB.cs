@@ -397,6 +397,9 @@ public static partial class OpParityRegistry
     // How many elements of a length-n vector equal each of 0..n-1 (a 0/1 comparison matrix summed per value).
     private static Tensor<T> GapBValueCounts<T>(IEngine engine, Tensor<T> values)
     {
+        // Non-differentiable validation helper over random draws: suppress tape recording so CPU (System.Random) and
+        // GPU (Philox) streams are not compared by content key as synthetic tape leaves.
+        using var noGrad = new AiDotNet.Tensors.Engines.Autodiff.NoGradScope<T>();
         var ops = AiDotNet.Tensors.Helpers.MathHelper.GetNumericOperations<T>();
         int n = values.Length;
         var targets = Enumerable.Range(0, n).Select(i => ops.FromDouble(i)).ToArray();

@@ -1,6 +1,7 @@
 using System;
 using System.Threading.Tasks;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using static AiDotNet.Tensors.Compatibility.MethodImplHelper;
 #if NET5_0_OR_GREATER
 using System.Runtime.Intrinsics;
@@ -34,12 +35,18 @@ internal static class NchwcPool
         int kH, int kW, int sH, int sW, int padH, int padW)
     {
         int cg = C / CBlock;
-        int inStrideN = cg * H * W * CBlock;
-        int inStrideCg = H * W * CBlock;
-        int inStrideH = W * CBlock;
-        int outStrideN = cg * oH * oW * CBlock;
-        int outStrideCg = oH * oW * CBlock;
-        int outStrideH = oW * CBlock;
+        int inStrideN = checked(cg * H * W * CBlock);
+        int inStrideCg = checked(H * W * CBlock);
+        int inStrideH = checked(W * CBlock);
+        int outStrideN = checked(cg * oH * oW * CBlock);
+        int outStrideCg = checked(oH * oW * CBlock);
+        int outStrideH = checked(oW * CBlock);
+        int requiredIn = checked(N * inStrideN);
+        int requiredOut = checked(N * outStrideN);
+        if (input is null || input.Length < requiredIn)
+            throw new ArgumentException($"Input buffer length ({input?.Length ?? 0}) is smaller than required NCHWc8 extent ({requiredIn}).", nameof(input));
+        if (output is null || output.Length < requiredOut)
+            throw new ArgumentException($"Output buffer length ({output?.Length ?? 0}) is smaller than required NCHWc8 extent ({requiredOut}).", nameof(output));
 
         // Closure captures the caller's arrays directly — no ToArray()
         // copies, no allocation of a temporary output buffer.
@@ -61,18 +68,69 @@ internal static class NchwcPool
             int ocg = task % cg;
             int inBase = n * inStrideN + ocg * inStrideCg;
             int outBase = n * outStrideN + ocg * outStrideCg;
-            var acc = new float[CBlock];
+#if NET7_0_OR_GREATER
+            if (useSimd)
+            {
+                ref float inRef = ref MemoryMarshal.GetArrayDataReference(inArr);
+                ref float outRef = ref MemoryMarshal.GetArrayDataReference(outArr);
+                var negInf = Vector256.Create(float.NegativeInfinity);
+                for (int oh = 0; oh < oH; oh++)
+                {
+                    int outHBase = outBase + oh * outStrideH;
+                    for (int ow = 0; ow < oW; ow++)
+                    {
+                        var vMax = negInf;
+                        for (int kh = 0; kh < kH; kh++)
+                        {
+                            int ih = oh * sH + kh - padH;
+                            if ((uint)ih >= (uint)H) continue;
+                            int inHBase = inBase + ih * inStrideH;
+                            for (int kw = 0; kw < kW; kw++)
+                            {
+                                int iw = ow * sW + kw - padW;
+                                if ((uint)iw >= (uint)W) continue;
+                                vMax = Avx.Max(vMax, Vector256.LoadUnsafe(ref Unsafe.Add(ref inRef, inHBase + iw * CBlock)));
+                            }
+                        }
+                        Vector256.StoreUnsafe(vMax, ref Unsafe.Add(ref outRef, outHBase + ow * CBlock));
+                    }
+                }
+                return;
+            }
+#elif !NET5_0_OR_GREATER
+            if (useBcl)
+            {
+                var negInf = new System.Numerics.Vector<float>(float.NegativeInfinity);
+                for (int oh = 0; oh < oH; oh++)
+                {
+                    int outHBase = outBase + oh * outStrideH;
+                    for (int ow = 0; ow < oW; ow++)
+                    {
+                        var vMaxBcl = negInf;
+                        for (int kh = 0; kh < kH; kh++)
+                        {
+                            int ih = oh * sH + kh - padH;
+                            if ((uint)ih >= (uint)H) continue;
+                            int inHBase = inBase + ih * inStrideH;
+                            for (int kw = 0; kw < kW; kw++)
+                            {
+                                int iw = ow * sW + kw - padW;
+                                if ((uint)iw >= (uint)W) continue;
+                                vMaxBcl = System.Numerics.Vector.Max(vMaxBcl, new System.Numerics.Vector<float>(inArr, inHBase + iw * CBlock));
+                            }
+                        }
+                        vMaxBcl.CopyTo(outArr, outHBase + ow * CBlock);
+                    }
+                }
+                return;
+            }
+#endif
+            Span<float> acc = stackalloc float[CBlock];
 
             for (int oh = 0; oh < oH; oh++)
             {
                 for (int ow = 0; ow < oW; ow++)
                 {
-                    // Initialize reduction with -Inf. SIMD path uses vector, scalar array.
-#if NET5_0_OR_GREATER
-                    var vMax = Vector256.Create(float.NegativeInfinity);
-#else
-                    var vMaxBcl = new System.Numerics.Vector<float>(float.NegativeInfinity);
-#endif
                     for (int i = 0; i < CBlock; i++) acc[i] = float.NegativeInfinity;
 
                     for (int kh = 0; kh < kH; kh++)
@@ -85,40 +143,12 @@ internal static class NchwcPool
                             int iw = ow * sW + kw - padW;
                             if ((uint)iw >= (uint)W) continue;
                             int idx = inHBase + iw * CBlock;
-#if NET5_0_OR_GREATER
-                            if (useSimd)
-                            {
-                                var vIn = Vector256.Create(
-                                    inArr[idx + 0], inArr[idx + 1], inArr[idx + 2], inArr[idx + 3],
-                                    inArr[idx + 4], inArr[idx + 5], inArr[idx + 6], inArr[idx + 7]);
-                                vMax = Avx.Max(vMax, vIn);
-                                continue;
-                            }
-#else
-                            if (useBcl)
-                            {
-                                var vIn = new System.Numerics.Vector<float>(inArr, idx);
-                                vMaxBcl = System.Numerics.Vector.Max(vMaxBcl, vIn);
-                                continue;
-                            }
-#endif
                             for (int cb = 0; cb < CBlock; cb++)
                                 if (inArr[idx + cb] > acc[cb]) acc[cb] = inArr[idx + cb];
                         }
                     }
 
                     int outIdx = outBase + oh * outStrideH + ow * CBlock;
-#if NET5_0_OR_GREATER
-                    if (useSimd)
-                    {
-                        vMax.CopyTo(acc);
-                    }
-#else
-                    if (useBcl)
-                    {
-                        vMaxBcl.CopyTo(acc);
-                    }
-#endif
                     for (int cb = 0; cb < CBlock; cb++) outArr[outIdx + cb] = acc[cb];
                 }
             }
@@ -145,13 +175,19 @@ internal static class NchwcPool
         bool countIncludePad)
     {
         int cg = C / CBlock;
-        int inStrideN = cg * H * W * CBlock;
-        int inStrideCg = H * W * CBlock;
-        int inStrideH = W * CBlock;
-        int outStrideN = cg * oH * oW * CBlock;
-        int outStrideCg = oH * oW * CBlock;
-        int outStrideH = oW * CBlock;
-        int kernelArea = kH * kW;
+        int inStrideN = checked(cg * H * W * CBlock);
+        int inStrideCg = checked(H * W * CBlock);
+        int inStrideH = checked(W * CBlock);
+        int outStrideN = checked(cg * oH * oW * CBlock);
+        int outStrideCg = checked(oH * oW * CBlock);
+        int outStrideH = checked(oW * CBlock);
+        int kernelArea = checked(kH * kW);
+        int requiredIn = checked(N * inStrideN);
+        int requiredOut = checked(N * outStrideN);
+        if (input is null || input.Length < requiredIn)
+            throw new ArgumentException($"Input buffer length ({input?.Length ?? 0}) is smaller than required NCHWc8 extent ({requiredIn}).", nameof(input));
+        if (output is null || output.Length < requiredOut)
+            throw new ArgumentException($"Output buffer length ({output?.Length ?? 0}) is smaller than required NCHWc8 extent ({requiredOut}).", nameof(output));
 
         var inArr = input;
         var outArr = output;
@@ -167,17 +203,73 @@ internal static class NchwcPool
             int ocg = task % cg;
             int inBase = n * inStrideN + ocg * inStrideCg;
             int outBase = n * outStrideN + ocg * outStrideCg;
-            var acc = new float[CBlock];
+#if NET7_0_OR_GREATER
+            if (useSimd)
+            {
+                ref float inRef = ref MemoryMarshal.GetArrayDataReference(inArr);
+                ref float outRef = ref MemoryMarshal.GetArrayDataReference(outArr);
+                for (int oh = 0; oh < oH; oh++)
+                {
+                    int outHBase = outBase + oh * outStrideH;
+                    for (int ow = 0; ow < oW; ow++)
+                    {
+                        var vSum = Vector256<float>.Zero;
+                        int count = 0;
+                        for (int kh = 0; kh < kH; kh++)
+                        {
+                            int ih = oh * sH + kh - padH;
+                            if ((uint)ih >= (uint)H) continue;
+                            int inHBase = inBase + ih * inStrideH;
+                            for (int kw = 0; kw < kW; kw++)
+                            {
+                                int iw = ow * sW + kw - padW;
+                                if ((uint)iw >= (uint)W) continue;
+                                count++;
+                                vSum = Avx.Add(vSum, Vector256.LoadUnsafe(ref Unsafe.Add(ref inRef, inHBase + iw * CBlock)));
+                            }
+                        }
+                        float inv = 1f / (countIncludePad ? kernelArea : Math.Max(count, 1));
+                        Vector256.StoreUnsafe(Avx.Multiply(vSum, Vector256.Create(inv)), ref Unsafe.Add(ref outRef, outHBase + ow * CBlock));
+                    }
+                }
+                return;
+            }
+#elif !NET5_0_OR_GREATER
+            if (useBcl)
+            {
+                for (int oh = 0; oh < oH; oh++)
+                {
+                    int outHBase = outBase + oh * outStrideH;
+                    for (int ow = 0; ow < oW; ow++)
+                    {
+                        var vSumBcl = System.Numerics.Vector<float>.Zero;
+                        int count = 0;
+                        for (int kh = 0; kh < kH; kh++)
+                        {
+                            int ih = oh * sH + kh - padH;
+                            if ((uint)ih >= (uint)H) continue;
+                            int inHBase = inBase + ih * inStrideH;
+                            for (int kw = 0; kw < kW; kw++)
+                            {
+                                int iw = ow * sW + kw - padW;
+                                if ((uint)iw >= (uint)W) continue;
+                                count++;
+                                vSumBcl += new System.Numerics.Vector<float>(inArr, inHBase + iw * CBlock);
+                            }
+                        }
+                        float inv = 1f / (countIncludePad ? kernelArea : Math.Max(count, 1));
+                        (vSumBcl * new System.Numerics.Vector<float>(inv)).CopyTo(outArr, outHBase + ow * CBlock);
+                    }
+                }
+                return;
+            }
+#endif
+            Span<float> acc = stackalloc float[CBlock];
 
             for (int oh = 0; oh < oH; oh++)
             {
                 for (int ow = 0; ow < oW; ow++)
                 {
-#if NET5_0_OR_GREATER
-                    var vSum = Vector256<float>.Zero;
-#else
-                    var vSumBcl = System.Numerics.Vector<float>.Zero;
-#endif
                     for (int i = 0; i < CBlock; i++) acc[i] = 0f;
                     int count = 0;
 
@@ -192,41 +284,12 @@ internal static class NchwcPool
                             if ((uint)iw >= (uint)W) continue;
                             int idx = inHBase + iw * CBlock;
                             count++;
-#if NET5_0_OR_GREATER
-                            if (useSimd)
-                            {
-                                var vIn = Vector256.Create(
-                                    inArr[idx + 0], inArr[idx + 1], inArr[idx + 2], inArr[idx + 3],
-                                    inArr[idx + 4], inArr[idx + 5], inArr[idx + 6], inArr[idx + 7]);
-                                vSum = Avx.Add(vSum, vIn);
-                                continue;
-                            }
-#else
-                            if (useBcl)
-                            {
-                                var vIn = new System.Numerics.Vector<float>(inArr, idx);
-                                vSumBcl += vIn;
-                                continue;
-                            }
-#endif
                             for (int cb = 0; cb < CBlock; cb++) acc[cb] += inArr[idx + cb];
                         }
                     }
 
-                    float divisor = countIncludePad ? kernelArea : Math.Max(count, 1);
+                    float inv = 1f / (countIncludePad ? kernelArea : Math.Max(count, 1));
                     int outIdx = outBase + oh * outStrideH + ow * CBlock;
-#if NET5_0_OR_GREATER
-                    if (useSimd)
-                    {
-                        vSum.CopyTo(acc);
-                    }
-#else
-                    if (useBcl)
-                    {
-                        vSumBcl.CopyTo(acc);
-                    }
-#endif
-                    float inv = 1f / divisor;
                     for (int cb = 0; cb < CBlock; cb++) outArr[outIdx + cb] = acc[cb] * inv;
                 }
             }
@@ -244,9 +307,15 @@ internal static class NchwcPool
         int N, int C, int H, int W)
     {
         int cg = C / CBlock;
-        int spatial = H * W;
-        int inStrideN = cg * spatial * CBlock;
-        int inStrideCg = spatial * CBlock;
+        int spatial = checked(H * W);
+        int inStrideN = checked(cg * spatial * CBlock);
+        int inStrideCg = checked(spatial * CBlock);
+        int requiredIn = checked(N * inStrideN);
+        int requiredOut = checked(N * C);
+        if (input is null || input.Length < requiredIn)
+            throw new ArgumentException($"Input buffer length ({input?.Length ?? 0}) is smaller than required NCHWc8 extent ({requiredIn}).", nameof(input));
+        if (output is null || output.Length < requiredOut)
+            throw new ArgumentException($"Output buffer length ({output?.Length ?? 0}) is smaller than required NCHWc8 extent ({requiredOut}).", nameof(output));
         float inv = 1f / spatial;
 
         var inArr = input;
@@ -262,41 +331,35 @@ internal static class NchwcPool
             int n = task / cg;
             int ocg = task % cg;
             int inBase = n * inStrideN + ocg * inStrideCg;
-            var acc = new float[CBlock];
-#if NET5_0_OR_GREATER
-            var vSum = Vector256<float>.Zero;
-#else
-            var vSumBcl = System.Numerics.Vector<float>.Zero;
+            int outBase = n * C + ocg * CBlock;
+#if NET7_0_OR_GREATER
+            if (useSimd)
+            {
+                ref float inRef = ref MemoryMarshal.GetArrayDataReference(inArr);
+                ref float outRef = ref MemoryMarshal.GetArrayDataReference(outArr);
+                var vSum = Vector256<float>.Zero;
+                for (int sp = 0; sp < spatial; sp++)
+                    vSum = Avx.Add(vSum, Vector256.LoadUnsafe(ref Unsafe.Add(ref inRef, inBase + sp * CBlock)));
+                Vector256.StoreUnsafe(Avx.Multiply(vSum, Vector256.Create(inv)), ref Unsafe.Add(ref outRef, outBase));
+                return;
+            }
+#elif !NET5_0_OR_GREATER
+            if (useBcl)
+            {
+                var vSumBcl = System.Numerics.Vector<float>.Zero;
+                for (int sp = 0; sp < spatial; sp++)
+                    vSumBcl += new System.Numerics.Vector<float>(inArr, inBase + sp * CBlock);
+                (vSumBcl * new System.Numerics.Vector<float>(inv)).CopyTo(outArr, outBase);
+                return;
+            }
 #endif
+            Span<float> acc = stackalloc float[CBlock];
+            acc.Clear();
             for (int sp = 0; sp < spatial; sp++)
             {
                 int idx = inBase + sp * CBlock;
-#if NET5_0_OR_GREATER
-                if (useSimd)
-                {
-                    var vIn = Vector256.Create(
-                        inArr[idx + 0], inArr[idx + 1], inArr[idx + 2], inArr[idx + 3],
-                        inArr[idx + 4], inArr[idx + 5], inArr[idx + 6], inArr[idx + 7]);
-                    vSum = Avx.Add(vSum, vIn);
-                    continue;
-                }
-#else
-                if (useBcl)
-                {
-                    var vIn = new System.Numerics.Vector<float>(inArr, idx);
-                    vSumBcl += vIn;
-                    continue;
-                }
-#endif
                 for (int cb = 0; cb < CBlock; cb++) acc[cb] += inArr[idx + cb];
             }
-#if NET5_0_OR_GREATER
-            if (useSimd) vSum.CopyTo(acc);
-#else
-            if (useBcl) vSumBcl.CopyTo(acc);
-#endif
-            // Store into [n, ocg*CBlock + cb] of flat [N, C].
-            int outBase = n * C + ocg * CBlock;
             for (int cb = 0; cb < CBlock; cb++) outArr[outBase + cb] = acc[cb] * inv;
         });
         // `outArr` IS the caller's `output`.

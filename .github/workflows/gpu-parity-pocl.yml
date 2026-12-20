@@ -75,6 +75,8 @@ jobs:
           - { name: scan-kernels,    filter: "FullyQualifiedName~ScanGpuParityTests|FullyQualifiedName~Rwkv4WkvGpuParityTests" }
           - { name: tail-logsumexp, filter: "FullyQualifiedName~TailLogSumExpBackendTests.OpenCl" }
           - { name: softplus-large-input, filter: "FullyQualifiedName~SoftplusLargeInputBackendTests.OpenCl" }
+          # The OpenCL quant/dequant (INT4, FP8 E4M3 2D-scaled) and fused causal-conv+SiLU kernels compiled and run on POCL.
+          - { name: quant-dequant, filter: "FullyQualifiedName~QuantDequantBackendParityTests.OpenCl" }
           # The GPU matmul backward for a single needed gradient (a constant basis or a data batch) has no other CI device;
           # its coverage is uploaded from here.
           - { name: matmul-single-gradient, coverage: true, filter: "FullyQualifiedName~GpuMatMulSingleGradientBackwardTests" }

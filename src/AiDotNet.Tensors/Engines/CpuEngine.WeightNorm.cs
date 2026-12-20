@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Helpers;
@@ -21,8 +23,9 @@ public partial class CpuEngine
         }
         var result = TensorAllocator.RentUninitialized<T>(direction._shape);
         TensorWeightNormInto(result, direction, gain, epsilon);
-        DifferentiableOps.RecordBinary("TensorWeightNorm", result, direction, gain,
-            BackwardFunctions<T>.WeightNormBackward, new object[] { epsilon });
+        if (DifferentiableOps.IsRecording<T>())
+            DifferentiableOps.RecordBinary("TensorWeightNorm", result, direction, gain,
+                BackwardFunctions<T>.WeightNormBackward, new object[] { epsilon });
         return result;
     }
 
@@ -315,35 +318,95 @@ public partial class CpuEngine
 
     // Actual overlaps or strided layouts take owned logical snapshots. The ordinary contiguous path above never
     // allocates a weight-sized intermediate, even when accumulating into an existing gradient.
+    private static T[] RentWeightNormSnapshot<T>(Tensor<T> tensor, out int length)
+    {
+        length = tensor.Length;
+        if (length == 0) return Array.Empty<T>();
+        T[] buffer = ArrayPool<T>.Shared.Rent(length);
+        if (tensor.IsContiguous) tensor.AsSpan().CopyTo(buffer.AsSpan(0, length));
+        else CopyWeightNormStridedSnapshot(tensor, buffer, length);
+        return buffer;
+    }
+
+    [ScalarKernel("Only the strided alias fallback copies logical tensor elements into a pooled buffer to preserve arbitrary layout and copy-on-write.")]
+    private static void CopyWeightNormStridedSnapshot<T>(Tensor<T> tensor, T[] buffer, int length)
+    {
+        for (int i = 0; i < length; i++) buffer[i] = tensor[i];
+    }
+
+    private static void ReturnWeightNormBuffer<T>(T[] buffer)
+    {
+        if (buffer.Length == 0) return;
+#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
+        ArrayPool<T>.Shared.Return(buffer, RuntimeHelpers.IsReferenceOrContainsReferences<T>());
+#else
+        ArrayPool<T>.Shared.Return(buffer, !typeof(T).IsValueType);
+#endif
+    }
+
     private static void WeightNormForwardFallback<T>(Tensor<T> output, Tensor<T> direction, Tensor<T> gain,
         int rows, int columns, double epsilon)
     {
-        var result = new T[direction.Length];
-        WeightNormForwardRows<T>(direction.ToArray(), gain.ToArray(), result, rows, columns, epsilon);
-        CommitWeightNormResult(output, result, false);
+        T[] dirBuf = RentWeightNormSnapshot(direction, out int dirLen);
+        T[] gainBuf = Array.Empty<T>();
+        T[] result = Array.Empty<T>();
+        try
+        {
+            gainBuf = RentWeightNormSnapshot(gain, out int gainLen);
+            result = dirLen == 0 ? Array.Empty<T>() : ArrayPool<T>.Shared.Rent(dirLen);
+            WeightNormForwardRows<T>(dirBuf.AsMemory(0, dirLen), gainBuf.AsMemory(0, gainLen),
+                result.AsMemory(0, dirLen), rows, columns, epsilon);
+            CommitWeightNormResult(output, result.AsSpan(0, dirLen), false);
+        }
+        finally
+        {
+            ReturnWeightNormBuffer(result);
+            ReturnWeightNormBuffer(gainBuf);
+            ReturnWeightNormBuffer(dirBuf);
+        }
     }
 
     private static void WeightNormBackwardFallback<T>(Tensor<T> gradOutput, Tensor<T> direction, Tensor<T> gain,
         Tensor<T>? gradDirection, Tensor<T>? gradGain, int rows, int columns, double epsilon,
         bool accumulateDirection, bool accumulateGain)
     {
-        var dv = gradDirection is null ? Array.Empty<T>() : new T[direction.Length];
-        var dg = gradGain is null ? Array.Empty<T>() : new T[gain.Length];
-        WeightNormBackwardRows<T>(gradOutput.ToArray(), direction.ToArray(), gain.ToArray(), dv, dg,
-            gradDirection is not null, gradGain is not null, rows, columns, epsilon, false, false);
-        // Preserve complete logical dV-then-dG writes when caller destinations themselves overlap.
-        if (gradDirection is not null) CommitWeightNormResult(gradDirection, dv, accumulateDirection);
-        if (gradGain is not null) CommitWeightNormResult(gradGain, dg, accumulateGain);
+        T[] goBuf = RentWeightNormSnapshot(gradOutput, out int goLen);
+        T[] dirBuf = Array.Empty<T>();
+        T[] gainBuf = Array.Empty<T>();
+        T[] dv = Array.Empty<T>();
+        T[] dg = Array.Empty<T>();
+        try
+        {
+            dirBuf = RentWeightNormSnapshot(direction, out int dirLen);
+            gainBuf = RentWeightNormSnapshot(gain, out int gainLen);
+            dv = gradDirection is null || dirLen == 0 ? Array.Empty<T>() : ArrayPool<T>.Shared.Rent(dirLen);
+            dg = gradGain is null || gainLen == 0 ? Array.Empty<T>() : ArrayPool<T>.Shared.Rent(gainLen);
+            WeightNormBackwardRows<T>(goBuf.AsMemory(0, goLen), dirBuf.AsMemory(0, dirLen),
+                gainBuf.AsMemory(0, gainLen), dv.AsMemory(0, gradDirection is null ? 0 : dirLen),
+                dg.AsMemory(0, gradGain is null ? 0 : gainLen),
+                gradDirection is not null, gradGain is not null, rows, columns, epsilon, false, false);
+            // Preserve complete logical dV-then-dG writes when caller destinations themselves overlap.
+            if (gradDirection is not null) CommitWeightNormResult(gradDirection, dv.AsSpan(0, dirLen), accumulateDirection);
+            if (gradGain is not null) CommitWeightNormResult(gradGain, dg.AsSpan(0, gainLen), accumulateGain);
+        }
+        finally
+        {
+            ReturnWeightNormBuffer(dg);
+            ReturnWeightNormBuffer(dv);
+            ReturnWeightNormBuffer(gainBuf);
+            ReturnWeightNormBuffer(dirBuf);
+            ReturnWeightNormBuffer(goBuf);
+        }
     }
 
-    private static void CommitWeightNormResult<T>(Tensor<T> output, T[] values, bool accumulate)
+    private static void CommitWeightNormResult<T>(Tensor<T> output, ReadOnlySpan<T> values, bool accumulate)
     {
         var ops = MathHelper.GetNumericOperations<T>();
         if (output.IsContiguous)
         {
             var destination = output.AsWritableSpanUnmarked();
-            if (accumulate) ops.Add(destination, values.AsSpan(), destination);
-            else values.AsSpan().CopyTo(destination);
+            if (accumulate) ops.Add(destination, values, destination);
+            else values.CopyTo(destination);
         }
         else
         {
@@ -353,7 +416,7 @@ public partial class CpuEngine
     }
 
     [ScalarKernel("Only the strided alias fallback uses logical tensor writes to preserve arbitrary layout and copy-on-write; contiguous destinations use span operations above.")]
-    private static void CommitWeightNormStridedResult<T>(Tensor<T> output, T[] values, bool accumulate)
+    private static void CommitWeightNormStridedResult<T>(Tensor<T> output, ReadOnlySpan<T> values, bool accumulate)
     {
         var ops = MathHelper.GetNumericOperations<T>();
         for (int i = 0; i < values.Length; i++) output[i] = accumulate ? ops.Add(output[i], values[i]) : values[i];

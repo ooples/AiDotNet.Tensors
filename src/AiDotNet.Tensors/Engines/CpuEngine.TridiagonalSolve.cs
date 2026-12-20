@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
@@ -87,24 +88,33 @@ public partial class CpuEngine
     internal static double[] TridiagonalSolveHost(double[] lower, double[] diagonal, double[] upper, double[] rhs, int batch, int n)
     {
         var x = new double[batch * n];
+        var pool = ArrayPool<double>.Shared;
+        int cpLen = Math.Max(1, n - 1);
         CpuParallelSettings.ParallelForOrSerial(0, batch, (long)batch * n * 8, b =>
         {
             int o = b * n, ob = b * (n - 1);
-            var cp = new double[Math.Max(1, n - 1)];
-            double previousScale = RowScale(0.0, diagonal[o], n > 1 ? upper[ob] : 0.0);
-            double beta = diagonal[o] / previousScale;
-            x[o] = rhs[o] / previousScale / beta;
-            for (int i = 1; i < n; i++)
+            var cp = pool.Rent(cpLen);
+            try
             {
-                double s = RowScale(lower[ob + i - 1], diagonal[o + i], i < n - 1 ? upper[ob + i] : 0.0);
-                double c = upper[ob + i - 1] / previousScale / beta;
-                previousScale = s;
-                cp[i - 1] = c;
-                double a = lower[ob + i - 1] / s;
-                beta = diagonal[o + i] / s - a * c;
-                x[o + i] = (rhs[o + i] / s - a * x[o + i - 1]) / beta;
+                double previousScale = RowScale(0.0, diagonal[o], n > 1 ? upper[ob] : 0.0);
+                double beta = diagonal[o] / previousScale;
+                x[o] = rhs[o] / previousScale / beta;
+                for (int i = 1; i < n; i++)
+                {
+                    double s = RowScale(lower[ob + i - 1], diagonal[o + i], i < n - 1 ? upper[ob + i] : 0.0);
+                    double c = upper[ob + i - 1] / previousScale / beta;
+                    previousScale = s;
+                    cp[i - 1] = c;
+                    double a = lower[ob + i - 1] / s;
+                    beta = diagonal[o + i] / s - a * c;
+                    x[o + i] = (rhs[o + i] / s - a * x[o + i - 1]) / beta;
+                }
+                for (int i = n - 2; i >= 0; i--) x[o + i] -= cp[i] * x[o + i + 1];
             }
-            for (int i = n - 2; i >= 0; i--) x[o + i] -= cp[i] * x[o + i + 1];
+            finally
+            {
+                pool.Return(cp);
+            }
         }, deterministicSafe: true);
         return x;
     }
@@ -123,8 +133,11 @@ public partial class CpuEngine
     }
 
     /// <summary>Records the solve's tape node (four inputs).</summary>
-    private protected static void RecordTridiagonalSolve<T>(Tensor<T> x, Tensor<T> lower, Tensor<T> diagonal, Tensor<T> upper, Tensor<T> rhs) =>
-        DifferentiableOps.RecordIfActive("TridiagonalSolve", x, new[] { lower, diagonal, upper, rhs }, TridiagonalSolveBackward<T>);
+    private protected static void RecordTridiagonalSolve<T>(Tensor<T> x, Tensor<T> lower, Tensor<T> diagonal, Tensor<T> upper, Tensor<T> rhs)
+    {
+        if (DifferentiableOps.IsRecording<T>())
+            DifferentiableOps.RecordIfActive("TridiagonalSolve", x, new[] { lower, diagonal, upper, rhs }, TridiagonalSolveBackward<T>);
+    }
 
     /// <summary>
     /// Backward of <see cref="TensorTridiagonalSolve{T}"/>: <c>g = A^-T dx</c> is the solve of the transposed system

@@ -1,7 +1,10 @@
 using AiDotNet.Tensors.Engines.Compilation;
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -65,7 +68,7 @@ public partial class CpuEngine
                     replaysHostState: true))
                 return unseededNode;
         }
-        else if (seed is not null
+        else if (seed is not null && GraphMode.IsActive
             && TryRecordCompiledOp("TensorRrelu", new Tensor<T>?[] { tensor }, e => e.TensorRrelu(tensor, lower, upper, training, seed), out var compiledNode))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
@@ -74,17 +77,60 @@ public partial class CpuEngine
         var ops = MathHelper.GetNumericOperations<T>();
         var rng = RandomSource(seed);
         var source = tensor.IsContiguous ? tensor : tensor.Contiguous();
-        using var sourceKeep1 = new KeepAliveScope(source);
-        var values = source.AsSpanUnmarked().ToArray();
-        // PyTorch draws a slope for every x <= 0 (and leaky_relu's derivative at 0 is the slope), so the slope
-        // array is also the exact derivative; the backward reads it rather than recovering y / x after rounding.
-        var slopes = new double[values.Length];
-        for (int i = 0; i < slopes.Length; i++)
-            slopes[i] = ops.ToDouble(values[i]) > 0 ? 1 : lower + (upper - lower) * rng.NextDouble();
-        var result = FromDoubles<T>((int[])source._shape.Clone(), i => slopes[i] * ops.ToDouble(values[i]));
-        DifferentiableOps.RecordUnary("TensorRrelu", result, tensor, RreluBackward<T>, new object[] { slopes });
+        int len = source.Length;
+        bool recording = DifferentiableOps.IsRecording<T>();
+        double[]? slopes = recording ? new double[len] : null;
+        var result = new Tensor<T>((int[])source._shape.Clone());
+        if (len > 0)
+        {
+            using var sourceKeep1 = new KeepAliveScope(source);
+            ReadOnlySpan<T> srcSpan = source.AsSpanUnmarked();
+            using var dstLease = result.LeaseWritable();
+            Span<T> dstSpan = dstLease.Span;
+            double spanRange = upper - lower;
+            if (typeof(T) == typeof(float))
+            {
+                ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(srcSpan));
+                ref float dRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dstSpan));
+                for (int i = 0; i < len; i++)
+                {
+                    float v = Unsafe.Add(ref sRef, i);
+                    double sl = v > 0f ? 1.0 : lower + spanRange * rng.NextDouble();
+                    if (slopes is not null) slopes[i] = sl;
+                    Unsafe.Add(ref dRef, i) = (float)(sl * v);
+                }
+            }
+            else if (typeof(T) == typeof(double))
+            {
+                ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(srcSpan));
+                ref double dRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dstSpan));
+                for (int i = 0; i < len; i++)
+                {
+                    double v = Unsafe.Add(ref sRef, i);
+                    double sl = v > 0.0 ? 1.0 : lower + spanRange * rng.NextDouble();
+                    if (slopes is not null) slopes[i] = sl;
+                    Unsafe.Add(ref dRef, i) = sl * v;
+                }
+            }
+            else
+            {
+                for (int i = 0; i < len; i++)
+                {
+                    double v = ops.ToDouble(srcSpan[i]);
+                    double sl = v > 0 ? 1.0 : lower + spanRange * rng.NextDouble();
+                    if (slopes is not null) slopes[i] = sl;
+                    StoreRreluGeneric(dstSpan, i, ops, sl * v);
+                }
+            }
+        }
+        if (recording && slopes is not null)
+            DifferentiableOps.RecordUnary("TensorRrelu", result, tensor, RreluBackward<T>, new object[] { slopes });
         return result;
     }
+
+    [ScalarKernel("Generic non-float/double element store after float and double span fast paths.")]
+    private static void StoreRreluGeneric<T>(Span<T> dst, int index, Interfaces.INumericOperations<T> ops, double value)
+        => dst[index] = ops.FromDouble(value);
 
     private static void RreluBackward<T>(Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
@@ -155,13 +201,16 @@ public partial class CpuEngine
     // output[o] = input[source[o]] (0 where source[o] < 0); the backward scatter-adds the gradient back.
     private static Tensor<T> IndexMap<T>(string opName, Tensor<T> input, int[] outputShape, int[] source)
     {
-        var values = (input.IsContiguous ? input : input.Contiguous()).AsSpan().ToArray();
+        var contig = input.IsContiguous ? input : input.Contiguous();
+        ReadOnlySpan<T> values = contig.AsSpan();
         var ops = MathHelper.GetNumericOperations<T>();
+        T zero = ops.Zero;
         var result = new Tensor<T>(outputShape);
         using var dstLease = result.LeaseWritable();
         var dst = dstLease.Span;
-        for (int o = 0; o < source.Length; o++) dst[o] = source[o] < 0 ? ops.Zero : values[source[o]];
-        DifferentiableOps.RecordUnary(opName, result, input, IndexMapBackward<T>, new object[] { source });
+        for (int o = 0; o < source.Length; o++) dst[o] = source[o] < 0 ? zero : values[source[o]];
+        if (DifferentiableOps.IsRecording<T>())
+            DifferentiableOps.RecordUnary(opName, result, input, IndexMapBackward<T>, new object[] { source });
         return result;
     }
 
@@ -193,23 +242,58 @@ public partial class CpuEngine
     /// <inheritdoc/>
     public virtual Tensor<T> TensorMsort<T>(Tensor<T> tensor)
     {
-        if (TryRecordCompiledOp("TensorMsort", new Tensor<T>?[] { tensor }, e => e.TensorMsort(tensor), out var compiledNode))
+        if (GraphMode.IsActive && TryRecordCompiledOp("TensorMsort", new Tensor<T>?[] { tensor }, e => e.TensorMsort(tensor), out var compiledNode))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
         if (tensor.Rank == 0) return tensor;
         var ops = MathHelper.GetNumericOperations<T>();
-        var values = (tensor.IsContiguous ? tensor : tensor.Contiguous()).AsSpan().ToArray();
-        int extent = tensor._shape[0], inner = tensor.Length / Math.Max(1, extent);
-        var source = new int[tensor.Length];
-        var column = new int[extent];
-        // NaN sorts last, as in PyTorch; OrderBy is stable, so ties keep their order.
-        var nanLast = Comparer<double>.Create((a, b) => double.IsNaN(a) ? (double.IsNaN(b) ? 0 : 1) : double.IsNaN(b) ? -1 : a.CompareTo(b));
-        for (int c = 0; c < inner; c++)
+        var contig = tensor.IsContiguous ? tensor : tensor.Contiguous();
+        int totalLen = contig.Length;
+        int extent = tensor._shape[0], inner = totalLen / Math.Max(1, extent);
+        var source = new int[totalLen];
+        double[] keys = totalLen == 0 ? Array.Empty<double>() : ArrayPool<double>.Shared.Rent(totalLen);
+        int[] column = extent == 0 ? Array.Empty<int>() : ArrayPool<int>.Shared.Rent(extent);
+        try
         {
-            for (int k = 0; k < extent; k++) column[k] = k * inner + c;
-            var sorted = column.OrderBy(i => ops.ToDouble(values[i]), nanLast).ToArray();
-            for (int k = 0; k < extent; k++) source[k * inner + c] = sorted[k];
+            if (totalLen > 0)
+            {
+                ReadOnlySpan<T> span = contig.AsSpan();
+                if (typeof(T) == typeof(float))
+                {
+                    ref float r = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(span));
+                    for (int i = 0; i < totalLen; i++) keys[i] = Unsafe.Add(ref r, i);
+                }
+                else if (typeof(T) == typeof(double))
+                {
+                    ref double r = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(span));
+                    for (int i = 0; i < totalLen; i++) keys[i] = Unsafe.Add(ref r, i);
+                }
+                else
+                {
+                    for (int i = 0; i < totalLen; i++) keys[i] = ops.ToDouble(span[i]);
+                }
+            }
+            // NaN sorts last; break ties by original index to preserve stability.
+            var cmp = Comparer<int>.Create((a, b) =>
+            {
+                double ka = keys[a], kb = keys[b];
+                if (double.IsNaN(ka)) return double.IsNaN(kb) ? a.CompareTo(b) : 1;
+                if (double.IsNaN(kb)) return -1;
+                int c = ka.CompareTo(kb);
+                return c != 0 ? c : a.CompareTo(b);
+            });
+            for (int c = 0; c < inner; c++)
+            {
+                for (int k = 0; k < extent; k++) column[k] = k * inner + c;
+                Array.Sort(column, 0, extent, cmp);
+                for (int k = 0; k < extent; k++) source[k * inner + c] = column[k];
+            }
+        }
+        finally
+        {
+            if (column.Length > 0) ArrayPool<int>.Shared.Return(column);
+            if (keys.Length > 0) ArrayPool<double>.Shared.Return(keys);
         }
         return IndexMap("TensorMsort", tensor, (int[])tensor._shape.Clone(), source);
     }
@@ -217,12 +301,13 @@ public partial class CpuEngine
     /// <inheritdoc/>
     public virtual Tensor<T> TensorDiagflat<T>(Tensor<T> tensor, int offset = 0)
     {
-        if (TryRecordCompiledOp("TensorDiagflat", new Tensor<T>?[] { tensor }, e => e.TensorDiagflat(tensor, offset), out var compiledNode))
+        if (GraphMode.IsActive && TryRecordCompiledOp("TensorDiagflat", new Tensor<T>?[] { tensor }, e => e.TensorDiagflat(tensor, offset), out var compiledNode))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
         int n = tensor.Length, size = n + Math.Abs(offset);
-        var source = Enumerable.Repeat(-1, size * size).ToArray();
+        var source = new int[size * size];
+        source.AsSpan().Fill(-1);
         for (int i = 0; i < n; i++)
         {
             int row = offset >= 0 ? i : i - offset, col = offset >= 0 ? i + offset : i;
@@ -234,7 +319,7 @@ public partial class CpuEngine
     /// <inheritdoc/>
     public virtual Tensor<T> TensorDiagonalScatter<T>(Tensor<T> input, Tensor<T> src, int offset = 0, int dim1 = 0, int dim2 = 1)
     {
-        if (TryRecordCompiledOp("TensorDiagonalScatter", new Tensor<T>?[] { input, src }, e => e.TensorDiagonalScatter(input, src, offset, dim1, dim2), out var compiledNode))
+        if (GraphMode.IsActive && TryRecordCompiledOp("TensorDiagonalScatter", new Tensor<T>?[] { input, src }, e => e.TensorDiagonalScatter(input, src, offset, dim1, dim2), out var compiledNode))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
         if (input == null) throw new ArgumentNullException(nameof(input));
@@ -242,33 +327,47 @@ public partial class CpuEngine
         int d1 = NormalizeDim(dim1, input.Rank), d2 = NormalizeDim(dim2, input.Rank);
         if (d1 == d2) throw new ArgumentException("dim1 and dim2 must differ.");
         var shape = input._shape;
-        var strides = new int[shape.Length];
-        for (int k = shape.Length - 1, s = 1; k >= 0; s *= shape[k], k--) strides[k] = s;
+        int rank = shape.Length;
+        Span<int> strides = rank <= 16 ? stackalloc int[rank] : new int[rank];
+        for (int k = rank - 1, s = 1; k >= 0; s *= shape[k], k--) strides[k] = s;
         int diagonal = Math.Max(0, Math.Min(shape[d1] - Math.Max(0, -offset), shape[d2] - Math.Max(0, offset)));
         // torch.diagonal's layout: the other axes in order, then the diagonal.
-        var others = Enumerable.Range(0, shape.Length).Where(k => k != d1 && k != d2).ToArray();
-        int otherCount = others.Aggregate(1, (a, k) => a * shape[k]);
+        int otherRank = rank - 2;
+        Span<int> others = otherRank <= 16 ? stackalloc int[otherRank] : new int[otherRank];
+        int otherCount = 1, oi = 0;
+        for (int k = 0; k < rank; k++)
+            if (k != d1 && k != d2) { others[oi++] = k; otherCount *= shape[k]; }
         if (src.Length != otherCount * diagonal)
             throw new ArgumentException($"src has {src.Length} elements; the diagonal has {otherCount * diagonal}.", nameof(src));
-        var fromSrc = Enumerable.Repeat(-1, input.Length).ToArray();
-        for (int o = 0; o < otherCount; o++)
+        bool recording = DifferentiableOps.IsRecording<T>();
+        int[] fromSrc = recording ? new int[input.Length] : ArrayPool<int>.Shared.Rent(input.Length);
+        try
         {
-            int baseIndex = 0, rest = o;
-            for (int j = others.Length - 1; j >= 0; j--) { baseIndex += rest % shape[others[j]] * strides[others[j]]; rest /= shape[others[j]]; }
-            for (int t = 0; t < diagonal; t++)
+            fromSrc.AsSpan(0, input.Length).Fill(-1);
+            for (int o = 0; o < otherCount; o++)
             {
-                int i1 = t + Math.Max(0, -offset), i2 = t + Math.Max(0, offset);
-                fromSrc[baseIndex + i1 * strides[d1] + i2 * strides[d2]] = o * diagonal + t;
+                int baseIndex = 0, rest = o;
+                for (int j = otherRank - 1; j >= 0; j--) { baseIndex += rest % shape[others[j]] * strides[others[j]]; rest /= shape[others[j]]; }
+                for (int t = 0; t < diagonal; t++)
+                {
+                    int i1 = t + Math.Max(0, -offset), i2 = t + Math.Max(0, offset);
+                    fromSrc[baseIndex + i1 * strides[d1] + i2 * strides[d2]] = o * diagonal + t;
+                }
             }
+            ReadOnlySpan<T> inputValues = (input.IsContiguous ? input : input.Contiguous()).AsSpan();
+            ReadOnlySpan<T> srcValues = (src.IsContiguous ? src : src.Contiguous()).AsSpan();
+            var result = new Tensor<T>((int[])shape.Clone());
+            using var dstLease = result.LeaseWritable();
+            var dst = dstLease.Span;
+            for (int i = 0; i < dst.Length; i++) dst[i] = fromSrc[i] < 0 ? inputValues[i] : srcValues[fromSrc[i]];
+            if (recording)
+                DifferentiableOps.RecordBinary("TensorDiagonalScatter", result, input, src, DiagonalScatterBackward<T>, new object[] { fromSrc });
+            return result;
         }
-        var inputValues = (input.IsContiguous ? input : input.Contiguous()).AsSpan().ToArray();
-        var srcValues = (src.IsContiguous ? src : src.Contiguous()).AsSpan().ToArray();
-        var result = new Tensor<T>((int[])shape.Clone());
-        using var dstLease = result.LeaseWritable();
-        var dst = dstLease.Span;
-        for (int i = 0; i < dst.Length; i++) dst[i] = fromSrc[i] < 0 ? inputValues[i] : srcValues[fromSrc[i]];
-        DifferentiableOps.RecordBinary("TensorDiagonalScatter", result, input, src, DiagonalScatterBackward<T>, new object[] { fromSrc });
-        return result;
+        finally
+        {
+            if (!recording && fromSrc.Length > 0) ArrayPool<int>.Shared.Return(fromSrc);
+        }
     }
 
     private static void DiagonalScatterBackward<T>(Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
@@ -347,9 +446,14 @@ public partial class CpuEngine
     public virtual int[] BroadcastShapes(params int[][] shapes)
     {
         if (shapes == null) throw new ArgumentNullException(nameof(shapes));
-        int rank = shapes.Length == 0 ? 0 : shapes.Max(s => s.Length);
-        var result = Enumerable.Repeat(1, rank).ToArray();
-        foreach (var shape in shapes)
+        int rank = 0;
+        for (int i = 0; i < shapes.Length; i++)
+            if (shapes[i].Length > rank) rank = shapes[i].Length;
+        var result = new int[rank];
+        result.AsSpan().Fill(1);
+        for (int i = 0; i < shapes.Length; i++)
+        {
+            var shape = shapes[i];
             for (int k = 0; k < shape.Length; k++)
             {
                 int r = rank - shape.Length + k, d = shape[k];
@@ -358,6 +462,7 @@ public partial class CpuEngine
                     throw new ArgumentException($"Shapes cannot broadcast: {result[r]} vs {d} at dimension {r}.");
                 result[r] = d;
             }
+        }
         return result;
     }
 }

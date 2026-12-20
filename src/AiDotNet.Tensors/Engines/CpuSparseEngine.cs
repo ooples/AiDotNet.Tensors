@@ -1,5 +1,8 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Interfaces;
@@ -40,20 +43,56 @@ public sealed class CpuSparseEngine : ISparseEngine
                 $"Sparse matrix columns ({sparse.Columns}) must match vector length ({dense.Length}).");
         }
 
-        var ops = MathHelper.GetNumericOperations<T>();
+        var csr = sparse.ToCsr();
+        var rowPtrs = csr.RowPointers;
+        var colIndices = csr.ColumnIndices;
+        var values = csr.Values;
         var result = new T[sparse.Rows];
+
+        if (typeof(T) == typeof(float))
+        {
+            var rf = (float[])(object)result;
+            var vf = (float[])(object)values;
+            // A lease reads the vector without marking its array escaped, so a large result stays recyclable.
+            using var dLease = ((Vector<float>)(object)dense).Lease();
+            var df = dLease.Span;
+            for (int row = 0; row < sparse.Rows; row++)
+            {
+                float sum = 0f;
+                int start = rowPtrs[row];
+                int end = rowPtrs[row + 1];
+                for (int idx = start; idx < end; idx++)
+                    sum += vf[idx] * df[colIndices[idx]];
+                rf[row] = sum;
+            }
+            return new Vector<T>(result);
+        }
+
+        if (typeof(T) == typeof(double))
+        {
+            var rd = (double[])(object)result;
+            var vd = (double[])(object)values;
+            using var dLease = ((Vector<double>)(object)dense).Lease();
+            var dd = dLease.Span;
+            for (int row = 0; row < sparse.Rows; row++)
+            {
+                double sum = 0.0;
+                int start = rowPtrs[row];
+                int end = rowPtrs[row + 1];
+                for (int idx = start; idx < end; idx++)
+                    sum += vd[idx] * dd[colIndices[idx]];
+                rd[row] = sum;
+            }
+            return new Vector<T>(result);
+        }
+
+        var ops = MathHelper.GetNumericOperations<T>();
 
         // Initialize result to zero
         for (int i = 0; i < result.Length; i++)
         {
             result[i] = ops.Zero;
         }
-
-        // Convert to CSR format for efficient row-major access
-        var csr = sparse.ToCsr();
-        var rowPtrs = csr.RowPointers;
-        var colIndices = csr.ColumnIndices;
-        var values = csr.Values;
 
         // SpMV using CSR format: y[i] = sum_j A[i,j] * x[j]
         for (int row = 0; row < sparse.Rows; row++)
@@ -86,20 +125,61 @@ public sealed class CpuSparseEngine : ISparseEngine
                 $"Sparse matrix rows ({sparse.Rows}) must match vector length ({dense.Length}).");
         }
 
-        var ops = MathHelper.GetNumericOperations<T>();
+        var csr = sparse.ToCsr();
+        var rowPtrs = csr.RowPointers;
+        var colIndices = csr.ColumnIndices;
+        var values = csr.Values;
         var result = new T[sparse.Columns];
+
+        if (typeof(T) == typeof(float))
+        {
+            var rf = (float[])(object)result;
+            var vf = (float[])(object)values;
+            using var dLease = dense.Lease();
+            var dSpan = dLease.Span;
+            if (dSpan.Length > 0)
+            {
+                ref float dRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dSpan));
+                for (int row = 0; row < sparse.Rows; row++)
+                {
+                    int start = rowPtrs[row];
+                    int end = rowPtrs[row + 1];
+                    float xVal = Unsafe.Add(ref dRef, row);
+                    for (int idx = start; idx < end; idx++)
+                        rf[colIndices[idx]] += vf[idx] * xVal;
+                }
+            }
+            return new Vector<T>(result);
+        }
+
+        if (typeof(T) == typeof(double))
+        {
+            var rd = (double[])(object)result;
+            var vd = (double[])(object)values;
+            using var dLease = dense.Lease();
+            var dSpan = dLease.Span;
+            if (dSpan.Length > 0)
+            {
+                ref double dRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dSpan));
+                for (int row = 0; row < sparse.Rows; row++)
+                {
+                    int start = rowPtrs[row];
+                    int end = rowPtrs[row + 1];
+                    double xVal = Unsafe.Add(ref dRef, row);
+                    for (int idx = start; idx < end; idx++)
+                        rd[colIndices[idx]] += vd[idx] * xVal;
+                }
+            }
+            return new Vector<T>(result);
+        }
+
+        var ops = MathHelper.GetNumericOperations<T>();
 
         // Initialize result to zero
         for (int i = 0; i < result.Length; i++)
         {
             result[i] = ops.Zero;
         }
-
-        // Convert to CSR format
-        var csr = sparse.ToCsr();
-        var rowPtrs = csr.RowPointers;
-        var colIndices = csr.ColumnIndices;
-        var values = csr.Values;
 
         // SpMV transpose: y[j] = sum_i A[i,j] * x[i] = sum_i A^T[j,i] * x[i]
         for (int row = 0; row < sparse.Rows; row++)
@@ -234,13 +314,133 @@ public sealed class CpuSparseEngine : ISparseEngine
         var bColIndices = bCsr.ColumnIndices;
         var bValues = bCsr.Values;
 
-        // Use hash map to accumulate results
+        // Sparse accumulator (SPA) workspace for float/double: O(nnz) with zero per-row Dictionary allocations.
+        // Bound the width so ultra-wide, low-density products fall back to the sparse Dictionary below.
+        const int MaxSpaWidth = 65536;
+        int bCols = b.Columns;
+        if ((typeof(T) == typeof(float) || typeof(T) == typeof(double)) && bCols > 0 && bCols <= MaxSpaWidth)
+        {
+            var rList = new List<int>();
+            var cList = new List<int>();
+            var vList = new List<T>();
+            int[] marker = ArrayPool<int>.Shared.Rent(bCols);
+            int[] touched = Array.Empty<int>();
+            double[] spa = Array.Empty<double>();
+            float[] spaF = Array.Empty<float>();
+            try
+            {
+                touched = ArrayPool<int>.Shared.Rent(bCols);
+                marker.AsSpan(0, bCols).Fill(-1);
+                if (typeof(T) == typeof(float))
+                {
+                    // Float products accumulated in float, as the dictionary path past the width cutoff does: the cutoff
+                    // picks the workspace, never the arithmetic.
+                    spaF = ArrayPool<float>.Shared.Rent(bCols);
+                    var av = (float[])(object)aValues;
+                    var bv = (float[])(object)bValues;
+                    for (int i = 0; i < a.Rows; i++)
+                    {
+                        int touchedCount = 0;
+                        int aStart = aRowPtrs[i];
+                        int aEnd = aRowPtrs[i + 1];
+                        for (int aIdx = aStart; aIdx < aEnd; aIdx++)
+                        {
+                            int k = aColIndices[aIdx];
+                            float aVal = av[aIdx];
+                            int bStart = bRowPtrs[k];
+                            int bEnd = bRowPtrs[k + 1];
+                            for (int bIdx = bStart; bIdx < bEnd; bIdx++)
+                            {
+                                int j = bColIndices[bIdx];
+                                float prod = aVal * bv[bIdx];
+                                if (marker[j] != i)
+                                {
+                                    marker[j] = i;
+                                    touched[touchedCount++] = j;
+                                    spaF[j] = prod;
+                                }
+                                else
+                                {
+                                    spaF[j] += prod;
+                                }
+                            }
+                        }
+                        for (int ti = 0; ti < touchedCount; ti++)
+                        {
+                            int j = touched[ti];
+                            float fv = spaF[j];
+                            if (fv != 0f)
+                            {
+                                rList.Add(i);
+                                cList.Add(j);
+                                vList.Add(Unsafe.As<float, T>(ref fv));
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    spa = ArrayPool<double>.Shared.Rent(bCols);
+                    var av = (double[])(object)aValues;
+                    var bv = (double[])(object)bValues;
+                    for (int i = 0; i < a.Rows; i++)
+                    {
+                        int touchedCount = 0;
+                        int aStart = aRowPtrs[i];
+                        int aEnd = aRowPtrs[i + 1];
+                        for (int aIdx = aStart; aIdx < aEnd; aIdx++)
+                        {
+                            int k = aColIndices[aIdx];
+                            double aVal = av[aIdx];
+                            int bStart = bRowPtrs[k];
+                            int bEnd = bRowPtrs[k + 1];
+                            for (int bIdx = bStart; bIdx < bEnd; bIdx++)
+                            {
+                                int j = bColIndices[bIdx];
+                                double prod = aVal * bv[bIdx];
+                                if (marker[j] != i)
+                                {
+                                    marker[j] = i;
+                                    touched[touchedCount++] = j;
+                                    spa[j] = prod;
+                                }
+                                else
+                                {
+                                    spa[j] += prod;
+                                }
+                            }
+                        }
+                        for (int ti = 0; ti < touchedCount; ti++)
+                        {
+                            int j = touched[ti];
+                            double dv = spa[j];
+                            if (dv != 0.0)
+                            {
+                                rList.Add(i);
+                                cList.Add(j);
+                                vList.Add(Unsafe.As<double, T>(ref dv));
+                            }
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (spa.Length > 0) ArrayPool<double>.Shared.Return(spa);
+                if (spaF.Length > 0) ArrayPool<float>.Shared.Return(spaF);
+                if (touched.Length > 0) ArrayPool<int>.Shared.Return(touched);
+                ArrayPool<int>.Shared.Return(marker);
+            }
+            return new SparseTensor<T>(a.Rows, bCols, rList.ToArray(), cList.ToArray(), vList.ToArray());
+        }
+
+        // Generic fallback: reuse a single Dictionary across all rows.
         var resultEntries = new List<(int row, int col, T value)>();
+        var rowAccum = new Dictionary<int, T>();
 
         for (int i = 0; i < a.Rows; i++)
         {
-            // Hash map for row i of result
-            var rowAccum = new Dictionary<int, T>();
+            rowAccum.Clear();
 
             int aStart = aRowPtrs[i];
             int aEnd = aRowPtrs[i + 1];

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
@@ -64,11 +65,17 @@ public partial class CpuEngine
                 batch, time, model, numHeads, headDim);
         }
 
-        DifferentiableOps.RecordIfActive<T>(
-            "MesaScanForward", output,
-            new[] { q, k, v, initialWeights },
-            MesaScanBackward<T>,
-            savedState: new object[] { regularization!, numHeads });
+        if (DifferentiableOps.IsRecording<T>())
+        {
+            object regBox = regularization is object boxed
+                ? boxed
+                : throw new ArgumentNullException(nameof(regularization));
+            DifferentiableOps.RecordIfActive<T>(
+                "MesaScanForward", output,
+                new[] { q, k, v, initialWeights },
+                MesaScanBackward<T>,
+                savedState: new object[] { regBox, numHeads });
+        }
 
         return output;
     }
@@ -109,75 +116,110 @@ public partial class CpuEngine
             throw new ArgumentOutOfRangeException(nameof(regularization), "regularization must be positive.");
     }
 
+    private static void ReturnMesaBuffer<T>(T[] buffer)
+    {
+        if (buffer.Length == 0) return;
+#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
+        ArrayPool<T>.Shared.Return(buffer, RuntimeHelpers.IsReferenceOrContainsReferences<T>());
+#else
+        ArrayPool<T>.Shared.Return(buffer, !typeof(T).IsValueType);
+#endif
+    }
+
+    private static double[] RentMesaDoubles(float[] source)
+    {
+        int length = source.Length;
+        if (length == 0) return Array.Empty<double>();
+        double[] result = ArrayPool<double>.Shared.Rent(length);
+        for (int i = 0; i < length; i++) result[i] = source[i];
+        return result;
+    }
+
     private static void MesaForwardCore<T>(
         T[] q, T[] k, T[] v, T[] w0, T[] output, T regularization,
         int batch, int time, int model, int heads, int dim)
     {
         var ops = MathHelper.GetNumericOperations<T>();
         T invLambda = ops.Divide(ops.One, regularization);
+        int matrixSize = dim * dim;
 
-        for (int b = 0; b < batch; b++)
+        T[] weights = ArrayPool<T>.Shared.Rent(matrixSize);
+        T[] covariance = Array.Empty<T>();
+        T[] pk = Array.Empty<T>();
+        T[] error = Array.Empty<T>();
+        T[] row = Array.Empty<T>();
+        try
         {
-            for (int h = 0; h < heads; h++)
+            covariance = ArrayPool<T>.Shared.Rent(matrixSize);
+            pk = ArrayPool<T>.Shared.Rent(dim);
+            error = ArrayPool<T>.Shared.Rent(dim);
+            row = ArrayPool<T>.Shared.Rent(dim);
+            for (int b = 0; b < batch; b++)
             {
-                int matrixSize = dim * dim;
-                int w0Base = h * matrixSize;
-                var weights = new T[matrixSize];
-                var covariance = new T[matrixSize];
-                Array.Copy(w0, w0Base, weights, 0, matrixSize);
-                for (int i = 0; i < dim; i++) covariance[i * dim + i] = invLambda;
-
-                var pk = new T[dim];
-                var error = new T[dim];
-                var row = new T[dim];
-                for (int t = 0; t < time; t++)
+                for (int h = 0; h < heads; h++)
                 {
-                    int vectorBase = (b * time + t) * model + h * dim;
-                    for (int i = 0; i < dim; i++)
-                    {
-                        T sum = ops.Zero;
-                        for (int j = 0; j < dim; j++)
-                            sum = ops.Add(sum, ops.Multiply(covariance[i * dim + j], k[vectorBase + j]));
-                        pk[i] = sum;
-                    }
+                    int w0Base = h * matrixSize;
+                    Array.Copy(w0, w0Base, weights, 0, matrixSize);
+                    Array.Clear(covariance, 0, matrixSize);
+                    for (int i = 0; i < dim; i++) covariance[i * dim + i] = invLambda;
 
-                    T denominator = ops.One;
-                    for (int i = 0; i < dim; i++)
-                        denominator = ops.Add(denominator, ops.Multiply(k[vectorBase + i], pk[i]));
-                    for (int i = 0; i < dim; i++)
-                        for (int j = 0; j < dim; j++)
-                            covariance[i * dim + j] = ops.Subtract(
-                                covariance[i * dim + j],
-                                ops.Divide(ops.Multiply(pk[i], pk[j]), denominator));
-
-                    for (int i = 0; i < dim; i++)
+                    for (int t = 0; t < time; t++)
                     {
-                        T prediction = ops.Zero;
-                        for (int j = 0; j < dim; j++)
-                            prediction = ops.Add(prediction, ops.Multiply(weights[i * dim + j], k[vectorBase + j]));
-                        error[i] = ops.Subtract(prediction, v[vectorBase + i]);
-                    }
-                    for (int j = 0; j < dim; j++)
-                    {
-                        T sum = ops.Zero;
+                        int vectorBase = (b * time + t) * model + h * dim;
                         for (int i = 0; i < dim; i++)
-                            sum = ops.Add(sum, ops.Multiply(k[vectorBase + i], covariance[i * dim + j]));
-                        row[j] = sum;
-                    }
-                    for (int i = 0; i < dim; i++)
-                        for (int j = 0; j < dim; j++)
-                            weights[i * dim + j] = ops.Subtract(
-                                weights[i * dim + j], ops.Multiply(error[i], row[j]));
+                        {
+                            T sum = ops.Zero;
+                            for (int j = 0; j < dim; j++)
+                                sum = ops.Add(sum, ops.Multiply(covariance[i * dim + j], k[vectorBase + j]));
+                            pk[i] = sum;
+                        }
 
-                    for (int i = 0; i < dim; i++)
-                    {
-                        T sum = ops.Zero;
+                        T denominator = ops.One;
+                        for (int i = 0; i < dim; i++)
+                            denominator = ops.Add(denominator, ops.Multiply(k[vectorBase + i], pk[i]));
+                        for (int i = 0; i < dim; i++)
+                            for (int j = 0; j < dim; j++)
+                                covariance[i * dim + j] = ops.Subtract(
+                                    covariance[i * dim + j],
+                                    ops.Divide(ops.Multiply(pk[i], pk[j]), denominator));
+
+                        for (int i = 0; i < dim; i++)
+                        {
+                            T prediction = ops.Zero;
+                            for (int j = 0; j < dim; j++)
+                                prediction = ops.Add(prediction, ops.Multiply(weights[i * dim + j], k[vectorBase + j]));
+                            error[i] = ops.Subtract(prediction, v[vectorBase + i]);
+                        }
                         for (int j = 0; j < dim; j++)
-                            sum = ops.Add(sum, ops.Multiply(weights[i * dim + j], q[vectorBase + j]));
-                        output[vectorBase + i] = sum;
+                        {
+                            T sum = ops.Zero;
+                            for (int i = 0; i < dim; i++)
+                                sum = ops.Add(sum, ops.Multiply(k[vectorBase + i], covariance[i * dim + j]));
+                            row[j] = sum;
+                        }
+                        for (int i = 0; i < dim; i++)
+                            for (int j = 0; j < dim; j++)
+                                weights[i * dim + j] = ops.Subtract(
+                                    weights[i * dim + j], ops.Multiply(error[i], row[j]));
+
+                        for (int i = 0; i < dim; i++)
+                        {
+                            T sum = ops.Zero;
+                            for (int j = 0; j < dim; j++)
+                                sum = ops.Add(sum, ops.Multiply(weights[i * dim + j], q[vectorBase + j]));
+                            output[vectorBase + i] = sum;
+                        }
                     }
                 }
             }
+        }
+        finally
+        {
+            ReturnMesaBuffer(row);
+            ReturnMesaBuffer(error);
+            ReturnMesaBuffer(pk);
+            ReturnMesaBuffer(covariance);
+            ReturnMesaBuffer(weights);
         }
     }
 
@@ -191,18 +233,33 @@ public partial class CpuEngine
         // projection amplifies the VJP error by orders of magnitude. Keep the public storage and
         // result float32, but perform the sequential state evolution in float64, like mixed-precision
         // optimizers keep their master state in FP32 for FP16 parameters.
-        double[] qDouble = Array.ConvertAll(q, static value => (double)value);
-        double[] kDouble = Array.ConvertAll(k, static value => (double)value);
-        double[] vDouble = Array.ConvertAll(v, static value => (double)value);
-        double[] w0Double = Array.ConvertAll(w0, static value => (double)value);
-        var outputDouble = new double[output.Length];
+        double[] qDouble = RentMesaDoubles(q);
+        double[] kDouble = Array.Empty<double>();
+        double[] vDouble = Array.Empty<double>();
+        double[] w0Double = Array.Empty<double>();
+        double[] outputDouble = Array.Empty<double>();
+        try
+        {
+            kDouble = RentMesaDoubles(k);
+            vDouble = RentMesaDoubles(v);
+            w0Double = RentMesaDoubles(w0);
+            outputDouble = output.Length == 0 ? Array.Empty<double>() : ArrayPool<double>.Shared.Rent(output.Length);
 
-        MesaForwardCore(
-            qDouble, kDouble, vDouble, w0Double, outputDouble, regularization,
-            batch, time, model, heads, dim);
+            MesaForwardCore(
+                qDouble, kDouble, vDouble, w0Double, outputDouble, regularization,
+                batch, time, model, heads, dim);
 
-        for (int i = 0; i < output.Length; i++)
-            output[i] = (float)outputDouble[i];
+            for (int i = 0; i < output.Length; i++)
+                output[i] = (float)outputDouble[i];
+        }
+        finally
+        {
+            ReturnMesaBuffer(outputDouble);
+            ReturnMesaBuffer(w0Double);
+            ReturnMesaBuffer(vDouble);
+            ReturnMesaBuffer(kDouble);
+            ReturnMesaBuffer(qDouble);
+        }
     }
 
     protected static void MesaScanBackward<T>(
@@ -305,186 +362,219 @@ public partial class CpuEngine
         var ops = MathHelper.GetNumericOperations<T>();
         T invLambda = ops.Divide(ops.One, regularization);
         int matrixSize = dim * dim;
+        int trajectorySize = (time + 1) * matrixSize;
 
-        for (int b = 0; b < batch; b++)
+        T[] weightTrajectory = ArrayPool<T>.Shared.Rent(trajectorySize);
+        T[] covarianceTrajectory = Array.Empty<T>();
+        T[] pk = Array.Empty<T>();
+        T[] error = Array.Empty<T>();
+        T[] row = Array.Empty<T>();
+        T[] adjW = Array.Empty<T>();
+        T[] adjP = Array.Empty<T>();
+        T[] adjWScratch = Array.Empty<T>();
+        T[] adjPScratch = Array.Empty<T>();
+        T[] adjPk = Array.Empty<T>();
+        T[] adjError = Array.Empty<T>();
+        T[] adjRow = Array.Empty<T>();
+        try
         {
-            for (int h = 0; h < heads; h++)
+            covarianceTrajectory = ArrayPool<T>.Shared.Rent(trajectorySize);
+            pk = ArrayPool<T>.Shared.Rent(dim);
+            error = ArrayPool<T>.Shared.Rent(dim);
+            row = ArrayPool<T>.Shared.Rent(dim);
+            adjW = ArrayPool<T>.Shared.Rent(matrixSize);
+            adjP = ArrayPool<T>.Shared.Rent(matrixSize);
+            // The reverse loop already swaps its previous-step adjoints in, so the
+            // two buffers can simply rotate.
+            adjWScratch = ArrayPool<T>.Shared.Rent(matrixSize);
+            adjPScratch = ArrayPool<T>.Shared.Rent(matrixSize);
+            adjPk = ArrayPool<T>.Shared.Rent(dim);
+            adjError = ArrayPool<T>.Shared.Rent(dim);
+            adjRow = ArrayPool<T>.Shared.Rent(dim);
+
+            for (int b = 0; b < batch; b++)
             {
-                int w0Base = h * matrixSize;
-                var weightTrajectory = new T[(time + 1) * matrixSize];
-                var covarianceTrajectory = new T[(time + 1) * matrixSize];
-                Array.Copy(w0, w0Base, weightTrajectory, 0, matrixSize);
-                for (int i = 0; i < dim; i++) covarianceTrajectory[i * dim + i] = invLambda;
-
-                var pk = new T[dim];
-                var error = new T[dim];
-                var row = new T[dim];
-                for (int t = 0; t < time; t++)
+                for (int h = 0; h < heads; h++)
                 {
-                    int vectorBase = (b * time + t) * model + h * dim;
-                    int prev = t * matrixSize, current = prev + matrixSize;
-                    for (int i = 0; i < dim; i++)
+                    int w0Base = h * matrixSize;
+                    Array.Copy(w0, w0Base, weightTrajectory, 0, matrixSize);
+                    Array.Clear(covarianceTrajectory, 0, matrixSize);
+                    for (int i = 0; i < dim; i++) covarianceTrajectory[i * dim + i] = invLambda;
+
+                    for (int t = 0; t < time; t++)
                     {
-                        T sum = ops.Zero;
-                        for (int j = 0; j < dim; j++)
-                            sum = ops.Add(sum, ops.Multiply(covarianceTrajectory[prev + i * dim + j], k[vectorBase + j]));
-                        pk[i] = sum;
-                    }
-                    T denominator = ops.One;
-                    for (int i = 0; i < dim; i++) denominator = ops.Add(denominator, ops.Multiply(k[vectorBase + i], pk[i]));
-                    for (int i = 0; i < dim; i++)
-                        for (int j = 0; j < dim; j++)
-                            covarianceTrajectory[current + i * dim + j] = ops.Subtract(
-                                covarianceTrajectory[prev + i * dim + j],
-                                ops.Divide(ops.Multiply(pk[i], pk[j]), denominator));
-                    for (int i = 0; i < dim; i++)
-                    {
-                        T prediction = ops.Zero;
-                        for (int j = 0; j < dim; j++)
-                            prediction = ops.Add(prediction, ops.Multiply(weightTrajectory[prev + i * dim + j], k[vectorBase + j]));
-                        error[i] = ops.Subtract(prediction, v[vectorBase + i]);
-                    }
-                    for (int j = 0; j < dim; j++)
-                    {
-                        T sum = ops.Zero;
+                        int vectorBase = (b * time + t) * model + h * dim;
+                        int prev = t * matrixSize, current = prev + matrixSize;
                         for (int i = 0; i < dim; i++)
-                            sum = ops.Add(sum, ops.Multiply(k[vectorBase + i], covarianceTrajectory[current + i * dim + j]));
-                        row[j] = sum;
-                    }
-                    for (int i = 0; i < dim; i++)
-                        for (int j = 0; j < dim; j++)
-                            weightTrajectory[current + i * dim + j] = ops.Subtract(
-                                weightTrajectory[prev + i * dim + j], ops.Multiply(error[i], row[j]));
-                }
-
-                var adjW = new T[matrixSize];
-                var adjP = new T[matrixSize];
-                // The reverse loop already swaps its previous-step adjoints in, so the
-                // two buffers can simply rotate. Allocating them per timestep cost
-                // 2 * batch * heads * time matrixSize arrays per backward call.
-                var adjWScratch = new T[matrixSize];
-                var adjPScratch = new T[matrixSize];
-                var adjPk = new T[dim];
-                var adjError = new T[dim];
-                var adjRow = new T[dim];
-                for (int t = time - 1; t >= 0; t--)
-                {
-                    int vectorBase = (b * time + t) * model + h * dim;
-                    int prev = t * matrixSize, current = prev + matrixSize;
-                    Array.Clear(adjPk, 0, dim);
-                    Array.Clear(adjError, 0, dim);
-                    Array.Clear(adjRow, 0, dim);
-
-                    // y = W_t q
-                    for (int i = 0; i < dim; i++)
-                    {
-                        T g = dy[vectorBase + i];
-                        for (int j = 0; j < dim; j++)
                         {
-                            adjW[i * dim + j] = ops.Add(adjW[i * dim + j], ops.Multiply(g, q[vectorBase + j]));
-                            dq[vectorBase + j] = ops.Add(dq[vectorBase + j], ops.Multiply(weightTrajectory[current + i * dim + j], g));
+                            T sum = ops.Zero;
+                            for (int j = 0; j < dim; j++)
+                                sum = ops.Add(sum, ops.Multiply(covarianceTrajectory[prev + i * dim + j], k[vectorBase + j]));
+                            pk[i] = sum;
                         }
-                    }
-
-                    // Recompute forward intermediates for this step.
-                    for (int i = 0; i < dim; i++)
-                    {
-                        T pkValue = ops.Zero;
-                        T prediction = ops.Zero;
-                        for (int j = 0; j < dim; j++)
-                        {
-                            pkValue = ops.Add(pkValue, ops.Multiply(covarianceTrajectory[prev + i * dim + j], k[vectorBase + j]));
-                            prediction = ops.Add(prediction, ops.Multiply(weightTrajectory[prev + i * dim + j], k[vectorBase + j]));
-                        }
-                        pk[i] = pkValue;
-                        error[i] = ops.Subtract(prediction, v[vectorBase + i]);
-                    }
-                    T denominator = ops.One;
-                    for (int i = 0; i < dim; i++) denominator = ops.Add(denominator, ops.Multiply(k[vectorBase + i], pk[i]));
-                    for (int j = 0; j < dim; j++)
-                    {
-                        T rowValue = ops.Zero;
+                        T denominator = ops.One;
+                        for (int i = 0; i < dim; i++) denominator = ops.Add(denominator, ops.Multiply(k[vectorBase + i], pk[i]));
                         for (int i = 0; i < dim; i++)
-                            rowValue = ops.Add(rowValue, ops.Multiply(k[vectorBase + i], covarianceTrajectory[current + i * dim + j]));
-                        row[j] = rowValue;
+                            for (int j = 0; j < dim; j++)
+                                covarianceTrajectory[current + i * dim + j] = ops.Subtract(
+                                    covarianceTrajectory[prev + i * dim + j],
+                                    ops.Divide(ops.Multiply(pk[i], pk[j]), denominator));
+                        for (int i = 0; i < dim; i++)
+                        {
+                            T prediction = ops.Zero;
+                            for (int j = 0; j < dim; j++)
+                                prediction = ops.Add(prediction, ops.Multiply(weightTrajectory[prev + i * dim + j], k[vectorBase + j]));
+                            error[i] = ops.Subtract(prediction, v[vectorBase + i]);
+                        }
+                        for (int j = 0; j < dim; j++)
+                        {
+                            T sum = ops.Zero;
+                            for (int i = 0; i < dim; i++)
+                                sum = ops.Add(sum, ops.Multiply(k[vectorBase + i], covarianceTrajectory[current + i * dim + j]));
+                            row[j] = sum;
+                        }
+                        for (int i = 0; i < dim; i++)
+                            for (int j = 0; j < dim; j++)
+                                weightTrajectory[current + i * dim + j] = ops.Subtract(
+                                    weightTrajectory[prev + i * dim + j], ops.Multiply(error[i], row[j]));
                     }
 
-                    // W_t = W_(t-1) - error row
-                    T[] adjWPrev = adjWScratch;
-                    Array.Copy(adjW, adjWPrev, matrixSize);
-                    for (int i = 0; i < dim; i++)
-                        for (int j = 0; j < dim; j++)
-                        {
-                            adjError[i] = ops.Subtract(adjError[i], ops.Multiply(adjW[i * dim + j], row[j]));
-                            adjRow[j] = ops.Subtract(adjRow[j], ops.Multiply(adjW[i * dim + j], error[i]));
-                        }
-
-                    // row = k^T P_t
-                    for (int i = 0; i < dim; i++)
-                        for (int j = 0; j < dim; j++)
-                        {
-                            dk[vectorBase + i] = ops.Add(dk[vectorBase + i],
-                                ops.Multiply(covarianceTrajectory[current + i * dim + j], adjRow[j]));
-                            adjP[i * dim + j] = ops.Add(adjP[i * dim + j],
-                                ops.Multiply(k[vectorBase + i], adjRow[j]));
-                        }
-
-                    // error = W_(t-1) k - v
-                    for (int i = 0; i < dim; i++)
+                    Array.Clear(adjW, 0, matrixSize);
+                    Array.Clear(adjP, 0, matrixSize);
+                    for (int t = time - 1; t >= 0; t--)
                     {
-                        dv[vectorBase + i] = ops.Subtract(dv[vectorBase + i], adjError[i]);
+                        int vectorBase = (b * time + t) * model + h * dim;
+                        int prev = t * matrixSize, current = prev + matrixSize;
+                        Array.Clear(adjPk, 0, dim);
+                        Array.Clear(adjError, 0, dim);
+                        Array.Clear(adjRow, 0, dim);
+
+                        // y = W_t q
+                        for (int i = 0; i < dim; i++)
+                        {
+                            T g = dy[vectorBase + i];
+                            for (int j = 0; j < dim; j++)
+                            {
+                                adjW[i * dim + j] = ops.Add(adjW[i * dim + j], ops.Multiply(g, q[vectorBase + j]));
+                                dq[vectorBase + j] = ops.Add(dq[vectorBase + j], ops.Multiply(weightTrajectory[current + i * dim + j], g));
+                            }
+                        }
+
+                        // Recompute forward intermediates for this step.
+                        for (int i = 0; i < dim; i++)
+                        {
+                            T pkValue = ops.Zero;
+                            T prediction = ops.Zero;
+                            for (int j = 0; j < dim; j++)
+                            {
+                                pkValue = ops.Add(pkValue, ops.Multiply(covarianceTrajectory[prev + i * dim + j], k[vectorBase + j]));
+                                prediction = ops.Add(prediction, ops.Multiply(weightTrajectory[prev + i * dim + j], k[vectorBase + j]));
+                            }
+                            pk[i] = pkValue;
+                            error[i] = ops.Subtract(prediction, v[vectorBase + i]);
+                        }
+                        T denominator = ops.One;
+                        for (int i = 0; i < dim; i++) denominator = ops.Add(denominator, ops.Multiply(k[vectorBase + i], pk[i]));
                         for (int j = 0; j < dim; j++)
                         {
-                            adjWPrev[i * dim + j] = ops.Add(adjWPrev[i * dim + j],
-                                ops.Multiply(adjError[i], k[vectorBase + j]));
-                            dk[vectorBase + j] = ops.Add(dk[vectorBase + j],
-                                ops.Multiply(weightTrajectory[prev + i * dim + j], adjError[i]));
+                            T rowValue = ops.Zero;
+                            for (int i = 0; i < dim; i++)
+                                rowValue = ops.Add(rowValue, ops.Multiply(k[vectorBase + i], covarianceTrajectory[current + i * dim + j]));
+                            row[j] = rowValue;
                         }
+
+                        // W_t = W_(t-1) - error row
+                        T[] adjWPrev = adjWScratch;
+                        Array.Copy(adjW, adjWPrev, matrixSize);
+                        for (int i = 0; i < dim; i++)
+                            for (int j = 0; j < dim; j++)
+                            {
+                                adjError[i] = ops.Subtract(adjError[i], ops.Multiply(adjW[i * dim + j], row[j]));
+                                adjRow[j] = ops.Subtract(adjRow[j], ops.Multiply(adjW[i * dim + j], error[i]));
+                            }
+
+                        // row = k^T P_t
+                        for (int i = 0; i < dim; i++)
+                            for (int j = 0; j < dim; j++)
+                            {
+                                dk[vectorBase + i] = ops.Add(dk[vectorBase + i],
+                                    ops.Multiply(covarianceTrajectory[current + i * dim + j], adjRow[j]));
+                                adjP[i * dim + j] = ops.Add(adjP[i * dim + j],
+                                    ops.Multiply(k[vectorBase + i], adjRow[j]));
+                            }
+
+                        // error = W_(t-1) k - v
+                        for (int i = 0; i < dim; i++)
+                        {
+                            dv[vectorBase + i] = ops.Subtract(dv[vectorBase + i], adjError[i]);
+                            for (int j = 0; j < dim; j++)
+                            {
+                                adjWPrev[i * dim + j] = ops.Add(adjWPrev[i * dim + j],
+                                    ops.Multiply(adjError[i], k[vectorBase + j]));
+                                dk[vectorBase + j] = ops.Add(dk[vectorBase + j],
+                                    ops.Multiply(weightTrajectory[prev + i * dim + j], adjError[i]));
+                            }
+                        }
+
+                        // P_t = P_(t-1) - pk pk^T / denominator
+                        T[] adjPPrev = adjPScratch;
+                        Array.Copy(adjP, adjPPrev, matrixSize);
+                        T adjDenominator = ops.Zero;
+                        T denominatorSquared = ops.Multiply(denominator, denominator);
+                        for (int i = 0; i < dim; i++)
+                            for (int j = 0; j < dim; j++)
+                            {
+                                T g = adjP[i * dim + j];
+                                T adjOuter = ops.Divide(ops.Negate(g), denominator);
+                                adjPk[i] = ops.Add(adjPk[i], ops.Multiply(adjOuter, pk[j]));
+                                adjPk[j] = ops.Add(adjPk[j], ops.Multiply(adjOuter, pk[i]));
+                                adjDenominator = ops.Add(adjDenominator,
+                                    ops.Divide(ops.Multiply(g, ops.Multiply(pk[i], pk[j])), denominatorSquared));
+                            }
+
+                        // denominator = 1 + k^T pk
+                        for (int i = 0; i < dim; i++)
+                        {
+                            dk[vectorBase + i] = ops.Add(dk[vectorBase + i], ops.Multiply(adjDenominator, pk[i]));
+                            adjPk[i] = ops.Add(adjPk[i], ops.Multiply(adjDenominator, k[vectorBase + i]));
+                        }
+
+                        // pk = P_(t-1) k
+                        for (int i = 0; i < dim; i++)
+                            for (int j = 0; j < dim; j++)
+                            {
+                                adjPPrev[i * dim + j] = ops.Add(adjPPrev[i * dim + j],
+                                    ops.Multiply(adjPk[i], k[vectorBase + j]));
+                                dk[vectorBase + j] = ops.Add(dk[vectorBase + j],
+                                    ops.Multiply(covarianceTrajectory[prev + i * dim + j], adjPk[i]));
+                            }
+
+                        // Rotate: this step's source buffers become next step's scratch.
+                        adjWScratch = adjW;
+                        adjPScratch = adjP;
+                        adjW = adjWPrev;
+                        adjP = adjPPrev;
                     }
 
-                    // P_t = P_(t-1) - pk pk^T / denominator
-                    T[] adjPPrev = adjPScratch;
-                    Array.Copy(adjP, adjPPrev, matrixSize);
-                    T adjDenominator = ops.Zero;
-                    T denominatorSquared = ops.Multiply(denominator, denominator);
-                    for (int i = 0; i < dim; i++)
-                        for (int j = 0; j < dim; j++)
-                        {
-                            T g = adjP[i * dim + j];
-                            T adjOuter = ops.Divide(ops.Negate(g), denominator);
-                            adjPk[i] = ops.Add(adjPk[i], ops.Multiply(adjOuter, pk[j]));
-                            adjPk[j] = ops.Add(adjPk[j], ops.Multiply(adjOuter, pk[i]));
-                            adjDenominator = ops.Add(adjDenominator,
-                                ops.Divide(ops.Multiply(g, ops.Multiply(pk[i], pk[j])), denominatorSquared));
-                        }
-
-                    // denominator = 1 + k^T pk
-                    for (int i = 0; i < dim; i++)
-                    {
-                        dk[vectorBase + i] = ops.Add(dk[vectorBase + i], ops.Multiply(adjDenominator, pk[i]));
-                        adjPk[i] = ops.Add(adjPk[i], ops.Multiply(adjDenominator, k[vectorBase + i]));
-                    }
-
-                    // pk = P_(t-1) k
-                    for (int i = 0; i < dim; i++)
-                        for (int j = 0; j < dim; j++)
-                        {
-                            adjPPrev[i * dim + j] = ops.Add(adjPPrev[i * dim + j],
-                                ops.Multiply(adjPk[i], k[vectorBase + j]));
-                            dk[vectorBase + j] = ops.Add(dk[vectorBase + j],
-                                ops.Multiply(covarianceTrajectory[prev + i * dim + j], adjPk[i]));
-                        }
-
-                    // Rotate: this step's source buffers become next step's scratch.
-                    adjWScratch = adjW;
-                    adjPScratch = adjP;
-                    adjW = adjWPrev;
-                    adjP = adjPPrev;
+                    for (int i = 0; i < matrixSize; i++)
+                        dw0[w0Base + i] = ops.Add(dw0[w0Base + i], adjW[i]);
                 }
-
-                for (int i = 0; i < matrixSize; i++)
-                    dw0[w0Base + i] = ops.Add(dw0[w0Base + i], adjW[i]);
             }
+        }
+        finally
+        {
+            ReturnMesaBuffer(adjRow);
+            ReturnMesaBuffer(adjError);
+            ReturnMesaBuffer(adjPk);
+            ReturnMesaBuffer(adjPScratch);
+            ReturnMesaBuffer(adjWScratch);
+            ReturnMesaBuffer(adjP);
+            ReturnMesaBuffer(adjW);
+            ReturnMesaBuffer(row);
+            ReturnMesaBuffer(error);
+            ReturnMesaBuffer(pk);
+            ReturnMesaBuffer(covarianceTrajectory);
+            ReturnMesaBuffer(weightTrajectory);
         }
     }
 
@@ -494,25 +584,49 @@ public partial class CpuEngine
         float[] dq, float[] dk, float[] dv, float[] dw0, float regularization,
         int batch, int time, int model, int heads, int dim)
     {
-        [MethodImpl(Hot)]
-        static double[] ToDouble(float[] source)
+        double[] dy64 = RentMesaDoubles(dy);
+        double[] q64 = Array.Empty<double>();
+        double[] k64 = Array.Empty<double>();
+        double[] v64 = Array.Empty<double>();
+        double[] w064 = Array.Empty<double>();
+        double[] dq64 = Array.Empty<double>();
+        double[] dk64 = Array.Empty<double>();
+        double[] dv64 = Array.Empty<double>();
+        double[] dw064 = Array.Empty<double>();
+        try
         {
-            var result = new double[source.Length];
-            for (int i = 0; i < source.Length; i++) result[i] = source[i];
-            return result;
+            q64 = RentMesaDoubles(q);
+            k64 = RentMesaDoubles(k);
+            v64 = RentMesaDoubles(v);
+            w064 = RentMesaDoubles(w0);
+            dq64 = dq.Length == 0 ? Array.Empty<double>() : ArrayPool<double>.Shared.Rent(dq.Length);
+            dk64 = dk.Length == 0 ? Array.Empty<double>() : ArrayPool<double>.Shared.Rent(dk.Length);
+            dv64 = dv.Length == 0 ? Array.Empty<double>() : ArrayPool<double>.Shared.Rent(dv.Length);
+            dw064 = dw0.Length == 0 ? Array.Empty<double>() : ArrayPool<double>.Shared.Rent(dw0.Length);
+            if (dq.Length > 0) Array.Clear(dq64, 0, dq.Length);
+            if (dk.Length > 0) Array.Clear(dk64, 0, dk.Length);
+            if (dv.Length > 0) Array.Clear(dv64, 0, dv.Length);
+            if (dw0.Length > 0) Array.Clear(dw064, 0, dw0.Length);
+            MesaBackwardCore(
+                dy64, q64, k64, v64, w064,
+                dq64, dk64, dv64, dw064, (double)regularization,
+                batch, time, model, heads, dim);
+            for (int i = 0; i < dq.Length; i++) dq[i] = (float)dq64[i];
+            for (int i = 0; i < dk.Length; i++) dk[i] = (float)dk64[i];
+            for (int i = 0; i < dv.Length; i++) dv[i] = (float)dv64[i];
+            for (int i = 0; i < dw0.Length; i++) dw0[i] = (float)dw064[i];
         }
-
-        var dq64 = new double[dq.Length];
-        var dk64 = new double[dk.Length];
-        var dv64 = new double[dv.Length];
-        var dw064 = new double[dw0.Length];
-        MesaBackwardCore(
-            ToDouble(dy), ToDouble(q), ToDouble(k), ToDouble(v), ToDouble(w0),
-            dq64, dk64, dv64, dw064, (double)regularization,
-            batch, time, model, heads, dim);
-        for (int i = 0; i < dq.Length; i++) dq[i] = (float)dq64[i];
-        for (int i = 0; i < dk.Length; i++) dk[i] = (float)dk64[i];
-        for (int i = 0; i < dv.Length; i++) dv[i] = (float)dv64[i];
-        for (int i = 0; i < dw0.Length; i++) dw0[i] = (float)dw064[i];
+        finally
+        {
+            ReturnMesaBuffer(dw064);
+            ReturnMesaBuffer(dv64);
+            ReturnMesaBuffer(dk64);
+            ReturnMesaBuffer(dq64);
+            ReturnMesaBuffer(w064);
+            ReturnMesaBuffer(v64);
+            ReturnMesaBuffer(k64);
+            ReturnMesaBuffer(q64);
+            ReturnMesaBuffer(dy64);
+        }
     }
 }

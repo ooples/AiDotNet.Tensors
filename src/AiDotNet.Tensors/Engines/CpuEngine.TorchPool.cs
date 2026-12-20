@@ -1,7 +1,10 @@
 using AiDotNet.Tensors.Engines.Compilation;
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -32,43 +35,110 @@ public partial class CpuEngine
         if (x.Rank < dims + 1) throw new ArgumentException($"{opName} expects at least {dims + 1} dimensions.", nameof(x));
         var ops = MathHelper.GetNumericOperations<T>();
         var source = x.IsContiguous ? x : x.Contiguous();
-        var values = source.AsSpan().ToArray().Select(v => ops.ToDouble(v)).ToArray();
-        var spatial = source._shape.Skip(source.Rank - dims).ToArray();
-        int planeSize = spatial.Aggregate(1, (a, b) => a * b), outPlane = outputSize.Aggregate(1, (a, b) => a * b);
-        int planes = source.Length / planeSize;
-        var result = new double[planes * outPlane];
-        var argmax = new int[planes * outPlane];
-        var taps = new List<int>();
-        var position = new int[dims];
-        for (int plane = 0; plane < planes; plane++)
+        int srcLen = source.Length;
+        var spatial = new int[dims];
+        int planeSize = 1, outPlane = 1;
+        for (int d = 0; d < dims; d++)
         {
-            for (int o = 0; o < outPlane; o++)
-            {
-                for (int d = dims - 1, rest = o; d >= 0; d--) { position[d] = rest % outputSize[d]; rest /= outputSize[d]; }
-                taps.Clear();
-                CollectTaps(plane, 0, 0, position, spatial, window, taps);
-                double acc = mode == WindowReduce.Max ? double.NegativeInfinity : 0;
-                int best = taps.Count > 0 ? taps[0] : -1;
-                foreach (int t in taps)
-                {
-                    double v = values[plane * planeSize + t];
-                    if (mode == WindowReduce.Max) { if (v > acc || double.IsNaN(v)) { acc = v; best = t; if (double.IsNaN(v)) break; } }
-                    else acc += mode == WindowReduce.Power ? Math.Pow(v, power) : v;
-                }
-                result[plane * outPlane + o] = mode switch
-                {
-                    WindowReduce.Max => acc,
-                    WindowReduce.Average => taps.Count == 0 ? 0 : acc / taps.Count,
-                    _ => Math.Pow(acc, 1 / power),
-                };
-                argmax[plane * outPlane + o] = best;
-            }
+            spatial[d] = source._shape[source.Rank - dims + d];
+            planeSize *= spatial[d];
+            outPlane *= outputSize[d];
         }
-        var outShape = source._shape.Take(source.Rank - dims).Concat(outputSize).ToArray();
-        var output = FromDoubles<T>(outShape, i => result[i]);
-        var state = new object[] { mode, power, window, outputSize, spatial, argmax };
-        DifferentiableOps.RecordUnary(opName, output, x, WindowPoolBackward<T>, state);
+        int planes = planeSize == 0 ? 0 : srcLen / planeSize;
+        int outLen = planes * outPlane;
+        var outShape = new int[source.Rank];
+        for (int d = 0; d < source.Rank - dims; d++) outShape[d] = source._shape[d];
+        for (int d = 0; d < dims; d++) outShape[source.Rank - dims + d] = outputSize[d];
+
+        double[] values = srcLen == 0 ? Array.Empty<double>() : ArrayPool<double>.Shared.Rent(srcLen);
+        double[] result = Array.Empty<double>();
+        var argmax = new int[outLen];
+        Tensor<T> output;
+        try
+        {
+            if (srcLen > 0)
+            {
+                ReadOnlySpan<T> srcSpan = source.AsSpan();
+                if (typeof(T) == typeof(float))
+                {
+                    ref float srcRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(srcSpan));
+                    for (int i = 0; i < srcLen; i++) values[i] = Unsafe.Add(ref srcRef, i);
+                }
+                else if (typeof(T) == typeof(double))
+                {
+                    ref double srcRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(srcSpan));
+                    for (int i = 0; i < srcLen; i++) values[i] = Unsafe.Add(ref srcRef, i);
+                }
+                else
+                {
+                    for (int i = 0; i < srcLen; i++) values[i] = ops.ToDouble(srcSpan[i]);
+                }
+            }
+            result = outLen == 0 ? Array.Empty<double>() : ArrayPool<double>.Shared.Rent(outLen);
+            var taps = new List<int>();
+            var position = new int[dims];
+            for (int plane = 0; plane < planes; plane++)
+            {
+                for (int o = 0; o < outPlane; o++)
+                {
+                    for (int d = dims - 1, rest = o; d >= 0; d--) { position[d] = rest % outputSize[d]; rest /= outputSize[d]; }
+                    taps.Clear();
+                    CollectTaps(plane, 0, 0, position, spatial, window, taps);
+                    double acc = mode == WindowReduce.Max ? double.NegativeInfinity : 0;
+                    int best = taps.Count > 0 ? taps[0] : -1;
+                    for (int ti = 0; ti < taps.Count; ti++)
+                    {
+                        int t = taps[ti];
+                        double v = values[plane * planeSize + t];
+                        if (mode == WindowReduce.Max) { if (v > acc || double.IsNaN(v)) { acc = v; best = t; if (double.IsNaN(v)) break; } }
+                        else acc += mode == WindowReduce.Power ? Math.Pow(v, power) : v;
+                    }
+                    result[plane * outPlane + o] = mode switch
+                    {
+                        WindowReduce.Max => acc,
+                        WindowReduce.Average => taps.Count == 0 ? 0 : acc / taps.Count,
+                        _ => Math.Pow(acc, 1 / power),
+                    };
+                    argmax[plane * outPlane + o] = best;
+                }
+            }
+            output = CreateTensorFromPoolDoubles(outShape, result, outLen, ops);
+        }
+        finally
+        {
+            if (result.Length > 0) ArrayPool<double>.Shared.Return(result);
+            if (values.Length > 0) ArrayPool<double>.Shared.Return(values);
+        }
+        if (DifferentiableOps.IsRecording<T>())
+        {
+            var state = new object[] { mode, power, window, outputSize, spatial, argmax };
+            DifferentiableOps.RecordUnary(opName, output, x, WindowPoolBackward<T>, state);
+        }
         return (output, new Tensor<int>(argmax, outShape));
+    }
+
+    [ScalarKernel("Generic element fallback after float and double span fast paths.")]
+    private static Tensor<T> CreateTensorFromPoolDoubles<T>(int[] shape, double[] values, int length, Interfaces.INumericOperations<T> ops)
+    {
+        var tensor = new Tensor<T>(shape);
+        if (length == 0) return tensor;
+        using var write = tensor.LeaseWritable();
+        Span<T> dst = write.Span;
+        if (typeof(T) == typeof(float))
+        {
+            ref float dstRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst));
+            for (int i = 0; i < length; i++) Unsafe.Add(ref dstRef, i) = (float)values[i];
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            ref double dstRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst));
+            for (int i = 0; i < length; i++) Unsafe.Add(ref dstRef, i) = values[i];
+        }
+        else
+        {
+            for (int i = 0; i < length; i++) dst[i] = ops.FromDouble(values[i]);
+        }
+        return tensor;
     }
 
     internal static void CollectTaps(int plane, int axis, int offset, int[] position, int[] spatial,
@@ -100,31 +170,70 @@ public partial class CpuEngine
         }
         var ops = MathHelper.GetNumericOperations<T>();
         var x = inputs[0].IsContiguous ? inputs[0] : inputs[0].Contiguous();
-        var xs = x.AsSpan().ToArray().Select(v => ops.ToDouble(v)).ToArray();
-        var g = (gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous()).AsSpan().ToArray().Select(v => ops.ToDouble(v)).ToArray();
-        var y = (output.IsContiguous ? output : output.Contiguous()).AsSpan().ToArray().Select(v => ops.ToDouble(v)).ToArray();
-        int dims = outputSize.Length, planeSize = spatial.Aggregate(1, (a, b) => a * b), outPlane = outputSize.Aggregate(1, (a, b) => a * b);
-        int planes = xs.Length / planeSize;
-        var dx = new double[xs.Length];
-        var taps = new List<int>();
-        var position = new int[dims];
-        for (int plane = 0; plane < planes; plane++)
-            for (int o = 0; o < outPlane; o++)
+        var goT = gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous();
+        var yT = output.IsContiguous ? output : output.Contiguous();
+        int xLen = x.Length, goLen = goT.Length, yLen = yT.Length;
+        double[] xs = xLen == 0 ? Array.Empty<double>() : ArrayPool<double>.Shared.Rent(xLen);
+        double[] g = Array.Empty<double>();
+        double[] y = Array.Empty<double>();
+        double[] dx = Array.Empty<double>();
+        try
+        {
+            g = goLen == 0 ? Array.Empty<double>() : ArrayPool<double>.Shared.Rent(goLen);
+            y = yLen == 0 ? Array.Empty<double>() : ArrayPool<double>.Shared.Rent(yLen);
+            dx = xLen == 0 ? Array.Empty<double>() : ArrayPool<double>.Shared.Rent(xLen);
+            if (xLen > 0) Array.Clear(dx, 0, xLen);
+            ReadOnlySpan<T> xSpan = x.AsSpan();
+            ReadOnlySpan<T> gSpan = goT.AsSpan();
+            ReadOnlySpan<T> ySpan = yT.AsSpan();
+            if (typeof(T) == typeof(float))
             {
-                int k = plane * outPlane + o;
-                if (mode == WindowReduce.Max) { if (argmax[k] >= 0) dx[plane * planeSize + argmax[k]] += g[k]; continue; }
-                for (int d = dims - 1, rest = o; d >= 0; d--) { position[d] = rest % outputSize[d]; rest /= outputSize[d]; }
-                taps.Clear();
-                CollectTaps(plane, 0, 0, position, spatial, window, taps);
-                foreach (int t in taps)
-                {
-                    int i = plane * planeSize + t;
-                    dx[i] += mode == WindowReduce.Average
-                        ? g[k] / taps.Count
-                        : g[k] * Math.Pow(xs[i], power - 1) * Math.Pow(y[k], 1 - power);   // ∂(Σxᵖ)^{1/p}/∂x = x^{p-1}·y^{1-p}
-                }
+                if (xLen > 0) { ref float r = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(xSpan)); for (int i = 0; i < xLen; i++) xs[i] = Unsafe.Add(ref r, i); }
+                if (goLen > 0) { ref float r = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(gSpan)); for (int i = 0; i < goLen; i++) g[i] = Unsafe.Add(ref r, i); }
+                if (yLen > 0) { ref float r = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(ySpan)); for (int i = 0; i < yLen; i++) y[i] = Unsafe.Add(ref r, i); }
             }
-        DifferentiableOps.AccumulateGrad(grads, inputs[0], FromDoubles<T>((int[])x._shape.Clone(), i => dx[i]), engine);
+            else if (typeof(T) == typeof(double))
+            {
+                if (xLen > 0) { ref double r = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(xSpan)); for (int i = 0; i < xLen; i++) xs[i] = Unsafe.Add(ref r, i); }
+                if (goLen > 0) { ref double r = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(gSpan)); for (int i = 0; i < goLen; i++) g[i] = Unsafe.Add(ref r, i); }
+                if (yLen > 0) { ref double r = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(ySpan)); for (int i = 0; i < yLen; i++) y[i] = Unsafe.Add(ref r, i); }
+            }
+            else
+            {
+                for (int i = 0; i < xLen; i++) xs[i] = ops.ToDouble(xSpan[i]);
+                for (int i = 0; i < goLen; i++) g[i] = ops.ToDouble(gSpan[i]);
+                for (int i = 0; i < yLen; i++) y[i] = ops.ToDouble(ySpan[i]);
+            }
+            int dims = outputSize.Length, planeSize = 1, outPlane = 1;
+            for (int d = 0; d < dims; d++) { planeSize *= spatial[d]; outPlane *= outputSize[d]; }
+            int planes = planeSize == 0 ? 0 : xLen / planeSize;
+            var taps = new List<int>();
+            var position = new int[dims];
+            for (int plane = 0; plane < planes; plane++)
+                for (int o = 0; o < outPlane; o++)
+                {
+                    int k = plane * outPlane + o;
+                    if (mode == WindowReduce.Max) { if (argmax[k] >= 0) dx[plane * planeSize + argmax[k]] += g[k]; continue; }
+                    for (int d = dims - 1, rest = o; d >= 0; d--) { position[d] = rest % outputSize[d]; rest /= outputSize[d]; }
+                    taps.Clear();
+                    CollectTaps(plane, 0, 0, position, spatial, window, taps);
+                    for (int ti = 0; ti < taps.Count; ti++)
+                    {
+                        int i = plane * planeSize + taps[ti];
+                        dx[i] += mode == WindowReduce.Average
+                            ? g[k] / taps.Count
+                            : g[k] * Math.Pow(xs[i], power - 1) * Math.Pow(y[k], 1 - power);   // ∂(Σxᵖ)^{1/p}/∂x = x^{p-1}·y^{1-p}
+                    }
+                }
+            DifferentiableOps.AccumulateGrad(grads, inputs[0], CreateTensorFromPoolDoubles((int[])x._shape.Clone(), dx, xLen, ops), engine);
+        }
+        finally
+        {
+            if (dx.Length > 0) ArrayPool<double>.Shared.Return(dx);
+            if (y.Length > 0) ArrayPool<double>.Shared.Return(y);
+            if (g.Length > 0) ArrayPool<double>.Shared.Return(g);
+            if (xs.Length > 0) ArrayPool<double>.Shared.Return(xs);
+        }
     }
 
     // The create-graph backward of a window pool, differentiable again: a max pool's gradient is the recorded scatter to
@@ -190,7 +299,7 @@ public partial class CpuEngine
     /// <inheritdoc/>
     public virtual Tensor<T> TensorAdaptiveAvgPool1D<T>(Tensor<T> input, int outputSize)
     {
-        if (TryRecordCompiledOp("TensorAdaptiveAvgPool1D", new Tensor<T>?[] { input }, e => e.TensorAdaptiveAvgPool1D(input, outputSize), out var compiledNode))
+        if (GraphMode.IsActive && TryRecordCompiledOp("TensorAdaptiveAvgPool1D", new Tensor<T>?[] { input }, e => e.TensorAdaptiveAvgPool1D(input, outputSize), out var compiledNode))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
         return AdaptivePool("TensorAdaptiveAvgPool1D", input, new[] { outputSize }, WindowReduce.Average).Output;
@@ -199,7 +308,7 @@ public partial class CpuEngine
     /// <inheritdoc/>
     public virtual Tensor<T> TensorAdaptiveAvgPool3D<T>(Tensor<T> input, int[] outputSize)
     {
-        if (TryRecordCompiledOp("TensorAdaptiveAvgPool3D", new Tensor<T>?[] { input }, e => e.TensorAdaptiveAvgPool3D(input, outputSize), out var compiledNode))
+        if (GraphMode.IsActive && TryRecordCompiledOp("TensorAdaptiveAvgPool3D", new Tensor<T>?[] { input }, e => e.TensorAdaptiveAvgPool3D(input, outputSize), out var compiledNode))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
         return AdaptivePool("TensorAdaptiveAvgPool3D", input, CheckSize(outputSize, 3), WindowReduce.Average).Output;
@@ -208,7 +317,7 @@ public partial class CpuEngine
     /// <inheritdoc/>
     public virtual Tensor<T> TensorAdaptiveMaxPool1D<T>(Tensor<T> input, int outputSize)
     {
-        if (TryRecordCompiledOp("TensorAdaptiveMaxPool1D", new Tensor<T>?[] { input }, e => e.TensorAdaptiveMaxPool1D(input, outputSize), out var compiledNode))
+        if (GraphMode.IsActive && TryRecordCompiledOp("TensorAdaptiveMaxPool1D", new Tensor<T>?[] { input }, e => e.TensorAdaptiveMaxPool1D(input, outputSize), out var compiledNode))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
         return AdaptivePool("TensorAdaptiveMaxPool1D", input, new[] { outputSize }, WindowReduce.Max).Output;
@@ -217,7 +326,7 @@ public partial class CpuEngine
     /// <inheritdoc/>
     public virtual Tensor<T> TensorAdaptiveMaxPool3D<T>(Tensor<T> input, int[] outputSize)
     {
-        if (TryRecordCompiledOp("TensorAdaptiveMaxPool3D", new Tensor<T>?[] { input }, e => e.TensorAdaptiveMaxPool3D(input, outputSize), out var compiledNode))
+        if (GraphMode.IsActive && TryRecordCompiledOp("TensorAdaptiveMaxPool3D", new Tensor<T>?[] { input }, e => e.TensorAdaptiveMaxPool3D(input, outputSize), out var compiledNode))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
         return AdaptivePool("TensorAdaptiveMaxPool3D", input, CheckSize(outputSize, 3), WindowReduce.Max).Output;
@@ -248,7 +357,7 @@ public partial class CpuEngine
     /// <inheritdoc/>
     public virtual Tensor<T> TensorLpPool<T>(Tensor<T> input, double power, int[] kernelSize, int[]? stride = null)
     {
-        if (TryRecordCompiledOp("TensorLpPool", new Tensor<T>?[] { input }, e => e.TensorLpPool(input, power, kernelSize, stride), out var compiledNode))
+        if (GraphMode.IsActive && TryRecordCompiledOp("TensorLpPool", new Tensor<T>?[] { input }, e => e.TensorLpPool(input, power, kernelSize, stride), out var compiledNode))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
         if (input == null) throw new ArgumentNullException(nameof(input));
@@ -277,7 +386,7 @@ public partial class CpuEngine
     /// <inheritdoc/>
     public virtual Tensor<T> TensorMaxUnpool<T>(Tensor<T> input, Tensor<int> indices, int[] outputSize)
     {
-        if (TryRecordCompiledOp("TensorMaxUnpool", new Tensor<T>?[] { input }, e => e.TensorMaxUnpool(input, indices, outputSize), out var compiledNode))
+        if (GraphMode.IsActive && TryRecordCompiledOp("TensorMaxUnpool", new Tensor<T>?[] { input }, e => e.TensorMaxUnpool(input, indices, outputSize), out var compiledNode))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HeterogeneousInput);
         var source = MaxUnpoolSource(input, indices, outputSize, out int[] shape);
@@ -363,10 +472,12 @@ public partial class CpuEngine
         if (!indices._shape.SequenceEqual(input._shape)) throw new ArgumentException("indices must match the input's shape.", nameof(indices));
         // As PyTorch's max_unpool and every pooling plan here: at least one leading (batch or channel) axis.
         if (input.Rank < outputSize.Length + 1) throw new ArgumentException($"unpooling {outputSize.Length} axes needs an input of rank ≥ {outputSize.Length + 1}, got {input.Rank}.", nameof(input));
-        int dims = outputSize.Length, inPlane = input._shape.Skip(input.Rank - dims).Aggregate(1, (a, b) => a * b);
-        int outPlane = outputSize.Aggregate(1, (a, b) => a * b), planes = inPlane == 0 ? 0 : input.Length / inPlane;
-        var idx = (indices.IsContiguous ? indices : indices.Contiguous()).AsSpan().ToArray();
-        var source = Enumerable.Repeat(-1, planes * outPlane).ToArray();
+        int dims = outputSize.Length, inPlane = 1, outPlane = 1;
+        for (int d = 0; d < dims; d++) { inPlane *= input._shape[input.Rank - dims + d]; outPlane *= outputSize[d]; }
+        int planes = inPlane == 0 ? 0 : input.Length / inPlane;
+        ReadOnlySpan<int> idx = (indices.IsContiguous ? indices : indices.Contiguous()).AsSpan();
+        var source = new int[planes * outPlane];
+        source.AsSpan().Fill(-1);
         for (int plane = 0; plane < planes; plane++)
             for (int i = 0; i < inPlane; i++)
             {
@@ -374,7 +485,9 @@ public partial class CpuEngine
                 if (target < 0 || target >= outPlane) throw new ArgumentOutOfRangeException(nameof(indices), $"index {target} is outside the output plane.");
                 source[plane * outPlane + target] = plane * inPlane + i;
             }
-        shape = input._shape.Take(input.Rank - dims).Concat(outputSize).ToArray();
+        shape = new int[input.Rank];
+        for (int d = 0; d < input.Rank - dims; d++) shape[d] = input._shape[d];
+        for (int d = 0; d < dims; d++) shape[input.Rank - dims + d] = outputSize[d];
         return source;
     }
 

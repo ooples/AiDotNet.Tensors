@@ -45,15 +45,20 @@ internal static class CsrDenseSimd
     public static void Multiply(
         int[] rowPtr,
         int[] colIdx,
-        float[] values,
-        float[] b,
-        float[] output,
+        ReadOnlySpan<float> values,
+        ReadOnlySpan<float> b,
+        Span<float> output,
         int rows,
         int n)
     {
         int width = Vector<float>.Count;
-        var bSpan = b.AsSpan();
-        var outSpan = output.AsSpan();
+        var bSpan = b;
+        var outSpan = output;
+        // b holds b.Length / n logical rows; a column outside them would read past the operand (into whatever a
+        // pooled buffer held before), so it fails here even if the caller skipped validation.
+        // A zero-width product is empty whatever the CSR columns are; there is nothing to read or write.
+        if (n == 0) return;
+        int bRows = b.Length / n;
 
         for (int r = 0; r < rows; r++)
         {
@@ -67,7 +72,10 @@ internal static class CsrDenseSimd
             for (int p = rs; p < re; p++)
             {
                 float v = values[p];
-                int bRowOff = colIdx[p] * n;
+                int col = colIdx[p];
+                if ((uint)col >= (uint)bRows)
+                    throw new ArgumentOutOfRangeException(nameof(colIdx), $"CSR column index {col} at position {p} is outside [0, {bRows}).");
+                int bRowOff = col * n;
                 int j = 0;
 
                 if (IsHardwareAccelerated)
@@ -109,15 +117,20 @@ internal static class CsrDenseSimd
     public static void MultiplyDouble(
         int[] rowPtr,
         int[] colIdx,
-        double[] values,
-        double[] b,
-        double[] output,
+        ReadOnlySpan<double> values,
+        ReadOnlySpan<double> b,
+        Span<double> output,
         int rows,
         int n)
     {
         int width = Vector<double>.Count;
-        var bSpan = b.AsSpan();
-        var outSpan = output.AsSpan();
+        var bSpan = b;
+        var outSpan = output;
+        // b holds b.Length / n logical rows; a column outside them would read past the operand (into whatever a
+        // pooled buffer held before), so it fails here even if the caller skipped validation.
+        // A zero-width product is empty whatever the CSR columns are; there is nothing to read or write.
+        if (n == 0) return;
+        int bRows = b.Length / n;
 
         for (int r = 0; r < rows; r++)
         {
@@ -129,7 +142,10 @@ internal static class CsrDenseSimd
             for (int p = rs; p < re; p++)
             {
                 double v = values[p];
-                int bRowOff = colIdx[p] * n;
+                int col = colIdx[p];
+                if ((uint)col >= (uint)bRows)
+                    throw new ArgumentOutOfRangeException(nameof(colIdx), $"CSR column index {col} at position {p} is outside [0, {bRows}).");
+                int bRowOff = col * n;
                 int j = 0;
 
                 if (Vector.IsHardwareAccelerated && Vector<double>.Count >= 2)
