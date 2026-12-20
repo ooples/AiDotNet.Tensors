@@ -557,7 +557,7 @@ public static class AutotuneCache
     {
         try
         {
-            string dir = Path.Combine(DefaultCachePath, CurrentHardwareFingerprint);
+            string dir = ExtendedLengthDirectory(Path.Combine(DefaultCachePath, CurrentHardwareFingerprint));
             if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
         }
         catch
@@ -615,6 +615,20 @@ public static class AutotuneCache
     /// <summary>Where a key was stored before long keys were hashed (its full stem as the file name).</summary>
     private static string LegacyPath(string key)
         => ExtendedLengthIfNeeded(Path.Combine(DefaultCachePath, CurrentHardwareFingerprint, key + ".json"));
+
+    /// <summary>
+    /// The extended-length form of a cache directory when an entry it can hold needs one. The decision is made for the
+    /// longest direct entry name, not the directory's own length, so a recursive delete reaches entries that
+    /// <see cref="ResolvePath"/> stored with the <c>\\?\</c> prefix.
+    /// </summary>
+    private static string ExtendedLengthDirectory(string directory)
+    {
+        string probe = ExtendedLengthIfNeeded(Path.Combine(directory, new string('x', MaxDirectKeyLength + ".json".Length)));
+        if (!probe.StartsWith(@"\\?\", StringComparison.Ordinal) || directory.StartsWith(@"\\?\", StringComparison.Ordinal))
+            return directory;
+        string full = Path.GetFullPath(directory);
+        return full.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + full.Substring(2) : @"\\?\" + full;
+    }
 
     internal static string ExtendedLengthIfNeeded(string path) => ExtendedLengthIfNeeded(path, _legacyPathLimits);
 

@@ -83,6 +83,24 @@ public sealed class AutotuneCacheLongPathTests : IDisposable
     }
 
     [Fact]
+    public void ClearCurrentHardware_UnderDeepRoot_RemovesTheEntries()
+    {
+        // The entries sit at extended-length paths here; the clear must reach them or a forced re-tune is ignored.
+        string deep = Path.Combine(_tempRoot, new string('d', 80), new string('e', 80), new string('f', 80));
+        UseRoot(deep);
+        var shortKernel = new KernelId("gemm", "short");
+        var shortShape = new ShapeProfile(4, 4);
+        Assert.True(AutotuneCache.TryStore(LongKernel, LongShape, Choice("deep")));
+        Assert.True(AutotuneCache.TryStore(shortKernel, shortShape, Choice("short")));
+        Assert.Equal("deep", AutotuneCache.Lookup(LongKernel, LongShape)?.Variant);
+
+        AutotuneCache.ClearCurrentHardware();
+
+        Assert.Null(AutotuneCache.Lookup(LongKernel, LongShape));
+        Assert.Null(AutotuneCache.Lookup(shortKernel, shortShape));
+    }
+
+    [Fact]
     public void LongKey_FileNameIsBounded_AndShortKeysKeepTheirName()
     {
         string longKey = AutotuneCache.CacheKey(LongKernel, LongShape);
