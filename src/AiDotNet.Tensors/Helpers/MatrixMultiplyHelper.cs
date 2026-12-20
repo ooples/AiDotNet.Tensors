@@ -1,6 +1,8 @@
 #pragma warning disable CS0618 // SimdGemm.Sgemm/Dgemm (no-trans shims) are [Obsolete] — pending migration to BlasManaged.Gemm<T> in a later K task.
 using AiDotNet.Tensors.Helpers;
 using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using AiDotNet.Tensors.Engines;
@@ -75,60 +77,78 @@ internal static class MatrixMultiplyHelper
         }
 
         bool copyBack = false;
+        T[]? rentedA = null;
+        T[]? rentedB = null;
+        T[]? rentedC = null;
 
-        T[] aArray;
-        int aStart;
-        var aBacking = ReadOnlyKernelArray.Backing(a, out var aBaseOffset);
-        if (aBacking is not null)
+        try
         {
-            aArray = aBacking;
-            aStart = aBaseOffset + aOffset;
-        }
-        else
-        {
-            aArray = a.Span.Slice(aOffset, (int)aLength).ToArray();
-            aStart = 0;
-        }
+            T[] aArray;
+            int aStart;
+            var aBacking = ReadOnlyKernelArray.Backing(a, out var aBaseOffset);
+            if (aBacking is not null)
+            {
+                aArray = aBacking;
+                aStart = aBaseOffset + aOffset;
+            }
+            else
+            {
+                rentedA = ArrayPool<T>.Shared.Rent((int)aLength);
+                a.Span.Slice(aOffset, (int)aLength).CopyTo(rentedA);
+                aArray = rentedA;
+                aStart = 0;
+            }
 
-        T[] bArray;
-        int bStart;
-        var bBacking = ReadOnlyKernelArray.Backing(b, out var bBaseOffset);
-        if (bBacking is not null)
-        {
-            bArray = bBacking;
-            bStart = bBaseOffset + bOffset;
-        }
-        else
-        {
-            bArray = b.Span.Slice(bOffset, (int)bLength).ToArray();
-            bStart = 0;
-        }
+            T[] bArray;
+            int bStart;
+            var bBacking = ReadOnlyKernelArray.Backing(b, out var bBaseOffset);
+            if (bBacking is not null)
+            {
+                bArray = bBacking;
+                bStart = bBaseOffset + bOffset;
+            }
+            else
+            {
+                rentedB = ArrayPool<T>.Shared.Rent((int)bLength);
+                b.Span.Slice(bOffset, (int)bLength).CopyTo(rentedB);
+                bArray = rentedB;
+                bStart = 0;
+            }
 
-        T[] cArray;
-        int cStart;
-        if (TryGetArraySegment(c, out var cSegment, out var cBaseOffset))
-        {
-            cArray = cSegment;
-            cStart = cBaseOffset + cOffset;
-        }
-        else
-        {
-            cArray = new T[(int)cLength];
-            cStart = 0;
-            copyBack = true;
-        }
+            T[] cArray;
+            int cStart;
+            if (TryGetArraySegment(c, out var cSegment, out var cBaseOffset))
+            {
+                cArray = cSegment;
+                cStart = cBaseOffset + cOffset;
+            }
+            else
+            {
+                rentedC = ArrayPool<T>.Shared.Rent((int)cLength);
+                cArray = rentedC;
+                cStart = 0;
+                copyBack = true;
+            }
 
-        bool used = TryGemmFromArray(aArray, aStart, bArray, bStart, cArray, cStart, m, k, n);
-        if (TraceEnabled)
-        {
-            Console.WriteLine($"[MATMUL-TRACE] TryGemmFromArray returned: {used}");
-        }
-        if (used && copyBack)
-        {
-            cArray.AsSpan(0, (int)cLength).CopyTo(c.Span.Slice(cOffset, (int)cLength));
-        }
+            bool used = TryGemmFromArray(aArray, aStart, bArray, bStart, cArray, cStart, m, k, n);
+            if (TraceEnabled)
+            {
+                Console.WriteLine($"[MATMUL-TRACE] TryGemmFromArray returned: {used}");
+            }
+            if (used && copyBack)
+            {
+                cArray.AsSpan(0, (int)cLength).CopyTo(c.Span.Slice(cOffset, (int)cLength));
+            }
 
-        return used;
+            return used;
+        }
+        finally
+        {
+            bool clear = ShouldClearPoolArray<T>();
+            if (rentedA is not null) ArrayPool<T>.Shared.Return(rentedA, clear);
+            if (rentedB is not null) ArrayPool<T>.Shared.Return(rentedB, clear);
+            if (rentedC is not null) ArrayPool<T>.Shared.Return(rentedC, clear);
+        }
     }
 
     internal static bool ShouldUseBlocked<T>(int m, int k, int n)
@@ -182,40 +202,6 @@ internal static class MatrixMultiplyHelper
             (long)m * n >= GetParallelThreshold() &&
             Environment.ProcessorCount > 1;
 
-        // Single-block worker — processes one (iiBlock, jjBlock) tile over
-        // the full K axis. Writes to the disjoint C[iStart..iEnd, jStart..jEnd]
-        // slice so parallel invocations across the (M, N) grid are race-free.
-        Action<int, int> multiplyTile = (iiBlock, jjBlock) =>
-        {
-            int iStart = iiBlock * block;
-            int iEnd = Math.Min(iStart + block, m);
-            int jStart = jjBlock * block;
-            int jEnd = Math.Min(jStart + block, n);
-            int nLenTotal = jEnd - jStart;
-            var aSpan = a.Span;
-            var bSpan = b.Span;
-            var cSpan = c.Span;
-
-            for (int kk = 0; kk < k; kk += block)
-            {
-                int kLen = Math.Min(block, k - kk);
-                for (int i = iStart; i < iEnd; i++)
-                {
-                    int aRowOffset = aOffset + (i * aStride) + kk;
-                    int cRowOffset = cOffset + (i * cStride) + jStart;
-
-                    for (int kIndex = 0; kIndex < kLen; kIndex++)
-                    {
-                        T aik = aSpan[aRowOffset + kIndex];
-                        int bRowOffset = bOffset + ((kk + kIndex) * bStride) + jStart;
-                        var cBlock = cSpan.Slice(cRowOffset, nLenTotal);
-                        var bBlock = bSpan.Slice(bRowOffset, nLenTotal);
-                        numOps.MultiplyAdd(cBlock, bBlock, aik, cBlock);
-                    }
-                }
-            }
-        };
-
         if (parallel)
         {
             // 2D parallelism: parallelize over the (iiBlock, jjBlock) grid so
@@ -234,23 +220,75 @@ internal static class MatrixMultiplyHelper
                 {
                     int ii = blockIdx / numColBlocks;
                     int jj = blockIdx % numColBlocks;
-                    multiplyTile(ii, jj);
+                    MultiplyTile(numOps, a.Span, b.Span, c.Span, m, k, n, aStride, bStride, cStride, aOffset, bOffset, cOffset, block, ii, jj);
                 });
             }
             else
             {
                 CpuParallelSettings.ParallelForOrSerial(0, numRowBlocks, (long)m * n * k, iiBlock =>
                 {
+                    var aSpan = a.Span;
+                    var bSpan = b.Span;
+                    var cSpan = c.Span;
                     for (int jjBlock = 0; jjBlock < numColBlocks; jjBlock++)
-                        multiplyTile(iiBlock, jjBlock);
+                        MultiplyTile(numOps, aSpan, bSpan, cSpan, m, k, n, aStride, bStride, cStride, aOffset, bOffset, cOffset, block, iiBlock, jjBlock);
                 });
             }
             return;
         }
 
+        var aSpanSerial = a.Span;
+        var bSpanSerial = b.Span;
+        var cSpanSerial = c.Span;
         for (int iiBlock = 0; iiBlock < numRowBlocks; iiBlock++)
         for (int jjBlock = 0; jjBlock < numColBlocks; jjBlock++)
-            multiplyTile(iiBlock, jjBlock);
+            MultiplyTile(numOps, aSpanSerial, bSpanSerial, cSpanSerial, m, k, n, aStride, bStride, cStride, aOffset, bOffset, cOffset, block, iiBlock, jjBlock);
+    }
+
+    private static void MultiplyTile<T>(
+        INumericOperations<T> numOps,
+        ReadOnlySpan<T> aSpan,
+        ReadOnlySpan<T> bSpan,
+        Span<T> cSpan,
+        int m, int k, int n,
+        int aStride, int bStride, int cStride,
+        int aOffset, int bOffset, int cOffset,
+        int block, int iiBlock, int jjBlock)
+    {
+        int iStart = iiBlock * block;
+        int iEnd = Math.Min(iStart + block, m);
+        int jStart = jjBlock * block;
+        int jEnd = Math.Min(jStart + block, n);
+        int nLenTotal = jEnd - jStart;
+
+        for (int kk = 0; kk < k; kk += block)
+        {
+            int kLen = Math.Min(block, k - kk);
+            for (int i = iStart; i < iEnd; i++)
+            {
+                int aRowOffset = aOffset + (i * aStride) + kk;
+                int cRowOffset = cOffset + (i * cStride) + jStart;
+
+                for (int kIndex = 0; kIndex < kLen; kIndex++)
+                {
+                    T aik = aSpan[aRowOffset + kIndex];
+                    int bRowOffset = bOffset + ((kk + kIndex) * bStride) + jStart;
+                    var cBlock = cSpan.Slice(cRowOffset, nLenTotal);
+                    var bBlock = bSpan.Slice(bRowOffset, nLenTotal);
+                    numOps.MultiplyAdd(cBlock, bBlock, aik, cBlock);
+                }
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool ShouldClearPoolArray<T>()
+    {
+#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
+        return RuntimeHelpers.IsReferenceOrContainsReferences<T>();
+#else
+        return !typeof(T).IsValueType;
+#endif
     }
 
     private static bool TryGetArraySegment<T>(Memory<T> memory, out T[] array, out int offset)
@@ -333,24 +371,44 @@ internal static class MatrixMultiplyHelper
         int m, int k, int n, bool accumulate)
     {
         if (m <= 0 || n <= 0) return;
-        var cf = new float[m * n];
-        if (k > 0)
+        int mn = m * n;
+        var pool = ArrayPool<float>.Shared;
+        float[] cf = pool.Rent(mn);
+        float[]? af = null;
+        float[]? bf = null;
+        float[]? previous = null;
+        try
         {
-            var af = new float[m * k];
-            for (int i = 0; i < m; i++) CpuEngine.WidenInto(a, aOffset + i * aStride, af, i * k, k);
-            var bf = new float[k * n];
-            for (int p = 0; p < k; p++) CpuEngine.WidenInto(b, bOffset + p * bStride, bf, p * n, n);
-            Engines.BlasManaged.BlasManaged.Gemm<float>(af, k, false, bf, n, false, cf, n, m, n, k);
-        }
-        var previous = accumulate ? new float[n] : null;
-        for (int i = 0; i < m; i++)
-        {
-            if (previous is not null)
+            if (k > 0)
             {
-                CpuEngine.WidenInto(c, cOffset + i * cStride, previous, 0, n);
-                for (int j = 0; j < n; j++) cf[i * n + j] += previous[j];
+                af = pool.Rent(m * k);
+                for (int i = 0; i < m; i++) CpuEngine.WidenInto(a, aOffset + i * aStride, af, i * k, k);
+                bf = pool.Rent(k * n);
+                for (int p = 0; p < k; p++) CpuEngine.WidenInto(b, bOffset + p * bStride, bf, p * n, n);
+                Engines.BlasManaged.BlasManaged.Gemm<float>(af, k, false, bf, n, false, cf, n, m, n, k);
             }
-            CpuEngine.NarrowInto(cf, i * n, c, cOffset + i * cStride, n);
+            else
+            {
+                Array.Clear(cf, 0, mn);
+            }
+
+            if (accumulate) previous = pool.Rent(n);
+            for (int i = 0; i < m; i++)
+            {
+                if (previous is not null)
+                {
+                    CpuEngine.WidenInto(c, cOffset + i * cStride, previous, 0, n);
+                    for (int j = 0; j < n; j++) cf[i * n + j] += previous[j];
+                }
+                CpuEngine.NarrowInto(cf, i * n, c, cOffset + i * cStride, n);
+            }
+        }
+        finally
+        {
+            pool.Return(cf);
+            if (af is not null) pool.Return(af);
+            if (bf is not null) pool.Return(bf);
+            if (previous is not null) pool.Return(previous);
         }
     }
 
@@ -359,20 +417,61 @@ internal static class MatrixMultiplyHelper
         ReadOnlyMemory<T> a, ReadOnlyMemory<T> b, Memory<T> c,
         int m, int k, int n, int aStride, int bStride, int cStride, int aOffset, int bOffset, int cOffset)
     {
-        var aSeg = ReadOnlyKernelArray.Backing(a, out var aBase);
-        T[] aArray = aSeg ?? a.ToArray();
-        int aStart = aSeg is not null ? aBase + aOffset : aOffset;
-        var bSeg = ReadOnlyKernelArray.Backing(b, out var bBase);
-        T[] bArray = bSeg ?? b.ToArray();
-        int bStart = bSeg is not null ? bBase + bOffset : bOffset;
-        if (TryGetArraySegment(c, out var cSeg, out var cBase))
+        T[]? rentedA = null;
+        T[]? rentedB = null;
+        T[]? rentedC = null;
+        try
         {
-            LowPrecisionGemm(aArray, aStart, aStride, bArray, bStart, bStride, cSeg, cBase + cOffset, cStride, m, k, n, accumulate: true);
-            return;
+            var aSeg = ReadOnlyKernelArray.Backing(a, out var aBase);
+            T[] aArray;
+            int aStart;
+            if (aSeg is not null)
+            {
+                aArray = aSeg;
+                aStart = aBase + aOffset;
+            }
+            else
+            {
+                rentedA = ArrayPool<T>.Shared.Rent(a.Length);
+                a.Span.CopyTo(rentedA);
+                aArray = rentedA;
+                aStart = aOffset;
+            }
+
+            var bSeg = ReadOnlyKernelArray.Backing(b, out var bBase);
+            T[] bArray;
+            int bStart;
+            if (bSeg is not null)
+            {
+                bArray = bSeg;
+                bStart = bBase + bOffset;
+            }
+            else
+            {
+                rentedB = ArrayPool<T>.Shared.Rent(b.Length);
+                b.Span.CopyTo(rentedB);
+                bArray = rentedB;
+                bStart = bOffset;
+            }
+
+            if (TryGetArraySegment(c, out var cSeg, out var cBase))
+            {
+                LowPrecisionGemm(aArray, aStart, aStride, bArray, bStart, bStride, cSeg, cBase + cOffset, cStride, m, k, n, accumulate: true);
+                return;
+            }
+
+            rentedC = ArrayPool<T>.Shared.Rent(c.Length);
+            c.Span.CopyTo(rentedC);
+            LowPrecisionGemm(aArray, aStart, aStride, bArray, bStart, bStride, rentedC, cOffset, cStride, m, k, n, accumulate: true);
+            rentedC.AsSpan(0, c.Length).CopyTo(c.Span);
         }
-        var cCopy = c.ToArray();
-        LowPrecisionGemm(aArray, aStart, aStride, bArray, bStart, bStride, cCopy, cOffset, cStride, m, k, n, accumulate: true);
-        cCopy.AsSpan().CopyTo(c.Span);
+        finally
+        {
+            bool clear = ShouldClearPoolArray<T>();
+            if (rentedA is not null) ArrayPool<T>.Shared.Return(rentedA, clear);
+            if (rentedB is not null) ArrayPool<T>.Shared.Return(rentedB, clear);
+            if (rentedC is not null) ArrayPool<T>.Shared.Return(rentedC, clear);
+        }
     }
 
     private static int GetBlockSize<T>()

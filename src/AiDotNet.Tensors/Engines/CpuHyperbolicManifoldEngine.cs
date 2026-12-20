@@ -1,4 +1,7 @@
 using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Interfaces;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -53,51 +56,46 @@ public sealed class CpuHyperbolicManifoldEngine : IHyperbolicManifoldEngine
         if (c < Epsilon) c = 1.0; // Default curvature
 
         int dim = basePoint.Length;
-        double[] x = ToDoubleArray(basePoint, ops);
-        double[] v = ToDoubleArray(tangentVector, ops);
-
-        // Compute ||v||
-        double vNorm = Norm(v);
-        if (vNorm < Epsilon)
+        var pool = ArrayPool<double>.Shared;
+        double[] x = pool.Rent(dim);
+        double[] v = pool.Rent(dim);
+        double[] scaledV = pool.Rent(dim);
+        double[] result = pool.Rent(dim);
+        try
         {
-            // Zero tangent vector, return base point
-            return basePoint;
+            CopyToDouble(basePoint, ops, x, dim);
+            CopyToDouble(tangentVector, ops, v, dim);
+
+            // Compute ||v||
+            double vNorm = NormSpan(v, dim);
+            if (vNorm < Epsilon)
+            {
+                return basePoint;
+            }
+
+            // Compute lambda_x = 2 / (1 - c * ||x||^2)
+            double xNormSq = DotProductSpan(x, x, dim);
+            double lambdaX = 2.0 / Math.Max(1.0 - c * xNormSq, Epsilon);
+
+            // Compute tanh(sqrt(c) * lambda_x * ||v|| / 2) / (sqrt(c) * ||v||)
+            double sqrtC = Math.Sqrt(c);
+            double scaledNorm = Math.Min(sqrtC * lambdaX * vNorm * 0.5, 20.0);
+            double coeff = Math.Tanh(scaledNorm) / (sqrtC * vNorm + Epsilon);
+
+            for (int i = 0; i < dim; i++)
+                scaledV[i] = coeff * v[i];
+
+            MobiusAddInto(x, scaledV, result, dim, c);
+            ProjectToBallInPlace(result, dim, c);
+            return FromDoubleSpan<T>(result, dim, ops);
         }
-
-        // Compute lambda_x = 2 / (1 - c * ||x||^2)
-        double xNormSq = DotProduct(x, x);
-        double lambdaX = 2.0 / Math.Max(1.0 - c * xNormSq, Epsilon);
-
-        // Compute tanh(sqrt(c) * lambda_x * ||v|| / 2) / (sqrt(c) * ||v||)
-        double sqrtC = Math.Sqrt(c);
-        double scaledNorm = sqrtC * lambdaX * vNorm / 2.0;
-
-        // Use clamp to prevent overflow in tanh
-        scaledNorm = Math.Min(scaledNorm, 20.0); // tanh(20) ≈ 1
-        double tanhVal = Math.Tanh(scaledNorm);
-        double coeff = tanhVal / (sqrtC * vNorm + Epsilon);
-
-        // Compute direction = v / ||v||
-        double[] direction = new double[dim];
-        for (int i = 0; i < dim; i++)
+        finally
         {
-            direction[i] = v[i] / (vNorm + Epsilon);
+            pool.Return(x);
+            pool.Return(v);
+            pool.Return(scaledV);
+            pool.Return(result);
         }
-
-        // Compute scaled direction for Möbius addition
-        double[] scaledV = new double[dim];
-        for (int i = 0; i < dim; i++)
-        {
-            scaledV[i] = coeff * v[i];
-        }
-
-        // Result = x ⊕ scaledV (Möbius addition)
-        double[] result = MobiusAddInternal(x, scaledV, c);
-
-        // Project to ensure we stay inside the ball
-        result = ProjectToBall(result, c);
-
-        return FromDoubleArray<T>(result, ops);
     }
 
     /// <inheritdoc/>
@@ -115,42 +113,42 @@ public sealed class CpuHyperbolicManifoldEngine : IHyperbolicManifoldEngine
         if (c < Epsilon) c = 1.0;
 
         int dim = basePoint.Length;
-        double[] x = ToDoubleArray(basePoint, ops);
-        double[] y = ToDoubleArray(targetPoint, ops);
-
-        // Compute -x ⊕ y
-        double[] negX = new double[dim];
-        for (int i = 0; i < dim; i++)
+        var pool = ArrayPool<double>.Shared;
+        double[] x = pool.Rent(dim);
+        double[] y = pool.Rent(dim);
+        double[] negX = pool.Rent(dim);
+        double[] diff = pool.Rent(dim);
+        try
         {
-            negX[i] = -x[i];
-        }
-        double[] diff = MobiusAddInternal(negX, y, c);
+            CopyToDouble(basePoint, ops, x, dim);
+            CopyToDouble(targetPoint, ops, y, dim);
 
-        double diffNorm = Norm(diff);
-        if (diffNorm < Epsilon)
+            for (int i = 0; i < dim; i++) negX[i] = -x[i];
+            MobiusAddInto(negX, y, diff, dim, c);
+
+            double diffNorm = NormSpan(diff, dim);
+            if (diffNorm < Epsilon)
+            {
+                return new Vector<T>(new T[dim]);
+            }
+
+            double xNormSq = DotProductSpan(x, x, dim);
+            double lambdaX = 2.0 / Math.Max(1.0 - c * xNormSq, Epsilon);
+
+            double sqrtC = Math.Sqrt(c);
+            double arg = Math.Min(sqrtC * diffNorm, 1.0 - Epsilon);
+            double coeff = (2.0 / (sqrtC * lambdaX + Epsilon)) * Arctanh(arg) / (diffNorm + Epsilon);
+
+            for (int i = 0; i < dim; i++) diff[i] *= coeff;
+            return FromDoubleSpan<T>(diff, dim, ops);
+        }
+        finally
         {
-            // Points are the same, return zero vector
-            return new Vector<T>(new T[dim]);
+            pool.Return(x);
+            pool.Return(y);
+            pool.Return(negX);
+            pool.Return(diff);
         }
-
-        // Compute lambda_x
-        double xNormSq = DotProduct(x, x);
-        double lambdaX = 2.0 / Math.Max(1.0 - c * xNormSq, Epsilon);
-
-        // Compute 2 / (sqrt(c) * lambda_x) * arctanh(sqrt(c) * ||diff||)
-        double sqrtC = Math.Sqrt(c);
-        double arg = sqrtC * diffNorm;
-        arg = Math.Min(arg, 1.0 - Epsilon); // Clamp to avoid arctanh(1) = inf
-        double atanhVal = Arctanh(arg);
-        double coeff = (2.0 / (sqrtC * lambdaX + Epsilon)) * atanhVal / (diffNorm + Epsilon);
-
-        double[] result = new double[dim];
-        for (int i = 0; i < dim; i++)
-        {
-            result[i] = coeff * diff[i];
-        }
-
-        return FromDoubleArray<T>(result, ops);
     }
 
     /// <inheritdoc/>
@@ -167,13 +165,25 @@ public sealed class CpuHyperbolicManifoldEngine : IHyperbolicManifoldEngine
         double c = Math.Abs(ops.ToDouble(curvature));
         if (c < Epsilon) c = 1.0;
 
-        double[] xArr = ToDoubleArray(x, ops);
-        double[] yArr = ToDoubleArray(y, ops);
-
-        double[] result = MobiusAddInternal(xArr, yArr, c);
-        result = ProjectToBall(result, c);
-
-        return FromDoubleArray<T>(result, ops);
+        int dim = x.Length;
+        var pool = ArrayPool<double>.Shared;
+        double[] xArr = pool.Rent(dim);
+        double[] yArr = pool.Rent(dim);
+        double[] result = pool.Rent(dim);
+        try
+        {
+            CopyToDouble(x, ops, xArr, dim);
+            CopyToDouble(y, ops, yArr, dim);
+            MobiusAddInto(xArr, yArr, result, dim, c);
+            ProjectToBallInPlace(result, dim, c);
+            return FromDoubleSpan<T>(result, dim, ops);
+        }
+        finally
+        {
+            pool.Return(xArr);
+            pool.Return(yArr);
+            pool.Return(result);
+        }
     }
 
     /// <inheritdoc/>
@@ -191,24 +201,29 @@ public sealed class CpuHyperbolicManifoldEngine : IHyperbolicManifoldEngine
         if (c < Epsilon) c = 1.0;
 
         int dim = x.Length;
-        double[] xArr = ToDoubleArray(x, ops);
-        double[] yArr = ToDoubleArray(y, ops);
-
-        // d(x,y) = (2/sqrt(c)) * arctanh(sqrt(c) * ||(-x) ⊕ y||)
-        double[] negX = new double[dim];
-        for (int i = 0; i < dim; i++)
+        var pool = ArrayPool<double>.Shared;
+        double[] xArr = pool.Rent(dim);
+        double[] yArr = pool.Rent(dim);
+        double[] diff = pool.Rent(dim);
+        try
         {
-            negX[i] = -xArr[i];
+            CopyToDouble(x, ops, xArr, dim);
+            CopyToDouble(y, ops, yArr, dim);
+            for (int i = 0; i < dim; i++) xArr[i] = -xArr[i];
+            MobiusAddInto(xArr, yArr, diff, dim, c);
+
+            double diffNorm = NormSpan(diff, dim);
+            double sqrtC = Math.Sqrt(c);
+            double arg = Math.Min(sqrtC * diffNorm, 1.0 - Epsilon);
+            double distance = (2.0 / sqrtC) * Arctanh(arg);
+            return ops.FromDouble(distance);
         }
-        double[] diff = MobiusAddInternal(negX, yArr, c);
-
-        double diffNorm = Norm(diff);
-        double sqrtC = Math.Sqrt(c);
-        double arg = sqrtC * diffNorm;
-        arg = Math.Min(arg, 1.0 - Epsilon);
-        double distance = (2.0 / sqrtC) * Arctanh(arg);
-
-        return ops.FromDouble(distance);
+        finally
+        {
+            pool.Return(xArr);
+            pool.Return(yArr);
+            pool.Return(diff);
+        }
     }
 
     /// <inheritdoc/>
@@ -227,53 +242,41 @@ public sealed class CpuHyperbolicManifoldEngine : IHyperbolicManifoldEngine
         if (c < Epsilon) c = 1.0;
 
         int dim = x.Length;
-        double[] xArr = ToDoubleArray(x, ops);
-        double[] yArr = ToDoubleArray(y, ops);
-        double[] vArr = ToDoubleArray(v, ops);
-
-        // Compute conformal factors
-        double xNormSq = DotProduct(xArr, xArr);
-        double yNormSq = DotProduct(yArr, yArr);
-        double lambdaX = 2.0 / Math.Max(1.0 - c * xNormSq, Epsilon);
-        double lambdaY = 2.0 / Math.Max(1.0 - c * yNormSq, Epsilon);
-
-        // Full gyration-based parallel transport formula:
-        // PT_{x→y}(v) = (lambda_x / lambda_y) * gyr[y, -x](v)
-        // where gyr[a, b](v) is the gyration operator
-
-        // Compute -x ⊕ y for gyration
-        double[] negX = new double[dim];
-        for (int i = 0; i < dim; i++)
+        var pool = ArrayPool<double>.Shared;
+        double[] xArr = pool.Rent(dim);
+        double[] yArr = pool.Rent(dim);
+        double[] vArr = pool.Rent(dim);
+        try
         {
-            negX[i] = -xArr[i];
+            CopyToDouble(x, ops, xArr, dim);
+            CopyToDouble(y, ops, yArr, dim);
+            CopyToDouble(v, ops, vArr, dim);
+
+            double xNormSq = DotProductSpan(xArr, xArr, dim);
+            double yNormSq = DotProductSpan(yArr, yArr, dim);
+            double lambdaX = 2.0 / Math.Max(1.0 - c * xNormSq, Epsilon);
+            double lambdaY = 2.0 / Math.Max(1.0 - c * yNormSq, Epsilon);
+
+            double xyDot = DotProductSpan(xArr, yArr, dim);
+            double xvDot = DotProductSpan(xArr, vArr, dim);
+            double yvDot = DotProductSpan(yArr, vArr, dim);
+
+            double denom = Math.Max(Math.Abs(1.0 + 2.0 * c * xyDot + c * c * xNormSq * yNormSq), Epsilon);
+            double coeff1 = 2.0 * c * (1.0 + c * yNormSq) * xvDot / denom;
+            double coeff2 = -2.0 * c * (1.0 + c * xNormSq) * yvDot / denom;
+
+            double scale = lambdaX / lambdaY;
+            for (int i = 0; i < dim; i++)
+                vArr[i] = scale * (vArr[i] + coeff1 * yArr[i] + coeff2 * xArr[i]);
+
+            return FromDoubleSpan<T>(vArr, dim, ops);
         }
-
-        // Gyration formula: gyr[y, -x](v) = -(-x ⊕ y) ⊕ (-x ⊕ (y ⊕ v))
-        // For numerical stability, use the explicit gyration formula:
-        // gyr[a, b](v) = v + 2c * (<a, v> * b + <b, v> * a) / (1 + 2c<a,b> + c²||a||²||b||²)
-        //              + 2c² * <a, v> * ||b||² * a / denominator
-        // Simplified for parallel transport using conformal factor scaling
-        double xyDot = DotProduct(xArr, yArr);
-        double xvDot = DotProduct(xArr, vArr);
-        double yvDot = DotProduct(yArr, vArr);
-
-        // Gyration coefficient calculation
-        double denom = 1.0 + 2.0 * c * xyDot + c * c * xNormSq * yNormSq;
-        denom = Math.Max(Math.Abs(denom), Epsilon);
-
-        double coeff1 = 2.0 * c * (1.0 + c * yNormSq) * xvDot / denom;
-        double coeff2 = -2.0 * c * (1.0 + c * xNormSq) * yvDot / denom;
-
-        // Apply gyration and conformal scaling
-        double scale = lambdaX / lambdaY;
-        double[] result = new double[dim];
-        for (int i = 0; i < dim; i++)
+        finally
         {
-            double gyrated = vArr[i] + coeff1 * yArr[i] + coeff2 * xArr[i];
-            result[i] = scale * gyrated;
+            pool.Return(xArr);
+            pool.Return(yArr);
+            pool.Return(vArr);
         }
-
-        return FromDoubleArray<T>(result, ops);
     }
 
     /// <inheritdoc/>
@@ -510,7 +513,88 @@ public sealed class CpuHyperbolicManifoldEngine : IHyperbolicManifoldEngine
         }
 
         var ops = MathHelper.GetNumericOperations<T>();
-        var result = new Matrix<T>(basePoints.Rows, basePoints.Columns);
+        int rows = basePoints.Rows, cols = basePoints.Columns;
+        var result = new Matrix<T>(rows, cols);
+
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+        {
+            double c = Math.Abs(ops.ToDouble(curvature));
+            if (c < Epsilon) c = 1.0;
+            double sqrtC = Math.Sqrt(c);
+            var pool = ArrayPool<double>.Shared;
+            double[] x = pool.Rent(cols);
+            double[] v = pool.Rent(cols);
+            double[] scaledV = pool.Rent(cols);
+            double[] outRow = pool.Rent(cols);
+            try
+            {
+                using var bpLease = basePoints.Lease();
+                using var tvLease = tangentVectors.Lease();
+                using var resLease = result.LeaseWritable();
+                var bpSpan = bpLease.Span;
+                var tvSpan = tvLease.Span;
+                var resSpan = resLease.Span;
+                if (typeof(T) == typeof(float))
+                {
+                    ref float bpRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(bpSpan));
+                    ref float tvRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(tvSpan));
+                    ref float resRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(resSpan));
+                    for (int i = 0; i < rows; i++)
+                    {
+                        int rowOff = i * cols;
+                        for (int j = 0; j < cols; j++) { x[j] = Unsafe.Add(ref bpRef, rowOff + j); v[j] = Unsafe.Add(ref tvRef, rowOff + j); }
+                        double vNorm = NormSpan(v, cols);
+                        if (vNorm < Epsilon)
+                        {
+                            for (int j = 0; j < cols; j++) Unsafe.Add(ref resRef, rowOff + j) = Unsafe.Add(ref bpRef, rowOff + j);
+                            continue;
+                        }
+                        double xNormSq = DotProductSpan(x, x, cols);
+                        double lambdaX = 2.0 / Math.Max(1.0 - c * xNormSq, Epsilon);
+                        double scaledNorm = Math.Min(sqrtC * lambdaX * vNorm * 0.5, 20.0);
+                        double coeff = Math.Tanh(scaledNorm) / (sqrtC * vNorm + Epsilon);
+                        for (int j = 0; j < cols; j++) scaledV[j] = coeff * v[j];
+                        MobiusAddInto(x, scaledV, outRow, cols, c);
+                        ProjectToBallInPlace(outRow, cols, c);
+                        for (int j = 0; j < cols; j++) Unsafe.Add(ref resRef, rowOff + j) = (float)outRow[j];
+                    }
+                    return result;
+                }
+                else
+                {
+                    ref double bpRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(bpSpan));
+                    ref double tvRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(tvSpan));
+                    ref double resRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(resSpan));
+                    for (int i = 0; i < rows; i++)
+                    {
+                        int rowOff = i * cols;
+                        for (int j = 0; j < cols; j++) { x[j] = Unsafe.Add(ref bpRef, rowOff + j); v[j] = Unsafe.Add(ref tvRef, rowOff + j); }
+                        double vNorm = NormSpan(v, cols);
+                        if (vNorm < Epsilon)
+                        {
+                            for (int j = 0; j < cols; j++) Unsafe.Add(ref resRef, rowOff + j) = Unsafe.Add(ref bpRef, rowOff + j);
+                            continue;
+                        }
+                        double xNormSq = DotProductSpan(x, x, cols);
+                        double lambdaX = 2.0 / Math.Max(1.0 - c * xNormSq, Epsilon);
+                        double scaledNorm = Math.Min(sqrtC * lambdaX * vNorm * 0.5, 20.0);
+                        double coeff = Math.Tanh(scaledNorm) / (sqrtC * vNorm + Epsilon);
+                        for (int j = 0; j < cols; j++) scaledV[j] = coeff * v[j];
+                        MobiusAddInto(x, scaledV, outRow, cols, c);
+                        ProjectToBallInPlace(outRow, cols, c);
+                        for (int j = 0; j < cols; j++) Unsafe.Add(ref resRef, rowOff + j) = outRow[j];
+                    }
+                    return result;
+                }
+            }
+            finally
+            {
+                pool.Return(x);
+                pool.Return(v);
+                pool.Return(scaledV);
+                pool.Return(outRow);
+            }
+        }
 
         for (int i = 0; i < basePoints.Rows; i++)
         {
@@ -538,7 +622,63 @@ public sealed class CpuHyperbolicManifoldEngine : IHyperbolicManifoldEngine
         }
 
         var ops = MathHelper.GetNumericOperations<T>();
-        var result = new T[x.Rows];
+        int rows = x.Rows, cols = x.Columns;
+        var result = new T[rows];
+
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+        {
+            double c = Math.Abs(ops.ToDouble(curvature));
+            if (c < Epsilon) c = 1.0;
+            double sqrtC = Math.Sqrt(c);
+            double twoOverSqrtC = 2.0 / sqrtC;
+            var pool = ArrayPool<double>.Shared;
+            double[] negX = pool.Rent(cols);
+            double[] yRow = pool.Rent(cols);
+            double[] diff = pool.Rent(cols);
+            try
+            {
+                using var xLease = x.Lease();
+                using var yLease = y.Lease();
+                var xSpan = xLease.Span;
+                var ySpan = yLease.Span;
+                if (typeof(T) == typeof(float))
+                {
+                    ref float xRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(xSpan));
+                    ref float yRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(ySpan));
+                    ref float rRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(result.AsSpan()));
+                    for (int i = 0; i < rows; i++)
+                    {
+                        int rowOff = i * cols;
+                        for (int j = 0; j < cols; j++) { negX[j] = -Unsafe.Add(ref xRef, rowOff + j); yRow[j] = Unsafe.Add(ref yRef, rowOff + j); }
+                        MobiusAddInto(negX, yRow, diff, cols, c);
+                        double arg = Math.Min(sqrtC * NormSpan(diff, cols), 1.0 - Epsilon);
+                        Unsafe.Add(ref rRef, i) = (float)(twoOverSqrtC * Arctanh(arg));
+                    }
+                    return new Vector<T>(result);
+                }
+                else
+                {
+                    ref double xRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(xSpan));
+                    ref double yRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(ySpan));
+                    ref double rRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(result.AsSpan()));
+                    for (int i = 0; i < rows; i++)
+                    {
+                        int rowOff = i * cols;
+                        for (int j = 0; j < cols; j++) { negX[j] = -Unsafe.Add(ref xRef, rowOff + j); yRow[j] = Unsafe.Add(ref yRef, rowOff + j); }
+                        MobiusAddInto(negX, yRow, diff, cols, c);
+                        double arg = Math.Min(sqrtC * NormSpan(diff, cols), 1.0 - Epsilon);
+                        Unsafe.Add(ref rRef, i) = twoOverSqrtC * Arctanh(arg);
+                    }
+                    return new Vector<T>(result);
+                }
+            }
+            finally
+            {
+                pool.Return(negX);
+                pool.Return(yRow);
+                pool.Return(diff);
+            }
+        }
 
         for (int i = 0; i < x.Rows; i++)
         {
@@ -553,6 +693,100 @@ public sealed class CpuHyperbolicManifoldEngine : IHyperbolicManifoldEngine
     #endregion
 
     #region Helper Methods
+
+    private static void CopyToDouble<T>(Vector<T> v, INumericOperations<T> ops, double[] dst, int len)
+    {
+        using var lease = v.Lease();
+        var span = lease.Span;
+        if (typeof(T) == typeof(float))
+        {
+            ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(span));
+            for (int i = 0; i < len; i++) dst[i] = Unsafe.Add(ref sRef, i);
+            return;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(span));
+            for (int i = 0; i < len; i++) dst[i] = Unsafe.Add(ref sRef, i);
+            return;
+        }
+        CopyToDoubleGeneric(span, ops, dst, len);
+    }
+
+    [ScalarKernel("Generic fallback for non-float/double element types in CpuHyperbolicManifoldEngine.")]
+    private static void CopyToDoubleGeneric<T>(ReadOnlySpan<T> span, INumericOperations<T> ops, double[] dst, int len)
+    {
+        for (int i = 0; i < len; i++) dst[i] = ops.ToDouble(span[i]);
+    }
+
+    private static Vector<T> FromDoubleSpan<T>(double[] arr, int len, INumericOperations<T> ops)
+    {
+        T[] result = new T[len];
+        if (typeof(T) == typeof(float))
+        {
+            ref float dRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(result.AsSpan()));
+            for (int i = 0; i < len; i++) Unsafe.Add(ref dRef, i) = (float)arr[i];
+            return new Vector<T>(result);
+        }
+        if (typeof(T) == typeof(double))
+        {
+            ref double dRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(result.AsSpan()));
+            for (int i = 0; i < len; i++) Unsafe.Add(ref dRef, i) = arr[i];
+            return new Vector<T>(result);
+        }
+        FromDoubleSpanGeneric(arr, len, ops, result);
+        return new Vector<T>(result);
+    }
+
+    [ScalarKernel("Generic fallback for non-float/double element types in CpuHyperbolicManifoldEngine.")]
+    private static void FromDoubleSpanGeneric<T>(double[] arr, int len, INumericOperations<T> ops, T[] result)
+    {
+        for (int i = 0; i < len; i++) result[i] = ops.FromDouble(arr[i]);
+    }
+
+    private static double NormSpan(double[] v, int len)
+    {
+        double sum = 0.0;
+        for (int i = 0; i < len; i++) sum += v[i] * v[i];
+        return Math.Sqrt(sum);
+    }
+
+    private static double DotProductSpan(double[] a, double[] b, int len)
+    {
+        double sum = 0.0;
+        for (int i = 0; i < len; i++) sum += a[i] * b[i];
+        return sum;
+    }
+
+    private static void MobiusAddInto(double[] x, double[] y, double[] dst, int dim, double c)
+    {
+        double xNormSq = 0.0, yNormSq = 0.0, xyDot = 0.0;
+        for (int i = 0; i < dim; i++)
+        {
+            double xi = x[i], yi = y[i];
+            xNormSq += xi * xi;
+            yNormSq += yi * yi;
+            xyDot += xi * yi;
+        }
+        double denom = 1.0 + 2.0 * c * xyDot + c * c * xNormSq * yNormSq;
+        if (Math.Abs(denom) < Epsilon) denom = Epsilon;
+        double invDenom = 1.0 / denom;
+        double coeff1 = (1.0 + 2.0 * c * xyDot + c * yNormSq) * invDenom;
+        double coeff2 = (1.0 - c * xNormSq) * invDenom;
+        for (int i = 0; i < dim; i++)
+            dst[i] = coeff1 * x[i] + coeff2 * y[i];
+    }
+
+    private static void ProjectToBallInPlace(double[] point, int dim, double c, double maxNormFactor = MaxNormFactor)
+    {
+        double maxNorm = maxNormFactor / Math.Sqrt(c);
+        double norm = NormSpan(point, dim);
+        if (norm > maxNorm)
+        {
+            double scale = maxNorm / norm;
+            for (int i = 0; i < dim; i++) point[i] *= scale;
+        }
+    }
 
     private static double[] ToDoubleArray<T>(Vector<T> v, INumericOperations<T> ops)
     {

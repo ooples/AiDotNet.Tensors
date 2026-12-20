@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Helpers;
@@ -25,8 +26,9 @@ public partial class CpuEngine : IRfftMagnitudeEngine
         }
         var result = TensorAllocator.RentUninitialized<T>(shape);
         TensorRfftMagnitudeInto(result, input, epsilon);
-        DifferentiableOps.RecordUnary("TensorRfftMagnitude", result, input,
-            BackwardFunctions<T>.RfftMagnitudeBackward, new object[] { epsilon });
+        if (DifferentiableOps.IsRecording<T>())
+            DifferentiableOps.RecordUnary("TensorRfftMagnitude", result, input,
+                BackwardFunctions<T>.RfftMagnitudeBackward, new object[] { epsilon });
         return result;
     }
 
@@ -71,6 +73,32 @@ public partial class CpuEngine : IRfftMagnitudeEngine
         return geometry;
     }
 
+    private static T[] RentRfftSnapshot<T>(Tensor<T> tensor, out int length)
+    {
+        length = tensor.Length;
+        if (length == 0) return Array.Empty<T>();
+        T[] buffer = ArrayPool<T>.Shared.Rent(length);
+        if (tensor.IsContiguous) tensor.AsSpan().CopyTo(buffer.AsSpan(0, length));
+        else CopyRfftStridedSnapshot(tensor, buffer, length);
+        return buffer;
+    }
+
+    [ScalarKernel("Only strided RFFT magnitude fallback copies logical tensor elements into a pooled buffer to avoid ToArray() heap allocation.")]
+    private static void CopyRfftStridedSnapshot<T>(Tensor<T> tensor, T[] buffer, int length)
+    {
+        for (int i = 0; i < length; i++) buffer[i] = tensor[i];
+    }
+
+    private static void ReturnRfftBuffer<T>(T[]? buffer)
+    {
+        if (buffer is null || buffer.Length == 0) return;
+#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
+        ArrayPool<T>.Shared.Return(buffer, RuntimeHelpers.IsReferenceOrContainsReferences<T>());
+#else
+        ArrayPool<T>.Shared.Return(buffer, !typeof(T).IsValueType);
+#endif
+    }
+
     internal static void RfftMagnitudeIntoCore<T>(Tensor<T> output, Tensor<T> input, double epsilon)
     {
         if (output is null) throw new ArgumentNullException(nameof(output));
@@ -80,12 +108,32 @@ public partial class CpuEngine : IRfftMagnitudeEngine
         var destination = output.IsContiguous ? output.DataUnmarked : default;
         // Separate FromMemory wrappers can physically alias without sharing a storage-identity object.
         // A strided destination has no single logical span to test, so snapshot that rare fallback conservatively.
-        ReadOnlyMemory<T> source = input.IsContiguous && output.IsContiguous ? input.ReadOnlyDataUnmarked : input.ToArray();
-        if (output.IsContiguous && source.Span.Overlaps(destination.Span))
-            source = input.ToArray();
-        RfftMagnitudeRows(source, default, destination, output.IsContiguous ? null : output,
-            rows, length, bins, epsilon, backward: false, accumulate: false);
-        output.IncrementVersion();
+        T[]? rentedSource = null;
+        try
+        {
+            ReadOnlyMemory<T> source;
+            if (input.IsContiguous && output.IsContiguous)
+            {
+                source = input.ReadOnlyDataUnmarked;
+                if (source.Span.Overlaps(destination.Span))
+                {
+                    rentedSource = RentRfftSnapshot(input, out int srcLen);
+                    source = rentedSource.AsMemory(0, srcLen);
+                }
+            }
+            else
+            {
+                rentedSource = RentRfftSnapshot(input, out int srcLen);
+                source = rentedSource.AsMemory(0, srcLen);
+            }
+            RfftMagnitudeRows(source, default, destination, output.IsContiguous ? null : output,
+                rows, length, bins, epsilon, backward: false, accumulate: false);
+            output.IncrementVersion();
+        }
+        finally
+        {
+            ReturnRfftBuffer(rentedSource);
+        }
     }
 
     internal static void RfftMagnitudeBackwardIntoCore<T>(Tensor<T> gradOutput, Tensor<T> input,
@@ -96,13 +144,51 @@ public partial class CpuEngine : IRfftMagnitudeEngine
         using var keepUpstream = new KeepAliveScope(gradOutput);
         using var keepDestination = new KeepAliveScope(gradInput);
         var destination = gradInput.IsContiguous ? gradInput.DataUnmarked : default;
-        ReadOnlyMemory<T> source = input.IsContiguous && gradInput.IsContiguous ? input.ReadOnlyDataUnmarked : input.ToArray();
-        ReadOnlyMemory<T> upstream = gradOutput.IsContiguous && gradInput.IsContiguous ? gradOutput.ReadOnlyDataUnmarked : gradOutput.ToArray();
-        if (gradInput.IsContiguous && source.Span.Overlaps(destination.Span)) source = input.ToArray();
-        if (gradInput.IsContiguous && upstream.Span.Overlaps(destination.Span)) upstream = gradOutput.ToArray();
-        RfftMagnitudeRows(source, upstream, destination, gradInput.IsContiguous ? null : gradInput,
-            rows, length, bins, epsilon, backward: true, accumulate);
-        gradInput.IncrementVersion();
+        T[]? rentedSource = null;
+        T[]? rentedUpstream = null;
+        try
+        {
+            ReadOnlyMemory<T> source;
+            if (input.IsContiguous && gradInput.IsContiguous)
+            {
+                source = input.ReadOnlyDataUnmarked;
+                if (source.Span.Overlaps(destination.Span))
+                {
+                    rentedSource = RentRfftSnapshot(input, out int srcLen);
+                    source = rentedSource.AsMemory(0, srcLen);
+                }
+            }
+            else
+            {
+                rentedSource = RentRfftSnapshot(input, out int srcLen);
+                source = rentedSource.AsMemory(0, srcLen);
+            }
+
+            ReadOnlyMemory<T> upstream;
+            if (gradOutput.IsContiguous && gradInput.IsContiguous)
+            {
+                upstream = gradOutput.ReadOnlyDataUnmarked;
+                if (upstream.Span.Overlaps(destination.Span))
+                {
+                    rentedUpstream = RentRfftSnapshot(gradOutput, out int upLen);
+                    upstream = rentedUpstream.AsMemory(0, upLen);
+                }
+            }
+            else
+            {
+                rentedUpstream = RentRfftSnapshot(gradOutput, out int upLen);
+                upstream = rentedUpstream.AsMemory(0, upLen);
+            }
+
+            RfftMagnitudeRows(source, upstream, destination, gradInput.IsContiguous ? null : gradInput,
+                rows, length, bins, epsilon, backward: true, accumulate);
+            gradInput.IncrementVersion();
+        }
+        finally
+        {
+            ReturnRfftBuffer(rentedUpstream);
+            ReturnRfftBuffer(rentedSource);
+        }
     }
 
     private static void RfftMagnitudeRows<T>(ReadOnlyMemory<T> source, ReadOnlyMemory<T> upstream,

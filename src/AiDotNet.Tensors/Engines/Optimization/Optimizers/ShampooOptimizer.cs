@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -120,13 +121,21 @@ public sealed class ShampooOptimizer : OptimizerBase
                 {
                     if (useFull)
                     {
-                        // Full-matrix path: scatter the (maximize-signed) sparse values into a dense scratch gradient
-                        // and use the existing kernel. The caller's buffers are not written.
-                        var dense = new float[p.Length];
-                        for (int k = 0; k < sNnz; k++) dense[sIdx[k]] += sVal[k];
-                        if (wd != 0f) for (int i = 0; i < p.Length; i++) dense[i] += wd * p[i];
-                        EnsureFullState(slot, shape.d1, shape.d2);
-                        UpdateFull(slot, dense, p, shape.d1, shape.d2, step, lr, momentum, preFreq, eps);
+                        // Full-matrix path: scatter sparse values into a pooled dense scratch gradient.
+                        float[] dense = ArrayPool<float>.Shared.Rent(p.Length);
+                        try
+                        {
+                            Array.Clear(dense, 0, p.Length);
+                            var denseSpan = dense.AsSpan(0, p.Length);
+                            for (int k = 0; k < sNnz; k++) denseSpan[sIdx[k]] += sVal[k];
+                            if (wd != 0f) for (int i = 0; i < p.Length; i++) denseSpan[i] += wd * p[i];
+                            EnsureFullState(slot, shape.d1, shape.d2);
+                            UpdateFull(slot, denseSpan, p, shape.d1, shape.d2, step, lr, momentum, preFreq, eps);
+                        }
+                        finally
+                        {
+                            ArrayPool<float>.Shared.Return(dense);
+                        }
                         continue;
                     }
 
@@ -242,102 +251,121 @@ public sealed class ShampooOptimizer : OptimizerBase
             ComputeInverseFourthRoot(R, d2, eps, rInv);
         }
 
-        // pre = lInv · g · rInv  (d1×d2)
-        var tmp = new float[d1 * d2];
-        for (int r = 0; r < d1; r++)
-            for (int c = 0; c < d2; c++)
-            {
-                float acc = 0f;
-                for (int k = 0; k < d1; k++) acc += lInv[r * d1 + k] * grad[k * d2 + c];
-                tmp[r * d2 + c] = acc;
-            }
-        var pre = new float[d1 * d2];
-        for (int r = 0; r < d1; r++)
-            for (int c = 0; c < d2; c++)
-            {
-                float acc = 0f;
-                for (int k = 0; k < d2; k++) acc += tmp[r * d2 + k] * rInv[k * d2 + c];
-                pre[r * d2 + c] = acc;
-            }
-
-        for (int i = 0; i < p.Length; i++)
+        // pre = lInv · g · rInv  (d1×d2), fused directly into momentum_buffer and p using a single pooled tmp.
+        int total = d1 * d2;
+        float[] tmp = ArrayPool<float>.Shared.Rent(total);
+        try
         {
-            mb[i] = momentum * mb[i] + pre[i];
-            p[i] -= lr * mb[i];
+            for (int r = 0; r < d1; r++)
+            {
+                int lRow = r * d1;
+                int tRow = r * d2;
+                for (int c = 0; c < d2; c++)
+                {
+                    float acc = 0f;
+                    for (int k = 0; k < d1; k++) acc += lInv[lRow + k] * grad[k * d2 + c];
+                    tmp[tRow + c] = acc;
+                }
+            }
+            for (int r = 0; r < d1; r++)
+            {
+                int rowOff = r * d2;
+                for (int c = 0; c < d2; c++)
+                {
+                    float acc = 0f;
+                    for (int k = 0; k < d2; k++) acc += tmp[rowOff + k] * rInv[k * d2 + c];
+                    int idx = rowOff + c;
+                    float mVal = momentum * mb[idx] + acc;
+                    mb[idx] = mVal;
+                    p[idx] -= lr * mVal;
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(tmp);
         }
     }
 
     /// <summary>Compute <c>(A + ε·I)^(-1/4)</c> for a symmetric PSD matrix via Jacobi eigendecomposition.</summary>
     private static void ComputeInverseFourthRoot(float[] A, int n, float eps, float[] outRoot)
     {
-        // Copy A → S (Jacobi modifies S in place); regularise the diagonal.
-        var S = new double[n * n];
-        for (int i = 0; i < n * n; i++) S[i] = A[i];
-        for (int i = 0; i < n; i++) S[i * n + i] += eps;
-
-        // V holds eigenvectors; initialise as identity.
-        var V = new double[n * n];
-        for (int i = 0; i < n; i++) V[i * n + i] = 1.0;
-
-        // Cyclic Jacobi rotations until off-diagonal Frobenius norm is small.
-        const int maxSweeps = 64;
-        for (int sweep = 0; sweep < maxSweeps; sweep++)
+        int nn = n * n;
+        double[] S = ArrayPool<double>.Shared.Rent(nn);
+        double[] V = Array.Empty<double>();
+        double[] lambda = Array.Empty<double>();
+        try
         {
-            double off = 0;
-            for (int p = 0; p < n; p++)
-                for (int q = p + 1; q < n; q++) off += S[p * n + q] * S[p * n + q];
-            if (off < 1e-20) break;
+            V = ArrayPool<double>.Shared.Rent(nn);
+            lambda = ArrayPool<double>.Shared.Rent(n);
+            for (int i = 0; i < nn; i++) S[i] = A[i];
+            for (int i = 0; i < n; i++) S[i * n + i] += eps;
 
-            for (int p = 0; p < n; p++)
+            Array.Clear(V, 0, nn);
+            for (int i = 0; i < n; i++) V[i * n + i] = 1.0;
+
+            // Cyclic Jacobi rotations until off-diagonal Frobenius norm is small.
+            const int maxSweeps = 64;
+            for (int sweep = 0; sweep < maxSweeps; sweep++)
             {
-                for (int q = p + 1; q < n; q++)
+                double off = 0;
+                for (int p = 0; p < n; p++)
+                    for (int q = p + 1; q < n; q++) off += S[p * n + q] * S[p * n + q];
+                if (off < 1e-20) break;
+
+                for (int p = 0; p < n; p++)
                 {
-                    double app = S[p * n + p], aqq = S[q * n + q], apq = S[p * n + q];
-                    if (Math.Abs(apq) < 1e-15) continue;
-                    double tau = (aqq - app) / (2 * apq);
-                    double t = tau >= 0 ? 1 / (tau + Math.Sqrt(1 + tau * tau))
-                                        : 1 / (tau - Math.Sqrt(1 + tau * tau));
-                    double c = 1 / Math.Sqrt(1 + t * t);
-                    double s = t * c;
-                    // Rotate columns/rows p,q of S
-                    for (int i = 0; i < n; i++)
+                    for (int q = p + 1; q < n; q++)
                     {
-                        double Sip = S[i * n + p], Siq = S[i * n + q];
-                        S[i * n + p] = c * Sip - s * Siq;
-                        S[i * n + q] = s * Sip + c * Siq;
-                    }
-                    for (int j = 0; j < n; j++)
-                    {
-                        double Spj = S[p * n + j], Sqj = S[q * n + j];
-                        S[p * n + j] = c * Spj - s * Sqj;
-                        S[q * n + j] = s * Spj + c * Sqj;
-                    }
-                    // Force exact zero on the off-diagonal that was rotated.
-                    S[p * n + q] = 0; S[q * n + p] = 0;
-                    // Accumulate eigenvectors
-                    for (int i = 0; i < n; i++)
-                    {
-                        double Vip = V[i * n + p], Viq = V[i * n + q];
-                        V[i * n + p] = c * Vip - s * Viq;
-                        V[i * n + q] = s * Vip + c * Viq;
+                        double app = S[p * n + p], aqq = S[q * n + q], apq = S[p * n + q];
+                        if (Math.Abs(apq) < 1e-15) continue;
+                        double tau = (aqq - app) / (2 * apq);
+                        double t = tau >= 0 ? 1 / (tau + Math.Sqrt(1 + tau * tau))
+                                            : 1 / (tau - Math.Sqrt(1 + tau * tau));
+                        double c = 1 / Math.Sqrt(1 + t * t);
+                        double s = t * c;
+                        for (int i = 0; i < n; i++)
+                        {
+                            double Sip = S[i * n + p], Siq = S[i * n + q];
+                            S[i * n + p] = c * Sip - s * Siq;
+                            S[i * n + q] = s * Sip + c * Siq;
+                        }
+                        for (int j = 0; j < n; j++)
+                        {
+                            double Spj = S[p * n + j], Sqj = S[q * n + j];
+                            S[p * n + j] = c * Spj - s * Sqj;
+                            S[q * n + j] = s * Spj + c * Sqj;
+                        }
+                        S[p * n + q] = 0; S[q * n + p] = 0;
+                        for (int i = 0; i < n; i++)
+                        {
+                            double Vip = V[i * n + p], Viq = V[i * n + q];
+                            V[i * n + p] = c * Vip - s * Viq;
+                            V[i * n + q] = s * Vip + c * Viq;
+                        }
                     }
                 }
             }
+
+            // Eigenvalues are now on the diagonal of S; raise each to -1/4 and reconstruct.
+            for (int i = 0; i < n; i++)
+                lambda[i] = Math.Pow(Math.Max(S[i * n + i], 1e-30), -0.25);
+
+            // outRoot = V · diag(lambda) · Vᵀ
+            for (int i = 0; i < n; i++)
+                for (int j = 0; j < n; j++)
+                {
+                    double acc = 0;
+                    for (int k = 0; k < n; k++) acc += V[i * n + k] * lambda[k] * V[j * n + k];
+                    outRoot[i * n + j] = (float)acc;
+                }
         }
-
-        // Eigenvalues are now on the diagonal of S; raise each to -1/4 and reconstruct.
-        var lambda = new double[n];
-        for (int i = 0; i < n; i++)
-            lambda[i] = Math.Pow(Math.Max(S[i * n + i], 1e-30), -0.25);
-
-        // outRoot = V · diag(lambda) · Vᵀ
-        for (int i = 0; i < n; i++)
-            for (int j = 0; j < n; j++)
-            {
-                double acc = 0;
-                for (int k = 0; k < n; k++) acc += V[i * n + k] * lambda[k] * V[j * n + k];
-                outRoot[i * n + j] = (float)acc;
-            }
+        finally
+        {
+            if (lambda.Length > 0) ArrayPool<double>.Shared.Return(lambda);
+            if (V.Length > 0) ArrayPool<double>.Shared.Return(V);
+            ArrayPool<double>.Shared.Return(S);
+        }
     }
 
     private static float[] IdentityMatrix(int n)

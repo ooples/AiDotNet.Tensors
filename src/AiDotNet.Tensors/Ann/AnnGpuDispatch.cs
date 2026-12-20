@@ -28,16 +28,24 @@ namespace AiDotNet.Tensors.Ann
             return false;
         }
 
+        private static float[] ExactSlice(float[] source, int logicalLength)
+        {
+            if (source.Length == logicalLength) return source;
+            var exact = new float[logicalLength];
+            Array.Copy(source, exact, logicalLength);
+            return exact;
+        }
+
         internal static void ComputeDistances(IDirectGpuBackend? gpu, float[] queries, float[] database,
             float[] distances, int numQueries, int numDatabase, int dim, int metric)
         {
-            if (TryGetBackend(gpu, (long)numQueries * numDatabase, out var ann))
+            if (gpu is not null && TryGetBackend(gpu, (long)numQueries * numDatabase, out var ann))
             {
                 IGpuBuffer? q = null, db = null, d = null;
                 try
                 {
-                    q = gpu!.AllocateBuffer(queries);
-                    db = gpu.AllocateBuffer(database);
+                    q = gpu.AllocateBuffer(ExactSlice(queries, numQueries * dim));
+                    db = gpu.AllocateBuffer(ExactSlice(database, numDatabase * dim));
                     d = gpu.AllocateBuffer(numQueries * numDatabase);
                     ann.ComputeDistances(q, db, d, numQueries, numDatabase, dim, (AnnMetric)metric);
                     gpu.DownloadBuffer(d, distances);
@@ -52,13 +60,13 @@ namespace AiDotNet.Tensors.Ann
         internal static void IvfAssign(IDirectGpuBackend? gpu, float[] vectors, float[] centroids,
             int[] assignments, int numVectors, int numCentroids, int dim, int metric)
         {
-            if (TryGetBackend(gpu, (long)numVectors * numCentroids, out var ann))
+            if (gpu is not null && TryGetBackend(gpu, (long)numVectors * numCentroids, out var ann))
             {
                 IGpuBuffer? v = null, c = null, a = null;
                 try
                 {
-                    v = gpu!.AllocateBuffer(vectors);
-                    c = gpu.AllocateBuffer(centroids);
+                    v = gpu.AllocateBuffer(ExactSlice(vectors, numVectors * dim));
+                    c = gpu.AllocateBuffer(ExactSlice(centroids, numCentroids * dim));
                     a = gpu.AllocateByteBuffer(numVectors * sizeof(int)); // int32 assignments
                     ann.IvfAssign(v, c, a, numVectors, numCentroids, dim, (AnnMetric)metric);
                     var bytes = gpu.DownloadByteBuffer(a, numVectors * sizeof(int));
@@ -74,13 +82,13 @@ namespace AiDotNet.Tensors.Ann
         internal static void PqComputeDistanceTables(IDirectGpuBackend? gpu, float[] queries, float[] codebooks,
             float[] tables, int numQueries, int m, int ksub, int dsub, int metric)
         {
-            if (TryGetBackend(gpu, (long)numQueries * m * ksub, out var ann))
+            if (gpu is not null && TryGetBackend(gpu, (long)numQueries * m * ksub, out var ann))
             {
                 IGpuBuffer? q = null, cb = null, t = null;
                 try
                 {
-                    q = gpu!.AllocateBuffer(queries);
-                    cb = gpu.AllocateBuffer(codebooks);
+                    q = gpu.AllocateBuffer(ExactSlice(queries, numQueries * m * dsub));
+                    cb = gpu.AllocateBuffer(ExactSlice(codebooks, m * ksub * dsub));
                     t = gpu.AllocateBuffer(numQueries * m * ksub);
                     ann.PqComputeDistanceTables(q, cb, t, numQueries, m, ksub, dsub, (AnnMetric)metric);
                     gpu.DownloadBuffer(t, tables);
@@ -95,7 +103,7 @@ namespace AiDotNet.Tensors.Ann
         internal static void PqAdcScan(IDirectGpuBackend? gpu, byte[] codes, float[] tables, float[] distances,
             int numQueries, int numCodes, int m, int ksub)
         {
-            if (TryGetBackend(gpu, (long)numQueries * numCodes, out var ann))
+            if (gpu is not null && TryGetBackend(gpu, (long)numQueries * numCodes, out var ann))
             {
                 IGpuBuffer? cBuf = null, t = null, d = null;
                 try
@@ -108,9 +116,9 @@ namespace AiDotNet.Tensors.Ann
                         codeSlice = new byte[codeLen];
                         Array.Copy(codes, codeSlice, codeLen);
                     }
-                    cBuf = gpu!.AllocateByteBuffer(codeLen);
+                    cBuf = gpu.AllocateByteBuffer(codeLen);
                     gpu.UploadByteBuffer(cBuf, codeSlice);
-                    t = gpu.AllocateBuffer(tables);
+                    t = gpu.AllocateBuffer(ExactSlice(tables, numQueries * m * ksub));
                     d = gpu.AllocateBuffer(numQueries * numCodes);
                     ann.PqAdcScan(cBuf, t, d, numQueries, numCodes, m, ksub);
                     gpu.DownloadBuffer(d, distances);

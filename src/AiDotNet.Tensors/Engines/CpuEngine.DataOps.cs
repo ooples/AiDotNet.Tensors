@@ -1,7 +1,9 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -68,41 +70,51 @@ public partial class CpuEngine
         double[]? staging = typeof(T) == typeof(float) || typeof(T) == typeof(double) || typeof(T) == typeof(long)
                             || typeof(T) == typeof(int)
             ? null
-            : new double[count];
-        CpuParallelSettings.ParallelForOrSerial(0, chunks, (long)count * width, chunk =>
+            : ArrayPool<double>.Shared.Rent(count);
+        try
         {
-            byte* p = (byte*)source;
-            int from = chunk * DataOpChunk, to = Math.Min(count, from + DataOpChunk);
-            if (destination is float[] f)
+            CpuParallelSettings.ParallelForOrSerial(0, chunks, (long)count * width, chunk =>
             {
-                for (int i = from; i < to; i++) f[i] = DecodeAsSingle(p + (long)i * width, type, littleEndian);
-            }
-            else if (destination is double[] d)
-            {
-                for (int i = from; i < to; i++) d[i] = DecodeAsDouble(p + (long)i * width, type, littleEndian);
-            }
-            else if (destination is long[] l)
-            {
-                for (int i = from; i < to; i++) l[i] = DecodeAsInt64(p + (long)i * width, type, littleEndian);
-            }
-            else if (destination is int[] n)
-            {
-                for (int i = from; i < to; i++) n[i] = DecodeAsInt32(p + (long)i * width, type, littleEndian);
-            }
-            else if (staging is not null)
-            {
-                for (int i = from; i < to; i++) staging[i] = DecodeAsDouble(p + (long)i * width, type, littleEndian);
-            }
-        }, deterministicSafe: true);
-        if (staging is not null) ConvertFromDoubles(staging, destination);
+                byte* p = (byte*)source;
+                int from = chunk * DataOpChunk, to = Math.Min(count, from + DataOpChunk);
+                if (destination is float[] f)
+                {
+                    for (int i = from; i < to; i++) f[i] = DecodeAsSingle(p + (long)i * width, type, littleEndian);
+                }
+                else if (destination is double[] d)
+                {
+                    for (int i = from; i < to; i++) d[i] = DecodeAsDouble(p + (long)i * width, type, littleEndian);
+                }
+                else if (destination is long[] l)
+                {
+                    for (int i = from; i < to; i++) l[i] = DecodeAsInt64(p + (long)i * width, type, littleEndian);
+                }
+                else if (destination is int[] n)
+                {
+                    for (int i = from; i < to; i++) n[i] = DecodeAsInt32(p + (long)i * width, type, littleEndian);
+                }
+                else if (staging is not null)
+                {
+                    for (int i = from; i < to; i++) staging[i] = DecodeAsDouble(p + (long)i * width, type, littleEndian);
+                }
+            }, deterministicSafe: true);
+            if (staging is not null) ConvertFromDoubles(staging, destination, count);
+        }
+        finally
+        {
+            if (staging is not null) ArrayPool<double>.Shared.Return(staging);
+        }
     }
 
     /// <summary>Any other element type: one numeric-operations conversion per value from the double decode.</summary>
-    [ScalarKernel("Generic element types convert through INumericOperations one value at a time; float, double, int and long decode on typed paths.")]
     private static void ConvertFromDoubles<T>(double[] source, T[] destination)
+        => ConvertFromDoubles(source, destination, destination.Length);
+
+    [ScalarKernel("Generic element types convert through INumericOperations one value at a time; float, double, int and long decode on typed paths.")]
+    private static void ConvertFromDoubles<T>(double[] source, T[] destination, int count)
     {
         var ops = MathHelper.GetNumericOperations<T>();
-        for (int i = 0; i < source.Length; i++) destination[i] = ops.FromDouble(source[i]);
+        for (int i = 0; i < count; i++) destination[i] = ops.FromDouble(source[i]);
     }
 
     // The element's bits, as an unsigned integer of its width, in the buffer's byte order.
@@ -255,32 +267,39 @@ public partial class CpuEngine
         IFormatProvider provider, T missingValue)
     {
         if (provider is null) throw new ArgumentNullException(nameof(provider));
-        var bounds = SplitFieldBounds(utf8Text, delimiter, out int fields);
-        int count = ValidateParseShape(fields, shape);
-        var result = new Tensor<T>((int[])shape.Clone());
-        if (count == 0) return result;
-        var destination = result.GetDataArray();
-        int fastMask = NumericTextFastPath.StyleMask(styles, provider);
-        unsafe
+        var bounds = SplitFieldBoundsPooled(utf8Text, delimiter, out int fields, out bool rented);
+        try
         {
-            fixed (byte* p = utf8Text)
+            int count = ValidateParseShape(fields, shape);
+            var result = new Tensor<T>((int[])shape.Clone());
+            if (count == 0) return result;
+            var destination = result.GetDataArray();
+            int fastMask = NumericTextFastPath.StyleMask(styles, provider);
+            unsafe
             {
-                IntPtr text = (IntPtr)p;
-                int chunks = (count + DataOpChunk - 1) / DataOpChunk;
-                CpuParallelSettings.ParallelForOrSerial(0, chunks, (long)utf8Text.Length * 4, chunk =>
+                fixed (byte* p = utf8Text)
                 {
-                    int from = chunk * DataOpChunk, to = Math.Min(count, from + DataOpChunk);
-                    var field = (byte*)text;
-                    for (int i = from; i < to; i++)
+                    IntPtr text = (IntPtr)p;
+                    int chunks = (count + DataOpChunk - 1) / DataOpChunk;
+                    CpuParallelSettings.ParallelForOrSerial(0, chunks, (long)utf8Text.Length * 4, chunk =>
                     {
-                        int start = bounds[2 * i];
-                        destination[i] = ParseUtf8Field(field + start, bounds[2 * i + 1] - start, styles, provider,
-                            missingValue, fastMask);
-                    }
-                }, deterministicSafe: true);
+                        int from = chunk * DataOpChunk, to = Math.Min(count, from + DataOpChunk);
+                        var field = (byte*)text;
+                        for (int i = from; i < to; i++)
+                        {
+                            int start = bounds[2 * i];
+                            destination[i] = ParseUtf8Field(field + start, bounds[2 * i + 1] - start, styles, provider,
+                                missingValue, fastMask);
+                        }
+                    }, deterministicSafe: true);
+                }
             }
+            return result;
         }
-        return result;
+        finally
+        {
+            if (rented) ArrayPool<int>.Shared.Return(bounds);
+        }
     }
 
     internal static int ValidateParseShape(int fields, int[] shape)
@@ -301,12 +320,29 @@ public partial class CpuEngine
     /// </summary>
     internal static int[] SplitFieldBounds(ReadOnlySpan<byte> text, byte delimiter, out int fields)
     {
+        var rentedBounds = SplitFieldBoundsPooled(text, delimiter, out fields, out bool rented);
+        if (!rented) return rentedBounds;
+        try
+        {
+            var exact = new int[2 * fields];
+            Array.Copy(rentedBounds, exact, 2 * fields);
+            return exact;
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(rentedBounds);
+        }
+    }
+
+    private static int[] SplitFieldBoundsPooled(ReadOnlySpan<byte> text, byte delimiter, out int fields, out bool rented)
+    {
         int length = text.Length;
         bool trailingNewline = length > 0 && text[length - 1] == (byte)'\n';
         if (trailingNewline) length--;
         if (length == 0)
         {
             fields = 0;
+            rented = false;
             return Array.Empty<int>();
         }
         var body = text.Slice(0, length);
@@ -319,7 +355,8 @@ public partial class CpuEngine
             at += k + 1;
         }
         fields = separators + 1;
-        var bounds = new int[2 * fields];
+        var bounds = ArrayPool<int>.Shared.Rent(2 * fields);
+        rented = true;
         int f = 0, startOfField = 0;
         for (int at = 0; ;)
         {
@@ -348,14 +385,14 @@ public partial class CpuEngine
         if (typeof(T) == typeof(float) && fastMask >= 0)
         {
             int status = NumericTextFastPath.TryParseSingleBits(span, fastMask, out uint bits);
-            if (status == NumericTextFastPath.Parsed) { float parsed = *(float*)&bits; return (T)(object)parsed; }
+            if (status == NumericTextFastPath.Parsed) { float parsed = *(float*)&bits; return Unsafe.As<float, T>(ref parsed); }
             if (status == NumericTextFastPath.Empty) return missingValue;
         }
 #if NET8_0_OR_GREATER
         if (typeof(T) == typeof(float))
-            return float.TryParse(span, styles, provider, out float f) ? (T)(object)f : missingValue;
+            return float.TryParse(span, styles, provider, out float f) ? Unsafe.As<float, T>(ref f) : missingValue;
         if (typeof(T) == typeof(double))
-            return double.TryParse(span, styles, provider, out double d) ? (T)(object)d : missingValue;
+            return double.TryParse(span, styles, provider, out double d) ? Unsafe.As<double, T>(ref d) : missingValue;
 #endif
         return ParseToken(Encoding.UTF8.GetString(field, length), styles, provider, missingValue);
     }
@@ -366,27 +403,27 @@ public partial class CpuEngine
     {
         if (token is null) return missingValue;
         if (typeof(T) == typeof(float))
-            return float.TryParse(token, styles, provider, out float f) ? (T)(object)f : missingValue;
+            return float.TryParse(token, styles, provider, out float f) ? Unsafe.As<float, T>(ref f) : missingValue;
         if (typeof(T) == typeof(double))
-            return double.TryParse(token, styles, provider, out double d) ? (T)(object)d : missingValue;
+            return double.TryParse(token, styles, provider, out double d) ? Unsafe.As<double, T>(ref d) : missingValue;
         if (typeof(T) == typeof(decimal))
-            return decimal.TryParse(token, styles, provider, out decimal m) ? (T)(object)m : missingValue;
+            return decimal.TryParse(token, styles, provider, out decimal m) ? Unsafe.As<decimal, T>(ref m) : missingValue;
         if (typeof(T) == typeof(int))
-            return int.TryParse(token, styles, provider, out int i) ? (T)(object)i : missingValue;
+            return int.TryParse(token, styles, provider, out int i) ? Unsafe.As<int, T>(ref i) : missingValue;
         if (typeof(T) == typeof(long))
-            return long.TryParse(token, styles, provider, out long l) ? (T)(object)l : missingValue;
+            return long.TryParse(token, styles, provider, out long l) ? Unsafe.As<long, T>(ref l) : missingValue;
         if (typeof(T) == typeof(short))
-            return short.TryParse(token, styles, provider, out short s) ? (T)(object)s : missingValue;
+            return short.TryParse(token, styles, provider, out short s) ? Unsafe.As<short, T>(ref s) : missingValue;
         if (typeof(T) == typeof(byte))
-            return byte.TryParse(token, styles, provider, out byte b) ? (T)(object)b : missingValue;
+            return byte.TryParse(token, styles, provider, out byte b) ? Unsafe.As<byte, T>(ref b) : missingValue;
         if (typeof(T) == typeof(sbyte))
-            return sbyte.TryParse(token, styles, provider, out sbyte sb) ? (T)(object)sb : missingValue;
+            return sbyte.TryParse(token, styles, provider, out sbyte sb) ? Unsafe.As<sbyte, T>(ref sb) : missingValue;
         if (typeof(T) == typeof(uint))
-            return uint.TryParse(token, styles, provider, out uint u) ? (T)(object)u : missingValue;
+            return uint.TryParse(token, styles, provider, out uint u) ? Unsafe.As<uint, T>(ref u) : missingValue;
         if (typeof(T) == typeof(ulong))
-            return ulong.TryParse(token, styles, provider, out ulong ul) ? (T)(object)ul : missingValue;
+            return ulong.TryParse(token, styles, provider, out ulong ul) ? Unsafe.As<ulong, T>(ref ul) : missingValue;
         if (typeof(T) == typeof(ushort))
-            return ushort.TryParse(token, styles, provider, out ushort us) ? (T)(object)us : missingValue;
+            return ushort.TryParse(token, styles, provider, out ushort us) ? Unsafe.As<ushort, T>(ref us) : missingValue;
         return double.TryParse(token, styles, provider, out double v)
             ? MathHelper.GetNumericOperations<T>().FromDouble(v)
             : missingValue;

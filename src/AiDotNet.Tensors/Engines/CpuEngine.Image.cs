@@ -11,6 +11,7 @@
 // ship users an actionable install instruction.
 
 using System;
+using System.Buffers;
 using System.IO;
 using System.IO.Compression;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -139,76 +140,126 @@ internal static class PngCodec
         if (colorType == 3 && palette is null) throw new InvalidDataException("PNG: indexed image without PLTE.");
 
         // zlib-wrapped DEFLATE — skip 2-byte zlib header.
-        var zlib = idat.ToArray();
         int skip = 2;
         byte[] raw;
-        using (var inflated = new MemoryStream())
-        using (var infl = new DeflateStream(new MemoryStream(zlib, skip, zlib.Length - skip), CompressionMode.Decompress))
+        int rawLen;
+        ArraySegment<byte> idatSeg;
+        bool hasIdatBuf = idat.TryGetBuffer(out idatSeg) && idatSeg.Array is not null;
+        byte[] zlibBuf = hasIdatBuf && idatSeg.Array is not null ? idatSeg.Array : idat.ToArray();
+        int zlibOff = hasIdatBuf ? idatSeg.Offset + skip : skip;
+        int zlibCount = (hasIdatBuf ? idatSeg.Count : zlibBuf.Length) - skip;
+        long expectedRawLong = (long)height * (1L + (long)width * channels);
+        if (expectedRawLong < 0 || expectedRawLong > int.MaxValue)
+            throw new InvalidDataException("PNG: image dimensions exceed supported buffer size.");
+        int expectedRaw = (int)expectedRawLong;
+        int initialCap = Math.Min(expectedRaw, 4096);
+        using (var inflated = new MemoryStream(initialCap))
+        using (var infl = new DeflateStream(new MemoryStream(zlibBuf, zlibOff, zlibCount), CompressionMode.Decompress))
         {
-            infl.CopyTo(inflated);
-            raw = inflated.ToArray();
+            byte[] chunk = ArrayPool<byte>.Shared.Rent(8192);
+            try
+            {
+                long totalRead = 0;
+                int nRead;
+                while ((nRead = infl.Read(chunk, 0, chunk.Length)) > 0)
+                {
+                    totalRead += nRead;
+                    if (totalRead > expectedRaw)
+                        throw new InvalidDataException("PNG: decompressed raster exceeds expected size.");
+                    inflated.Write(chunk, 0, nRead);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(chunk);
+            }
+            if (inflated.TryGetBuffer(out var rawSeg) && rawSeg.Array is not null)
+            {
+                raw = rawSeg.Array;
+                rawLen = rawSeg.Count;
+            }
+            else
+            {
+                raw = inflated.ToArray();
+                rawLen = raw.Length;
+            }
         }
+
+        // The inflate loop already rejects excess output, so anything but the exact size is a short raster: reject it
+        // before allocating the output or renting the scanline rows.
+        if (rawLen != expectedRaw) throw new InvalidDataException("PNG: truncated raster.");
 
         int bpp = channels;  // bytes per pixel at 8-bit
         int stride = width * bpp;
         var outBytes = new byte[width * height * (colorType == 3 ? 3 : channels)];
-        var prevRow = new byte[stride];
+        byte[] prevRow = ArrayPool<byte>.Shared.Rent(stride);
+        byte[] row = Array.Empty<byte>();
         int src = 0;
         int dstChannels = colorType == 3 ? 3 : channels;
 
-        for (int y = 0; y < height; y++)
+        try
         {
-            if (src >= raw.Length) throw new InvalidDataException("PNG: truncated raster.");
-            byte filter = raw[src++];
-            var row = new byte[stride];
-            Array.Copy(raw, src, row, 0, stride);
-            src += stride;
-            ApplyFilter(filter, row, prevRow, bpp);
+            row = ArrayPool<byte>.Shared.Rent(stride);
+            Array.Clear(prevRow, 0, stride);
+            for (int y = 0; y < height; y++)
+            {
+                if (rawLen - src < 1 + stride) throw new InvalidDataException("PNG: truncated raster.");
+                byte filter = raw[src++];
+                Array.Copy(raw, src, row, 0, stride);
+                src += stride;
+                ApplyFilter(filter, row, prevRow, stride, bpp);
 
-            if (colorType == 3)  // indexed — expand to RGB via palette
-            {
-                for (int x = 0; x < width; x++)
+                if (colorType == 3)  // indexed — expand to RGB via palette
                 {
-                    int idx = row[x] * 3;
-                    if (palette is null || idx + 2 >= palette.Length)
-                        throw new InvalidDataException("PNG: palette index out of range.");
-                    int off = (y * width + x) * 3;
-                    outBytes[off] = palette[idx];
-                    outBytes[off + 1] = palette[idx + 1];
-                    outBytes[off + 2] = palette[idx + 2];
+                    for (int x = 0; x < width; x++)
+                    {
+                        int idx = row[x] * 3;
+                        if (palette is null || idx + 2 >= palette.Length)
+                            throw new InvalidDataException("PNG: palette index out of range.");
+                        int off = (y * width + x) * 3;
+                        outBytes[off] = palette[idx];
+                        outBytes[off + 1] = palette[idx + 1];
+                        outBytes[off + 2] = palette[idx + 2];
+                    }
                 }
+                else
+                {
+                    Array.Copy(row, 0, outBytes, y * stride, stride);
+                }
+                // Swap row and prevRow instead of copying every scanline.
+                (prevRow, row) = (row, prevRow);
             }
-            else
-            {
-                Array.Copy(row, 0, outBytes, y * stride, stride);
-            }
-            Array.Copy(row, prevRow, stride);
+        }
+        finally
+        {
+            if (row.Length > 0) ArrayPool<byte>.Shared.Return(row);
+            ArrayPool<byte>.Shared.Return(prevRow);
         }
 
         return new Tensor<byte>(outBytes, new[] { height, width, dstChannels });
     }
 
     [MethodImpl(Hot)]
-    private static void ApplyFilter(byte filter, byte[] row, byte[] prev, int bpp)
+    private static void ApplyFilter(byte filter, byte[] row, byte[] prev, int stride, int bpp)
     {
         switch (filter)
         {
             case 0: break;  // None
             case 1:  // Sub
-                for (int i = bpp; i < row.Length; i++) row[i] = (byte)(row[i] + row[i - bpp]);
+                for (int i = bpp; i < stride; i++) row[i] = (byte)(row[i] + row[i - bpp]);
                 break;
             case 2:  // Up
-                for (int i = 0; i < row.Length; i++) row[i] = (byte)(row[i] + prev[i]);
+                for (int i = 0; i < stride; i++) row[i] = (byte)(row[i] + prev[i]);
                 break;
             case 3:  // Average
-                for (int i = 0; i < row.Length; i++)
+                for (int i = 0; i < stride; i++)
                 {
                     byte left = i < bpp ? (byte)0 : row[i - bpp];
                     row[i] = (byte)(row[i] + (left + prev[i]) / 2);
                 }
                 break;
             case 4:  // Paeth
-                for (int i = 0; i < row.Length; i++)
+                for (int i = 0; i < stride; i++)
                 {
                     byte a = i < bpp ? (byte)0 : row[i - bpp];
                     byte b = prev[i];
@@ -233,60 +284,72 @@ internal static class PngCodec
 
         using var srcLease = image.Lease();
         var src = srcLease.Span;
-        var raw = new byte[H * (1 + W * C)];
-        int dst = 0;
-        for (int y = 0; y < H; y++)
+        int rawLen = H * (1 + W * C);
+        byte[] raw = ArrayPool<byte>.Shared.Rent(rawLen);
+        byte[] zlib = Array.Empty<byte>();
+        try
         {
-            raw[dst++] = 0;  // filter type None
-            src.Slice(y * W * C, W * C).CopyTo(raw.AsSpan(dst));
-            dst += W * C;
-        }
+            int dst = 0;
+            for (int y = 0; y < H; y++)
+            {
+                raw[dst++] = 0;  // filter type None
+                src.Slice(y * W * C, W * C).CopyTo(raw.AsSpan(dst));
+                dst += W * C;
+            }
 
-        // DEFLATE-compress, then wrap in zlib (2-byte header + adler32 footer).
-        byte[] compressed;
-        using (var ms = new MemoryStream())
-        {
+            // DEFLATE-compress, then wrap in zlib (2-byte header + adler32 footer).
+            using var ms = new MemoryStream();
             using (var defl = new DeflateStream(ms, CompressionLevel.Optimal, leaveOpen: true))
-                defl.Write(raw, 0, raw.Length);
-            compressed = ms.ToArray();
+                defl.Write(raw, 0, rawLen);
+            int compLen = (int)ms.Length;
+            zlib = ArrayPool<byte>.Shared.Rent(compLen + 6);
+            zlib[0] = 0x78; zlib[1] = 0x9C;  // zlib header, default level
+            if (ms.TryGetBuffer(out var compSeg) && compSeg.Array is not null)
+                Array.Copy(compSeg.Array, compSeg.Offset, zlib, 2, compLen);
+            else
+                Array.Copy(ms.ToArray(), 0, zlib, 2, compLen);
+            uint adler = Adler32(raw, rawLen);
+            int apos = compLen + 2;
+            zlib[apos] = (byte)(adler >> 24);
+            zlib[apos + 1] = (byte)(adler >> 16);
+            zlib[apos + 2] = (byte)(adler >> 8);
+            zlib[apos + 3] = (byte)adler;
+
+            // Assemble PNG stream.
+            using var outMs = new MemoryStream(compLen + 64);
+            outMs.Write(Signature, 0, 8);
+
+            // IHDR chunk: 13 bytes: width(4), height(4), bitDepth(1), colorType(1), compression(1), filter(1), interlace(1).
+            var scratch = new byte[13];
+            WriteBE(scratch, 0, W); WriteBE(scratch, 4, H);
+            scratch[8] = 8; scratch[9] = colorType; scratch[10] = 0; scratch[11] = 0; scratch[12] = 0;
+            var hdrBuf = new byte[4];
+            WriteChunk(outMs, IhdrType, scratch, 13, hdrBuf);
+            WriteChunk(outMs, IdatType, zlib, compLen + 6, hdrBuf);
+            WriteChunk(outMs, IendType, Array.Empty<byte>(), 0, hdrBuf);
+            return outMs.ToArray();
         }
-        var zlib = new byte[compressed.Length + 6];
-        zlib[0] = 0x78; zlib[1] = 0x9C;  // zlib header, default level
-        Array.Copy(compressed, 0, zlib, 2, compressed.Length);
-        uint adler = Adler32(raw);
-        int apos = compressed.Length + 2;
-        zlib[apos] = (byte)(adler >> 24);
-        zlib[apos + 1] = (byte)(adler >> 16);
-        zlib[apos + 2] = (byte)(adler >> 8);
-        zlib[apos + 3] = (byte)adler;
-
-        // Assemble PNG stream.
-        using var outMs = new MemoryStream();
-        outMs.Write(Signature, 0, 8);
-
-        // IHDR chunk: 13 bytes: width(4), height(4), bitDepth(1), colorType(1), compression(1), filter(1), interlace(1).
-        var ihdr = new byte[13];
-        WriteBE(ihdr, 0, W); WriteBE(ihdr, 4, H);
-        ihdr[8] = 8; ihdr[9] = colorType; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
-        WriteChunk(outMs, "IHDR", ihdr);
-        WriteChunk(outMs, "IDAT", zlib);
-        WriteChunk(outMs, "IEND", Array.Empty<byte>());
-        return outMs.ToArray();
+        finally
+        {
+            if (zlib.Length > 0) ArrayPool<byte>.Shared.Return(zlib);
+            ArrayPool<byte>.Shared.Return(raw);
+        }
     }
 
-    private static void WriteChunk(Stream s, string type, byte[] data)
+    private static readonly byte[] IhdrType = { (byte)'I', (byte)'H', (byte)'D', (byte)'R' };
+    private static readonly byte[] IdatType = { (byte)'I', (byte)'D', (byte)'A', (byte)'T' };
+    private static readonly byte[] IendType = { (byte)'I', (byte)'E', (byte)'N', (byte)'D' };
+
+    private static void WriteChunk(Stream s, byte[] typeBytes, byte[] data, int length, byte[] hdrBuf)
     {
-        var header = new byte[4];
-        WriteBE(header, 0, data.Length);
-        s.Write(header, 0, 4);
-        var typeBytes = System.Text.Encoding.ASCII.GetBytes(type);
+        WriteBE(hdrBuf, 0, length);
+        s.Write(hdrBuf, 0, 4);
         s.Write(typeBytes, 0, 4);
-        s.Write(data, 0, data.Length);
+        if (length > 0) s.Write(data, 0, length);
         uint crc = Crc32(typeBytes, 0, 4, 0);
-        crc = Crc32(data, 0, data.Length, crc);
-        var crcBytes = new byte[4];
-        WriteBE(crcBytes, 0, (int)crc);
-        s.Write(crcBytes, 0, 4);
+        if (length > 0) crc = Crc32(data, 0, length, crc);
+        WriteBE(hdrBuf, 0, (int)crc);
+        s.Write(hdrBuf, 0, 4);
     }
 
     private static int ReadBE(byte[] d, int o) => (d[o] << 24) | (d[o + 1] << 16) | (d[o + 2] << 8) | d[o + 3];
@@ -315,14 +378,22 @@ internal static class PngCodec
     }
 
     [MethodImpl(Hot)]
-    private static uint Adler32(byte[] data)
+    private static uint Adler32(byte[] data, int length)
     {
         uint a = 1, b = 0;
         const uint mod = 65521;
-        for (int i = 0; i < data.Length; i++)
+        const int AdlerBlockSize = 5552; // standard zlib NMAX between modulo reductions
+        int i = 0;
+        while (i < length)
         {
-            a = (a + data[i]) % mod;
-            b = (b + a) % mod;
+            int end = i + Math.Min(length - i, AdlerBlockSize);
+            for (; i < end; i++)
+            {
+                a += data[i];
+                b += a;
+            }
+            a %= mod;
+            b %= mod;
         }
         return (b << 16) | a;
     }

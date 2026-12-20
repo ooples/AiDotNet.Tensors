@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using static AiDotNet.Tensors.Compatibility.MethodImplHelper;
 #if NET5_0_OR_GREATER
@@ -299,36 +300,47 @@ public static class Int8Quantizer
         ReadOnlySpan<float> input)
     {
         if (input.Length == 0) return (0, 0, double.PositiveInfinity);
+        int len = input.Length;
         float scale = ComputeSymmetricScale(input);
-        var q = new sbyte[input.Length];
-        var dq = new float[input.Length];
-        QuantizeFloat32ToInt8(input, q, scale);
-        DequantizeInt8ToFloat32(q, dq, scale);
-
-        double sumSqErr = 0;
-        double sumSqSig = 0;
-        double maxRel = 0;
-        // Values beyond 100× scale have rel error ≤ 0.5% — that's the
-        // headroom band where quantization noise is well-bounded vs
-        // signal magnitude. Below that, rel-error grows linearly to 100%
-        // at zero (as expected from rounding to a fixed quantum).
-        double largeThresh = 100.0 * scale;
-        for (int i = 0; i < input.Length; i++)
+        var q = ArrayPool<sbyte>.Shared.Rent(len);
+        var dq = ArrayPool<float>.Shared.Rent(len);
+        try
         {
-            double err = dq[i] - input[i];
-            sumSqErr += err * err;
-            sumSqSig += (double)input[i] * input[i];
-            double mag = Math.Abs(input[i]);
-            if (mag > largeThresh)
+            var qSpan = q.AsSpan(0, len);
+            var dqSpan = dq.AsSpan(0, len);
+            QuantizeFloat32ToInt8(input, qSpan, scale);
+            DequantizeInt8ToFloat32(qSpan, dqSpan, scale);
+
+            double sumSqErr = 0;
+            double sumSqSig = 0;
+            double maxRel = 0;
+            // Values beyond 100× scale have rel error ≤ 0.5% — that's the
+            // headroom band where quantization noise is well-bounded vs
+            // signal magnitude. Below that, rel-error grows linearly to 100%
+            // at zero (as expected from rounding to a fixed quantum).
+            double largeThresh = 100.0 * scale;
+            for (int i = 0; i < len; i++)
             {
-                double rel = Math.Abs(err) / mag;
-                if (rel > maxRel) maxRel = rel;
+                double err = dq[i] - input[i];
+                sumSqErr += err * err;
+                sumSqSig += (double)input[i] * input[i];
+                double mag = Math.Abs(input[i]);
+                if (mag > largeThresh)
+                {
+                    double rel = Math.Abs(err) / mag;
+                    if (rel > maxRel) maxRel = rel;
+                }
             }
+            double rms = Math.Sqrt(sumSqErr / len);
+            double snrDb = sumSqErr > 0
+                ? 10.0 * Math.Log10(sumSqSig / sumSqErr)
+                : double.PositiveInfinity;
+            return (maxRel, rms, snrDb);
         }
-        double rms = Math.Sqrt(sumSqErr / input.Length);
-        double snrDb = sumSqErr > 0
-            ? 10.0 * Math.Log10(sumSqSig / sumSqErr)
-            : double.PositiveInfinity;
-        return (maxRel, rms, snrDb);
+        finally
+        {
+            ArrayPool<sbyte>.Shared.Return(q);
+            ArrayPool<float>.Shared.Return(dq);
+        }
     }
 }

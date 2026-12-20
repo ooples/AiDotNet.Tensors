@@ -19,6 +19,7 @@
 // AVX2-only CI runners, and net8.0 everywhere) get integer-rate int4 instead of the fp32 fallback.
 
 using System;
+using System.Buffers;
 using System.Runtime.CompilerServices;
 #if NET5_0_OR_GREATER
 using System.Runtime.Intrinsics;
@@ -193,22 +194,31 @@ internal static partial class SimdGemm
         if (c.Length < (long)m * n) throw new ArgumentException("c.Length must be >= m*n", nameof(c));
 
         // Activations → uint8 per row (dynamic), reusing the int8 path's helper.
-        var aU8 = new byte[m * k];
-        var actScale = new float[m];
-        Int8Quantizer.QuantizeActivationsPerRowToUint8(a, m, k, aU8, actScale);
-
-        int cores = Math.Max(1, CpuParallelSettings.MaxDegreeOfParallelism);
-        int numChunks = Math.Max(1, Math.Min(n, cores * 4));
-        int perChunk = (n + numChunks - 1) / numChunks;
-
-        CpuParallelSettings.LightweightParallel(numChunks, [MethodImpl(Hot)] (chunk) =>
+        int actLen = m * k;
+        var aU8 = ArrayPool<byte>.Shared.Rent(actLen);
+        var actScale = ArrayPool<float>.Shared.Rent(m);
+        try
         {
-            int j0 = chunk * perChunk;
-            if (j0 >= n) return;
-            int j1 = Math.Min(j0 + perChunk, n);
-            for (int j = j0; j < j1; j++)
-                ComputeColumn(aU8, actScale, wData, groupScales, groupSize, c, m, k, n, j, path);
-        });
+            Int8Quantizer.QuantizeActivationsPerRowToUint8(a, m, k, aU8.AsSpan(0, actLen), actScale.AsSpan(0, m));
+
+            int cores = Math.Max(1, CpuParallelSettings.MaxDegreeOfParallelism);
+            int numChunks = Math.Max(1, Math.Min(n, cores * 4));
+            int perChunk = (n + numChunks - 1) / numChunks;
+
+            CpuParallelSettings.LightweightParallel(numChunks, [MethodImpl(Hot)] (chunk) =>
+            {
+                int j0 = chunk * perChunk;
+                if (j0 >= n) return;
+                int j1 = Math.Min(j0 + perChunk, n);
+                for (int j = j0; j < j1; j++)
+                    ComputeColumn(aU8, actScale, wData, groupScales, groupSize, c, m, k, n, j, path);
+            });
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(aU8);
+            ArrayPool<float>.Shared.Return(actScale);
+        }
     }
 
     [MethodImpl(Hot)]

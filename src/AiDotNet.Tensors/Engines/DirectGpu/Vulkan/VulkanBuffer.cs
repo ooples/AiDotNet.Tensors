@@ -334,16 +334,36 @@ public sealed unsafe class VulkanBuffer : IDisposable
         }
     }
 
+    private void EnsureReadable()
+    {
+        if (_disposed)
+            throw new ObjectDisposedException(nameof(VulkanBuffer), "Cannot read a disposed Vulkan buffer.");
+        if (!_isHostVisible)
+            throw new InvalidOperationException("Cannot read a Vulkan buffer that is not host-visible.");
+    }
+
+    private IntPtr MapForRead(ulong copySize)
+    {
+        var result = VulkanNativeBindings.vkMapMemory(
+            _device.Device, _memory, _offset, copySize, 0, out IntPtr mappedPtr);
+        if (result != VulkanNativeBindings.VK_SUCCESS || mappedPtr == IntPtr.Zero)
+            throw new InvalidOperationException($"vkMapMemory failed for readback (result {result}).");
+        return mappedPtr;
+    }
+
     /// <summary>
     /// Reads data from a host-visible buffer.
     /// </summary>
     /// <param name="data">The destination span.</param>
+    /// <exception cref="InvalidOperationException">The buffer is not host-visible, or its memory cannot be mapped.</exception>
+    /// <exception cref="ObjectDisposedException">The buffer was disposed.</exception>
+    /// <remarks>
+    /// A read that cannot copy throws rather than returning: the caller's destination would otherwise keep whatever it
+    /// held before (a pooled rental's stale contents) and be used as if it were the device result.
+    /// </remarks>
     public void ReadData(Span<float> data)
     {
-        if (!_isHostVisible || _disposed)
-        {
-            return;
-        }
+        EnsureReadable();
 
         int copyCount = Math.Min(data.Length, _elementCount);
         if (copyCount == 0)
@@ -352,14 +372,7 @@ public sealed unsafe class VulkanBuffer : IDisposable
         }
 
         ulong copySize = (ulong)copyCount * sizeof(float);
-
-        var result = VulkanNativeBindings.vkMapMemory(
-            _device.Device, _memory, _offset, copySize, 0, out IntPtr mappedPtr);
-
-        if (result != VulkanNativeBindings.VK_SUCCESS || mappedPtr == IntPtr.Zero)
-        {
-            return;
-        }
+        IntPtr mappedPtr = MapForRead(copySize);
 
         try
         {
@@ -377,9 +390,13 @@ public sealed unsafe class VulkanBuffer : IDisposable
     /// <summary>
     /// Reads raw bytes from a host-visible buffer.
     /// </summary>
+    /// <exception cref="InvalidOperationException">The buffer is not host-visible, or its memory cannot be mapped.</exception>
+    /// <exception cref="ObjectDisposedException">The buffer was disposed.</exception>
     public void ReadRawBytes(byte[] data)
     {
-        if (!_isHostVisible || _disposed || data.Length == 0)
+        if (data is null) throw new ArgumentNullException(nameof(data));
+        EnsureReadable();
+        if (data.Length == 0)
         {
             return;
         }
@@ -390,13 +407,7 @@ public sealed unsafe class VulkanBuffer : IDisposable
             copySize = _size;
         }
 
-        var result = VulkanNativeBindings.vkMapMemory(
-            _device.Device, _memory, _offset, copySize, 0, out IntPtr mappedPtr);
-
-        if (result != VulkanNativeBindings.VK_SUCCESS || mappedPtr == IntPtr.Zero)
-        {
-            return;
-        }
+        IntPtr mappedPtr = MapForRead(copySize);
 
         try
         {
@@ -691,12 +702,15 @@ public sealed unsafe class VulkanBufferTransfer : IDisposable
     /// </summary>
     /// <param name="device">The source device buffer.</param>
     /// <param name="staging">The destination staging buffer.</param>
+    /// <exception cref="ObjectDisposedException">The transfer manager or either buffer was disposed.</exception>
     public void CopyFromDevice(VulkanBuffer device, VulkanBuffer staging)
     {
+        // A skipped copy leaves the staging buffer holding an earlier result that the caller would read back as this
+        // one; fail so the caller can recompute instead.
         if (_disposed)
-        {
-            return;
-        }
+            throw new ObjectDisposedException(nameof(VulkanBufferTransfer), "Cannot read back through a disposed Vulkan transfer manager.");
+        if (device is null) throw new ArgumentNullException(nameof(device));
+        if (staging is null) throw new ArgumentNullException(nameof(staging));
 
         // A destroyed buffer has a null handle; recording a barrier or copy on it crashes the driver instead of
         // failing (an engine evacuating a result whose storage was already freed). Fail as OpenCL does.

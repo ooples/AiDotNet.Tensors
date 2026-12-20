@@ -1,5 +1,7 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.LinearAlgebra.Solvers;
 using AiDotNet.Tensors.Helpers;
 
@@ -37,6 +39,19 @@ internal static class LinalgStructural
         return result;
     }
 
+    // Higham 2005 degree-13 Padé coefficients
+    // (Higham, "The Scaling and Squaring Method for the Matrix Exponential Revisited",
+    //  SIAM J. Matrix Anal. Appl. 26 (4), 2005). These are the bₖ integers from
+    // the numerator/denominator of r₁₃(x) = p₁₃(x) / q₁₃(x).
+    private static readonly double[] Pade13Coeffs =
+    {
+        64764752532480000.0, 32382376266240000.0,  7771770303897600.0,
+         1187353796428800.0,   129060195264000.0,    10559470521600.0,
+             670442572800.0,       33522128640.0,        1323241920.0,
+                 40840800.0,             960960.0,             16380.0,
+                      182.0,                 1.0
+    };
+
     internal static Tensor<T> MatrixExp<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
@@ -52,94 +67,119 @@ internal static class LinalgStructural
         for (int i = 0; i < rank - 2; i++) batch *= input._shape[i];
 
         var result = new Tensor<T>((int[])input._shape.Clone());
+        if (n == 0 || batch == 0) return result;
+
         using var srcLease = input.LeaseReadMemory();
         var src = ReadOnlyKernelArray.Of(srcLease.Memory);
         using var dstLease = result.LeaseArray();
         var dst = dstLease.Array;
 
-        for (int b = 0; b < batch; b++)
+        int nn = n * n;
+        var pool = ArrayPool<double>.Shared;
+        double[] A = pool.Rent(nn);
+        double[] A2 = pool.Rent(nn);
+        double[] A4 = pool.Rent(nn);
+        double[] A6 = pool.Rent(nn);
+        double[] innerU = pool.Rent(nn);
+        double[] innerV = pool.Rent(nn);
+        double[] A6innerU = pool.Rent(nn);
+        double[] A6innerV = pool.Rent(nn);
+        double[] U = pool.Rent(nn);
+        double[] V = pool.Rent(nn);
+        double[] X = pool.Rent(nn);
+        double[] tmp = pool.Rent(nn);
+        double[] pc = Pade13Coeffs;
+
+        try
         {
-            // Copy this batch's matrix to a double scratch.
-            var A = new double[n * n];
-            for (int i = 0; i < n * n; i++) A[i] = ToDouble(src[b * n * n + i]);
-
-            // Compute 1-norm of A.
-            double norm1 = 0;
-            for (int j = 0; j < n; j++)
+            for (int b = 0; b < batch; b++)
             {
-                double s = 0;
-                for (int i = 0; i < n; i++) s += Math.Abs(A[i * n + j]);
-                if (s > norm1) norm1 = s;
+                int batchOffset = b * nn;
+                // Copy this batch's matrix to a double scratch.
+                for (int i = 0; i < nn; i++) A[i] = ToDouble(src[batchOffset + i]);
+
+                // Compute 1-norm of A.
+                double norm1 = 0;
+                for (int j = 0; j < n; j++)
+                {
+                    double s = 0;
+                    for (int i = 0; i < n; i++) s += Math.Abs(A[i * n + j]);
+                    if (s > norm1) norm1 = s;
+                }
+
+                // Scale so norm1 ≤ θ₁₃ = 5.371920351148152 (the Higham 2005 bound
+                // above which the degree-13 Padé approximation loses accuracy).
+                const double theta13 = 5.371920351148152;
+                int squarings = 0;
+                if (norm1 > theta13)
+                {
+                    squarings = (int)Math.Ceiling(Math.Log(norm1 / theta13) / Math.Log(2.0));
+                    squarings = Math.Max(0, squarings);
+                    double scale = 1.0 / Math.Pow(2.0, squarings);
+                    for (int i = 0; i < nn; i++) A[i] *= scale;
+                }
+
+                MatMulMatInto(A, A, A2, n);
+                MatMulMatInto(A2, A2, A4, n);
+                MatMulMatInto(A4, A2, A6, n);
+
+                // Following the standard expansion from Higham 2005 Eq. (2.2):
+                //   U = A · [A⁶ · (b₁₃·A⁶ + b₁₁·A⁴ + b₉·A²) + b₇·A⁶ + b₅·A⁴ + b₃·A² + b₁·I]
+                //   V =          A⁶ · (b₁₂·A⁶ + b₁₀·A⁴ + b₈·A²) + b₆·A⁶ + b₄·A⁴ + b₂·A² + b₀·I
+                for (int i = 0; i < nn; i++)
+                {
+                    innerU[i] = pc[13] * A6[i] + pc[11] * A4[i] + pc[9] * A2[i];
+                    innerV[i] = pc[12] * A6[i] + pc[10] * A4[i] + pc[8] * A2[i];
+                }
+                MatMulMatInto(A6, innerU, A6innerU, n);
+                MatMulMatInto(A6, innerV, A6innerV, n);
+
+                for (int i = 0; i < nn; i++)
+                {
+                    tmp[i] = A6innerU[i] + pc[7] * A6[i] + pc[5] * A4[i] + pc[3] * A2[i];
+                    V[i] = A6innerV[i] + pc[6] * A6[i] + pc[4] * A4[i] + pc[2] * A2[i];
+                }
+                for (int i = 0; i < n; i++)
+                {
+                    tmp[i * n + i] += pc[1];
+                    V[i * n + i] += pc[0];
+                }
+                MatMulMatInto(A, tmp, U, n);
+
+                // P = V + U (stored in innerU), Q = V − U (stored in innerV); solve Q·X = P in place.
+                for (int i = 0; i < nn; i++)
+                {
+                    innerU[i] = V[i] + U[i];
+                    innerV[i] = V[i] - U[i];
+                }
+
+                SolveDoubleInPlace(innerV, innerU, X, n);
+
+                for (int s = 0; s < squarings; s++)
+                {
+                    MatMulMatInto(X, X, tmp, n);
+                    double[] swap = X;
+                    X = tmp;
+                    tmp = swap;
+                }
+
+                for (int i = 0; i < nn; i++) dst[batchOffset + i] = FromDouble<T>(X[i]);
             }
-
-            // Scale so norm1 ≤ θ₁₃ = 5.371920351148152 (the Higham 2005 bound
-            // above which the degree-13 Padé approximation loses accuracy).
-            const double theta13 = 5.371920351148152;
-            int squarings = 0;
-            if (norm1 > theta13)
-            {
-                squarings = (int)Math.Ceiling(Math.Log(norm1 / theta13) / Math.Log(2.0));
-                squarings = Math.Max(0, squarings);
-                double scale = 1.0 / Math.Pow(2.0, squarings);
-                for (int i = 0; i < n * n; i++) A[i] *= scale;
-            }
-
-            // Higham 2005 degree-13 Padé coefficients
-            // (Higham, "The Scaling and Squaring Method for the Matrix Exponential Revisited",
-            //  SIAM J. Matrix Anal. Appl. 26 (4), 2005). These are the bₖ integers from
-            // the numerator/denominator of r₁₃(x) = p₁₃(x) / q₁₃(x).
-            double[] pc =
-            {
-                64764752532480000.0, 32382376266240000.0,  7771770303897600.0,
-                 1187353796428800.0,   129060195264000.0,    10559470521600.0,
-                     670442572800.0,       33522128640.0,        1323241920.0,
-                         40840800.0,             960960.0,             16380.0,
-                              182.0,                 1.0
-            };
-
-            var A2 = MatMulMat(A, A, n);
-            var A4 = MatMulMat(A2, A2, n);
-            var A6 = MatMulMat(A4, A2, n);
-
-            // inner = b[13]·A⁶ + b[11]·A⁴ + b[9]·A², then U = A · (A⁶·inner + b[7]·I + b[5]·A⁴ + b[3]·A² + b[1]·I_folded)
-            // Following the standard expansion from Higham 2005 Eq. (2.2):
-            //   U = A · [A⁶ · (b₁₃·A⁶ + b₁₁·A⁴ + b₉·A²) + b₇·A⁶ + b₅·A⁴ + b₃·A² + b₁·I]
-            //   V =          A⁶ · (b₁₂·A⁶ + b₁₀·A⁴ + b₈·A²) + b₆·A⁶ + b₄·A⁴ + b₂·A² + b₀·I
-            var innerU = new double[n * n];
-            var innerV = new double[n * n];
-            for (int i = 0; i < n * n; i++)
-            {
-                innerU[i] = pc[13] * A6[i] + pc[11] * A4[i] + pc[9] * A2[i];
-                innerV[i] = pc[12] * A6[i] + pc[10] * A4[i] + pc[8] * A2[i];
-            }
-            var A6innerU = MatMulMat(A6, innerU, n);
-            var A6innerV = MatMulMat(A6, innerV, n);
-
-            var U = new double[n * n];
-            var V = new double[n * n];
-            for (int i = 0; i < n; i++)
-            {
-                U[i * n + i] += pc[1];
-                V[i * n + i] += pc[0];
-            }
-            for (int i = 0; i < n * n; i++)
-            {
-                U[i] += A6innerU[i] + pc[7] * A6[i] + pc[5] * A4[i] + pc[3] * A2[i];
-                V[i] += A6innerV[i] + pc[6] * A6[i] + pc[4] * A4[i] + pc[2] * A2[i];
-            }
-            U = MatMulMat(A, U, n);
-
-            // P = V + U, Q = V − U; solve Q·X = P.
-            var P = new double[n * n];
-            var Q = new double[n * n];
-            for (int i = 0; i < n * n; i++) { P[i] = V[i] + U[i]; Q[i] = V[i] - U[i]; }
-
-            var X = SolveDouble(Q, P, n);
-
-            for (int s = 0; s < squarings; s++)
-                X = MatMulMat(X, X, n);
-
-            for (int i = 0; i < n * n; i++) dst[b * n * n + i] = FromDouble<T>(X[i]);
+        }
+        finally
+        {
+            pool.Return(A);
+            pool.Return(A2);
+            pool.Return(A4);
+            pool.Return(A6);
+            pool.Return(innerU);
+            pool.Return(innerV);
+            pool.Return(A6innerU);
+            pool.Return(A6innerV);
+            pool.Return(U);
+            pool.Return(V);
+            pool.Return(X);
+            pool.Return(tmp);
         }
 
         return result;
@@ -246,10 +286,24 @@ internal static class LinalgStructural
         for (int i = 0; i < m; i++)
         {
             double v = ToDouble(xD[i]);
-            for (int j = 0; j < cols; j++)
+            int rowBase = i * cols;
+            if (increasing)
             {
-                int power = increasing ? j : cols - 1 - j;
-                rD[i * cols + j] = FromDouble<T>(Math.Pow(v, power));
+                double p = 1.0;
+                for (int j = 0; j < cols; j++)
+                {
+                    rD[rowBase + j] = FromDouble<T>(p);
+                    p *= v;
+                }
+            }
+            else
+            {
+                double p = 1.0;
+                for (int j = cols - 1; j >= 0; j--)
+                {
+                    rD[rowBase + j] = FromDouble<T>(p);
+                    p *= v;
+                }
             }
         }
         return result;
@@ -281,30 +335,42 @@ internal static class LinalgStructural
         using var rDLease = result.LeaseArray();
         var rD = rDLease.Array;
 
-        for (int b = 0; b < batch; b++)
+        if (m == 0 || batch == 0) return result;
+
+        var pool = ArrayPool<double>.Shared;
+        double[] q = pool.Rent(m * m);
+        double[] v = pool.Rent(m);
+        try
         {
-            var q = new double[m * m];
-            for (int i = 0; i < m; i++) q[i * m + i] = 1.0;
-
-            for (int j = k - 1; j >= 0; j--)
+            for (int b = 0; b < batch; b++)
             {
-                double beta = ToDouble(tauD[b * k + j]);
-                if (beta == 0) continue;
-                int colLen = m - j;
-                var v = new double[colLen];
-                v[0] = 1.0;
-                for (int i = 1; i < colLen; i++) v[i] = ToDouble(refD[b * m * k + (j + i) * k + j]);
+                Array.Clear(q, 0, m * m);
+                for (int i = 0; i < m; i++) q[i * m + i] = 1.0;
 
-                for (int c = 0; c < m; c++)
+                for (int j = k - 1; j >= 0; j--)
                 {
-                    double dot = 0;
-                    for (int i = 0; i < colLen; i++) dot += v[i] * q[(j + i) * m + c];
-                    double scale = beta * dot;
-                    for (int i = 0; i < colLen; i++) q[(j + i) * m + c] -= scale * v[i];
-                }
-            }
+                    double beta = ToDouble(tauD[b * k + j]);
+                    if (beta == 0) continue;
+                    int colLen = m - j;
+                    v[0] = 1.0;
+                    for (int i = 1; i < colLen; i++) v[i] = ToDouble(refD[b * m * k + (j + i) * k + j]);
 
-            for (int i = 0; i < m * m; i++) rD[b * m * m + i] = FromDouble<T>(q[i]);
+                    for (int c = 0; c < m; c++)
+                    {
+                        double dot = 0;
+                        for (int i = 0; i < colLen; i++) dot += v[i] * q[(j + i) * m + c];
+                        double scale = beta * dot;
+                        for (int i = 0; i < colLen; i++) q[(j + i) * m + c] -= scale * v[i];
+                    }
+                }
+
+                for (int i = 0; i < m * m; i++) rD[b * m * m + i] = FromDouble<T>(q[i]);
+            }
+        }
+        finally
+        {
+            pool.Return(q);
+            pool.Return(v);
         }
 
         return result;
@@ -349,8 +415,8 @@ internal static class LinalgStructural
         // Build an odometer that decodes each batch index into its per-axis
         // coordinates and re-uses the input's full stride table.
         int batchAxisCount = rank - 2;
-        int[] batchDims = new int[batchAxisCount];
-        int[] batchStrides = new int[batchAxisCount];
+        Span<int> batchDims = batchAxisCount <= 16 ? stackalloc int[batchAxisCount] : new int[batchAxisCount];
+        Span<int> batchStrides = batchAxisCount <= 16 ? stackalloc int[batchAxisCount] : new int[batchAxisCount];
         int bi = 0;
         for (int i = 0; i < rank; i++)
         {
@@ -547,75 +613,88 @@ internal static class LinalgStructural
         return MatMul(MultiDotRec(ms, split, i, s), MultiDotRec(ms, split, s + 1, j));
     }
 
-    private static double[] MatMulMat(double[] a, double[] b, int n)
+    private static void MatMulMatInto(double[] a, double[] b, double[] dst, int n)
     {
-        var r = new double[n * n];
+        Array.Clear(dst, 0, n * n);
         for (int i = 0; i < n; i++)
-            for (int j = 0; j < n; j++)
+        {
+            int iRow = i * n;
+            for (int k = 0; k < n; k++)
             {
-                double s = 0;
-                for (int k = 0; k < n; k++) s += a[i * n + k] * b[k * n + j];
-                r[i * n + j] = s;
+                double aik = a[iRow + k];
+                if (aik == 0.0) continue;
+                int kRow = k * n;
+                for (int j = 0; j < n; j++)
+                    dst[iRow + j] += aik * b[kRow + j];
             }
-        return r;
+        }
     }
 
-    private static double[] SolveDouble(double[] A, double[] B, int n)
+    private static void SolveDoubleInPlace(double[] a, double[] b, double[] x, int n)
     {
-        // LU with partial pivoting on doubles, then forward + back substitution.
-        var a = (double[])A.Clone();
-        var b = (double[])B.Clone();
-        var piv = new int[n];
+        // LU with partial pivoting on doubles in place, then back substitution into x.
         for (int j = 0; j < n; j++)
         {
             int p = j;
             double mx = Math.Abs(a[j * n + j]);
             for (int i = j + 1; i < n; i++)
             {
-                if (Math.Abs(a[i * n + j]) > mx) { mx = Math.Abs(a[i * n + j]); p = i; }
+                double v = Math.Abs(a[i * n + j]);
+                if (v > mx) { mx = v; p = i; }
             }
-            piv[j] = p;
             if (p != j)
             {
-                for (int c = 0; c < n; c++) (a[p * n + c], a[j * n + c]) = (a[j * n + c], a[p * n + c]);
-                for (int c = 0; c < n; c++) (b[p * n + c], b[j * n + c]) = (b[j * n + c], b[p * n + c]);
+                int pRow = p * n;
+                int jRow = j * n;
+                for (int c = 0; c < n; c++) (a[pRow + c], a[jRow + c]) = (a[jRow + c], a[pRow + c]);
+                for (int c = 0; c < n; c++) (b[pRow + c], b[jRow + c]) = (b[jRow + c], b[pRow + c]);
             }
-            double pv = a[j * n + j];
+            int jRow2 = j * n;
+            double pv = a[jRow2 + j];
             if (pv == 0) continue;
             for (int i = j + 1; i < n; i++)
             {
-                double f = a[i * n + j] / pv;
-                a[i * n + j] = f;
-                for (int c = j + 1; c < n; c++) a[i * n + c] -= f * a[j * n + c];
-                for (int c = 0; c < n; c++) b[i * n + c] -= f * b[j * n + c];
+                int iRow = i * n;
+                double f = a[iRow + j] / pv;
+                a[iRow + j] = f;
+                for (int c = j + 1; c < n; c++) a[iRow + c] -= f * a[jRow2 + c];
+                for (int c = 0; c < n; c++) b[iRow + c] -= f * b[jRow2 + c];
             }
         }
-        var x = new double[n * n];
         for (int j = 0; j < n; j++)
         {
             for (int i = n - 1; i >= 0; i--)
             {
-                double s = b[i * n + j];
-                for (int c = i + 1; c < n; c++) s -= a[i * n + c] * x[c * n + j];
+                int iRow = i * n;
+                double s = b[iRow + j];
+                for (int c = i + 1; c < n; c++) s -= a[iRow + c] * x[c * n + j];
                 // Singular pivot: propagate NaN so downstream callers see an
                 // explicit "no solution" sentinel. Matches LuDecomposition.SolveSingle.
-                x[i * n + j] = a[i * n + i] == 0 ? double.NaN : s / a[i * n + i];
+                x[iRow + j] = a[iRow + i] == 0 ? double.NaN : s / a[iRow + i];
             }
         }
-        return x;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double ToDouble<T>(T v)
     {
-        if (typeof(T) == typeof(float)) return (float)(object)v!;
-        if (typeof(T) == typeof(double)) return (double)(object)v!;
+        if (typeof(T) == typeof(float)) return Unsafe.As<T, float>(ref v);
+        if (typeof(T) == typeof(double)) return Unsafe.As<T, double>(ref v);
         throw new NotSupportedException();
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static T FromDouble<T>(double v)
     {
-        if (typeof(T) == typeof(float)) return (T)(object)(float)v;
-        if (typeof(T) == typeof(double)) return (T)(object)v;
+        if (typeof(T) == typeof(float))
+        {
+            float f = (float)v;
+            return Unsafe.As<float, T>(ref f);
+        }
+        if (typeof(T) == typeof(double))
+        {
+            return Unsafe.As<double, T>(ref v);
+        }
         throw new NotSupportedException();
     }
 }

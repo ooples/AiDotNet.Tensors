@@ -192,7 +192,7 @@ public sealed class GpuGeneralAndServingWave8Tests : IClassFixture<DirectGpuTens
             {
                 DirectPtxFeatureGate.Solver4x4ExperimentOverride = true;
                 Skip.IfNot(cuda.IsDirectPtxSolver4x4Enabled(DirectPtxSolver4x4Operation.TriangularSolveVectorUpper),
-                    "Direct-PTX 4x4 triangular solve is not implemented for this CUDA architecture.");
+                    "Direct-PTX 4x4 triangular solve is admitted only on SM86.");
             }
 
             var rng = new Random(803);
