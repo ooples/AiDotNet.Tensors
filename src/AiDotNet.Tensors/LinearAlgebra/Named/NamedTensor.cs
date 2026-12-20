@@ -165,43 +165,46 @@ public sealed class NamedTensor<T>
                 throw new InvalidOperationException(
                     $"AlignAs requires fully-named source tensor; axis {i} is unnamed.");
         // Subset path: every name in `this` exists in `other` ⇒ permute then unsqueeze.
-        var orderedSelfNames = new List<string>();
-        var orderedSelfDims = new List<int>();
-        for (int i = 0; i < other.Rank; i++)
+        int selfRank = Rank;
+        int otherRank = other.Rank;
+        var perm = new int[selfRank];
+        var dstPositions = new int[selfRank];
+        int matched = 0;
+        for (int i = 0; i < otherRank; i++)
         {
             string? n = other.Names[i];
             if (n is null) continue;
             int srcIdx = Array.IndexOf(Names, n);
             if (srcIdx >= 0)
             {
-                orderedSelfNames.Add(n);
-                orderedSelfDims.Add(srcIdx);
+                if (matched < selfRank)
+                {
+                    perm[matched] = srcIdx;
+                    dstPositions[matched] = i;
+                }
+                matched++;
             }
         }
-        if (orderedSelfNames.Count != Rank)
+        if (matched != selfRank)
             throw new InvalidOperationException(
                 "AlignAs requires every name in this tensor to appear in `other`.");
 
         // Permute existing dims into the order they appear in `other`,
         // then build a new tensor whose shape is `other.Shape` with
         // 1s in positions where `this` has no axis.
-        var perm = orderedSelfDims.ToArray();
         var permutedTensor = PermuteTensor(Tensor, perm);
 
         // Build broadcast-1 shape — copy permuted into the matching
         // positions, leave 1 elsewhere.
-        var newShape = new int[other.Rank];
-        var newNames = new string?[other.Rank];
-        for (int i = 0; i < other.Rank; i++)
+        var newShape = new int[otherRank];
+        var newNames = new string?[otherRank];
+        for (int i = 0; i < otherRank; i++)
         {
             newShape[i] = 1;
             newNames[i] = other.Names[i];
         }
-        for (int i = 0; i < orderedSelfNames.Count; i++)
-        {
-            int dst = Array.IndexOf(other.Names, orderedSelfNames[i]);
-            newShape[dst] = permutedTensor._shape[i];
-        }
+        for (int i = 0; i < selfRank; i++)
+            newShape[dstPositions[i]] = permutedTensor._shape[i];
         var reshaped = new Tensor<T>(newShape);
         using var permutedTensorKeep1 = new KeepAliveScope(permutedTensor);
         using var reshapedKeep1 = new KeepAliveScope(reshaped);
@@ -327,22 +330,61 @@ public sealed class NamedTensor<T>
         // For views/slices with non-default strides we'd permute the
         // wrong elements.
         var oldStrides = tensor._strides;
-        var indices = new int[perm.Length];
+        int rank = perm.Length;
+        int totalLen = tensor.Length;
+        if (totalLen == 0) return result;
 
-        for (int linear = 0; linear < tensor.Length; linear++)
+        if (rank == 2)
         {
-            // Decompose linear → multi-index in NEW shape.
-            int rem = linear;
-            for (int d = perm.Length - 1; d >= 0; d--)
+            int d0 = newShape[0], d1 = newShape[1];
+            int s0 = oldStrides[perm[0]], s1 = oldStrides[perm[1]];
+            int dstIdx = 0;
+            for (int i0 = 0; i0 < d0; i0++)
             {
-                indices[d] = rem % newShape[d];
-                rem /= newShape[d];
+                int srcRow = i0 * s0;
+                for (int i1 = 0; i1 < d1; i1++)
+                    dst[dstIdx++] = src[srcRow + i1 * s1];
             }
-            // Map new-index → old-index via inverse permutation.
-            int srcLinear = 0;
-            for (int d = 0; d < perm.Length; d++)
-                srcLinear += indices[d] * oldStrides[perm[d]];
-            dst[linear] = src[srcLinear];
+            return result;
+        }
+
+        // Odometer traversal: eliminates per-element division/modulo and inner dot products.
+        var permStrides = new int[rank];
+        for (int d = 0; d < rank; d++) permStrides[d] = oldStrides[perm[d]];
+        var indices = new int[rank];
+        int lastDim = rank - 1;
+        int innerLen = newShape[lastDim];
+        int innerStride = permStrides[lastDim];
+        int outerCount = totalLen / innerLen;
+        int srcBase = 0;
+        int dstOffset = 0;
+
+        for (int outer = 0; outer < outerCount; outer++)
+        {
+            if (innerStride == 1)
+            {
+                src.Slice(srcBase, innerLen).CopyTo(dst.Slice(dstOffset, innerLen));
+            }
+            else
+            {
+                int sIdx = srcBase;
+                for (int k = 0; k < innerLen; k++)
+                {
+                    dst[dstOffset + k] = src[sIdx];
+                    sIdx += innerStride;
+                }
+            }
+            dstOffset += innerLen;
+
+            // Advance odometer over dims [0 .. lastDim - 1].
+            for (int d = lastDim - 1; d >= 0; d--)
+            {
+                indices[d]++;
+                srcBase += permStrides[d];
+                if (indices[d] < newShape[d]) break;
+                srcBase -= indices[d] * permStrides[d];
+                indices[d] = 0;
+            }
         }
         return result;
     }
@@ -361,8 +403,23 @@ public sealed class NamedTensor<T>
 
     private static void EnsureNoDuplicateNames(string?[] names)
     {
-        var seen = new HashSet<string>();
-        for (int i = 0; i < names.Length; i++)
+        int len = names.Length;
+        if (len <= 8)
+        {
+            for (int i = 0; i < len; i++)
+            {
+                string? ni = names[i];
+                if (ni is null) continue;
+                for (int j = i + 1; j < len; j++)
+                {
+                    if (string.Equals(ni, names[j], StringComparison.Ordinal))
+                        throw new ArgumentException($"Duplicate axis name '{ni}'.", nameof(names));
+                }
+            }
+            return;
+        }
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < len; i++)
         {
             string? n = names[i];
             if (n is null) continue;

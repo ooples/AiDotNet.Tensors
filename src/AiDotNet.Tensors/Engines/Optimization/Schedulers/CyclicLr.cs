@@ -68,13 +68,17 @@ public sealed class CyclicLr : LrScheduler
         double cycleScale = Mode switch
         {
             CyclicMode.Triangular  => 1.0,
-            CyclicMode.Triangular2 => 1.0 / Math.Pow(2, cycle),
+            CyclicMode.Triangular2 => cycle < 63 ? 1.0 / (1UL << cycle) : Math.Pow(2.0, -cycle),
             CyclicMode.ExpRange    => Math.Pow(Gamma, LastEpoch),
             _ => 1.0,
         };
         double lr = BaseLr + amplitude * scale * cycleScale;
         var lrs = new double[BaseLrs.Length];
+#if NET5_0_OR_GREATER
+        Array.Fill(lrs, lr);
+#else
         for (int i = 0; i < lrs.Length; i++) lrs[i] = lr;
+#endif
         return lrs;
     }
 }
@@ -154,7 +158,11 @@ public sealed class OneCycleLr : LrScheduler
             lr = _finalLr;
         }
         var lrs = new double[BaseLrs.Length];
+#if NET5_0_OR_GREATER
+        Array.Fill(lrs, lr);
+#else
         for (int i = 0; i < lrs.Length; i++) lrs[i] = lr;
+#endif
         return lrs;
     }
 

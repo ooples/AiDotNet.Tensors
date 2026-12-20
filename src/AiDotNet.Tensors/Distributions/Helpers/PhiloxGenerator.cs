@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 
 namespace AiDotNet.Tensors.Distributions.Helpers;
 
@@ -24,7 +25,7 @@ public sealed class PhiloxGenerator : Random
     private readonly ulong _seed;
     private ulong _subKey;
     private uint _bufRemaining;
-    private readonly uint[] _buffer = new uint[4];
+    private uint _b0, _b1, _b2, _b3;
 
     /// <summary>Build a Philox generator with the given 64-bit seed and per-stream subkey.</summary>
     public PhiloxGenerator(ulong seed, ulong subKey = 0UL)
@@ -91,10 +92,31 @@ public sealed class PhiloxGenerator : Random
     public override double NextDouble()
     {
         // 53-bit mantissa: combine two 32-bit uniforms.
-        ulong hi = NextUInt32();
-        ulong lo = NextUInt32();
+        const double InvTwoTo53 = 1.0 / (1UL << 53);
+        ulong hi, lo;
+        uint rem = _bufRemaining;
+        if (rem >= 2)
+        {
+            if (rem == 4) { hi = _b3; lo = _b2; _bufRemaining = 2; }
+            else if (rem == 3) { hi = _b2; lo = _b1; _bufRemaining = 1; }
+            else { hi = _b1; lo = _b0; _bufRemaining = 0; }
+        }
+        else if (rem == 0)
+        {
+            FillBuffer();
+            hi = _b3;
+            lo = _b2;
+            _bufRemaining = 2;
+        }
+        else
+        {
+            hi = _b0;
+            FillBuffer();
+            lo = _b3;
+            _bufRemaining = 3;
+        }
         ulong bits = (hi << 21) | (lo >> 11);
-        return bits * (1.0 / (1UL << 53));
+        return bits * InvTwoTo53;
     }
 
     /// <inheritdoc />
@@ -104,6 +126,7 @@ public sealed class PhiloxGenerator : Random
         for (int i = 0; i < buffer.Length; i++) buffer[i] = (byte)NextUInt32();
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private uint NextUInt32()
     {
         if (_bufRemaining == 0)
@@ -111,7 +134,14 @@ public sealed class PhiloxGenerator : Random
             FillBuffer();
             _bufRemaining = 4;
         }
-        return _buffer[--_bufRemaining];
+        uint idx = --_bufRemaining;
+        return idx switch
+        {
+            3 => _b3,
+            2 => _b2,
+            1 => _b1,
+            _ => _b0,
+        };
     }
 
     private void FillBuffer()
@@ -146,7 +176,7 @@ public sealed class PhiloxGenerator : Random
             k0 += W0; k1 += W1;
         }
 
-        _buffer[0] = c0; _buffer[1] = c1; _buffer[2] = c2; _buffer[3] = c3;
+        _b0 = c0; _b1 = c1; _b2 = c2; _b3 = c3;
         _counter++;
     }
 }
