@@ -1,3 +1,9 @@
+using System;
+using System.Buffers;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
 namespace AiDotNet.Tensors.NumericOperations;
 
 /// <summary>
@@ -58,19 +64,67 @@ public static class SmoothQuant
 
         int c = activationAbsMax.Length;
         var s = new float[c];
-        for (int j = 0; j < c; j++)
+        float inv = 1f / eps;
+        if (alpha == 0.5f)
         {
-            float ax = Math.Max(activationAbsMax[j], eps);
-            float wx = Math.Max(weightAbsMax[j], eps);
-            // Clamp result to [eps, 1/eps] so a degenerate column doesn't
-            // produce NaN / Inf downstream.
-            float v = (float)(Math.Pow(ax, alpha) / Math.Pow(wx, 1 - alpha));
-            if (float.IsNaN(v) || float.IsInfinity(v)) v = 1f;
-            // Manual clamp for net471 compatibility (Math.Clamp is net5+).
-            float inv = 1f / eps;
-            if (v < eps) v = eps;
-            else if (v > inv) v = inv;
-            s[j] = v;
+            for (int j = 0; j < c; j++)
+            {
+                float ax = Math.Max(activationAbsMax[j], eps);
+                float wx = Math.Max(weightAbsMax[j], eps);
+                // s_j = sqrt(ax / wx) avoids two Math.Pow calls on the default LLM path.
+#if NET5_0_OR_GREATER
+                float v = MathF.Sqrt(ax / wx);
+#else
+                float v = (float)Math.Sqrt((double)ax / wx);
+#endif
+                if (float.IsNaN(v) || float.IsInfinity(v)) v = 1f;
+                if (v < eps) v = eps;
+                else if (v > inv) v = inv;
+                s[j] = v;
+            }
+        }
+        else if (alpha == 0f)
+        {
+            for (int j = 0; j < c; j++)
+            {
+                float ax = Math.Max(activationAbsMax[j], eps);
+                float wx = Math.Max(weightAbsMax[j], eps);
+                float v = float.IsNaN(ax) ? float.NaN : 1f / wx;
+                if (float.IsNaN(v) || float.IsInfinity(v)) v = 1f;
+                if (v < eps) v = eps;
+                else if (v > inv) v = inv;
+                s[j] = v;
+            }
+        }
+        else if (alpha == 1f)
+        {
+            for (int j = 0; j < c; j++)
+            {
+                float ax = Math.Max(activationAbsMax[j], eps);
+                float wx = Math.Max(weightAbsMax[j], eps);
+                float v = float.IsNaN(wx) ? float.NaN : ax;
+                if (float.IsNaN(v) || float.IsInfinity(v)) v = 1f;
+                if (v < eps) v = eps;
+                else if (v > inv) v = inv;
+                s[j] = v;
+            }
+        }
+        else
+        {
+            double oneMinusAlpha = 1.0 - alpha;
+            for (int j = 0; j < c; j++)
+            {
+                float ax = Math.Max(activationAbsMax[j], eps);
+                float wx = Math.Max(weightAbsMax[j], eps);
+                // Clamp result to [eps, 1/eps] so a degenerate column doesn't
+                // produce NaN / Inf downstream.
+                float v = (float)(Math.Pow(ax, alpha) / Math.Pow(wx, oneMinusAlpha));
+                if (float.IsNaN(v) || float.IsInfinity(v)) v = 1f;
+                // Manual clamp for net471 compatibility (Math.Clamp is net5+).
+                if (v < eps) v = eps;
+                else if (v > inv) v = inv;
+                s[j] = v;
+            }
         }
         return s;
     }
@@ -98,12 +152,10 @@ public static class SmoothQuant
         if (weights.Length < required)
             throw new ArgumentException(
                 $"weights length {weights.Length} < outC*inC = {required}.", nameof(weights));
-        for (int i = 0; i < outC; i++)
-        {
-            int rowBase = i * inC;
-            for (int j = 0; j < inC; j++)
-                weights[rowBase + j] *= smoothingFactor[j];
-        }
+        if (outC == 0 || inC == 0)
+            return;
+
+        MultiplyRowsInPlace(weights, outC, inC, smoothingFactor);
     }
 
     /// <summary>
@@ -126,11 +178,35 @@ public static class SmoothQuant
             throw new ArgumentException(
                 $"activations length {activations.Length} < batch*inC = {required}.",
                 nameof(activations));
-        for (int n = 0; n < batch; n++)
+        if (batch == 0 || inC == 0)
+            return;
+
+        if (batch == 1)
         {
-            int rowBase = n * inC;
-            for (int j = 0; j < inC; j++)
-                activations[rowBase + j] /= smoothingFactor[j];
+            DivideRowInPlace(activations, inC, smoothingFactor);
+            return;
+        }
+
+        // Precompute 1/s[j] once so the batch*inC loop uses SIMD multiplies instead of divisions.
+        if (inC <= 256)
+        {
+            Span<float> invS = stackalloc float[inC];
+            ComputeReciprocals(smoothingFactor, invS);
+            MultiplyRowsInPlace(activations, batch, inC, invS);
+        }
+        else
+        {
+            float[] rented = ArrayPool<float>.Shared.Rent(inC);
+            try
+            {
+                Span<float> invS = rented.AsSpan(0, inC);
+                ComputeReciprocals(smoothingFactor, invS);
+                MultiplyRowsInPlace(activations, batch, inC, invS);
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(rented);
+            }
         }
     }
 
@@ -151,15 +227,112 @@ public static class SmoothQuant
             throw new ArgumentException(
                 $"data length {data.Length} < rows*cols = {required}.", nameof(data));
         var result = new float[cols];
+        if (rows == 0 || cols == 0)
+            return result;
+
+        int vecWidth = Vector<float>.Count;
+        int simdEnd = cols - (cols % vecWidth);
+        ref float dataRef = ref MemoryMarshal.GetReference(data);
+        ref float resRef = ref result[0];
+
         for (int i = 0; i < rows; i++)
         {
             int rowBase = i * cols;
-            for (int j = 0; j < cols; j++)
+            int j = 0;
+            if (Vector.IsHardwareAccelerated && simdEnd > 0)
             {
-                float a = Math.Abs(data[rowBase + j]);
-                if (a > result[j]) result[j] = a;
+                for (; j < simdEnd; j += vecWidth)
+                {
+                    var vData = Unsafe.ReadUnaligned<Vector<float>>(
+                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dataRef, rowBase + j)));
+                    var vRes = Unsafe.ReadUnaligned<Vector<float>>(
+                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref resRef, j)));
+                    var vMax = Vector.Max(vRes, Vector.Abs(vData));
+                    Unsafe.WriteUnaligned(
+                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref resRef, j)), vMax);
+                }
+            }
+            for (; j < cols; j++)
+            {
+                float a = Math.Abs(Unsafe.Add(ref dataRef, rowBase + j));
+                ref float r = ref Unsafe.Add(ref resRef, j);
+                if (a > r) r = a;
             }
         }
         return result;
+    }
+
+    private static void ComputeReciprocals(ReadOnlySpan<float> src, Span<float> dst)
+    {
+        int n = src.Length;
+        int vecWidth = Vector<float>.Count;
+        int j = 0;
+        if (Vector.IsHardwareAccelerated && n >= vecWidth)
+        {
+            var vOne = Vector<float>.One;
+            int simdEnd = n - (n % vecWidth);
+            ref float srcRef = ref MemoryMarshal.GetReference(src);
+            ref float dstRef = ref MemoryMarshal.GetReference(dst);
+            for (; j < simdEnd; j += vecWidth)
+            {
+                var v = Unsafe.ReadUnaligned<Vector<float>>(
+                    ref Unsafe.As<float, byte>(ref Unsafe.Add(ref srcRef, j)));
+                Unsafe.WriteUnaligned(
+                    ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, j)), vOne / v);
+            }
+        }
+        for (; j < n; j++)
+            dst[j] = 1f / src[j];
+    }
+
+    private static void DivideRowInPlace(Span<float> row, int cols, ReadOnlySpan<float> denom)
+    {
+        int vecWidth = Vector<float>.Count;
+        int j = 0;
+        if (Vector.IsHardwareAccelerated && cols >= vecWidth)
+        {
+            int simdEnd = cols - (cols % vecWidth);
+            ref float rowRef = ref MemoryMarshal.GetReference(row);
+            ref float denRef = ref MemoryMarshal.GetReference(denom);
+            for (; j < simdEnd; j += vecWidth)
+            {
+                var vR = Unsafe.ReadUnaligned<Vector<float>>(
+                    ref Unsafe.As<float, byte>(ref Unsafe.Add(ref rowRef, j)));
+                var vD = Unsafe.ReadUnaligned<Vector<float>>(
+                    ref Unsafe.As<float, byte>(ref Unsafe.Add(ref denRef, j)));
+                Unsafe.WriteUnaligned(
+                    ref Unsafe.As<float, byte>(ref Unsafe.Add(ref rowRef, j)), vR / vD);
+            }
+        }
+        for (; j < cols; j++)
+            row[j] /= denom[j];
+    }
+
+    private static void MultiplyRowsInPlace(Span<float> matrix, int rows, int cols, ReadOnlySpan<float> scale)
+    {
+        int vecWidth = Vector<float>.Count;
+        int simdEnd = cols - (cols % vecWidth);
+        ref float matRef = ref MemoryMarshal.GetReference(matrix);
+        ref float scaleRef = ref MemoryMarshal.GetReference(scale);
+
+        for (int i = 0; i < rows; i++)
+        {
+            int rowBase = i * cols;
+            int j = 0;
+            if (Vector.IsHardwareAccelerated && simdEnd > 0)
+            {
+                for (; j < simdEnd; j += vecWidth)
+                {
+                    var vM = Unsafe.ReadUnaligned<Vector<float>>(
+                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref matRef, rowBase + j)));
+                    var vS = Unsafe.ReadUnaligned<Vector<float>>(
+                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref scaleRef, j)));
+                    Unsafe.WriteUnaligned(
+                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref matRef, rowBase + j)), vM * vS);
+                }
+            }
+            for (; j < cols; j++)
+                Unsafe.Add(ref matRef, rowBase + j) *= Unsafe.Add(ref scaleRef, j);
+        }
     }
 }

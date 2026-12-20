@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using AiDotNet.Tensors.Engines.Simd;
 using AiDotNet.Tensors.Helpers;
@@ -126,29 +127,57 @@ internal sealed class CompiledMlp
         // that RunLayerGemm uses between BlasManagedMaxSmallRows and BlasManagedMinRows. Batch 1 no longer reaches the
         // cached-B route, so without the second warmup the first intermediate batch paid every layer's PackB. Outputs
         // discarded.
-        var dummyIn = new float[inF[0]];
-        var dummyOut = new float[plan.OutputFeatures];
-        plan.Run(dummyIn, 1, dummyOut);
+        var pool = ArrayPool<float>.Shared;
+        float[] dummyIn = pool.Rent(inF[0]);
+        float[] dummyOut = pool.Rent(plan.OutputFeatures);
+        try
+        {
+            Array.Clear(dummyIn, 0, inF[0]);
+            plan.Run(dummyIn, 1, dummyOut);
+        }
+        finally
+        {
+            pool.Return(dummyIn);
+            pool.Return(dummyOut);
+        }
+
         int warmRows = BlasManagedMaxSmallRows + 1;
         if (maxBatch >= warmRows)
         {
-            var warmA = new float[warmRows * maxIn(inF)];
-            var warmC = new float[warmRows * maxN];
-            for (int i = 0; i < layers; i++)
-                SimdGemm.SgemmWithCachedB(warmA.AsSpan(0, warmRows * inF[i]), w[i], warmC.AsSpan(0, warmRows * outF[i]),
-                    warmRows, inF[i], outF[i]);
+            int warmALen = warmRows * maxIn(inF);
+            int warmCLen = warmRows * maxN;
+            float[] warmA = pool.Rent(warmALen);
+            float[] warmC = pool.Rent(warmCLen);
+            try
+            {
+                Array.Clear(warmA, 0, warmALen);
+                for (int i = 0; i < layers; i++)
+                    SimdGemm.SgemmWithCachedB(warmA.AsSpan(0, warmRows * inF[i]), w[i], warmC.AsSpan(0, warmRows * outF[i]),
+                        warmRows, inF[i], outF[i]);
+            }
+            finally
+            {
+                pool.Return(warmA);
+                pool.Return(warmC);
+            }
         }
         return plan;
 
         // The widest layer input, or 0 for no layers.
-        static int maxIn(int[] features) => System.Linq.Enumerable.Aggregate(features, 0, Math.Max);
+        static int maxIn(int[] features)
+        {
+            int max = 0;
+            for (int i = 0; i < features.Length; i++)
+                if (features[i] > max) max = features[i];
+            return max;
+        }
     }
 
     /// <summary>
     /// Runs the forward pass for <paramref name="batch"/> rows. <paramref name="input"/>
     /// is [batch, InputFeatures] row-major; <paramref name="output"/> receives
-    /// [batch, OutputFeatures]. Allocation-free in steady state (one final copy
-    /// of the result buffer into <paramref name="output"/>).
+    /// [batch, OutputFeatures]. Allocation-free in steady state (writes the final
+    /// layer directly into <paramref name="output"/> when unaliased).
     /// </summary>
     public void Run(float[] input, int batch, float[] output)
     {
@@ -166,13 +195,26 @@ internal sealed class CompiledMlp
         lock (_runGate)
         {
             int layers = _weights.Length;
+            int lastLayer = layers - 1;
             float[] src = input;
             int curK = _inFeat[0];
+            bool wroteDirectToOutput = false;
             // Ping-pong: layer i writes into dst, which becomes the next src.
+            // On the final layer, write directly into output when it does not alias src,
+            // avoiding an extra [batch, OutputFeatures] Array.Copy.
             for (int i = 0; i < layers; i++)
             {
                 int n = _outFeat[i];
-                float[] dst = (i % 2 == 0) ? _bufA : _bufB;   // src=input(layer0) → bufA → bufB → bufA …
+                float[] dst;
+                if (i == lastLayer && !ReferenceEquals(output, src))
+                {
+                    dst = output;
+                    wroteDirectToOutput = true;
+                }
+                else
+                {
+                    dst = (i % 2 == 0) ? _bufA : _bufB;   // src=input(layer0) → bufA → bufB → bufA …
+                }
 
                 RunLayerGemm(src, _weights[i], dst, batch, curK, n);
 
@@ -184,8 +226,9 @@ internal sealed class CompiledMlp
                 curK = n;
             }
 
-            // src now holds the final layer output in a ping-pong buffer; copy out.
-            Array.Copy(src, 0, output, 0, batch * OutputFeatures);
+            // Only copy out when the final layer could not write directly to output (e.g. single-layer in-place alias).
+            if (!wroteDirectToOutput)
+                Array.Copy(src, 0, output, 0, batch * OutputFeatures);
         }
     }
 

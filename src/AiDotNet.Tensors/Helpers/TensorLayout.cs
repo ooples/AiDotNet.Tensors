@@ -1,3 +1,6 @@
+using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Helpers;
@@ -46,25 +49,7 @@ public static class TensorLayout
         using var dstLease = nhwc.LeaseWritable();
         var dst = dstLease.Span;
 
-        for (int batch = 0; batch < n; batch++)
-        {
-            int srcBatchOffset = batch * c * h * w;
-            int dstBatchOffset = batch * h * w * c;
-
-            for (int y = 0; y < h; y++)
-            {
-                for (int x = 0; x < w; x++)
-                {
-                    int dstPixel = dstBatchOffset + (y * w + x) * c;
-                    for (int ch = 0; ch < c; ch++)
-                    {
-                        int srcIdx = srcBatchOffset + ch * h * w + y * w + x;
-                        dst[dstPixel + ch] = src[srcIdx];
-                    }
-                }
-            }
-        }
-
+        TransposeNchwToNhwc(src, dst, n, c, h * w);
         return nhwc;
     }
 
@@ -87,25 +72,7 @@ public static class TensorLayout
         using var dstLease = nchw.LeaseWritable();
         var dst = dstLease.Span;
 
-        for (int batch = 0; batch < n; batch++)
-        {
-            int srcBatchOffset = batch * h * w * c;
-            int dstBatchOffset = batch * c * h * w;
-
-            for (int y = 0; y < h; y++)
-            {
-                for (int x = 0; x < w; x++)
-                {
-                    int srcPixel = srcBatchOffset + (y * w + x) * c;
-                    for (int ch = 0; ch < c; ch++)
-                    {
-                        int dstIdx = dstBatchOffset + ch * h * w + y * w + x;
-                        dst[dstIdx] = src[srcPixel + ch];
-                    }
-                }
-            }
-        }
-
+        TransposeNhwcToNchw(src, dst, n, h * w, c);
         return nchw;
     }
 
@@ -130,23 +97,7 @@ public static class TensorLayout
         using var dstLease = destination.LeaseWritable();
         var dst = dstLease.Span;
 
-        for (int batch = 0; batch < n; batch++)
-        {
-            int srcBatchOffset = batch * c * h * w;
-            int dstBatchOffset = batch * h * w * c;
-
-            for (int y = 0; y < h; y++)
-            {
-                for (int x = 0; x < w; x++)
-                {
-                    int dstPixel = dstBatchOffset + (y * w + x) * c;
-                    for (int ch = 0; ch < c; ch++)
-                    {
-                        dst[dstPixel + ch] = src[srcBatchOffset + ch * h * w + y * w + x];
-                    }
-                }
-            }
-        }
+        TransposeNchwToNhwc(src, dst, n, c, h * w);
     }
 
     /// <summary>
@@ -171,19 +122,85 @@ public static class TensorLayout
         using var dstLease = destination.LeaseWritable();
         var dst = dstLease.Span;
 
+        TransposeNhwcToNchw(src, dst, n, h * w, c);
+    }
+
+    private const int TileSize = 16;
+
+    private static void TransposeNchwToNhwc<T>(ReadOnlySpan<T> src, Span<T> dst, int n, int c, int hw)
+    {
+        int batchStride = c * hw;
+        if (n == 0 || batchStride == 0)
+            return;
+
+        if (c == 1 || hw == 1)
+        {
+            src.Slice(0, n * batchStride).CopyTo(dst);
+            return;
+        }
+
+        ref T srcRef = ref MemoryMarshal.GetReference(src);
+        ref T dstRef = ref MemoryMarshal.GetReference(dst);
+
         for (int batch = 0; batch < n; batch++)
         {
-            int srcBatchOffset = batch * h * w * c;
-            int dstBatchOffset = batch * c * h * w;
-
-            for (int y = 0; y < h; y++)
+            int batchOffset = batch * batchStride;
+            for (int c0 = 0; c0 < c; c0 += TileSize)
             {
-                for (int x = 0; x < w; x++)
+                int cEnd = c0 + TileSize;
+                if (cEnd > c) cEnd = c;
+                for (int s0 = 0; s0 < hw; s0 += TileSize)
                 {
-                    int srcPixel = srcBatchOffset + (y * w + x) * c;
-                    for (int ch = 0; ch < c; ch++)
+                    int sEnd = s0 + TileSize;
+                    if (sEnd > hw) sEnd = hw;
+                    for (int ch = c0; ch < cEnd; ch++)
                     {
-                        dst[dstBatchOffset + ch * h * w + y * w + x] = src[srcPixel + ch];
+                        int srcRow = batchOffset + ch * hw;
+                        int dstCol = batchOffset + ch;
+                        for (int s = s0; s < sEnd; s++)
+                        {
+                            Unsafe.Add(ref dstRef, dstCol + s * c) = Unsafe.Add(ref srcRef, srcRow + s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void TransposeNhwcToNchw<T>(ReadOnlySpan<T> src, Span<T> dst, int n, int hw, int c)
+    {
+        int batchStride = c * hw;
+        if (n == 0 || batchStride == 0)
+            return;
+
+        if (c == 1 || hw == 1)
+        {
+            src.Slice(0, n * batchStride).CopyTo(dst);
+            return;
+        }
+
+        ref T srcRef = ref MemoryMarshal.GetReference(src);
+        ref T dstRef = ref MemoryMarshal.GetReference(dst);
+
+        for (int batch = 0; batch < n; batch++)
+        {
+            int batchOffset = batch * batchStride;
+            for (int c0 = 0; c0 < c; c0 += TileSize)
+            {
+                int cEnd = c0 + TileSize;
+                if (cEnd > c) cEnd = c;
+                for (int s0 = 0; s0 < hw; s0 += TileSize)
+                {
+                    int sEnd = s0 + TileSize;
+                    if (sEnd > hw) sEnd = hw;
+                    for (int ch = c0; ch < cEnd; ch++)
+                    {
+                        int dstRow = batchOffset + ch * hw;
+                        int srcCol = batchOffset + ch;
+                        for (int s = s0; s < sEnd; s++)
+                        {
+                            Unsafe.Add(ref dstRef, dstRow + s) = Unsafe.Add(ref srcRef, srcCol + s * c);
+                        }
                     }
                 }
             }
