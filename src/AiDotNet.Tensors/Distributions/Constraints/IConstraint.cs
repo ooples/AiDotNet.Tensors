@@ -1,4 +1,9 @@
 using System;
+using System.Numerics;
+#if NET8_0_OR_GREATER
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+#endif
 
 namespace AiDotNet.Tensors.Distributions.Constraints;
 
@@ -36,10 +41,46 @@ public sealed class PositiveConstraint : IConstraint
     /// <inheritdoc />
     public bool[] Check(float[] values)
     {
-        var ok = new bool[values.Length];
-        for (int i = 0; i < values.Length; i++) ok[i] = values[i] > 0f;
+        int n = values.Length;
+        var ok = new bool[n];
+        int i = 0;
+#if NET8_0_OR_GREATER
+        if (Avx.IsSupported && n >= 8)
+        {
+            unsafe
+            {
+                fixed (float* pVal = values)
+                fixed (bool* pOk = ok)
+                {
+                    var vZero = Vector256<float>.Zero;
+                    int limit = n & ~7;
+                    for (; i < limit; i += 8)
+                    {
+                        int m = Avx.MoveMask(Avx.CompareGreaterThan(Avx.LoadVector256(pVal + i), vZero));
+                        if (m == 0xFF) *(ulong*)(pOk + i) = 0x0101010101010101UL;
+                        else if (m != 0) WriteMask8(pOk + i, m);
+                    }
+                }
+            }
+        }
+#endif
+        for (; i < n; i++) ok[i] = values[i] > 0f;
         return ok;
     }
+
+#if NET8_0_OR_GREATER
+    internal static unsafe void WriteMask8(bool* dst, int m)
+    {
+        dst[0] = (m & 1) != 0;
+        dst[1] = (m & 2) != 0;
+        dst[2] = (m & 4) != 0;
+        dst[3] = (m & 8) != 0;
+        dst[4] = (m & 16) != 0;
+        dst[5] = (m & 32) != 0;
+        dst[6] = (m & 64) != 0;
+        dst[7] = (m & 128) != 0;
+    }
+#endif
 }
 
 /// <summary>Non-negative: x ≥ 0.</summary>
@@ -50,8 +91,30 @@ public sealed class NonNegativeConstraint : IConstraint
     /// <inheritdoc />
     public bool[] Check(float[] values)
     {
-        var ok = new bool[values.Length];
-        for (int i = 0; i < values.Length; i++) ok[i] = values[i] >= 0f;
+        int n = values.Length;
+        var ok = new bool[n];
+        int i = 0;
+#if NET8_0_OR_GREATER
+        if (Avx.IsSupported && n >= 8)
+        {
+            unsafe
+            {
+                fixed (float* pVal = values)
+                fixed (bool* pOk = ok)
+                {
+                    var vZero = Vector256<float>.Zero;
+                    int limit = n & ~7;
+                    for (; i < limit; i += 8)
+                    {
+                        int m = Avx.MoveMask(Avx.CompareGreaterThanOrEqual(Avx.LoadVector256(pVal + i), vZero));
+                        if (m == 0xFF) *(ulong*)(pOk + i) = 0x0101010101010101UL;
+                        else if (m != 0) PositiveConstraint.WriteMask8(pOk + i, m);
+                    }
+                }
+            }
+        }
+#endif
+        for (; i < n; i++) ok[i] = values[i] >= 0f;
         return ok;
     }
 }
@@ -64,8 +127,33 @@ public sealed class UnitIntervalConstraint : IConstraint
     /// <inheritdoc />
     public bool[] Check(float[] values)
     {
-        var ok = new bool[values.Length];
-        for (int i = 0; i < values.Length; i++) ok[i] = values[i] > 0f && values[i] < 1f;
+        int n = values.Length;
+        var ok = new bool[n];
+        int i = 0;
+#if NET8_0_OR_GREATER
+        if (Avx.IsSupported && n >= 8)
+        {
+            unsafe
+            {
+                fixed (float* pVal = values)
+                fixed (bool* pOk = ok)
+                {
+                    var vZero = Vector256<float>.Zero;
+                    var vOne = Vector256.Create(1f);
+                    int limit = n & ~7;
+                    for (; i < limit; i += 8)
+                    {
+                        var v = Avx.LoadVector256(pVal + i);
+                        var cmp = Avx.And(Avx.CompareGreaterThan(v, vZero), Avx.CompareLessThan(v, vOne));
+                        int m = Avx.MoveMask(cmp);
+                        if (m == 0xFF) *(ulong*)(pOk + i) = 0x0101010101010101UL;
+                        else if (m != 0) PositiveConstraint.WriteMask8(pOk + i, m);
+                    }
+                }
+            }
+        }
+#endif
+        for (; i < n; i++) ok[i] = values[i] > 0f && values[i] < 1f;
         return ok;
     }
 }
@@ -86,8 +174,33 @@ public sealed class IntervalConstraint : IConstraint
     /// <inheritdoc />
     public bool[] Check(float[] values)
     {
-        var ok = new bool[values.Length];
-        for (int i = 0; i < values.Length; i++) ok[i] = values[i] >= Low && values[i] <= High;
+        int n = values.Length;
+        var ok = new bool[n];
+        int i = 0;
+#if NET8_0_OR_GREATER
+        if (Avx.IsSupported && n >= 8)
+        {
+            unsafe
+            {
+                fixed (float* pVal = values)
+                fixed (bool* pOk = ok)
+                {
+                    var vLow = Vector256.Create(Low);
+                    var vHigh = Vector256.Create(High);
+                    int limit = n & ~7;
+                    for (; i < limit; i += 8)
+                    {
+                        var v = Avx.LoadVector256(pVal + i);
+                        var cmp = Avx.And(Avx.CompareGreaterThanOrEqual(v, vLow), Avx.CompareLessThanOrEqual(v, vHigh));
+                        int m = Avx.MoveMask(cmp);
+                        if (m == 0xFF) *(ulong*)(pOk + i) = 0x0101010101010101UL;
+                        else if (m != 0) PositiveConstraint.WriteMask8(pOk + i, m);
+                    }
+                }
+            }
+        }
+#endif
+        for (; i < n; i++) ok[i] = values[i] >= Low && values[i] <= High;
         return ok;
     }
 }
@@ -261,14 +374,37 @@ public sealed class SimplexConstraint : IConstraint
             throw new ArgumentException($"values.Length ({values.Length}) must be a multiple of EventSize ({EventSize}).");
         int batch = values.Length / EventSize;
         var ok = new bool[batch];
+        int simdWidth = Vector<float>.Count;
+        var vZero = Vector<float>.Zero;
         for (int b = 0; b < batch; b++)
         {
-            float sum = 0f; bool good = true;
-            for (int i = 0; i < EventSize; i++)
+            int rowOff = b * EventSize;
+            float sum = 0f;
+            bool good = true;
+            int i = 0;
+            if (EventSize >= simdWidth)
             {
-                var v = values[b * EventSize + i];
-                if (v < 0f) { good = false; break; }
-                sum += v;
+                var vSum = Vector<float>.Zero;
+                int limit = EventSize - simdWidth;
+                for (; i <= limit; i += simdWidth)
+                {
+                    var v = new Vector<float>(values, rowOff + i);
+                    if (Vector.LessThanAny(v, vZero)) { good = false; break; }
+                    vSum += v;
+                }
+                if (good)
+                {
+                    for (int lane = 0; lane < simdWidth; lane++) sum += vSum[lane];
+                }
+            }
+            if (good)
+            {
+                for (; i < EventSize; i++)
+                {
+                    var v = values[rowOff + i];
+                    if (v < 0f) { good = false; break; }
+                    sum += v;
+                }
             }
             ok[b] = good && MathF.Abs(sum - 1f) <= Tolerance;
         }

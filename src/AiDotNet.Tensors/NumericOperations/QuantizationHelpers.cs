@@ -1,3 +1,7 @@
+using System.Buffers;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 #if NET8_0_OR_GREATER
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
@@ -94,43 +98,73 @@ public static class QuantizationHelpers
 
         int groups = (src.Length + groupSize - 1) / groupSize;
         var scales = new float[groups];
+        int n = src.Length;
 
         for (int g = 0; g < groups; g++)
         {
             int start = g * groupSize;
-            int end = Math.Min(start + groupSize, src.Length);
+            int end = Math.Min(start + groupSize, n);
+            float absMax = FindAbsMax(src.Slice(start, end - start));
 
-            // Find absmax in this group → symmetric scale.
-            float absMax = 0f;
-            for (int i = start; i < end; i++)
-            {
-                float a = Math.Abs(src[i]);
-                if (a > absMax) absMax = a;
-            }
             // Max int4 magnitude is 7 (use 7 for symmetric, leaves -8
             // unused but avoids tipping the dequant into 8/-8 asymmetry).
             float scale = absMax == 0f ? 1f : absMax / 7f;
             scales[g] = scale;
             float invScale = 1f / scale;
 
-            // Quantize pairs: each byte of dst holds two consecutive ints.
-            for (int i = start; i < end; i++)
+            // Quantize pairs: each byte of dst holds two consecutive ints (groupSize is even so start is even).
+            int i = start;
+            int pairEnd = end - 1;
+            for (; i < pairEnd; i += 2)
             {
-                int q = (int)Math.Round(src[i] * invScale);
-                if (q < PackedInt4.MinValue) q = PackedInt4.MinValue;
-                if (q > PackedInt4.MaxValue) q = PackedInt4.MaxValue;
-
+                int q0 = ClampInt4((int)Math.Round(src[i] * invScale));
+                int q1 = ClampInt4((int)Math.Round(src[i + 1] * invScale));
+                dst[i >> 1] = new PackedInt4((byte)((q0 & 0x0F) | ((q1 & 0x0F) << 4)));
+            }
+            if (i < end)
+            {
+                int q0 = ClampInt4((int)Math.Round(src[i] * invScale));
                 int dstByte = i >> 1;
-                bool hi = (i & 1) == 1;
-                int existing = dst[dstByte].RawValue;
-                int mask = hi ? 0x0F : 0xF0;
-                int shift = hi ? 4 : 0;
-                int merged = (existing & mask) | ((q & 0x0F) << shift);
-                dst[dstByte] = new PackedInt4((byte)merged);
+                dst[dstByte] = new PackedInt4((byte)((dst[dstByte].RawValue & 0xF0) | (q0 & 0x0F)));
             }
         }
 
         return new QuantizationScale(scales, groupSize);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ClampInt4(int q)
+    {
+        if (q < PackedInt4.MinValue) return PackedInt4.MinValue;
+        if (q > PackedInt4.MaxValue) return PackedInt4.MaxValue;
+        return q;
+    }
+
+    private static float FindAbsMax(ReadOnlySpan<float> span)
+    {
+        int len = span.Length;
+        float absMax = 0f;
+        int i = 0;
+        int simdWidth = Vector<float>.Count;
+        if (len >= simdWidth)
+        {
+            ref float srcRef = ref MemoryMarshal.GetReference(span);
+            var vMax = Vector<float>.Zero;
+            int limit = len - simdWidth;
+            for (; i <= limit; i += simdWidth)
+            {
+                var v = Vector.Abs(Unsafe.ReadUnaligned<Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref srcRef, i))));
+                vMax = Vector.Max(vMax, v);
+            }
+            for (int lane = 0; lane < simdWidth; lane++)
+                if (vMax[lane] > absMax) absMax = vMax[lane];
+        }
+        for (; i < len; i++)
+        {
+            float a = Math.Abs(span[i]);
+            if (a > absMax) absMax = a;
+        }
+        return absMax;
     }
 
     /// <summary>
@@ -269,33 +303,74 @@ public static class QuantizationHelpers
             throw new ArgumentException(
                 "groupSize must be 0 (per-tensor) or a multiple of 8.", nameof(groupSize));
 
-        int groups = groupSize == 0 ? 1 : (src.Length + groupSize - 1) / groupSize;
-        int effectiveGroup = groupSize == 0 ? src.Length : groupSize;
+        int n = src.Length;
+        int groups = groupSize == 0 ? 1 : (n + groupSize - 1) / groupSize;
+        int effectiveGroup = groupSize == 0 ? n : groupSize;
         var scales = new float[groups];
+        int simdWidth = Vector<float>.Count;
 
         for (int g = 0; g < groups; g++)
         {
             int start = g * effectiveGroup;
-            int end = Math.Min(start + effectiveGroup, src.Length);
-            // BitNet scale: mean absolute value. Captures the average
-            // magnitude of weights in the group — dequantizing sign(w)
-            // by this scale recovers ~E[|w|] × sign(w).
-            float absSum = 0f;
+            int end = Math.Min(start + effectiveGroup, n);
             int count = end - start;
-            for (int i = start; i < end; i++) absSum += Math.Abs(src[i]);
+            float absSum = 0f;
+            int i = start;
+            if (count >= simdWidth)
+            {
+                ref float srcRef = ref MemoryMarshal.GetReference(src);
+                var vSum = Vector<float>.Zero;
+                int limit = end - simdWidth;
+                for (; i <= limit; i += simdWidth)
+                    vSum += Vector.Abs(Unsafe.ReadUnaligned<Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref srcRef, i))));
+                for (int lane = 0; lane < simdWidth; lane++) absSum += vSum[lane];
+            }
+            for (; i < end; i++) absSum += Math.Abs(src[i]);
             scales[g] = count == 0 ? 0f : absSum / count;
         }
 
         // Pack signs — lane i of byte b holds sign(src[b * 8 + i]).
-        for (int b = 0; b < expectedDst; b++)
+        int fullBytes = n >> 3;
+        int b = 0;
+#if NET8_0_OR_GREATER
+        if (Avx.IsSupported && fullBytes > 0)
+        {
+            unsafe
+            {
+                fixed (float* pSrc = src)
+                fixed (PackedInt1* pDst = dst)
+                {
+                    var vZero = Vector256<float>.Zero;
+                    for (; b < fullBytes; b++)
+                    {
+                        var v = Avx.LoadVector256(pSrc + (b << 3));
+                        int mask = Avx.MoveMask(Avx.CompareGreaterThanOrEqual(v, vZero));
+                        pDst[b] = new PackedInt1((byte)mask);
+                    }
+                }
+            }
+        }
+#endif
+        for (; b < fullBytes; b++)
+        {
+            int baseIdx = b << 3;
+            byte raw = 0;
+            if (src[baseIdx + 0] >= 0f) raw |= 1;
+            if (src[baseIdx + 1] >= 0f) raw |= 2;
+            if (src[baseIdx + 2] >= 0f) raw |= 4;
+            if (src[baseIdx + 3] >= 0f) raw |= 8;
+            if (src[baseIdx + 4] >= 0f) raw |= 16;
+            if (src[baseIdx + 5] >= 0f) raw |= 32;
+            if (src[baseIdx + 6] >= 0f) raw |= 64;
+            if (src[baseIdx + 7] >= 0f) raw |= 128;
+            dst[b] = new PackedInt1(raw);
+        }
+        if (b < expectedDst)
         {
             byte raw = 0;
-            for (int i = 0; i < PackedInt1.ValuesPerByte; i++)
-            {
-                int idx = b * PackedInt1.ValuesPerByte + i;
-                if (idx >= src.Length) break;
-                if (src[idx] >= 0f) raw |= (byte)(1 << i);
-            }
+            int baseIdx = b << 3;
+            for (int i = 0; i < PackedInt1.ValuesPerByte && baseIdx + i < n; i++)
+                if (src[baseIdx + i] >= 0f) raw |= (byte)(1 << i);
             dst[b] = new PackedInt1(raw);
         }
 
@@ -333,12 +408,35 @@ public static class QuantizationHelpers
                 $"scale.Scales length {scale.Scales.Length} insufficient for {groups} groups.",
                 nameof(scale));
 
-        for (int i = 0; i < n; i++)
+        if (n == 0) return;
+        float[] scales = scale.Scales;
+        for (int g = 0; g < groups; g++)
         {
-            int byteIdx = i / PackedInt1.ValuesPerByte;
-            int laneIdx = i % PackedInt1.ValuesPerByte;
-            int g = i / groupSize;
-            dst[i] = src[byteIdx].GetLane(laneIdx) * scale.Scales[g];
+            int start = g * groupSize;
+            int end = Math.Min(start + groupSize, n);
+            float posS = scales[g];
+            float negS = -posS;
+            int i = start;
+            while (i < end && (i & 7) != 0)
+            {
+                dst[i] = ((src[i >> 3].RawValue >> (i & 7)) & 1) != 0 ? posS : negS;
+                i++;
+            }
+            int byteLimit = end - 7;
+            for (; i < byteLimit; i += 8)
+            {
+                byte raw = src[i >> 3].RawValue;
+                dst[i + 0] = (raw & 1) != 0 ? posS : negS;
+                dst[i + 1] = (raw & 2) != 0 ? posS : negS;
+                dst[i + 2] = (raw & 4) != 0 ? posS : negS;
+                dst[i + 3] = (raw & 8) != 0 ? posS : negS;
+                dst[i + 4] = (raw & 16) != 0 ? posS : negS;
+                dst[i + 5] = (raw & 32) != 0 ? posS : negS;
+                dst[i + 6] = (raw & 64) != 0 ? posS : negS;
+                dst[i + 7] = (raw & 128) != 0 ? posS : negS;
+            }
+            for (; i < end; i++)
+                dst[i] = ((src[i >> 3].RawValue >> (i & 7)) & 1) != 0 ? posS : negS;
         }
     }
 
@@ -363,40 +461,47 @@ public static class QuantizationHelpers
             throw new ArgumentException(
                 $"dst must hold at least {expectedDst} packed bytes.", nameof(dst));
 
-        int groups = (src.Length + groupSize - 1) / groupSize;
+        int n = src.Length;
+        int groups = (n + groupSize - 1) / groupSize;
         var scales = new float[groups];
         // Map absmax to 1 (Int2.MaxValue) so abs values saturate to ±1 × scale;
         // int2 -2 gives slight asymmetric headroom for negatives, tolerated.
         for (int g = 0; g < groups; g++)
         {
             int start = g * groupSize;
-            int end = Math.Min(start + groupSize, src.Length);
-            float absMax = 0f;
-            for (int i = start; i < end; i++)
-                absMax = Math.Max(absMax, Math.Abs(src[i]));
-            scales[g] = absMax == 0f ? 1f : absMax;
-        }
-
-        // Pack — 4 int2 values per byte.
-        Span<int> quads = stackalloc int[PackedInt2.ValuesPerByte];
-        for (int b = 0; b < expectedDst; b++)
-        {
-            quads.Clear();
-            for (int lane = 0; lane < PackedInt2.ValuesPerByte; lane++)
+            int end = Math.Min(start + groupSize, n);
+            float absMax = FindAbsMax(src.Slice(start, end - start));
+            float s = absMax == 0f ? 1f : absMax;
+            scales[g] = s;
+            float invScale = 1f / s;
+            int i = start;
+            int quadLimit = end - 3;
+            for (; i < quadLimit; i += 4)
             {
-                int idx = b * PackedInt2.ValuesPerByte + lane;
-                if (idx >= src.Length) break;
-                int g = idx / groupSize;
-                float invScale = scales[g] == 0f ? 0f : 1f / scales[g];
-                int q = (int)Math.Round(src[idx] * invScale);
-                if (q < PackedInt2.MinValue) q = PackedInt2.MinValue;
-                if (q > PackedInt2.MaxValue) q = PackedInt2.MaxValue;
-                quads[lane] = q;
+                int q0 = ClampInt2((int)Math.Round(src[i + 0] * invScale));
+                int q1 = ClampInt2((int)Math.Round(src[i + 1] * invScale));
+                int q2 = ClampInt2((int)Math.Round(src[i + 2] * invScale));
+                int q3 = ClampInt2((int)Math.Round(src[i + 3] * invScale));
+                dst[i >> 2] = PackedInt2.FromInts(q0, q1, q2, q3);
             }
-            dst[b] = PackedInt2.FromInts(quads[0], quads[1], quads[2], quads[3]);
+            if (i < end)
+            {
+                int q0 = ClampInt2((int)Math.Round(src[i] * invScale));
+                int q1 = i + 1 < end ? ClampInt2((int)Math.Round(src[i + 1] * invScale)) : 0;
+                int q2 = i + 2 < end ? ClampInt2((int)Math.Round(src[i + 2] * invScale)) : 0;
+                dst[i >> 2] = PackedInt2.FromInts(q0, q1, q2, 0);
+            }
         }
 
         return new QuantizationScale(scales, groupSize);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ClampInt2(int q)
+    {
+        if (q < PackedInt2.MinValue) return PackedInt2.MinValue;
+        if (q > PackedInt2.MaxValue) return PackedInt2.MaxValue;
+        return q;
     }
 
     /// <summary>Inverse of <see cref="QuantizeInt2"/>.</summary>
@@ -419,12 +524,30 @@ public static class QuantizationHelpers
             throw new ArgumentException(
                 $"scale.Scales length {scale.Scales.Length} insufficient for {groups} groups.",
                 nameof(scale));
-        for (int i = 0; i < dst.Length; i++)
+        int n = dst.Length;
+        float[] scales = scale.Scales;
+        for (int g = 0; g < groups; g++)
         {
-            int byteIdx = i / PackedInt2.ValuesPerByte;
-            int laneIdx = i % PackedInt2.ValuesPerByte;
-            int g = i / gs;
-            dst[i] = src[byteIdx].GetLane(laneIdx) * scale.Scales[g];
+            int start = g * gs;
+            int end = Math.Min(start + gs, n);
+            float s = scales[g];
+            int i = start;
+            while (i < end && (i & 3) != 0)
+            {
+                dst[i] = src[i >> 2].GetLane(i & 3) * s;
+                i++;
+            }
+            int quadLimit = end - 3;
+            for (; i < quadLimit; i += 4)
+            {
+                PackedInt2 p = src[i >> 2];
+                dst[i + 0] = p.GetLane(0) * s;
+                dst[i + 1] = p.GetLane(1) * s;
+                dst[i + 2] = p.GetLane(2) * s;
+                dst[i + 3] = p.GetLane(3) * s;
+            }
+            for (; i < end; i++)
+                dst[i] = src[i >> 2].GetLane(i & 3) * s;
         }
     }
 
@@ -530,31 +653,31 @@ public static class QuantizationHelpers
         if (dst.Length < expectedDst)
             throw new ArgumentException($"dst must hold at least {expectedDst} packed bytes.", nameof(dst));
 
-        int groups = (src.Length + groupSize - 1) / groupSize;
+        int n = src.Length;
+        int groups = (n + groupSize - 1) / groupSize;
         var scales = new float[groups];
         for (int g = 0; g < groups; g++)
         {
             int start = g * groupSize;
-            int end = Math.Min(start + groupSize, src.Length);
-            float absMax = 0f;
-            for (int i = start; i < end; i++)
-                absMax = Math.Max(absMax, Math.Abs(src[i]));
-            scales[g] = absMax == 0f ? 1f : absMax;
-        }
-
-        for (int i = 0; i < src.Length; i++)
-        {
-            int g = i / groupSize;
-            float normalized = scales[g] == 0f ? 0f : src[i] / scales[g];
-            int index = NormalFloat4.ToIndex(normalized);
-
-            int dstByte = i >> 1;
-            bool hi = (i & 1) == 1;
-            int existing = dst[dstByte].RawValue;
-            int mask = hi ? 0x0F : 0xF0;
-            int shift = hi ? 4 : 0;
-            int merged = (existing & mask) | ((index & 0x0F) << shift);
-            dst[dstByte] = new PackedInt4((byte)merged);
+            int end = Math.Min(start + groupSize, n);
+            float absMax = FindAbsMax(src.Slice(start, end - start));
+            float s = absMax == 0f ? 1f : absMax;
+            scales[g] = s;
+            float invScale = 1f / s;
+            int i = start;
+            int pairEnd = end - 1;
+            for (; i < pairEnd; i += 2)
+            {
+                int idx0 = NormalFloat4.ToIndex(src[i] * invScale) & 0x0F;
+                int idx1 = NormalFloat4.ToIndex(src[i + 1] * invScale) & 0x0F;
+                dst[i >> 1] = new PackedInt4((byte)(idx0 | (idx1 << 4)));
+            }
+            if (i < end)
+            {
+                int idx0 = NormalFloat4.ToIndex(src[i] * invScale) & 0x0F;
+                int dstByte = i >> 1;
+                dst[dstByte] = new PackedInt4((byte)((dst[dstByte].RawValue & 0xF0) | idx0));
+            }
         }
         return new QuantizationScale(scales, groupSize);
     }
@@ -579,14 +702,28 @@ public static class QuantizationHelpers
             throw new ArgumentException(
                 $"scale.Scales length {scale.Scales.Length} insufficient for {groups} groups.",
                 nameof(scale));
-        for (int i = 0; i < dst.Length; i++)
+        int n = dst.Length;
+        float[] scales = scale.Scales;
+        for (int g = 0; g < groups; g++)
         {
-            int byteIdx = i >> 1;
-            int nibble = (i & 1) == 0
-                ? (src[byteIdx].RawValue & 0x0F)
-                : ((src[byteIdx].RawValue >> 4) & 0x0F);
-            int g = i / gs;
-            dst[i] = NormalFloat4.FromIndex(nibble) * scale.Scales[g];
+            int start = g * gs;
+            int end = Math.Min(start + gs, n);
+            float s = scales[g];
+            int i = start;
+            if ((i & 1) != 0 && i < end)
+            {
+                dst[i] = NormalFloat4.FromIndex((src[i >> 1].RawValue >> 4) & 0x0F) * s;
+                i++;
+            }
+            int pairEnd = end - 1;
+            for (; i < pairEnd; i += 2)
+            {
+                byte raw = src[i >> 1].RawValue;
+                dst[i] = NormalFloat4.FromIndex(raw & 0x0F) * s;
+                dst[i + 1] = NormalFloat4.FromIndex((raw >> 4) & 0x0F) * s;
+            }
+            if (i < end)
+                dst[i] = NormalFloat4.FromIndex(src[i >> 1].RawValue & 0x0F) * s;
         }
     }
 
@@ -607,32 +744,32 @@ public static class QuantizationHelpers
         if (dst.Length < expectedDst)
             throw new ArgumentException($"dst must hold at least {expectedDst} packed bytes.", nameof(dst));
 
-        int groups = (src.Length + groupSize - 1) / groupSize;
+        int n = src.Length;
+        int groups = (n + groupSize - 1) / groupSize;
         var scales = new float[groups];
         for (int g = 0; g < groups; g++)
         {
             int start = g * groupSize;
-            int end = Math.Min(start + groupSize, src.Length);
-            float absMax = 0f;
-            for (int i = start; i < end; i++)
-                absMax = Math.Max(absMax, Math.Abs(src[i]));
+            int end = Math.Min(start + groupSize, n);
+            float absMax = FindAbsMax(src.Slice(start, end - start));
             // FP4 max representable is 6.
-            scales[g] = absMax == 0f ? 1f : absMax / 6f;
-        }
-
-        for (int i = 0; i < src.Length; i++)
-        {
-            int g = i / groupSize;
-            float normalized = scales[g] == 0f ? 0f : src[i] / scales[g];
-            int index = Fp4E2M1.ToIndex(normalized);
-
-            int dstByte = i >> 1;
-            bool hi = (i & 1) == 1;
-            int existing = dst[dstByte].RawValue;
-            int mask = hi ? 0x0F : 0xF0;
-            int shift = hi ? 4 : 0;
-            int merged = (existing & mask) | ((index & 0x0F) << shift);
-            dst[dstByte] = new PackedInt4((byte)merged);
+            float s = absMax == 0f ? 1f : absMax / 6f;
+            scales[g] = s;
+            float invScale = 1f / s;
+            int i = start;
+            int pairEnd = end - 1;
+            for (; i < pairEnd; i += 2)
+            {
+                int idx0 = Fp4E2M1.ToIndex(src[i] * invScale) & 0x0F;
+                int idx1 = Fp4E2M1.ToIndex(src[i + 1] * invScale) & 0x0F;
+                dst[i >> 1] = new PackedInt4((byte)(idx0 | (idx1 << 4)));
+            }
+            if (i < end)
+            {
+                int idx0 = Fp4E2M1.ToIndex(src[i] * invScale) & 0x0F;
+                int dstByte = i >> 1;
+                dst[dstByte] = new PackedInt4((byte)((dst[dstByte].RawValue & 0xF0) | idx0));
+            }
         }
         return new QuantizationScale(scales, groupSize);
     }
@@ -657,14 +794,28 @@ public static class QuantizationHelpers
             throw new ArgumentException(
                 $"scale.Scales length {scale.Scales.Length} insufficient for {groups} groups.",
                 nameof(scale));
-        for (int i = 0; i < dst.Length; i++)
+        int n = dst.Length;
+        float[] scales = scale.Scales;
+        for (int g = 0; g < groups; g++)
         {
-            int byteIdx = i >> 1;
-            int nibble = (i & 1) == 0
-                ? (src[byteIdx].RawValue & 0x0F)
-                : ((src[byteIdx].RawValue >> 4) & 0x0F);
-            int g = i / gs;
-            dst[i] = Fp4E2M1.FromIndex(nibble) * scale.Scales[g];
+            int start = g * gs;
+            int end = Math.Min(start + gs, n);
+            float s = scales[g];
+            int i = start;
+            if ((i & 1) != 0 && i < end)
+            {
+                dst[i] = Fp4E2M1.FromIndex((src[i >> 1].RawValue >> 4) & 0x0F) * s;
+                i++;
+            }
+            int pairEnd = end - 1;
+            for (; i < pairEnd; i += 2)
+            {
+                byte raw = src[i >> 1].RawValue;
+                dst[i] = Fp4E2M1.FromIndex(raw & 0x0F) * s;
+                dst[i + 1] = Fp4E2M1.FromIndex((raw >> 4) & 0x0F) * s;
+            }
+            if (i < end)
+                dst[i] = Fp4E2M1.FromIndex(src[i >> 1].RawValue & 0x0F) * s;
         }
     }
 
@@ -690,11 +841,24 @@ public static class QuantizationHelpers
                 $"dst length {dst.Length} must be at least src length {src.Length} for fake-quant.",
                 nameof(dst));
         int packedLen = (src.Length + 1) / 2;
-        Span<PackedInt4> tmp = packedLen <= 256
-            ? stackalloc PackedInt4[packedLen]
-            : new PackedInt4[packedLen];
-        var scale = QuantizeInt4(src, tmp, groupSize);
-        DequantizeInt4(tmp, scale, dst.Slice(0, src.Length));
+        if (packedLen <= 256)
+        {
+            Span<PackedInt4> tmp = stackalloc PackedInt4[packedLen];
+            var scale = QuantizeInt4(src, tmp, groupSize);
+            DequantizeInt4(tmp, scale, dst.Slice(0, src.Length));
+            return;
+        }
+        var rented = ArrayPool<PackedInt4>.Shared.Rent(packedLen);
+        try
+        {
+            var tmp = rented.AsSpan(0, packedLen);
+            var scale = QuantizeInt4(src, tmp, groupSize);
+            DequantizeInt4(tmp, scale, dst.Slice(0, src.Length));
+        }
+        finally
+        {
+            ArrayPool<PackedInt4>.Shared.Return(rented);
+        }
     }
 
     /// <summary>FP8-style fake-quantize for NF4.</summary>
@@ -706,11 +870,24 @@ public static class QuantizationHelpers
                 $"dst length {dst.Length} must be at least src length {src.Length} for fake-quant.",
                 nameof(dst));
         int packedLen = (src.Length + 1) / 2;
-        Span<PackedInt4> tmp = packedLen <= 256
-            ? stackalloc PackedInt4[packedLen]
-            : new PackedInt4[packedLen];
-        var scale = QuantizeNF4(src, tmp, groupSize);
-        DequantizeNF4(tmp, scale, dst.Slice(0, src.Length));
+        if (packedLen <= 256)
+        {
+            Span<PackedInt4> tmp = stackalloc PackedInt4[packedLen];
+            var scale = QuantizeNF4(src, tmp, groupSize);
+            DequantizeNF4(tmp, scale, dst.Slice(0, src.Length));
+            return;
+        }
+        var rented = ArrayPool<PackedInt4>.Shared.Rent(packedLen);
+        try
+        {
+            var tmp = rented.AsSpan(0, packedLen);
+            var scale = QuantizeNF4(src, tmp, groupSize);
+            DequantizeNF4(tmp, scale, dst.Slice(0, src.Length));
+        }
+        finally
+        {
+            ArrayPool<PackedInt4>.Shared.Return(rented);
+        }
     }
 
     /// <summary>Fake-quantize for Int1 (BitNet's sign-STE).</summary>
@@ -722,10 +899,23 @@ public static class QuantizationHelpers
                 $"dst length {dst.Length} must be at least src length {src.Length} for fake-quant.",
                 nameof(dst));
         int packedLen = (src.Length + 7) / 8;
-        Span<PackedInt1> tmp = packedLen <= 256
-            ? stackalloc PackedInt1[packedLen]
-            : new PackedInt1[packedLen];
-        var scale = QuantizeInt1(src, tmp, groupSize);
-        DequantizeInt1(tmp, scale, dst.Slice(0, src.Length));
+        if (packedLen <= 256)
+        {
+            Span<PackedInt1> tmp = stackalloc PackedInt1[packedLen];
+            var scale = QuantizeInt1(src, tmp, groupSize);
+            DequantizeInt1(tmp, scale, dst.Slice(0, src.Length));
+            return;
+        }
+        var rented = ArrayPool<PackedInt1>.Shared.Rent(packedLen);
+        try
+        {
+            var tmp = rented.AsSpan(0, packedLen);
+            var scale = QuantizeInt1(src, tmp, groupSize);
+            DequantizeInt1(tmp, scale, dst.Slice(0, src.Length));
+        }
+        finally
+        {
+            ArrayPool<PackedInt1>.Shared.Return(rented);
+        }
     }
 }

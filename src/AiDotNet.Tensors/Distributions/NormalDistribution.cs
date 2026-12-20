@@ -1,4 +1,5 @@
 using System;
+using System.Numerics;
 using AiDotNet.Tensors.Distributions.Constraints;
 using AiDotNet.Tensors.Distributions.Helpers;
 
@@ -58,12 +59,14 @@ public sealed class NormalDistribution : DistributionBase
     public override float[] LogProb(float[] value)
     {
         EnsureValueShape(value);
-        var lp = new float[BatchSize];
-        const float LogTwoPi = 1.83787706641f;
-        for (int i = 0; i < BatchSize; i++)
+        int n = BatchSize;
+        var lp = new float[n];
+        const float NegHalfLogTwoPi = -0.918938533205f;
+        for (int i = 0; i < n; i++)
         {
-            float z = (value[i] - Loc[i]) / Scale[i];
-            lp[i] = -0.5f * (z * z + LogTwoPi) - MathF.Log(Scale[i]);
+            float s = Scale[i];
+            float z = (value[i] - Loc[i]) / s;
+            lp[i] = NegHalfLogTwoPi - 0.5f * z * z - MathF.Log(s);
         }
         return lp;
     }
@@ -84,8 +87,20 @@ public sealed class NormalDistribution : DistributionBase
     {
         get
         {
-            var v = new float[BatchSize];
-            for (int i = 0; i < BatchSize; i++) v[i] = Scale[i] * Scale[i];
+            int n = BatchSize;
+            var v = new float[n];
+            int i = 0;
+            int simdWidth = Vector<float>.Count;
+            if (n >= simdWidth)
+            {
+                int limit = n - simdWidth;
+                for (; i <= limit; i += simdWidth)
+                {
+                    var s = new Vector<float>(Scale, i);
+                    (s * s).CopyTo(v, i);
+                }
+            }
+            for (; i < n; i++) v[i] = Scale[i] * Scale[i];
             return v;
         }
     }
