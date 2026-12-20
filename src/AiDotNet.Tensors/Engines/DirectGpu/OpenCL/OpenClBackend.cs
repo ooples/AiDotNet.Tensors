@@ -1204,6 +1204,31 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         /// </summary>
         /// <param name="globalSize">The global size</param>
         /// <returns>Optimal local size that respects GPU limits</returns>
+        // Owns a freshly compiled program and the kernels built from it until Commit hands them to the backend. Disposing a
+        // stage that was never committed releases them, so a kernel that fails to build leaves nothing unowned.
+        private sealed class StagedKernelModule : IDisposable
+        {
+            private DirectOpenClProgram? _program;
+            internal System.Collections.Generic.List<(string Name, DirectOpenClKernel Kernel)> Kernels { get; } =
+                new System.Collections.Generic.List<(string Name, DirectOpenClKernel Kernel)>();
+
+            internal StagedKernelModule(DirectOpenClProgram program) => _program = program;
+
+            internal System.Collections.Generic.List<(string Name, DirectOpenClKernel Kernel)> Commit()
+            {
+                _program = null;
+                return Kernels;
+            }
+
+            public void Dispose()
+            {
+                if (_program is null) return;
+                foreach (var (_, kernel) in Kernels) kernel.Dispose();
+                _program.Dispose();
+                _program = null;
+            }
+        }
+
         // Builds every named kernel from a freshly compiled program and commits program and kernels together. Until the
         // commit nothing in _programs or _kernelCache owns them, so a kernel that fails to build releases everything this
         // call staged (kernels and program) before the failure propagates to the caller's catch. With skipCached, names
@@ -1211,24 +1236,12 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         private void CommitKernelModule(DirectOpenClContext context, DirectOpenClProgram program,
             System.Collections.Generic.IEnumerable<string> names, bool skipCached = false)
         {
-            var built = new System.Collections.Generic.List<(string, DirectOpenClKernel)>();
-            bool allBuilt = false;
-            try
-            {
-                foreach (var name in names.Where(n => !skipCached || !_kernelCache.ContainsKey(n)))
-                    built.Add((name, new DirectOpenClKernel(context, program, name)));
-                allBuilt = true;
-            }
-            finally
-            {
-                if (!allBuilt)
-                {
-                    foreach (var (_, kernel) in built) kernel.Dispose();
-                    program.Dispose();
-                }
-            }
+            using var staged = new StagedKernelModule(program);
+            foreach (var name in names.Where(n => !skipCached || !_kernelCache.ContainsKey(n)))
+                staged.Kernels.Add((name, new DirectOpenClKernel(context, program, name)));
+            var kernels = staged.Commit();
             _programs.Add(program);
-            foreach (var (name, kernel) in built) _kernelCache[name] = kernel;
+            foreach (var (name, kernel) in kernels) _kernelCache[name] = kernel;
         }
 
         // One Winograd kernel group as its own program, so one group's build failure cannot drop the other's
