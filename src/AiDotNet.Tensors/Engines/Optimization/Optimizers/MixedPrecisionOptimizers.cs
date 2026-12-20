@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Engines.Compilation;
 
 namespace AiDotNet.Tensors.Engines.Optimization.Optimizers;
@@ -72,6 +73,11 @@ public sealed class BF16AdamOptimizer : OptimizerBase
 
                     float bc1 = 1f - MathF.Pow(b1, step);
                     float bc2 = 1f - MathF.Pow(b2, step);
+                    float invBc1 = 1f / bc1;
+                    float invBc2 = 1f / bc2;
+                    float oneMinusB1 = 1f - b1;
+                    float oneMinusB2 = 1f - b2;
+                    float lrAdj = lr * invBc1;
 
                     // True sparse path: BF16 dequant/requant + Adam math at touched indices
                     // only. Untouched moments stay in their BF16 storage — no quantization
@@ -85,13 +91,12 @@ public sealed class BF16AdamOptimizer : OptimizerBase
                             float gi_ = sVal[k] + wd * pMaster[i];
                             float mFp32 = UnpackBF16(mPacked, i);
                             float vFp32 = UnpackBF16(vPacked, i);
-                            mFp32 = b1 * mFp32 + (1f - b1) * gi_;
-                            vFp32 = b2 * vFp32 + (1f - b2) * gi_ * gi_;
+                            mFp32 = b1 * mFp32 + oneMinusB1 * gi_;
+                            vFp32 = b2 * vFp32 + oneMinusB2 * gi_ * gi_;
                             PackBF16(mPacked, i, mFp32);
                             PackBF16(vPacked, i, vFp32);
-                            float mHat = mFp32 / bc1;
-                            float vHat = vFp32 / bc2;
-                            pMaster[i] -= lr * mHat / (MathF.Sqrt(vHat) + eps);
+                            float vHat = vFp32 * invBc2;
+                            pMaster[i] -= lrAdj * mFp32 / (MathF.Sqrt(vHat) + eps);
                             p[i] = pMaster[i];
                         }
                         continue;
@@ -101,24 +106,56 @@ public sealed class BF16AdamOptimizer : OptimizerBase
                     var grad = DenseGradient(gi, pi, p);
                     ForEachChunk(p.Length, (start, count) =>
                     {
-                    float[] ga = grad.Array;
-                    int go = grad.Offset;
-                    for (int i = start; i < start + count; i++)
-                    {
-                        float gi_ = ga[go + i] + wd * pMaster[i];
-                        float mFp32 = UnpackBF16(mPacked, i);
-                        float vFp32 = UnpackBF16(vPacked, i);
-                        mFp32 = b1 * mFp32 + (1f - b1) * gi_;
-                        vFp32 = b2 * vFp32 + (1f - b2) * gi_ * gi_;
-                        PackBF16(mPacked, i, mFp32);
-                        PackBF16(vPacked, i, vFp32);
+                        float[] ga = grad.Array;
+                        int go = grad.Offset;
+                        int end = start + count;
+                        int i = start;
+                        int pairEnd = end - 1;
+                        // Process aligned pairs so each packed BF16 cell (2 lanes per float) is read and written once.
+                        for (; i < pairEnd; i += 2)
+                        {
+                            int cell = i >> 1;
+                            uint mCell = (uint)BitConverterCompat.SingleToInt32Bits(mPacked[cell]);
+                            uint vCell = (uint)BitConverterCompat.SingleToInt32Bits(vPacked[cell]);
 
-                        float mHat = mFp32 / bc1;
-                        float vHat = vFp32 / bc2;
-                        pMaster[i] -= lr * mHat / (MathF.Sqrt(vHat) + eps);
-                        // Working FP32 buffer mirrors the master copy.
-                        p[i] = pMaster[i];
-                    }
+                            float m0 = BitConverterCompat.Int32BitsToSingle((int)(mCell << 16));
+                            float v0 = BitConverterCompat.Int32BitsToSingle((int)(vCell << 16));
+                            float g0 = ga[go + i] + wd * pMaster[i];
+                            m0 = b1 * m0 + oneMinusB1 * g0;
+                            v0 = b2 * v0 + oneMinusB2 * g0 * g0;
+                            float pm0 = pMaster[i] - lrAdj * m0 / (MathF.Sqrt(v0 * invBc2) + eps);
+                            pMaster[i] = pm0;
+                            p[i] = pm0;
+
+                            int i1 = i + 1;
+                            float m1 = BitConverterCompat.Int32BitsToSingle((int)(mCell & 0xFFFF0000u));
+                            float v1 = BitConverterCompat.Int32BitsToSingle((int)(vCell & 0xFFFF0000u));
+                            float g1 = ga[go + i1] + wd * pMaster[i1];
+                            m1 = b1 * m1 + oneMinusB1 * g1;
+                            v1 = b2 * v1 + oneMinusB2 * g1 * g1;
+                            float pm1 = pMaster[i1] - lrAdj * m1 / (MathF.Sqrt(v1 * invBc2) + eps);
+                            pMaster[i1] = pm1;
+                            p[i1] = pm1;
+
+                            uint newMCell = (uint)FloatToBF16Bits(m0) | ((uint)FloatToBF16Bits(m1) << 16);
+                            uint newVCell = (uint)FloatToBF16Bits(v0) | ((uint)FloatToBF16Bits(v1) << 16);
+                            mPacked[cell] = BitConverterCompat.Int32BitsToSingle((int)newMCell);
+                            vPacked[cell] = BitConverterCompat.Int32BitsToSingle((int)newVCell);
+                        }
+                        if (i < end)
+                        {
+                            float gi_ = ga[go + i] + wd * pMaster[i];
+                            float mFp32 = UnpackBF16(mPacked, i);
+                            float vFp32 = UnpackBF16(vPacked, i);
+                            mFp32 = b1 * mFp32 + oneMinusB1 * gi_;
+                            vFp32 = b2 * vFp32 + oneMinusB2 * gi_ * gi_;
+                            PackBF16(mPacked, i, mFp32);
+                            PackBF16(vPacked, i, vFp32);
+
+                            float pm = pMaster[i] - lrAdj * mFp32 / (MathF.Sqrt(vFp32 * invBc2) + eps);
+                            pMaster[i] = pm;
+                            p[i] = pm;
+                        }
                     });
                 }
             }
@@ -127,12 +164,19 @@ public sealed class BF16AdamOptimizer : OptimizerBase
     }
 
     // BF16 = upper 16 bits of FP32. Packed two-per-float[] cell: low 16 bits = even index, high 16 bits = odd index.
-    private static void PackBF16(float[] packed, int i, float v)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ushort FloatToBF16Bits(float v)
     {
         // Round-to-nearest-even via adding 0x7FFF + LSB-of-result-of-shift.
         uint bits = (uint)BitConverterCompat.SingleToInt32Bits(v);
         uint rounding = ((bits >> 16) & 1u) + 0x7FFFu;
-        ushort bf = (ushort)((bits + rounding) >> 16);
+        return (ushort)((bits + rounding) >> 16);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void PackBF16(float[] packed, int i, float v)
+    {
+        ushort bf = FloatToBF16Bits(v);
         int cell = i >> 1;
         uint cellBits = (uint)BitConverterCompat.SingleToInt32Bits(packed[cell]);
         if ((i & 1) == 0) cellBits = (cellBits & 0xFFFF0000u) | bf;
@@ -140,6 +184,7 @@ public sealed class BF16AdamOptimizer : OptimizerBase
         packed[cell] = BitConverterCompat.Int32BitsToSingle((int)cellBits);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static float UnpackBF16(float[] packed, int i)
     {
         int cell = i >> 1;
@@ -271,16 +316,43 @@ public sealed class FP8LionOptimizer : OptimizerBase
                 var staged = System.Buffers.ArrayPool<float>.Shared.Rent(p.Length);
                 try
                 {
+                    float oneMinusB1 = 1f - b1;
+                    float oneMinusB2 = 1f - b2;
+                    float[] decodeTable = E4M3DecodeTable;
                     float newMaxAbsD = 0f;
-                    for (int i = 0; i < p.Length; i++)
+                    int len = p.Length;
+                    int quadEnd = len & ~3;
+                    int i = 0;
+                    // Decode 4 packed FP8 bytes per float cell with a single read per 4 elements.
+                    for (; i < quadEnd; i += 4)
                     {
-                        float mFp32 = E4M3ToFloat(ReadFp8(packed, i)) * scale;
+                        uint cellBits = (uint)BitConverterCompat.SingleToInt32Bits(packed[i >> 2]);
+                        for (int lane = 0; lane < 4; lane++)
+                        {
+                            int idx = i + lane;
+                            float mFp32 = decodeTable[(cellBits >> (lane * 8)) & 0xFFu] * scale;
+                            float gVal = grad[idx];
 
-                        float c = b1 * mFp32 + (1f - b1) * grad[i];
+                            float c = b1 * mFp32 + oneMinusB1 * gVal;
+                            float signC = c > 0f ? 1f : (c < 0f ? -1f : 0f);
+                            p[idx] -= lr * (signC + wd * p[idx]);
+
+                            float mNew = b2 * mFp32 + oneMinusB2 * gVal;
+                            staged[idx] = mNew;
+                            float absM = MathF.Abs(mNew);
+                            if (absM > newMaxAbsD) newMaxAbsD = absM;
+                        }
+                    }
+                    for (; i < len; i++)
+                    {
+                        float mFp32 = decodeTable[ReadFp8(packed, i)] * scale;
+                        float gVal = grad[i];
+
+                        float c = b1 * mFp32 + oneMinusB1 * gVal;
                         float signC = c > 0f ? 1f : (c < 0f ? -1f : 0f);
                         p[i] -= lr * (signC + wd * p[i]);
 
-                        float mNew = b2 * mFp32 + (1f - b2) * grad[i];
+                        float mNew = b2 * mFp32 + oneMinusB2 * gVal;
                         staged[i] = mNew;
                         float absM = MathF.Abs(mNew);
                         if (absM > newMaxAbsD) newMaxAbsD = absM;
@@ -291,7 +363,19 @@ public sealed class FP8LionOptimizer : OptimizerBase
                         storeScale = newMaxAbsD > 0 ? newMaxAbsD / (fp8Max * 0.5f) : 1f;
                         slot["m_scale"].FloatValue = storeScale;
                     }
-                    for (int i = 0; i < p.Length; i++) WriteFp8(packed, i, FloatToE4M3(staged[i] / storeScale));
+                    float invStoreScale = 1f / storeScale;
+                    int j = 0;
+                    // Pack 4 FP8 bytes per float cell with a single write per 4 elements.
+                    for (; j < quadEnd; j += 4)
+                    {
+                        uint b0 = FloatToE4M3(staged[j] * invStoreScale);
+                        uint b1v = FloatToE4M3(staged[j + 1] * invStoreScale);
+                        uint b2v = FloatToE4M3(staged[j + 2] * invStoreScale);
+                        uint b3v = FloatToE4M3(staged[j + 3] * invStoreScale);
+                        uint cellBits = b0 | (b1v << 8) | (b2v << 16) | (b3v << 24);
+                        packed[j >> 2] = BitConverterCompat.Int32BitsToSingle((int)cellBits);
+                    }
+                    for (; j < len; j++) WriteFp8(packed, j, FloatToE4M3(staged[j] * invStoreScale));
                 }
                 finally
                 {
@@ -346,41 +430,51 @@ public sealed class FP8LionOptimizer : OptimizerBase
         return (byte)((sign << 7) | ((uint)e4m3Exp << 3) | rounded);
     }
 
-    private static float E4M3ToFloat(byte b)
+    private static readonly float[] E4M3DecodeTable = BuildE4M3DecodeTable();
+
+    private static float[] BuildE4M3DecodeTable()
     {
-        if (b == 0 || b == 0x80) return 0f;
-        if (b == 0x7F || b == 0xFF) return float.NaN;
-        uint sign = ((uint)b >> 7) & 1u;
-        uint exp = ((uint)b >> 3) & 0xFu;
-        uint mantissa = (uint)b & 0x7u;
-        int e = exp == 0 ? -6 : (int)exp - 7;
-        float m = exp == 0 ? mantissa / 8f : 1f + mantissa / 8f;
-        float v = m * MathF.Pow(2f, e);
-        return sign == 0 ? v : -v;
+        var table = new float[256];
+        for (int b = 0; b < 256; b++)
+        {
+            if (b == 0 || b == 0x80) { table[b] = 0f; continue; }
+            if (b == 0x7F || b == 0xFF) { table[b] = float.NaN; continue; }
+            uint sign = ((uint)b >> 7) & 1u;
+            uint exp = ((uint)b >> 3) & 0xFu;
+            uint mantissa = (uint)b & 0x7u;
+            int e = exp == 0 ? -6 : (int)exp - 7;
+            float m = exp == 0 ? mantissa / 8f : 1f + mantissa / 8f;
+            float v = m * MathF.Pow(2f, e);
+            table[b] = sign == 0 ? v : -v;
+        }
+        return table;
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float E4M3ToFloat(byte b) => E4M3DecodeTable[b];
 }
 
 /// <summary>net471 polyfill bridge for <c>BitConverter.SingleToInt32Bits</c> /
 /// <c>Int32BitsToSingle</c> which only ship on .NET Core+.</summary>
 internal static class BitConverterCompat
 {
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int SingleToInt32Bits(float value)
     {
 #if NET5_0_OR_GREATER
         return BitConverter.SingleToInt32Bits(value);
 #else
-        var bytes = BitConverter.GetBytes(value);
-        return BitConverter.ToInt32(bytes, 0);
+        return Unsafe.As<float, int>(ref value);
 #endif
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float Int32BitsToSingle(int value)
     {
 #if NET5_0_OR_GREATER
         return BitConverter.Int32BitsToSingle(value);
 #else
-        var bytes = BitConverter.GetBytes(value);
-        return BitConverter.ToSingle(bytes, 0);
+        return Unsafe.As<int, float>(ref value);
 #endif
     }
 }

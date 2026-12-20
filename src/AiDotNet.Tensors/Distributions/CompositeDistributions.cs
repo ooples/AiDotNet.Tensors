@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Numerics;
 using AiDotNet.Tensors.Distributions.Constraints;
 using AiDotNet.Tensors.Distributions.Helpers;
 using AiDotNet.Tensors.Distributions.Transforms;
@@ -47,27 +49,46 @@ public sealed class IndependentDistribution : DistributionBase
         EnsureValueShape(value);
         // Base.LogProb expects [base.BatchSize] = [BatchSize · EventSize] values.
         var lpFlat = Base.LogProb(value);
-        var lp = new float[BatchSize];
-        for (int b = 0; b < BatchSize; b++)
-        {
-            float acc = 0f;
-            for (int e = 0; e < EventSize; e++) acc += lpFlat[b * EventSize + e];
-            lp[b] = acc;
-        }
-        return lp;
+        return ReduceSumByEvent(lpFlat, BatchSize, EventSize);
     }
     /// <inheritdoc />
     public override float[] Entropy()
     {
         var hFlat = Base.Entropy();
-        var h = new float[BatchSize];
-        for (int b = 0; b < BatchSize; b++)
+        return ReduceSumByEvent(hFlat, BatchSize, EventSize);
+    }
+
+    private static float[] ReduceSumByEvent(float[] flat, int batchSize, int eventSize)
+    {
+        var result = new float[batchSize];
+        int simdWidth = Vector<float>.Count;
+        if (eventSize >= simdWidth)
         {
-            float acc = 0f;
-            for (int e = 0; e < EventSize; e++) acc += hFlat[b * EventSize + e];
-            h[b] = acc;
+            for (int b = 0; b < batchSize; b++)
+            {
+                int rowOff = b * eventSize;
+                var vAcc = Vector<float>.Zero;
+                int e = 0;
+                int limit = eventSize - simdWidth;
+                for (; e <= limit; e += simdWidth)
+                    vAcc += new Vector<float>(flat, rowOff + e);
+                float acc = 0f;
+                for (int lane = 0; lane < simdWidth; lane++) acc += vAcc[lane];
+                for (; e < eventSize; e++) acc += flat[rowOff + e];
+                result[b] = acc;
+            }
         }
-        return h;
+        else
+        {
+            for (int b = 0; b < batchSize; b++)
+            {
+                int rowOff = b * eventSize;
+                float acc = 0f;
+                for (int e = 0; e < eventSize; e++) acc += flat[rowOff + e];
+                result[b] = acc;
+            }
+        }
+        return result;
     }
     /// <inheritdoc />
     public override float[] Mean => Base.Mean;
@@ -132,24 +153,42 @@ public sealed class TransformedDistribution : DistributionBase
         }
         // Walk transforms in reverse to get pre-image and accumulate log|det J|.
         float[] y = value;
-        var ldj = new float[value.Length];
-        for (int i = Transforms.Length - 1; i >= 0; i--)
+        int len = value.Length;
+        float[] ldj = ArrayPool<float>.Shared.Rent(len);
+        try
         {
-            var x = Transforms[i].Inverse(y);
-            var d = Transforms[i].LogAbsDetJacobian(x, y);
-            for (int j = 0; j < ldj.Length; j++) ldj[j] += d[j];
-            y = x;
+            ldj.AsSpan(0, len).Clear();
+            int simdWidth = Vector<float>.Count;
+            for (int i = Transforms.Length - 1; i >= 0; i--)
+            {
+                var x = Transforms[i].Inverse(y);
+                var d = Transforms[i].LogAbsDetJacobian(x, y);
+                int j = 0;
+                if (len >= simdWidth)
+                {
+                    int limit = len - simdWidth;
+                    for (; j <= limit; j += simdWidth)
+                        (new Vector<float>(ldj, j) + new Vector<float>(d, j)).CopyTo(ldj, j);
+                }
+                for (; j < len; j++) ldj[j] += d[j];
+                y = x;
+            }
+            var baseLp = Base.LogProb(y);
+            // Reduce ldj across event dims (they currently match value shape).
+            var lp = new float[BatchSize];
+            for (int b = 0; b < BatchSize; b++)
+            {
+                int rowOff = b * EventSize;
+                float acc = baseLp[b];
+                for (int e = 0; e < EventSize; e++) acc -= ldj[rowOff + e];
+                lp[b] = acc;
+            }
+            return lp;
         }
-        var baseLp = Base.LogProb(y);
-        // Reduce ldj across event dims (they currently match value shape).
-        var lp = new float[BatchSize];
-        for (int b = 0; b < BatchSize; b++)
+        finally
         {
-            float acc = baseLp[b];
-            for (int e = 0; e < EventSize; e++) acc -= ldj[b * EventSize + e];
-            lp[b] = acc;
+            ArrayPool<float>.Shared.Return(ldj);
         }
-        return lp;
     }
     /// <inheritdoc />
     public override float[] Entropy()
@@ -164,24 +203,42 @@ public sealed class TransformedDistribution : DistributionBase
         }
         var h = Base.Entropy();
         // Probe a length-(B·E) zero-vector through each transform to extract its constant log|det J|.
-        var probe = new float[BatchSize * EventSize];
-        var lj = new float[probe.Length];
-        var x = probe;
-        foreach (var t in Transforms)
+        int totalLen = BatchSize * EventSize;
+        var probe = new float[totalLen];
+        float[] lj = ArrayPool<float>.Shared.Rent(totalLen);
+        try
         {
-            var y = t.Forward(x);
-            var d = t.LogAbsDetJacobian(x, y);
-            for (int i = 0; i < lj.Length; i++) lj[i] += d[i];
-            x = y;
+            lj.AsSpan(0, totalLen).Clear();
+            int simdWidth = Vector<float>.Count;
+            var x = probe;
+            foreach (var t in Transforms)
+            {
+                var y = t.Forward(x);
+                var d = t.LogAbsDetJacobian(x, y);
+                int i = 0;
+                if (totalLen >= simdWidth)
+                {
+                    int limit = totalLen - simdWidth;
+                    for (; i <= limit; i += simdWidth)
+                        (new Vector<float>(lj, i) + new Vector<float>(d, i)).CopyTo(lj, i);
+                }
+                for (; i < totalLen; i++) lj[i] += d[i];
+                x = y;
+            }
+            var hOut = new float[BatchSize];
+            for (int b = 0; b < BatchSize; b++)
+            {
+                int rowOff = b * EventSize;
+                float acc = h[b];
+                for (int e = 0; e < EventSize; e++) acc += lj[rowOff + e];
+                hOut[b] = acc;
+            }
+            return hOut;
         }
-        var hOut = new float[BatchSize];
-        for (int b = 0; b < BatchSize; b++)
+        finally
         {
-            float acc = h[b];
-            for (int e = 0; e < EventSize; e++) acc += lj[b * EventSize + e];
-            hOut[b] = acc;
+            ArrayPool<float>.Shared.Return(lj);
         }
-        return hOut;
     }
     /// <inheritdoc />
     public override float[] Mean
@@ -250,30 +307,54 @@ public sealed class MixtureSameFamilyDistribution : DistributionBase
     {
         EnsureValueShape(value);
         int K = Mixing.K;
+        int batch = BatchSize;
+        int eventSize = EventSize;
         // Broadcast value to all components: shape [batch · K, event].
-        var broad = new float[BatchSize * K * EventSize];
-        for (int b = 0; b < BatchSize; b++)
-            for (int k = 0; k < K; k++)
-                for (int e = 0; e < EventSize; e++)
-                    broad[(b * K + k) * EventSize + e] = value[b * EventSize + e];
-        var compLp = Component.LogProb(broad); // length [batch · K]
-        var lp = new float[BatchSize];
-        for (int b = 0; b < BatchSize; b++)
+        var broad = new float[batch * K * eventSize];
+        if (eventSize == 1)
         {
-            // log Σ exp(log π_k + log p_k(x)) — numerically stable via log-sum-exp.
-            float maxV = float.NegativeInfinity;
-            for (int k = 0; k < K; k++)
+            for (int b = 0; b < batch; b++)
             {
-                float t = MathF.Log(MathF.Max(Mixing.Probs[b * K + k], 1e-30f)) + compLp[b * K + k];
-                if (t > maxV) maxV = t;
+                float vb = value[b];
+                int dstBase = b * K;
+                for (int k = 0; k < K; k++) broad[dstBase + k] = vb;
             }
-            double s = 0;
-            for (int k = 0; k < K; k++)
+        }
+        else
+        {
+            for (int b = 0; b < batch; b++)
             {
-                float t = MathF.Log(MathF.Max(Mixing.Probs[b * K + k], 1e-30f)) + compLp[b * K + k];
-                s += Math.Exp(t - maxV);
+                int srcOff = b * eventSize;
+                int dstBatch = b * K * eventSize;
+                for (int k = 0; k < K; k++)
+                    Array.Copy(value, srcOff, broad, dstBatch + k * eventSize, eventSize);
             }
-            lp[b] = (float)(maxV + Math.Log(s));
+        }
+        var compLp = Component.LogProb(broad); // length [batch · K]
+        var probs = Mixing.Probs;
+        var lp = new float[batch];
+        float[] terms = ArrayPool<float>.Shared.Rent(K);
+        try
+        {
+            for (int b = 0; b < batch; b++)
+            {
+                int rowOff = b * K;
+                // log Σ exp(log π_k + log p_k(x)) — compute each log-term once.
+                float maxV = float.NegativeInfinity;
+                for (int k = 0; k < K; k++)
+                {
+                    float t = MathF.Log(MathF.Max(probs[rowOff + k], 1e-30f)) + compLp[rowOff + k];
+                    terms[k] = t;
+                    if (t > maxV) maxV = t;
+                }
+                double s = 0;
+                for (int k = 0; k < K; k++) s += Math.Exp(terms[k] - maxV);
+                lp[b] = (float)(maxV + Math.Log(s));
+            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(terms);
         }
         return lp;
     }
@@ -442,28 +523,37 @@ public sealed class RelaxedOneHotCategoricalDistribution : DistributionBase
     public override float[] LogProb(float[] value)
     {
         EnsureValueShape(value);
-        var lp = new float[BatchSize];
-        for (int b = 0; b < BatchSize; b++)
+        int batch = BatchSize;
+        var lp = new float[batch];
+        float lgammaK = SpecialFunctions.Lgamma(K);
+        float[] z = ArrayPool<float>.Shared.Rent(K);
+        try
         {
-            float t = Temperature[b];
-            // log Γ(K)·τ^(K-1) − K·log Σ exp((α-τ logy)) + Σ (α_k - (τ+1) log y_k) − ...
-            // We use the Maddison/Mnih/Teh formulation:
-            // log p(y) = log((K-1)!) + (K-1)·log τ + Σ(α_k − τ·log y_k) − K·log Σ exp(α_k − τ·log y_k).
-            float c = SpecialFunctions.Lgamma(K) + (K - 1) * MathF.Log(t);
-            // Compute each α_k − τ·log y_k. Use log-sum-exp for stability.
-            float maxV = float.NegativeInfinity;
-            var z = new float[K];
-            for (int i = 0; i < K; i++)
+            for (int b = 0; b < batch; b++)
             {
-                z[i] = Logits[b * K + i] - t * MathF.Log(MathF.Max(value[b * K + i], 1e-30f));
-                if (z[i] > maxV) maxV = z[i];
+                int rowOff = b * K;
+                float t = Temperature[b];
+                // Maddison/Mnih/Teh formulation:
+                // log p(y) = log((K-1)!) + (K-1)·log τ + Σ(α_k − τ·log y_k) − K·log Σ exp(α_k − τ·log y_k).
+                float c = lgammaK + (K - 1) * MathF.Log(t);
+                float maxV = float.NegativeInfinity;
+                double term2 = 0;
+                for (int i = 0; i < K; i++)
+                {
+                    float zi = Logits[rowOff + i] - t * MathF.Log(MathF.Max(value[rowOff + i], 1e-30f));
+                    z[i] = zi;
+                    if (zi > maxV) maxV = zi;
+                    term2 += zi;
+                }
+                double sumExp = 0;
+                for (int i = 0; i < K; i++) sumExp += Math.Exp(z[i] - maxV);
+                double lse = maxV + Math.Log(sumExp);
+                lp[b] = (float)(c + term2 - K * lse);
             }
-            double sumExp = 0;
-            for (int i = 0; i < K; i++) sumExp += Math.Exp(z[i] - maxV);
-            double lse = maxV + Math.Log(sumExp);
-            double term2 = 0;
-            for (int i = 0; i < K; i++) term2 += z[i];
-            lp[b] = (float)(c + term2 - K * lse);
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(z);
         }
         return lp;
     }

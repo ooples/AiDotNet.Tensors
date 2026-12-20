@@ -1,4 +1,5 @@
 using System;
+using System.Numerics;
 using AiDotNet.Tensors.Distributions.Constraints;
 using AiDotNet.Tensors.Distributions.Helpers;
 
@@ -73,10 +74,45 @@ public sealed class GammaDistribution : DistributionBase
     }
     /// <inheritdoc />
     public override float[] Mean
-    { get { var m = new float[BatchSize]; for (int i = 0; i < BatchSize; i++) m[i] = Concentration[i] / Rate[i]; return m; } }
+    {
+        get
+        {
+            int n = BatchSize;
+            var m = new float[n];
+            int i = 0;
+            int simdWidth = Vector<float>.Count;
+            if (n >= simdWidth)
+            {
+                int limit = n - simdWidth;
+                for (; i <= limit; i += simdWidth)
+                    (new Vector<float>(Concentration, i) / new Vector<float>(Rate, i)).CopyTo(m, i);
+            }
+            for (; i < n; i++) m[i] = Concentration[i] / Rate[i];
+            return m;
+        }
+    }
     /// <inheritdoc />
     public override float[] Variance
-    { get { var v = new float[BatchSize]; for (int i = 0; i < BatchSize; i++) v[i] = Concentration[i] / (Rate[i] * Rate[i]); return v; } }
+    {
+        get
+        {
+            int n = BatchSize;
+            var v = new float[n];
+            int i = 0;
+            int simdWidth = Vector<float>.Count;
+            if (n >= simdWidth)
+            {
+                int limit = n - simdWidth;
+                for (; i <= limit; i += simdWidth)
+                {
+                    var r = new Vector<float>(Rate, i);
+                    (new Vector<float>(Concentration, i) / (r * r)).CopyTo(v, i);
+                }
+            }
+            for (; i < n; i++) v[i] = Concentration[i] / (Rate[i] * Rate[i]);
+            return v;
+        }
+    }
     /// <inheritdoc />
     public override float[] Cdf(float[] value)
     {
@@ -182,8 +218,24 @@ public sealed class InverseGammaDistribution : DistributionBase
     {
         get
         {
-            var m = new float[BatchSize];
-            for (int i = 0; i < BatchSize; i++)
+            int n = BatchSize;
+            var m = new float[n];
+            int i = 0;
+            int simdWidth = Vector<float>.Count;
+            if (n >= simdWidth)
+            {
+                var vOne = Vector<float>.One;
+                var vInf = new Vector<float>(float.PositiveInfinity);
+                int limit = n - simdWidth;
+                for (; i <= limit; i += simdWidth)
+                {
+                    var a = new Vector<float>(Concentration, i);
+                    var s = new Vector<float>(Scale, i);
+                    var mask = Vector.GreaterThan(a, vOne);
+                    Vector.ConditionalSelect(mask, s / (a - vOne), vInf).CopyTo(m, i);
+                }
+            }
+            for (; i < n; i++)
                 m[i] = Concentration[i] > 1f ? Scale[i] / (Concentration[i] - 1f) : float.PositiveInfinity;
             return m;
         }
@@ -193,8 +245,26 @@ public sealed class InverseGammaDistribution : DistributionBase
     {
         get
         {
-            var v = new float[BatchSize];
-            for (int i = 0; i < BatchSize; i++)
+            int n = BatchSize;
+            var v = new float[n];
+            int i = 0;
+            int simdWidth = Vector<float>.Count;
+            if (n >= simdWidth)
+            {
+                var vOne = Vector<float>.One;
+                var vTwo = new Vector<float>(2f);
+                var vInf = new Vector<float>(float.PositiveInfinity);
+                int limit = n - simdWidth;
+                for (; i <= limit; i += simdWidth)
+                {
+                    var a = new Vector<float>(Concentration, i);
+                    var s = new Vector<float>(Scale, i);
+                    var am1 = a - vOne;
+                    var mask = Vector.GreaterThan(a, vTwo);
+                    Vector.ConditionalSelect(mask, (s * s) / (am1 * am1 * (a - vTwo)), vInf).CopyTo(v, i);
+                }
+            }
+            for (; i < n; i++)
             {
                 float a = Concentration[i]; float s = Scale[i];
                 v[i] = a > 2f ? s * s / ((a - 1f) * (a - 1f) * (a - 2f)) : float.PositiveInfinity;
@@ -237,24 +307,29 @@ public sealed class Chi2Distribution : DistributionBase
     public override float[] LogProb(float[] value)
     {
         EnsureValueShape(value);
-        var lp = new float[BatchSize];
-        for (int i = 0; i < BatchSize; i++)
+        int n = BatchSize;
+        var lp = new float[n];
+        const float Log2 = 0.69314718056f;
+        for (int i = 0; i < n; i++)
         {
-            if (value[i] <= 0) { lp[i] = float.NegativeInfinity; continue; }
-            float k = Df[i];
-            lp[i] = -k * 0.5f * MathF.Log(2f) - SpecialFunctions.Lgamma(k * 0.5f)
-                  + (k * 0.5f - 1f) * MathF.Log(value[i]) - 0.5f * value[i];
+            float val = value[i];
+            if (val <= 0) { lp[i] = float.NegativeInfinity; continue; }
+            float halfK = Df[i] * 0.5f;
+            lp[i] = -halfK * Log2 - SpecialFunctions.Lgamma(halfK)
+                  + (halfK - 1f) * MathF.Log(val) - 0.5f * val;
         }
         return lp;
     }
     /// <inheritdoc />
     public override float[] Entropy()
     {
-        var h = new float[BatchSize];
-        for (int i = 0; i < BatchSize; i++)
+        int n = BatchSize;
+        var h = new float[n];
+        const float Log2 = 0.69314718056f;
+        for (int i = 0; i < n; i++)
         {
             float k = Df[i] * 0.5f;
-            h[i] = k + MathF.Log(2f) + SpecialFunctions.Lgamma(k) + (1f - k) * SpecialFunctions.Digamma(k);
+            h[i] = k + Log2 + SpecialFunctions.Lgamma(k) + (1f - k) * SpecialFunctions.Digamma(k);
         }
         return h;
     }
@@ -262,7 +337,24 @@ public sealed class Chi2Distribution : DistributionBase
     public override float[] Mean => (float[])Df.Clone();
     /// <inheritdoc />
     public override float[] Variance
-    { get { var v = new float[BatchSize]; for (int i = 0; i < BatchSize; i++) v[i] = 2f * Df[i]; return v; } }
+    {
+        get
+        {
+            int n = BatchSize;
+            var v = new float[n];
+            int i = 0;
+            int simdWidth = Vector<float>.Count;
+            if (n >= simdWidth)
+            {
+                var vTwo = new Vector<float>(2f);
+                int limit = n - simdWidth;
+                for (; i <= limit; i += simdWidth)
+                    (vTwo * new Vector<float>(Df, i)).CopyTo(v, i);
+            }
+            for (; i < n; i++) v[i] = 2f * Df[i];
+            return v;
+        }
+    }
 }
 
 /// <summary>Beta distribution Beta(α, β) on (0, 1).</summary>
@@ -339,8 +431,21 @@ public sealed class BetaDistribution : DistributionBase
     {
         get
         {
-            var m = new float[BatchSize];
-            for (int i = 0; i < BatchSize; i++) m[i] = Concentration1[i] / (Concentration1[i] + Concentration0[i]);
+            int n = BatchSize;
+            var m = new float[n];
+            int i = 0;
+            int simdWidth = Vector<float>.Count;
+            if (n >= simdWidth)
+            {
+                int limit = n - simdWidth;
+                for (; i <= limit; i += simdWidth)
+                {
+                    var a = new Vector<float>(Concentration1, i);
+                    var b = new Vector<float>(Concentration0, i);
+                    (a / (a + b)).CopyTo(m, i);
+                }
+            }
+            for (; i < n; i++) m[i] = Concentration1[i] / (Concentration1[i] + Concentration0[i]);
             return m;
         }
     }
@@ -349,8 +454,23 @@ public sealed class BetaDistribution : DistributionBase
     {
         get
         {
-            var v = new float[BatchSize];
-            for (int i = 0; i < BatchSize; i++)
+            int n = BatchSize;
+            var v = new float[n];
+            int i = 0;
+            int simdWidth = Vector<float>.Count;
+            if (n >= simdWidth)
+            {
+                var vOne = Vector<float>.One;
+                int limit = n - simdWidth;
+                for (; i <= limit; i += simdWidth)
+                {
+                    var a = new Vector<float>(Concentration1, i);
+                    var b = new Vector<float>(Concentration0, i);
+                    var ab = a + b;
+                    ((a * b) / (ab * ab * (ab + vOne))).CopyTo(v, i);
+                }
+            }
+            for (; i < n; i++)
             {
                 float a = Concentration1[i]; float b = Concentration0[i]; float ab = a + b;
                 v[i] = a * b / (ab * ab * (ab + 1f));
@@ -447,8 +567,23 @@ public sealed class StudentTDistribution : DistributionBase
     {
         get
         {
-            var m = new float[BatchSize];
-            for (int i = 0; i < BatchSize; i++) m[i] = Df[i] > 1f ? Loc[i] : float.NaN;
+            int n = BatchSize;
+            var m = new float[n];
+            int i = 0;
+            int simdWidth = Vector<float>.Count;
+            if (n >= simdWidth)
+            {
+                var vOne = Vector<float>.One;
+                var vNaN = new Vector<float>(float.NaN);
+                int limit = n - simdWidth;
+                for (; i <= limit; i += simdWidth)
+                {
+                    var df = new Vector<float>(Df, i);
+                    var loc = new Vector<float>(Loc, i);
+                    Vector.ConditionalSelect(Vector.GreaterThan(df, vOne), loc, vNaN).CopyTo(m, i);
+                }
+            }
+            for (; i < n; i++) m[i] = Df[i] > 1f ? Loc[i] : float.NaN;
             return m;
         }
     }
@@ -457,8 +592,27 @@ public sealed class StudentTDistribution : DistributionBase
     {
         get
         {
-            var v = new float[BatchSize];
-            for (int i = 0; i < BatchSize; i++)
+            int n = BatchSize;
+            var v = new float[n];
+            int i = 0;
+            int simdWidth = Vector<float>.Count;
+            if (n >= simdWidth)
+            {
+                var vOne = Vector<float>.One;
+                var vTwo = new Vector<float>(2f);
+                var vInf = new Vector<float>(float.PositiveInfinity);
+                var vNaN = new Vector<float>(float.NaN);
+                int limit = n - simdWidth;
+                for (; i <= limit; i += simdWidth)
+                {
+                    var df = new Vector<float>(Df, i);
+                    var s = new Vector<float>(Scale, i);
+                    var finiteVal = (s * s * df) / (df - vTwo);
+                    var gt1 = Vector.ConditionalSelect(Vector.GreaterThan(df, vOne), vInf, vNaN);
+                    Vector.ConditionalSelect(Vector.GreaterThan(df, vTwo), finiteVal, gt1).CopyTo(v, i);
+                }
+            }
+            for (; i < n; i++)
             {
                 float df = Df[i];
                 v[i] = df > 2f ? Scale[i] * Scale[i] * df / (df - 2f) :
@@ -542,8 +696,23 @@ public sealed class ParetoDistribution : DistributionBase
     {
         get
         {
-            var m = new float[BatchSize];
-            for (int i = 0; i < BatchSize; i++)
+            int n = BatchSize;
+            var m = new float[n];
+            int i = 0;
+            int simdWidth = Vector<float>.Count;
+            if (n >= simdWidth)
+            {
+                var vOne = Vector<float>.One;
+                var vInf = new Vector<float>(float.PositiveInfinity);
+                int limit = n - simdWidth;
+                for (; i <= limit; i += simdWidth)
+                {
+                    var a = new Vector<float>(Alpha, i);
+                    var s = new Vector<float>(Scale, i);
+                    Vector.ConditionalSelect(Vector.GreaterThan(a, vOne), (a * s) / (a - vOne), vInf).CopyTo(m, i);
+                }
+            }
+            for (; i < n; i++)
                 m[i] = Alpha[i] > 1f ? Alpha[i] * Scale[i] / (Alpha[i] - 1f) : float.PositiveInfinity;
             return m;
         }
@@ -553,8 +722,25 @@ public sealed class ParetoDistribution : DistributionBase
     {
         get
         {
-            var v = new float[BatchSize];
-            for (int i = 0; i < BatchSize; i++)
+            int n = BatchSize;
+            var v = new float[n];
+            int i = 0;
+            int simdWidth = Vector<float>.Count;
+            if (n >= simdWidth)
+            {
+                var vOne = Vector<float>.One;
+                var vTwo = new Vector<float>(2f);
+                var vInf = new Vector<float>(float.PositiveInfinity);
+                int limit = n - simdWidth;
+                for (; i <= limit; i += simdWidth)
+                {
+                    var a = new Vector<float>(Alpha, i);
+                    var s = new Vector<float>(Scale, i);
+                    var am1 = a - vOne;
+                    Vector.ConditionalSelect(Vector.GreaterThan(a, vTwo), (s * s * a) / (am1 * am1 * (a - vTwo)), vInf).CopyTo(v, i);
+                }
+            }
+            for (; i < n; i++)
             {
                 float a = Alpha[i]; float s = Scale[i];
                 v[i] = a > 2f ? s * s * a / ((a - 1f) * (a - 1f) * (a - 2f)) : float.PositiveInfinity;
@@ -624,8 +810,9 @@ public sealed class WeibullDistribution : DistributionBase
                       : float.PositiveInfinity;
                 continue;
             }
-            float zk = MathF.Pow(value[i] / l, k);
-            lp[i] = MathF.Log(k) - MathF.Log(l) + (k - 1f) * MathF.Log(value[i] / l) - zk;
+            float logRatio = MathF.Log(value[i] / l);
+            float zk = MathF.Exp(k * logRatio);
+            lp[i] = MathF.Log(k) - MathF.Log(l) + (k - 1f) * logRatio - zk;
         }
         return lp;
     }

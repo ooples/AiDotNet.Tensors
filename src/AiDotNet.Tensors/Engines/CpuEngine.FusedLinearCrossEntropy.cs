@@ -186,16 +186,20 @@ public partial class CpuEngine
         // differentiable tape input. Save a COPY so the backward is tied to the forward's labels —
         // targetIds is not a tape input, so mutating/recycling it after forward must not change the
         // gradient. Backward reconstructs dlogits = softmax - onehot(id).
-        var tapeInputs = computeReadoutGrads ? new[] { hidden, weight, bias } : new[] { hidden };
-        DifferentiableOps.RecordIfActive<T>(
-            "FusedLinearCrossEntropy", output,
-            tapeInputs,
-            FusedLinearCrossEntropyIndexBackward<T>,
-            savedState: new object[]
-            {
-                (int[])ids.Clone(), vocab, weight, bias, computeReadoutGrads,
-                new ReadoutMutationGuard<T>(weight, bias)
-            });
+        // Skip recording array/guard allocations when no tape is active.
+        if (DifferentiableOps.IsRecording<T>())
+        {
+            var tapeInputs = computeReadoutGrads ? new[] { hidden, weight, bias } : new[] { hidden };
+            DifferentiableOps.RecordIfActive<T>(
+                "FusedLinearCrossEntropy", output,
+                tapeInputs,
+                FusedLinearCrossEntropyIndexBackward<T>,
+                savedState: new object[]
+                {
+                    (int[])ids.Clone(), vocab, weight, bias, computeReadoutGrads,
+                    new ReadoutMutationGuard<T>(weight, bias)
+                });
+        }
 
         return output;
     }
@@ -278,7 +282,12 @@ public partial class CpuEngine
         }
 
         double lossValue;
-        if (typeof(T) == typeof(double))
+        if (typeof(T) == typeof(float))
+        {
+            lossValue = FusedCeLossFloat(
+                Reinterpret<float[]>(logitData), Reinterpret<float[]>(target.GetDataArray()), n, vocab);
+        }
+        else if (typeof(T) == typeof(double))
         {
             lossValue = FusedCeLossDouble(
                 Reinterpret<double[]>(logitData), Reinterpret<double[]>(target.GetDataArray()), n, vocab);
@@ -291,11 +300,14 @@ public partial class CpuEngine
         var output = new Tensor<T>(new[] { 1 }); // scalar loss (length-1)
         output.GetDataArray()[0] = MathHelper.GetNumericOperations<T>().FromDouble(lossValue);
 
-        DifferentiableOps.RecordIfActive<T>(
-            "FusedLinearCrossEntropy", output,
-            new[] { hidden, weight, bias, target },
-            FusedLinearCrossEntropyBackward<T>,
-            savedState: null);
+        if (DifferentiableOps.IsRecording<T>())
+        {
+            DifferentiableOps.RecordIfActive<T>(
+                "FusedLinearCrossEntropy", output,
+                new[] { hidden, weight, bias, target },
+                FusedLinearCrossEntropyBackward<T>,
+                savedState: null);
+        }
 
         return output;
     }
@@ -318,10 +330,18 @@ public partial class CpuEngine
         else if (typeof(T) == typeof(double))
         {
             var l = Reinterpret<double[]>(lo); var b = Reinterpret<double[]>(bi);
+            int simdWidth = System.Numerics.Vector<double>.Count;
             for (int r = 0; r < n; r++)
             {
                 int off = r * vocab;
-                for (int v = 0; v < vocab; v++) l[off + v] += b[v];
+                int v = 0;
+                if (vocab >= simdWidth)
+                {
+                    int limit = vocab - simdWidth;
+                    for (; v <= limit; v += simdWidth)
+                        (new System.Numerics.Vector<double>(l, off + v) + new System.Numerics.Vector<double>(b, v)).CopyTo(l, off + v);
+                }
+                for (; v < vocab; v++) l[off + v] += b[v];
             }
         }
         else
@@ -333,6 +353,39 @@ public partial class CpuEngine
                 for (int v = 0; v < vocab; v++) lo[off + v] = ops.Add(lo[off + v], bi[v]);
             }
         }
+    }
+
+    // Mean CE = -(1/N) Σ_r Σ_v target[r,v]·(logit[r,v] - logSumExp_r). Numerically stable.
+    [MethodImpl(Hot)]
+    private static double FusedCeLossFloat(float[] logits, float[] target, int n, int vocab)
+    {
+        double total = 0.0;
+        int simdWidth = System.Numerics.Vector<float>.Count;
+        for (int r = 0; r < n; r++)
+        {
+            int off = r * vocab;
+            float max = logits[off];
+            int v = 0;
+            if (vocab >= simdWidth)
+            {
+                var vMax = new System.Numerics.Vector<float>(logits, off);
+                int limit = vocab - simdWidth;
+                for (v = simdWidth; v <= limit; v += simdWidth)
+                    vMax = System.Numerics.Vector.Max(vMax, new System.Numerics.Vector<float>(logits, off + v));
+                max = vMax[0];
+                for (int lane = 1; lane < simdWidth; lane++)
+                    if (vMax[lane] > max) max = vMax[lane];
+            }
+            for (; v < vocab; v++) if (logits[off + v] > max) max = logits[off + v];
+            double maxD = max;
+            double sumExp = 0.0;
+            for (int k = 0; k < vocab; k++) sumExp += Math.Exp(logits[off + k] - maxD);
+            double lse = maxD + Math.Log(sumExp);
+            double rowLoss = 0.0;
+            for (int k = 0; k < vocab; k++) rowLoss += target[off + k] * (logits[off + k] - lse);
+            total += rowLoss;
+        }
+        return -total / n;
     }
 
     // Mean CE = -(1/N) Σ_r Σ_v target[r,v]·(logit[r,v] - logSumExp_r). Numerically stable.
