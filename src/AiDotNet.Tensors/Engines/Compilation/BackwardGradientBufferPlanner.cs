@@ -1,3 +1,5 @@
+using System.Buffers;
+
 namespace AiDotNet.Tensors.Engines.Compilation;
 
 /// <summary>
@@ -137,34 +139,42 @@ internal static class BackwardGradientBufferPlanner
     {
         int m = actions.Count;
         const int NONE = int.MaxValue;
-        var firstWrite = new int[tensorCount];
-        var lastUse = new int[tensorCount];
-        for (int i = 0; i < tensorCount; i++) { firstWrite[i] = NONE; lastUse[i] = -1; }
-
-        for (int a = 0; a < m; a++)
+        var firstWrite = ArrayPool<int>.Shared.Rent(tensorCount);
+        var lastUse = ArrayPool<int>.Shared.Rent(tensorCount);
+        try
         {
-            var act = actions[a];
-            var reads = act.ReadIds;
-            if (reads != null)
-                for (int j = 0; j < reads.Length; j++)
-                {
-                    int t = reads[j];
-                    if (t < 0) continue;
-                    if (a > lastUse[t]) lastUse[t] = a;
-                }
-            var writes = act.WriteIds;
-            if (writes != null)
-                for (int j = 0; j < writes.Length; j++)
-                {
-                    int t = writes[j];
-                    if (t < 0) continue;
-                    if (a < firstWrite[t]) firstWrite[t] = a;
-                    if (a > lastUse[t]) lastUse[t] = a;
-                }
-        }
+            for (int i = 0; i < tensorCount; i++) { firstWrite[i] = NONE; lastUse[i] = -1; }
 
-        return AssignBuffers(tensorCount, tensorElemCount, tensorShapeKey, isPersistent,
-            elementBytes, firstWrite, lastUse, NONE, m);
+            for (int a = 0; a < m; a++)
+            {
+                var act = actions[a];
+                var reads = act.ReadIds;
+                if (reads != null)
+                    for (int j = 0; j < reads.Length; j++)
+                    {
+                        int t = reads[j];
+                        if (t < 0) continue;
+                        if (a > lastUse[t]) lastUse[t] = a;
+                    }
+                var writes = act.WriteIds;
+                if (writes != null)
+                    for (int j = 0; j < writes.Length; j++)
+                    {
+                        int t = writes[j];
+                        if (t < 0) continue;
+                        if (a < firstWrite[t]) firstWrite[t] = a;
+                        if (a > lastUse[t]) lastUse[t] = a;
+                    }
+            }
+
+            return AssignBuffers(tensorCount, tensorElemCount, tensorShapeKey, isPersistent,
+                elementBytes, firstWrite, lastUse, NONE, m);
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(firstWrite);
+            ArrayPool<int>.Shared.Return(lastUse);
+        }
     }
 
     /// <summary>
@@ -201,35 +211,43 @@ internal static class BackwardGradientBufferPlanner
         // only by the optimizer. Both are handled by the persistence / no-interval
         // guards below.
         const int NONE = int.MaxValue;
-        var firstWrite = new int[tensorCount];
-        var lastRead = new int[tensorCount];
-        for (int i = 0; i < tensorCount; i++) { firstWrite[i] = NONE; lastRead[i] = -1; }
-
-        for (int s = 0; s < n; s++)
+        var firstWrite = ArrayPool<int>.Shared.Rent(tensorCount);
+        var lastRead = ArrayPool<int>.Shared.Rent(tensorCount);
+        try
         {
-            int bpos = n - 1 - s;
-            var step = forwardOrderSteps[s];
-            // This backward step reads grad(output): extend output's lastRead.
-            if (step.OutputId >= 0 && bpos > lastRead[step.OutputId])
-                lastRead[step.OutputId] = bpos;
-            // ...and writes grad(input) for each input: extend input's firstWrite
-            // (earliest) and lastRead (an accumulate is also the latest touch until
-            // the input's own producer backward reads it later).
-            var inputs = step.InputIds;
-            if (inputs != null)
+            for (int i = 0; i < tensorCount; i++) { firstWrite[i] = NONE; lastRead[i] = -1; }
+
+            for (int s = 0; s < n; s++)
             {
-                for (int j = 0; j < inputs.Length; j++)
+                int bpos = n - 1 - s;
+                var step = forwardOrderSteps[s];
+                // This backward step reads grad(output): extend output's lastRead.
+                if (step.OutputId >= 0 && bpos > lastRead[step.OutputId])
+                    lastRead[step.OutputId] = bpos;
+                // ...and writes grad(input) for each input: extend input's firstWrite
+                // (earliest) and lastRead (an accumulate is also the latest touch until
+                // the input's own producer backward reads it later).
+                var inputs = step.InputIds;
+                if (inputs != null)
                 {
-                    int inp = inputs[j];
-                    if (inp < 0) continue;
-                    if (bpos < firstWrite[inp]) firstWrite[inp] = bpos;
-                    if (bpos > lastRead[inp]) lastRead[inp] = bpos;
+                    for (int j = 0; j < inputs.Length; j++)
+                    {
+                        int inp = inputs[j];
+                        if (inp < 0) continue;
+                        if (bpos < firstWrite[inp]) firstWrite[inp] = bpos;
+                        if (bpos > lastRead[inp]) lastRead[inp] = bpos;
+                    }
                 }
             }
-        }
 
-        return AssignBuffers(tensorCount, tensorElemCount, tensorShapeKey, isPersistent,
-            elementBytes, firstWrite, lastRead, NONE, n);
+            return AssignBuffers(tensorCount, tensorElemCount, tensorShapeKey, isPersistent,
+                elementBytes, firstWrite, lastRead, NONE, n);
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(firstWrite);
+            ArrayPool<int>.Shared.Return(lastRead);
+        }
     }
 
     /// <summary>
@@ -294,7 +312,9 @@ internal static class BackwardGradientBufferPlanner
                     if (!freeByShape.TryGetValue(key, out var stack))
                         freeByShape[key] = stack = new System.Collections.Generic.Stack<int>();
                     stack.Push(freedBuf);
-                    active.RemoveAt(k);
+                    int last = active.Count - 1;
+                    if (k != last) active[k] = active[last];
+                    active.RemoveAt(last);
                 }
             }
 

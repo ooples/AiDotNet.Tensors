@@ -257,19 +257,17 @@ public class HalfOperations : INumericOperations<Half>
         int len = x.Length;
         float[] xf = ArrayPool<float>.Shared.Rent(len);
         float[] yf = ArrayPool<float>.Shared.Rent(len);
-        float[] df = ArrayPool<float>.Shared.Rent(len);
         try
         {
             HalfToFloat(x, xf);
             HalfToFloat(y, yf);
-            Engines.Simd.SimdKernels.VectorAdd(xf.AsSpan(0, len), yf.AsSpan(0, len), df.AsSpan(0, len));
-            FloatToHalf(df, destination, len);
+            Engines.Simd.SimdKernels.VectorAdd(xf.AsSpan(0, len), yf.AsSpan(0, len), xf.AsSpan(0, len));
+            FloatToHalf(xf, destination, len);
         }
         finally
         {
             ArrayPool<float>.Shared.Return(xf);
             ArrayPool<float>.Shared.Return(yf);
-            ArrayPool<float>.Shared.Return(df);
         }
     }
 
@@ -281,19 +279,17 @@ public class HalfOperations : INumericOperations<Half>
         int len = x.Length;
         float[] xf = ArrayPool<float>.Shared.Rent(len);
         float[] yf = ArrayPool<float>.Shared.Rent(len);
-        float[] df = ArrayPool<float>.Shared.Rent(len);
         try
         {
             HalfToFloat(x, xf);
             HalfToFloat(y, yf);
-            Engines.Simd.SimdKernels.VectorSubtract(xf.AsSpan(0, len), yf.AsSpan(0, len), df.AsSpan(0, len));
-            FloatToHalf(df, destination, len);
+            Engines.Simd.SimdKernels.VectorSubtract(xf.AsSpan(0, len), yf.AsSpan(0, len), xf.AsSpan(0, len));
+            FloatToHalf(xf, destination, len);
         }
         finally
         {
             ArrayPool<float>.Shared.Return(xf);
             ArrayPool<float>.Shared.Return(yf);
-            ArrayPool<float>.Shared.Return(df);
         }
     }
 
@@ -305,19 +301,17 @@ public class HalfOperations : INumericOperations<Half>
         int len = x.Length;
         float[] xf = ArrayPool<float>.Shared.Rent(len);
         float[] yf = ArrayPool<float>.Shared.Rent(len);
-        float[] df = ArrayPool<float>.Shared.Rent(len);
         try
         {
             HalfToFloat(x, xf);
             HalfToFloat(y, yf);
-            Engines.Simd.SimdKernels.VectorMultiply(xf.AsSpan(0, len), yf.AsSpan(0, len), df.AsSpan(0, len));
-            FloatToHalf(df, destination, len);
+            Engines.Simd.SimdKernels.VectorMultiply(xf.AsSpan(0, len), yf.AsSpan(0, len), xf.AsSpan(0, len));
+            FloatToHalf(xf, destination, len);
         }
         finally
         {
             ArrayPool<float>.Shared.Return(xf);
             ArrayPool<float>.Shared.Return(yf);
-            ArrayPool<float>.Shared.Return(df);
         }
     }
 
@@ -329,19 +323,17 @@ public class HalfOperations : INumericOperations<Half>
         int len = x.Length;
         float[] xf = ArrayPool<float>.Shared.Rent(len);
         float[] yf = ArrayPool<float>.Shared.Rent(len);
-        float[] df = ArrayPool<float>.Shared.Rent(len);
         try
         {
             HalfToFloat(x, xf);
             HalfToFloat(y, yf);
-            Engines.Simd.SimdKernels.VectorDivide(xf.AsSpan(0, len), yf.AsSpan(0, len), df.AsSpan(0, len));
-            FloatToHalf(df, destination, len);
+            Engines.Simd.SimdKernels.VectorDivide(xf.AsSpan(0, len), yf.AsSpan(0, len), xf.AsSpan(0, len));
+            FloatToHalf(xf, destination, len);
         }
         finally
         {
             ArrayPool<float>.Shared.Return(xf);
             ArrayPool<float>.Shared.Return(yf);
-            ArrayPool<float>.Shared.Return(df);
         }
     }
 
@@ -854,7 +846,16 @@ public class HalfOperations : INumericOperations<Half>
         => VectorizedOperationsFallback.ELU(this, x, alpha, destination);
 
     public void ReLU(ReadOnlySpan<Half> x, Span<Half> destination)
-        => VectorizedOperationsFallback.ReLU(this, x, destination);
+    {
+        if (x.Length != destination.Length)
+            throw new ArgumentException($"ReLU requires equal-length spans: x={x.Length}, destination={destination.Length}.");
+        Half zero = Zero;
+        for (int i = 0; i < x.Length; i++)
+        {
+            Half v = x[i];
+            destination[i] = v > zero ? v : zero;
+        }
+    }
 
     /// <summary>
     /// Converts Half span to float array for SIMD processing.

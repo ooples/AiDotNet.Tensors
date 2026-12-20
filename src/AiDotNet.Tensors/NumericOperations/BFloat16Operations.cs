@@ -2,6 +2,10 @@
 
 using System;
 using System.Buffers;
+#if NET8_0_OR_GREATER
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+#endif
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Interfaces;
 
@@ -70,12 +74,66 @@ public class BFloat16Operations : INumericOperations<BFloat16>
 
     private static void ToFloatBuf(ReadOnlySpan<BFloat16> src, float[] dst)
     {
-        for (int i = 0; i < src.Length; i++) dst[i] = (float)src[i];
+        int n = src.Length;
+        int i = 0;
+#if NET8_0_OR_GREATER
+        if (Avx2.IsSupported && n >= 8)
+        {
+            unsafe
+            {
+                fixed (BFloat16* pSrc = src)
+                fixed (float* pDst = dst)
+                {
+                    ushort* pU16 = (ushort*)pSrc;
+                    int limit = n & ~7;
+                    for (; i < limit; i += 8)
+                    {
+                        var bf16 = Sse2.LoadVector128(pU16 + i);
+                        var u32 = Avx2.ShiftLeftLogical(Avx2.ConvertToVector256Int32(bf16).AsUInt32(), 16);
+                        Avx.Store(pDst + i, u32.AsSingle());
+                    }
+                }
+            }
+        }
+#endif
+        for (; i < n; i++) dst[i] = (float)src[i];
     }
 
     private static void FromFloatBuf(float[] src, Span<BFloat16> dst, int len)
     {
-        for (int i = 0; i < len; i++) dst[i] = BFloat16.FromFloat(src[i]);
+        int i = 0;
+#if NET8_0_OR_GREATER
+        if (Avx2.IsSupported && len >= 8)
+        {
+            unsafe
+            {
+                fixed (float* pSrc = src)
+                fixed (BFloat16* pDst = dst)
+                {
+                    ushort* pU16 = (ushort*)pDst;
+                    var vExpMask = Vector256.Create(0x7F800000u);
+                    var vOne = Vector256.Create(1u);
+                    var vBias = Vector256.Create(0x7FFFu);
+                    int limit = len & ~7;
+                    for (; i < limit; i += 8)
+                    {
+                        var bits = Avx.LoadVector256(pSrc + i).AsUInt32();
+                        var isNonFinite = Avx2.CompareEqual(Avx2.And(bits, vExpMask), vExpMask);
+                        if (Avx.MoveMask(isNonFinite.AsSingle()) != 0)
+                        {
+                            for (int k = 0; k < 8; k++) pDst[i + k] = BFloat16.FromFloat(pSrc[i + k]);
+                            continue;
+                        }
+                        var lsb = Avx2.And(Avx2.ShiftRightLogical(bits, 16), vOne);
+                        var rounded = Avx2.ShiftRightLogical(Avx2.Add(Avx2.Add(bits, vBias), lsb), 16);
+                        var packed = Sse41.PackUnsignedSaturate(rounded.GetLower().AsInt32(), rounded.GetUpper().AsInt32());
+                        Sse2.Store(pU16 + i, packed);
+                    }
+                }
+            }
+        }
+#endif
+        for (; i < len; i++) dst[i] = BFloat16.FromFloat(src[i]);
     }
 
     private static void RequireBinaryLengths(int xLen, int yLen, int dstLen, string op)
@@ -103,18 +161,16 @@ public class BFloat16Operations : INumericOperations<BFloat16>
         RequireBinaryLengths(n, y.Length, dst.Length, nameof(Lift));
         var xf = ArrayPool<float>.Shared.Rent(n);
         var yf = ArrayPool<float>.Shared.Rent(n);
-        var df = ArrayPool<float>.Shared.Rent(n);
         try
         {
             ToFloatBuf(x, xf); ToFloatBuf(y, yf);
-            kernel(xf, yf, df, n);
-            FromFloatBuf(df, dst, n);
+            kernel(xf, yf, xf, n);
+            FromFloatBuf(xf, dst, n);
         }
         finally
         {
             ArrayPool<float>.Shared.Return(xf);
             ArrayPool<float>.Shared.Return(yf);
-            ArrayPool<float>.Shared.Return(df);
         }
     }
 
