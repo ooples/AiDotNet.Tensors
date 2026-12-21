@@ -197,8 +197,13 @@ internal static class CpuTopology
             return own;
         ushort home = own[0].Group;
         var list = new List<(ushort, byte)>(own);
-        foreach (var core in DetectPhysicalCores().Where(c => c.Group != home && c.Mask != 0))
-            list.Add((core.Group, (byte)System.Numerics.BitOperations.TrailingZeroCount(core.Mask)));
+        var physicalCores = DetectPhysicalCores();
+        for (int i = 0; i < physicalCores.Length; i++)
+        {
+            var core = physicalCores[i];
+            if (core.Group != home && core.Mask != 0)
+                list.Add((core.Group, (byte)System.Numerics.BitOperations.TrailingZeroCount(core.Mask)));
+        }
         return list.ToArray();
     }
 
@@ -458,19 +463,21 @@ internal static class CpuTopology
     /// (null when they span several) and the mask of their logical processors in it.</summary>
     internal static ((ushort Group, byte Number)[] Cores, ushort? Group, ulong Mask) MapRequestedCores(int[] requested, Domain[] all)
     {
-        var list = new List<(ushort, byte)>(requested.Length);
+        var cores = new (ushort Group, byte Number)[requested.Length];
         ulong mask = 0;
         ushort? group = requested.Length > 0 && requested[0] < all.Length ? all[requested[0]].Group : null;
-        foreach (int index in requested.Where(index => index >= all.Length))
-            throw new InvalidOperationException(
-                $"{CoresEnvironmentVariable} names core {index}, but this machine has {all.Length} physical cores (0-{all.Length - 1}).");
-        foreach (var core in requested.Select(index => all[index]))
+        for (int i = 0; i < requested.Length; i++)
         {
-            list.Add((core.Group, (byte)System.Numerics.BitOperations.TrailingZeroCount(core.Mask)));
+            int index = requested[i];
+            if (index >= all.Length)
+                throw new InvalidOperationException(
+                    $"{CoresEnvironmentVariable} names core {index}, but this machine has {all.Length} physical cores (0-{all.Length - 1}).");
+            var core = all[index];
+            cores[i] = (core.Group, (byte)System.Numerics.BitOperations.TrailingZeroCount(core.Mask));
             if (core.Group != group) group = null;
             else mask |= core.Mask;
         }
-        return (list.ToArray(), group, group is null ? 0 : mask);
+        return (cores, group, group is null ? 0 : mask);
     }
 
     private static readonly Lazy<bool> s_affinityAllowsOtherGroups = new(ComputeAffinityAllowsOtherGroups);
@@ -489,8 +496,12 @@ internal static class CpuTopology
         {
             if (!GetThreadGroupAffinity(GetCurrentThread(), out var primary)) return false;
             ulong groupMask = 0;
-            foreach (var core in DetectPhysicalCores().Where(c => c.Group == primary.Group))
-                groupMask |= core.Mask;
+            var allCores = DetectPhysicalCores();
+            for (int i = 0; i < allCores.Length; i++)
+            {
+                var core = allCores[i];
+                if (core.Group == primary.Group) groupMask |= core.Mask;
+            }
             if (groupMask == 0 || !GetProcessAffinityMask(GetCurrentProcess(), out var processMask, out var systemMask)) return false;
             // Zero: the process already has threads in more than one group (documented for GetProcessAffinityMask).
             return IsUnrestrictedAffinity((ulong)processMask, (ulong)systemMask, groupMask);

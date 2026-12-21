@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
-using System.Linq;
 using System.Text;
 
 namespace AiDotNet.Tensors.Engines;
@@ -73,9 +73,35 @@ public readonly struct GpuTimingRecord
 /// </remarks>
 public class GpuTimingDiagnostics
 {
+    private readonly struct TimingKey : IEquatable<TimingKey>
+    {
+        public readonly string Operation;
+        public readonly GpuTimingCategory Category;
+
+        public TimingKey(string operation, GpuTimingCategory category)
+        {
+            Operation = operation;
+            Category = category;
+        }
+
+        public bool Equals(TimingKey other) =>
+            Category == other.Category && string.Equals(Operation, other.Operation, StringComparison.Ordinal);
+
+        public override bool Equals(object? obj) => obj is TimingKey other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                int h = Operation is null ? 0 : StringComparer.Ordinal.GetHashCode(Operation);
+                return (h * 397) ^ (int)Category;
+            }
+        }
+    }
+
     private readonly ConcurrentQueue<GpuTimingRecord> _records;
-    private readonly ConcurrentDictionary<string, long> _operationCounts;
-    private readonly ConcurrentDictionary<string, double> _operationTotalMs;
+    private readonly ConcurrentDictionary<TimingKey, long> _operationCounts;
+    private readonly ConcurrentDictionary<TimingKey, double> _operationTotalMs;
     private readonly bool _isEnabled;
     private readonly int _maxRecords;
 
@@ -100,8 +126,8 @@ public class GpuTimingDiagnostics
         _isEnabled = enabled;
         _maxRecords = maxRecords;
         _records = new ConcurrentQueue<GpuTimingRecord>();
-        _operationCounts = new ConcurrentDictionary<string, long>();
-        _operationTotalMs = new ConcurrentDictionary<string, double>();
+        _operationCounts = new ConcurrentDictionary<TimingKey, long>();
+        _operationTotalMs = new ConcurrentDictionary<TimingKey, double>();
     }
 
     /// <summary>
@@ -119,8 +145,8 @@ public class GpuTimingDiagnostics
         var record = new GpuTimingRecord(operation, category, elapsedMs, dataSizeBytes);
         _records.Enqueue(record);
 
-        // Update aggregates
-        string key = $"{operation}:{category}";
+        // Update aggregates without string formatting allocation
+        var key = new TimingKey(operation, category);
         _operationCounts.AddOrUpdate(key, 1, (_, c) => c + 1);
         _operationTotalMs.AddOrUpdate(key, elapsedMs, (_, t) => t + elapsedMs);
 
@@ -156,37 +182,48 @@ public class GpuTimingDiagnostics
         sb.AppendLine("=== GPU TIMING DIAGNOSTICS SUMMARY ===");
         sb.AppendLine();
 
-        // Group by category
-        var categoryStats = _operationCounts.Keys
-            .Select(k => new
-            {
-                Key = k,
-                Parts = k.Split(':'),
-                Count = _operationCounts[k],
-                TotalMs = _operationTotalMs.TryGetValue(k, out var t) ? t : 0
-            })
-            .Where(x => x.Parts.Length == 2)
-            .Select(x => new
-            {
-                Operation = x.Parts[0],
-                Category = Enum.TryParse<GpuTimingCategory>(x.Parts[1], out var c) ? c : GpuTimingCategory.TotalOperation,
-                x.Count,
-                x.TotalMs,
-                AvgMs = x.Count > 0 ? x.TotalMs / x.Count : 0
-            })
-            .GroupBy(x => x.Category)
-            .OrderByDescending(g => g.Sum(x => x.TotalMs));
-
-        foreach (var categoryGroup in categoryStats)
+        var byCategory = new Dictionary<GpuTimingCategory, List<(string Operation, long Count, double TotalMs, double AvgMs)>>();
+        foreach (var kv in _operationCounts)
         {
-            double categoryTotalMs = categoryGroup.Sum(x => x.TotalMs);
-            long categoryCount = categoryGroup.Sum(x => x.Count);
+            long count = kv.Value;
+            double totalMs = _operationTotalMs.TryGetValue(kv.Key, out var t) ? t : 0;
+            double avgMs = count > 0 ? totalMs / count : 0;
+            if (!byCategory.TryGetValue(kv.Key.Category, out var list))
+            {
+                list = new List<(string, long, double, double)>();
+                byCategory[kv.Key.Category] = list;
+            }
+            list.Add((kv.Key.Operation, count, totalMs, avgMs));
+        }
 
-            sb.AppendLine($"[{categoryGroup.Key}] Total: {categoryTotalMs:F3}ms | Count: {categoryCount}");
+        var categorySummaries = new List<(GpuTimingCategory Category, double TotalMs, long Count, List<(string Operation, long Count, double TotalMs, double AvgMs)> Ops)>(byCategory.Count);
+        double grandTotal = 0;
+        foreach (var kv in byCategory)
+        {
+            double catTotal = 0;
+            long catCount = 0;
+            var ops = kv.Value;
+            for (int i = 0; i < ops.Count; i++)
+            {
+                catTotal += ops[i].TotalMs;
+                catCount += ops[i].Count;
+            }
+            grandTotal += catTotal;
+            categorySummaries.Add((kv.Key, catTotal, catCount, ops));
+        }
+        categorySummaries.Sort((a, b) => b.TotalMs.CompareTo(a.TotalMs));
+
+        for (int cIdx = 0; cIdx < categorySummaries.Count; cIdx++)
+        {
+            var cat = categorySummaries[cIdx];
+            sb.AppendLine($"[{cat.Category}] Total: {cat.TotalMs:F3}ms | Count: {cat.Count}");
             sb.AppendLine(new string('-', 60));
 
-            foreach (var op in categoryGroup.OrderByDescending(x => x.TotalMs).Take(10))
+            cat.Ops.Sort((a, b) => b.TotalMs.CompareTo(a.TotalMs));
+            int limit = Math.Min(10, cat.Ops.Count);
+            for (int i = 0; i < limit; i++)
             {
+                var op = cat.Ops[i];
                 sb.AppendLine($"  {op.Operation,-30} | Total: {op.TotalMs,10:F3}ms | Count: {op.Count,6} | Avg: {op.AvgMs,8:F3}ms");
             }
             sb.AppendLine();
@@ -194,14 +231,9 @@ public class GpuTimingDiagnostics
 
         // Overall breakdown
         sb.AppendLine("=== TIME BREAKDOWN BY CATEGORY ===");
-        var totalByCategory = categoryStats
-            .Select(g => new { Category = g.Key, TotalMs = g.Sum(x => x.TotalMs) })
-            .OrderByDescending(x => x.TotalMs)
-            .ToList();
-
-        double grandTotal = totalByCategory.Sum(x => x.TotalMs);
-        foreach (var cat in totalByCategory)
+        for (int cIdx = 0; cIdx < categorySummaries.Count; cIdx++)
         {
+            var cat = categorySummaries[cIdx];
             double pct = grandTotal > 0 ? (cat.TotalMs / grandTotal * 100) : 0;
             sb.AppendLine($"  {cat.Category,-20} | {cat.TotalMs,10:F3}ms | {pct,5:F1}%");
         }
@@ -218,30 +250,45 @@ public class GpuTimingDiagnostics
         if (!_isEnabled)
             return "GPU Timing Diagnostics: DISABLED";
 
-        var records = _records.Where(r => r.Operation.StartsWith(operationName)).ToList();
-        if (records.Count == 0)
+        var statsByCat = new Dictionary<GpuTimingCategory, (double Total, double Min, double Max, long Count, long DataBytes)>();
+        foreach (var r in _records)
+        {
+            if (r.Operation == null || !r.Operation.StartsWith(operationName, StringComparison.Ordinal)) continue;
+            if (statsByCat.TryGetValue(r.Category, out var s))
+            {
+                statsByCat[r.Category] = (
+                    s.Total + r.ElapsedMs,
+                    r.ElapsedMs < s.Min ? r.ElapsedMs : s.Min,
+                    r.ElapsedMs > s.Max ? r.ElapsedMs : s.Max,
+                    s.Count + 1,
+                    s.DataBytes + r.DataSizeBytes);
+            }
+            else
+            {
+                statsByCat[r.Category] = (r.ElapsedMs, r.ElapsedMs, r.ElapsedMs, 1, r.DataSizeBytes);
+            }
+        }
+
+        if (statsByCat.Count == 0)
             return $"No timing data for operation: {operationName}";
+
+        var ordered = new List<(GpuTimingCategory Category, double Total, double Min, double Max, long Count, long DataBytes)>(statsByCat.Count);
+        foreach (var kv in statsByCat)
+            ordered.Add((kv.Key, kv.Value.Total, kv.Value.Min, kv.Value.Max, kv.Value.Count, kv.Value.DataBytes));
+        ordered.Sort((a, b) => b.Total.CompareTo(a.Total));
 
         var sb = new StringBuilder();
         sb.AppendLine($"=== BREAKDOWN: {operationName} ===");
 
-        var grouped = records
-            .GroupBy(r => r.Category)
-            .OrderByDescending(g => g.Sum(r => r.ElapsedMs));
-
-        foreach (var g in grouped)
+        for (int i = 0; i < ordered.Count; i++)
         {
-            double total = g.Sum(r => r.ElapsedMs);
-            double avg = g.Average(r => r.ElapsedMs);
-            double min = g.Min(r => r.ElapsedMs);
-            double max = g.Max(r => r.ElapsedMs);
-            long dataBytes = g.Sum(r => r.DataSizeBytes);
-
-            sb.AppendLine($"  {g.Key,-20} | Total: {total,10:F3}ms | Avg: {avg,8:F3}ms | Min: {min,8:F3}ms | Max: {max,8:F3}ms");
-            if (dataBytes > 0)
+            var g = ordered[i];
+            double avg = g.Count > 0 ? g.Total / g.Count : 0;
+            sb.AppendLine($"  {g.Category,-20} | Total: {g.Total,10:F3}ms | Avg: {avg,8:F3}ms | Min: {g.Min,8:F3}ms | Max: {g.Max,8:F3}ms");
+            if (g.DataBytes > 0)
             {
-                double throughputMBps = dataBytes / (total / 1000.0) / (1024 * 1024);
-                sb.AppendLine($"    Data: {dataBytes / 1024.0:F1} KB | Throughput: {throughputMBps:F1} MB/s");
+                double throughputMBps = g.DataBytes / (g.Total / 1000.0) / (1024 * 1024);
+                sb.AppendLine($"    Data: {g.DataBytes / 1024.0:F1} KB | Throughput: {throughputMBps:F1} MB/s");
             }
         }
 
