@@ -1,5 +1,6 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.MemoryMappedFiles;
@@ -165,10 +166,13 @@ public sealed class SafetensorsMmapReader : IDisposable
 
         var data = new T[elementCount];
         long absoluteOffset = _dataBlockStart + entry.DataOffsetStart;
-        // ReadArray reads count Ts starting at the byte offset. The
-        // mmap view fault-loads pages on access, so this still
-        // benefits from the OS page cache on repeat loads.
-        _view.ReadArray(absoluteOffset, data, 0, (int)elementCount);
+        if (byteLen > 0)
+        {
+            if (absoluteOffset + byteLen > _view.Capacity)
+                throw new EndOfStreamException(
+                    $"Tensor '{name}' range [{absoluteOffset}, {absoluteOffset + byteLen}) exceeds mapped file capacity {_view.Capacity}.");
+            CopyFromView(absoluteOffset, MemoryMarshal.AsBytes(data.AsSpan()));
+        }
 
         var intShape = new int[entry.Shape.Length];
         for (int i = 0; i < entry.Shape.Length; i++)
@@ -197,8 +201,37 @@ public sealed class SafetensorsMmapReader : IDisposable
             throw new InvalidOperationException(
                 $"Tensor '{name}' is {byteLen} bytes — cannot fit in a single byte[].");
         var buf = new byte[byteLen];
-        _view.ReadArray(_dataBlockStart + entry.DataOffsetStart, buf, 0, (int)byteLen);
+        if (byteLen > 0)
+        {
+            long absoluteOffset = _dataBlockStart + entry.DataOffsetStart;
+            if (absoluteOffset + byteLen > _view.Capacity)
+                throw new EndOfStreamException(
+                    $"Tensor '{name}' range [{absoluteOffset}, {absoluteOffset + byteLen}) exceeds mapped file capacity {_view.Capacity}.");
+            CopyFromView(absoluteOffset, buf.AsSpan());
+        }
         return buf;
+    }
+
+    private unsafe void CopyFromView(long absoluteOffset, Span<byte> destination)
+    {
+        byte* basePtr = null;
+        _view.SafeMemoryMappedViewHandle.AcquirePointer(ref basePtr);
+        try
+        {
+            fixed (byte* dstPtr = destination)
+            {
+                Buffer.MemoryCopy(
+                    basePtr + _view.PointerOffset + absoluteOffset,
+                    dstPtr,
+                    destination.Length,
+                    destination.Length);
+            }
+        }
+        finally
+        {
+            if (basePtr != null)
+                _view.SafeMemoryMappedViewHandle.ReleasePointer();
+        }
     }
 
     private static (long DataBlockStart, Dictionary<string, SafetensorsTensorEntry> Entries, Dictionary<string, string> Metadata)
@@ -216,15 +249,15 @@ public sealed class SafetensorsMmapReader : IDisposable
             throw new InvalidDataException(
                 $"Safetensors header length {headerLen} exceeds file size {fileLen}.");
 
-        var headerBytes = new byte[(int)headerLen];
-        view.ReadArray(8, headerBytes, 0, headerBytes.Length);
-
+        int headerLenInt = (int)headerLen;
+        byte[] headerBytes = ArrayPool<byte>.Shared.Rent(headerLenInt);
         var entries = new Dictionary<string, SafetensorsTensorEntry>(StringComparer.Ordinal);
         var metadata = new Dictionary<string, string>(StringComparer.Ordinal);
 
         try
         {
-            using var doc = JsonDocument.Parse(headerBytes);
+            view.ReadArray(8, headerBytes, 0, headerLenInt);
+            using var doc = JsonDocument.Parse(new ReadOnlyMemory<byte>(headerBytes, 0, headerLenInt));
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
                 throw new InvalidDataException("Safetensors header root must be a JSON object.");
@@ -279,6 +312,10 @@ public sealed class SafetensorsMmapReader : IDisposable
         catch (JsonException ex)
         {
             throw new InvalidDataException("Safetensors header is not valid JSON: " + ex.Message, ex);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(headerBytes);
         }
 
         long dataBlockStart = 8 + (long)headerLen;

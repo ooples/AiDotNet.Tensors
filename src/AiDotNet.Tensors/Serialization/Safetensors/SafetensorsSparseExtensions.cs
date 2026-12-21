@@ -33,11 +33,8 @@ public static class SafetensorsSparseExtensions
         if (sparse is null) throw new ArgumentNullException(nameof(sparse));
         if (string.IsNullOrEmpty(name)) throw new ArgumentException("Name cannot be empty.", nameof(name));
 
-        // Values are written as a 1-D dense tensor — safetensors reader
-        // gets a normal Tensor<T> back even without sparse-aware code.
-        var valuesTensor = new Tensor<T>(new[] { sparse.NonZeroCount });
-        using var valuesTensorKeep1 = new KeepAliveScope(valuesTensor);
-        sparse.DataVector.AsSpan().CopyTo(valuesTensor.AsWritableSpanUnmarked());
+        // Wrap DataVector directly without allocating a duplicate dense array.
+        var valuesTensor = new Tensor<T>(sparse.DataVector, new[] { sparse.NonZeroCount });
         writer.Add($"{name}.values", valuesTensor);
 
         switch (sparse.Format)
@@ -92,11 +89,14 @@ public static class SafetensorsSparseExtensions
         var idx1 = reader.ReadTensor<int>($"{name}.indices1");
 
         var (kind, rows, cols, blockRow, blockCol) = ParseFormatTag(formatTag);
-        var valuesArr = values.AsSpan().ToArray();
-        using var idx0Keep1 = new KeepAliveScope(idx0);
-        var idx0Arr = idx0.AsSpanUnmarked().ToArray();
-        using var idx1Keep1 = new KeepAliveScope(idx1);
-        var idx1Arr = idx1.AsSpanUnmarked().ToArray();
+        // ReadTensor<T> returns freshly allocated, contiguous backing arrays owned
+        // solely by this method — reuse them directly instead of copying 3 times.
+        using var vLease = values.LeaseArray();
+        var valuesArr = vLease.Array;
+        using var i0Lease = idx0.LeaseArray();
+        var idx0Arr = i0Lease.Array;
+        using var i1Lease = idx1.LeaseArray();
+        var idx1Arr = i1Lease.Array;
 
         return kind switch
         {
@@ -111,9 +111,7 @@ public static class SafetensorsSparseExtensions
 
     private static void AddIntTensor(SafetensorsWriter writer, string name, int[] data)
     {
-        var t = new Tensor<int>(new[] { data.Length });
-        using var tKeep1 = new KeepAliveScope(t);
-        data.AsSpan().CopyTo(t.AsWritableSpanUnmarked());
+        var t = new Tensor<int>(data, new[] { data.Length });
         writer.Add(name, t);
     }
 
