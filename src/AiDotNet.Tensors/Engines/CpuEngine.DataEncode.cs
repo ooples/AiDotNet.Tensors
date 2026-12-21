@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -28,6 +29,11 @@ public partial class CpuEngine
             throw new ArgumentException("The encoded buffer would exceed int.MaxValue bytes.", nameof(input));
         var bytes = new byte[count * width];
         if (count == 0) return bytes;
+
+        // Zero-copy fast path when source element type and endianness match targetType exactly.
+        if (TryCopyNativeBytes(input, targetType, littleEndian, bytes))
+            return bytes;
+
         // float -> Float32 copies the bits: a round trip through double would quiet signaling NaNs.
         if (input is Tensor<float> floats && targetType == NumericStorageType.Float32)
             EncodeSingleBits(ReadAll(floats), bytes, littleEndian);
@@ -39,6 +45,32 @@ public partial class CpuEngine
         else if (IsIntegral(typeof(T))) EncodeIntegers(WidenIntegral(ReadAll(input)), bytes, targetType, littleEndian);
         else EncodeDoubles(RoIAlignPlan.ToDoubles(input), bytes, targetType, littleEndian);
         return bytes;
+    }
+
+    private static bool TryCopyNativeBytes<T>(Tensor<T> input, NumericStorageType targetType, bool littleEndian, byte[] bytes)
+    {
+        bool nativeMatch = (targetType == NumericStorageType.Float32 && typeof(T) == typeof(float))
+            || (targetType == NumericStorageType.Float64 && typeof(T) == typeof(double))
+            || (targetType == NumericStorageType.Int32 && typeof(T) == typeof(int))
+            || (targetType == NumericStorageType.UInt32 && typeof(T) == typeof(uint))
+            || (targetType == NumericStorageType.Int64 && typeof(T) == typeof(long))
+            || (targetType == NumericStorageType.Int16 && typeof(T) == typeof(short))
+            || (targetType == NumericStorageType.UInt16 && typeof(T) == typeof(ushort))
+            || (targetType == NumericStorageType.Int8 && typeof(T) == typeof(sbyte))
+            || (targetType == NumericStorageType.UInt8 && typeof(T) == typeof(byte));
+        if (!nativeMatch) return false;
+        if (targetType.GetByteWidth() > 1 && littleEndian != BitConverter.IsLittleEndian) return false;
+
+        if (input is Tensor<float> tf) { using var l = tf.Lease(); MemoryMarshal.AsBytes(l.Span).CopyTo(bytes); return true; }
+        if (input is Tensor<double> td) { using var l = td.Lease(); MemoryMarshal.AsBytes(l.Span).CopyTo(bytes); return true; }
+        if (input is Tensor<int> ti) { using var l = ti.Lease(); MemoryMarshal.AsBytes(l.Span).CopyTo(bytes); return true; }
+        if (input is Tensor<uint> tui) { using var l = tui.Lease(); MemoryMarshal.AsBytes(l.Span).CopyTo(bytes); return true; }
+        if (input is Tensor<long> tl) { using var l = tl.Lease(); MemoryMarshal.AsBytes(l.Span).CopyTo(bytes); return true; }
+        if (input is Tensor<short> ts) { using var l = ts.Lease(); MemoryMarshal.AsBytes(l.Span).CopyTo(bytes); return true; }
+        if (input is Tensor<ushort> tus) { using var l = tus.Lease(); MemoryMarshal.AsBytes(l.Span).CopyTo(bytes); return true; }
+        if (input is Tensor<sbyte> tsb) { using var l = tsb.Lease(); MemoryMarshal.AsBytes(l.Span).CopyTo(bytes); return true; }
+        if (input is Tensor<byte> tb) { using var l = tb.Lease(); l.Span.CopyTo(bytes); return true; }
+        return false;
     }
 
     internal static TValue[] ReadAll<TValue>(Tensor<TValue> tensor)

@@ -178,8 +178,6 @@ internal static class WinogradHelper
         int inChannels)
     {
         Span<float> temp = stackalloc float[12]; // 4x3 intermediate
-        Span<float> kernel3x3 = stackalloc float[9];
-        Span<float> result4x4 = stackalloc float[16];
         int ocIcSize = outChannels * inChannels;
 
         for (int oc = 0; oc < outChannels; oc++)
@@ -187,21 +185,31 @@ internal static class WinogradHelper
             for (int ic = 0; ic < inChannels; ic++)
             {
                 int srcOffset = (oc * inChannels + ic) * 9;
-
-                // Copy kernel
-                kernels.Slice(srcOffset, 9).CopyTo(kernel3x3);
-
-                // temp = G @ kernel (4x3 @ 3x3 = 4x3)
-                MatMul4x3_3x3(G, kernel3x3, temp);
-
-                // result = temp @ G^T (4x3 @ 3x4 = 4x4)
-                MatMul4x3_3x4(temp, Gt, result4x4);
-
-                // Store in element-major layout: [element][oc][ic]
-                for (int elem = 0; elem < 16; elem++)
+                // Closed-form U = G @ g @ G^T without dense 4x3x3 / 4x3x4 matrix multiplies.
+                for (int j = 0; j < 3; j++)
                 {
-                    int dstOffset = elem * ocIcSize + oc * inChannels + ic;
-                    transformed[dstOffset] = result4x4[elem];
+                    float g0 = kernels[srcOffset + j];
+                    float g1 = kernels[srcOffset + 3 + j];
+                    float g2 = kernels[srcOffset + 6 + j];
+                    float g02 = g0 + g2;
+                    temp[j] = g0;
+                    temp[3 + j] = 0.5f * (g02 + g1);
+                    temp[6 + j] = 0.5f * (g02 - g1);
+                    temp[9 + j] = g2;
+                }
+
+                int baseCell = oc * inChannels + ic;
+                for (int i = 0; i < 4; i++)
+                {
+                    float t0 = temp[i * 3];
+                    float t1 = temp[i * 3 + 1];
+                    float t2 = temp[i * 3 + 2];
+                    float t02 = t0 + t2;
+                    int rowElem = i * 4;
+                    transformed[rowElem * ocIcSize + baseCell] = t0;
+                    transformed[(rowElem + 1) * ocIcSize + baseCell] = 0.5f * (t02 + t1);
+                    transformed[(rowElem + 2) * ocIcSize + baseCell] = 0.5f * (t02 - t1);
+                    transformed[(rowElem + 3) * ocIcSize + baseCell] = t2;
                 }
             }
         }
@@ -224,36 +232,58 @@ internal static class WinogradHelper
     {
         int numTiles = tilesH * tilesW;
         int channelTileSize = channels * numTiles;
-        Span<float> tile4x4 = stackalloc float[16];
-        Span<float> temp4x4 = stackalloc float[16];
-        Span<float> result4x4 = stackalloc float[16];
+        Span<float> d = stackalloc float[16];
+        Span<float> t = stackalloc float[16];
 
         for (int c = 0; c < channels; c++)
         {
             int channelOffset = c * height * width;
+            int cBase = c * numTiles;
 
             for (int th = 0; th < tilesH; th++)
             {
+                int startH = th * 2 - padH;
+                bool interiorH = startH >= 0 && startH + 4 <= height;
+
                 for (int tw = 0; tw < tilesW; tw++)
                 {
                     int tileIdx = th * tilesW + tw;
-                    int startH = th * 2 - padH;
                     int startW = tw * 2 - padW;
 
-                    // Extract 4x4 input tile with padding
-                    ExtractTile(input, channelOffset, height, width, startH, startW, tile4x4);
-
-                    // temp = B^T @ tile (4x4 @ 4x4 = 4x4)
-                    MatMul4x4_4x4(Bt, tile4x4, temp4x4);
-
-                    // result = temp @ B (4x4 @ 4x4 = 4x4)
-                    MatMul4x4_4x4(temp4x4, B, result4x4);
-
-                    // Store in element-major layout: [element][channel][tile]
-                    for (int elem = 0; elem < 16; elem++)
+                    if (interiorH && startW >= 0 && startW + 4 <= width)
                     {
-                        int dstOffset = elem * channelTileSize + c * numTiles + tileIdx;
-                        transformed[dstOffset] = result4x4[elem];
+                        int r0 = channelOffset + startH * width + startW;
+                        int r1 = r0 + width, r2 = r1 + width, r3 = r2 + width;
+                        d[0] = input[r0]; d[1] = input[r0 + 1]; d[2] = input[r0 + 2]; d[3] = input[r0 + 3];
+                        d[4] = input[r1]; d[5] = input[r1 + 1]; d[6] = input[r1 + 2]; d[7] = input[r1 + 3];
+                        d[8] = input[r2]; d[9] = input[r2 + 1]; d[10] = input[r2 + 2]; d[11] = input[r2 + 3];
+                        d[12] = input[r3]; d[13] = input[r3 + 1]; d[14] = input[r3 + 2]; d[15] = input[r3 + 3];
+                    }
+                    else
+                    {
+                        ExtractTile(input, channelOffset, height, width, startH, startW, d);
+                    }
+
+                    // Closed-form temp = B^T @ d (Lavin & Gray F(2,3) transform, zero multiplies)
+                    for (int j = 0; j < 4; j++)
+                    {
+                        float d0 = d[j], d1 = d[4 + j], d2 = d[8 + j], d3 = d[12 + j];
+                        t[j] = d0 - d2;
+                        t[4 + j] = d1 + d2;
+                        t[8 + j] = -d1 + d2;
+                        t[12 + j] = d1 - d3;
+                    }
+
+                    // Closed-form result = temp @ B (zero multiplies), written directly to [elem][c][tileIdx]
+                    int cell = cBase + tileIdx;
+                    for (int i = 0; i < 4; i++)
+                    {
+                        float t0 = t[i * 4], t1 = t[i * 4 + 1], t2 = t[i * 4 + 2], t3 = t[i * 4 + 3];
+                        int rowElem = i * 4;
+                        transformed[rowElem * channelTileSize + cell] = t0 - t2;
+                        transformed[(rowElem + 1) * channelTileSize + cell] = t1 + t2;
+                        transformed[(rowElem + 2) * channelTileSize + cell] = -t1 + t2;
+                        transformed[(rowElem + 3) * channelTileSize + cell] = t1 - t3;
                     }
                 }
             }
@@ -316,40 +346,65 @@ internal static class WinogradHelper
     {
         int numTiles = tilesH * tilesW;
         int ocTileSize = outChannels * numTiles;
-        Span<float> tile4x4 = stackalloc float[16];
-        Span<float> temp2x4 = stackalloc float[8];
-        Span<float> result2x2 = stackalloc float[4];
+        Span<float> m = stackalloc float[16];
 
         for (int oc = 0; oc < outChannels; oc++)
         {
+            int ocBase = oc * numTiles;
+            int channelOffset = oc * outputH * outputW;
+
             for (int th = 0; th < tilesH; th++)
             {
+                int outH = th * 2;
+                bool fullH = outH + 1 < outputH;
+
                 for (int tw = 0; tw < tilesW; tw++)
                 {
                     int tileIdx = th * tilesW + tw;
+                    int cell = ocBase + tileIdx;
 
                     // Gather transformed tile values from element-major layout
                     for (int elem = 0; elem < 16; elem++)
-                    {
-                        tile4x4[elem] = transformed[elem * ocTileSize + oc * numTiles + tileIdx];
-                    }
+                        m[elem] = transformed[elem * ocTileSize + cell];
 
-                    // temp = A^T @ tile (2x4 @ 4x4 = 2x4)
-                    MatMul2x4_4x4(At, tile4x4, temp2x4);
+                    // Closed-form temp = At @ m (2x4), zero multiplies
+                    float t00 = m[0] + m[4] + m[8];
+                    float t01 = m[1] + m[5] + m[9];
+                    float t02 = m[2] + m[6] + m[10];
+                    float t03 = m[3] + m[7] + m[11];
+                    float t10 = m[4] - m[8] - m[12];
+                    float t11 = m[5] - m[9] - m[13];
+                    float t12 = m[6] - m[10] - m[14];
+                    float t13 = m[7] - m[11] - m[15];
 
-                    // result = temp @ A (2x4 @ 4x2 = 2x2)
-                    MatMul2x4_4x2(temp2x4, A, result2x2);
+                    // Closed-form result = temp @ A (2x2), zero multiplies
+                    float y00 = t00 + t01 + t02;
+                    float y01 = t01 - t02 - t03;
+                    float y10 = t10 + t11 + t12;
+                    float y11 = t11 - t12 - t13;
 
-                    // Write 2x2 output tile
-                    int outH = th * 2;
                     int outW = tw * 2;
-                    int channelOffset = oc * outputH * outputW;
-
-                    for (int i = 0; i < 2 && outH + i < outputH; i++)
+                    if (fullH && outW + 1 < outputW)
                     {
-                        for (int j = 0; j < 2 && outW + j < outputW; j++)
+                        int r0 = channelOffset + outH * outputW + outW;
+                        output[r0] = y00;
+                        output[r0 + 1] = y01;
+                        output[r0 + outputW] = y10;
+                        output[r0 + outputW + 1] = y11;
+                    }
+                    else
+                    {
+                        if (outH < outputH)
                         {
-                            output[channelOffset + (outH + i) * outputW + (outW + j)] = result2x2[i * 2 + j];
+                            int r0 = channelOffset + outH * outputW + outW;
+                            if (outW < outputW) output[r0] = y00;
+                            if (outW + 1 < outputW) output[r0 + 1] = y01;
+                        }
+                        if (outH + 1 < outputH)
+                        {
+                            int r1 = channelOffset + (outH + 1) * outputW + outW;
+                            if (outW < outputW) output[r1] = y10;
+                            if (outW + 1 < outputW) output[r1 + 1] = y11;
                         }
                     }
                 }

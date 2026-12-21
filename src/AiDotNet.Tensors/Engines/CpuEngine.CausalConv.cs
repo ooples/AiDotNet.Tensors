@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Helpers;
@@ -144,14 +146,14 @@ public partial class CpuEngine
     private static void CausalConvForwardHostFloat(float[] x, int xOff, float[] w, int wOff, float[] y,
         int rows, int seqLen, int channels, int taps)
     {
-        // Channels innermost: each tap adds one contiguous weight row times one input row into the output row. Every
-        // element still sums its taps in ascending order from zero, so the result matches the scalar loop exactly.
+        // Channels innermost: tap 0 writes directly (avoiding Array.Clear + zero-read),
+        // subsequent taps accumulate in ascending order to match the scalar loop exactly.
         CpuParallelSettings.ParallelForOrSerial(0, rows * seqLen, (long)rows * seqLen * channels * taps, rt =>
         {
             int t = rt % seqLen, outBase = rt * channels;
             int maxJ = Math.Min(taps - 1, t);
-            Array.Clear(y, outBase, channels);
-            for (int j = 0; j <= maxJ; j++)
+            MultiplyStore(y, outBase, w, wOff, x, xOff + outBase, channels);
+            for (int j = 1; j <= maxJ; j++)
                 MultiplyAccumulate(y, outBase, w, wOff + j * channels, x, xOff + outBase - j * channels, channels);
         }, deterministicSafe: true);
     }
@@ -163,8 +165,8 @@ public partial class CpuEngine
         {
             int t = rt % seqLen, rowBase = rt * channels;
             int maxJ = Math.Min(taps - 1, seqLen - 1 - t);
-            Array.Clear(dx, rowBase, channels);
-            for (int j = 0; j <= maxJ; j++)
+            MultiplyStore(dx, rowBase, w, wOff, g, gOff + rowBase, channels);
+            for (int j = 1; j <= maxJ; j++)
                 MultiplyAccumulate(dx, rowBase, w, wOff + j * channels, g, gOff + rowBase + j * channels, channels);
         }, deterministicSafe: true);
     }
@@ -188,13 +190,46 @@ public partial class CpuEngine
         }, deterministicSafe: true);
     }
 
+    /// <summary>dst[dstOff..+n] = a[aOff..+n] * b[bOff..+n], avoiding Array.Clear + zero-load on tap 0.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void MultiplyStore(float[] dst, int dstOff, float[] a, int aOff, float[] b, int bOff, int n)
+    {
+        int width = System.Numerics.Vector<float>.Count, i = 0;
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= width)
+        {
+            int end = n - (n % width);
+            ref float dRef = ref Unsafe.Add(ref MemoryMarshal.GetReference(dst.AsSpan()), dstOff);
+            ref float aRef = ref Unsafe.Add(ref MemoryMarshal.GetReference(a.AsSpan()), aOff);
+            ref float bRef = ref Unsafe.Add(ref MemoryMarshal.GetReference(b.AsSpan()), bOff);
+            for (; i < end; i += width)
+            {
+                var va = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref aRef, i)));
+                var vb = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref bRef, i)));
+                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, i)), va * vb);
+            }
+        }
+        for (; i < n; i++) dst[dstOff + i] = a[aOff + i] * b[bOff + i];
+    }
+
     /// <summary>acc[accOff..+n] += a[aOff..+n] * b[bOff..+n], a multiply then an add per element (no fused rounding).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void MultiplyAccumulate(float[] acc, int accOff, float[] a, int aOff, float[] b, int bOff, int n)
     {
         int width = System.Numerics.Vector<float>.Count, i = 0;
-        for (; i <= n - width; i += width)
-            (new System.Numerics.Vector<float>(acc, accOff + i)
-                + new System.Numerics.Vector<float>(a, aOff + i) * new System.Numerics.Vector<float>(b, bOff + i)).CopyTo(acc, accOff + i);
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= width)
+        {
+            int end = n - (n % width);
+            ref float accRef = ref Unsafe.Add(ref MemoryMarshal.GetReference(acc.AsSpan()), accOff);
+            ref float aRef = ref Unsafe.Add(ref MemoryMarshal.GetReference(a.AsSpan()), aOff);
+            ref float bRef = ref Unsafe.Add(ref MemoryMarshal.GetReference(b.AsSpan()), bOff);
+            for (; i < end; i += width)
+            {
+                var vc = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref accRef, i)));
+                var va = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref aRef, i)));
+                var vb = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref bRef, i)));
+                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref accRef, i)), vc + va * vb);
+            }
+        }
         for (; i < n; i++) acc[accOff + i] += a[aOff + i] * b[bOff + i];
     }
 
@@ -205,10 +240,30 @@ public partial class CpuEngine
         {
             int t = rt % seqLen, outBase = rt * channels;
             int maxJ = Math.Min(taps - 1, t);
-            Array.Clear(y, outBase, channels);
-            for (int j = 0; j <= maxJ; j++)
+            MultiplyStore(y, outBase, w, wOff, x, xOff + outBase, channels);
+            for (int j = 1; j <= maxJ; j++)
                 MultiplyAccumulate(y, outBase, w, wOff + j * channels, x, xOff + outBase - j * channels, channels);
         }, deterministicSafe: true);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void MultiplyStore(double[] dst, int dstOff, double[] a, int aOff, double[] b, int bOff, int n)
+    {
+        int width = System.Numerics.Vector<double>.Count, i = 0;
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= width)
+        {
+            int end = n - (n % width);
+            ref double dRef = ref Unsafe.Add(ref MemoryMarshal.GetReference(dst.AsSpan()), dstOff);
+            ref double aRef = ref Unsafe.Add(ref MemoryMarshal.GetReference(a.AsSpan()), aOff);
+            ref double bRef = ref Unsafe.Add(ref MemoryMarshal.GetReference(b.AsSpan()), bOff);
+            for (; i < end; i += width)
+            {
+                var va = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref aRef, i)));
+                var vb = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref bRef, i)));
+                Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, i)), va * vb);
+            }
+        }
+        for (; i < n; i++) dst[dstOff + i] = a[aOff + i] * b[bOff + i];
     }
 
     private static void CausalConvBackwardInputHostDouble(double[] g, int gOff, double[] w, int wOff, double[] dx,
