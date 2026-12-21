@@ -215,17 +215,24 @@ public sealed class LayerStatisticsCapture<T> : IDisposable
     private void Resample(int totalRows, Tensor<int> index)
     {
         int k = index.Length;
-        // partial Fisher-Yates over [0, totalRows): k distinct rows, uniform
-        var pool = new int[totalRows];
-        for (int i = 0; i < totalRows; i++) pool[i] = i;
-        var pick = new int[k];
-        for (int i = 0; i < k; i++)
+        // partial Fisher-Yates over [0, totalRows): k distinct rows, uniform, bit-identical with zero heap allocs
+        var dst = index.AsWritableSpan();
+        int[] pool = System.Buffers.ArrayPool<int>.Shared.Rent(totalRows);
+        try
         {
-            int j = i + _rng.Next(totalRows - i);
-            (pool[i], pool[j]) = (pool[j], pool[i]);
-            pick[i] = pool[i];
+            for (int i = 0; i < totalRows; i++) pool[i] = i;
+            for (int i = 0; i < k; i++)
+            {
+                int j = i + _rng.Next(totalRows - i);
+                int chosen = pool[j];
+                pool[j] = pool[i];
+                dst[i] = chosen;
+            }
         }
-        pick.AsSpan().CopyTo(index.AsWritableSpan());
+        finally
+        {
+            System.Buffers.ArrayPool<int>.Shared.Return(pool);
+        }
         index.MarkModified(); // host write: invalidate any device copy so replays read the new sample
     }
 

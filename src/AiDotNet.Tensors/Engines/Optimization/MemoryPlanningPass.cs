@@ -75,8 +75,13 @@ internal sealed class MemoryPlanningPass : ICpuOptimizationPass
             ReferenceEqualityComparer<Tensor<T>>.Instance);
         for (int i = 0; i < steps.Length; i++)
         {
-            foreach (var input in steps[i].Inputs.Where(input => !producedHere.Contains(input)))
-                readBeforeProduced.Add(input);
+            var inputs = steps[i].Inputs;
+            for (int j = 0; j < inputs.Length; j++)
+            {
+                var input = inputs[j];
+                if (!producedHere.Contains(input))
+                    readBeforeProduced.Add(input);
+            }
             if (!readBeforeProduced.Contains(steps[i].OutputBuffer)) producedHere.Add(steps[i].OutputBuffer);
         }
 
@@ -101,18 +106,19 @@ internal sealed class MemoryPlanningPass : ICpuOptimizationPass
                 lastUse[step.Inputs[j]] = i;
         }
 
-        foreach (var protectedOutput in protectedOutputs ?? Array.Empty<Tensor<T>>())
+        if (protectedOutputs is not null && protectedOutputs.Count > 0)
         {
-            // A pure-view output is not necessarily a step output by identity. Protect every
-            // produced tensor that shares its TensorStorage so a later operation cannot recycle
-            // the selected output through an alias before Execute() returns it.
-            for (int i = 0; i < steps.Length; i++)
+            for (int p = 0; p < protectedOutputs.Count; p++)
             {
-                Tensor<T> produced = steps[i].OutputBuffer;
-                if (ReferenceEquals(produced, protectedOutput) ||
-                    ReferenceEquals(produced._storage, protectedOutput._storage))
+                var protectedOutput = protectedOutputs[p];
+                for (int i = 0; i < steps.Length; i++)
                 {
-                    lastUse[produced] = steps.Length - 1;
+                    Tensor<T> produced = steps[i].OutputBuffer;
+                    if (ReferenceEquals(produced, protectedOutput) ||
+                        ReferenceEquals(produced._storage, protectedOutput._storage))
+                    {
+                        lastUse[produced] = steps.Length - 1;
+                    }
                 }
             }
         }
@@ -156,8 +162,6 @@ internal sealed class MemoryPlanningPass : ICpuOptimizationPass
         var donatedGroups = new HashSet<object>(ReferenceEqualityComparer<object>.Instance);
 
         var deadPool = new Dictionary<long, List<Tensor<T>>>();
-        var rebindMap = new Dictionary<Tensor<T>, Tensor<T>>(
-            ReferenceEqualityComparer<Tensor<T>>.Instance);
         int reusedCount = 0;
 
         void DonateIfDead(Tensor<T> t, int step)
@@ -195,7 +199,6 @@ internal sealed class MemoryPlanningPass : ICpuOptimizationPass
                     if (!CanRebind(output, donor)) continue;
                     pool.RemoveAt(d);
                     output.RebindStorageFromGraph(donor);
-                    rebindMap[output] = donor;
                     reusedCount++;
                     break;
                 }

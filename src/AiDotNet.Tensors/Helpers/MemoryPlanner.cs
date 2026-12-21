@@ -119,54 +119,72 @@ public sealed class MemoryPlanner
     /// <returns>A plan with slot assignments, sizes, and in-place operations.</returns>
     public MemoryPlan Plan()
     {
-        var opsList = new List<TensorLifetimeAnalyzer.Operation>(_operations);
+        int opCount = _operations.Count;
+        bool hasOutputs = _outputTensorIds.Count > 0;
+        int totalOps = hasOutputs ? opCount + 1 : opCount;
 
-        // Pin output tensors by adding a dummy final operation that consumes them.
-        // This extends their lifetimes to the end of the graph so their slots
-        // are never recycled before execution completes.
-        if (_outputTensorIds.Count > 0)
+        var opsArr = System.Buffers.ArrayPool<TensorLifetimeAnalyzer.Operation>.Shared.Rent(totalOps);
+        var inputIdsArr = System.Buffers.ArrayPool<int>.Shared.Rent(Math.Max(1, _externalInputs.Count));
+        int[]? slotMaxSizeArr = null;
+        try
         {
-            var outputIds = new int[_outputTensorIds.Count];
-            int oi = 0;
-            foreach (int id in _outputTensorIds)
-                outputIds[oi++] = id;
-            opsList.Add(new TensorLifetimeAnalyzer.Operation(
-                inputs: outputIds, outputs: Array.Empty<int>(), outputSizes: Array.Empty<int>()));
-        }
+            for (int i = 0; i < opCount; i++)
+                opsArr[i] = _operations[i];
 
-        var ops = opsList.ToArray();
-        var inputIds = new int[_externalInputs.Count];
-        int idx = 0;
-        foreach (int id in _externalInputs)
-            inputIds[idx++] = id;
-
-        var allocPlan = TensorLifetimeAnalyzer.Analyze(ops, _nextTensorId, inputIds);
-
-        // Build shape arrays for each slot (use the shape of the largest tensor assigned to each slot)
-        var slotShapes = new int[allocPlan.SlotCount][];
-        var slotMaxSize = new int[allocPlan.SlotCount];
-
-        for (int tensorId = 0; tensorId < _nextTensorId; tensorId++)
-        {
-            int slot = allocPlan.SlotAssignments[tensorId];
-            if (slot < 0) continue;
-
-            int tensorSize = allocPlan.LiveRanges[tensorId].Size;
-            if (tensorSize > slotMaxSize[slot])
+            if (hasOutputs)
             {
-                slotMaxSize[slot] = tensorSize;
-                slotShapes[slot] = _tensorShapes[tensorId];
+                var outputIds = new int[_outputTensorIds.Count];
+                int oi = 0;
+                foreach (int id in _outputTensorIds)
+                    outputIds[oi++] = id;
+                opsArr[opCount] = new TensorLifetimeAnalyzer.Operation(
+                    inputs: outputIds, outputs: Array.Empty<int>(), outputSizes: Array.Empty<int>());
             }
-        }
 
-        // Fill any null slots with a 1D shape matching the slot size
-        for (int i = 0; i < slotShapes.Length; i++)
+            int idx = 0;
+            foreach (int id in _externalInputs)
+                inputIdsArr[idx++] = id;
+
+            var allocPlan = TensorLifetimeAnalyzer.Analyze(
+                opsArr.AsSpan(0, totalOps),
+                _nextTensorId,
+                inputIdsArr.AsSpan(0, _externalInputs.Count));
+
+            int slotCount = allocPlan.SlotCount;
+            var slotShapes = new int[slotCount][];
+            slotMaxSizeArr = System.Buffers.ArrayPool<int>.Shared.Rent(Math.Max(1, slotCount));
+            Array.Clear(slotMaxSizeArr, 0, slotCount);
+
+            var slotAssignments = allocPlan.SlotAssignments;
+            var liveRanges = allocPlan.LiveRanges;
+            for (int tensorId = 0; tensorId < _nextTensorId; tensorId++)
+            {
+                int slot = slotAssignments[tensorId];
+                if (slot < 0) continue;
+
+                int tensorSize = liveRanges[tensorId].Size;
+                if (tensorSize > slotMaxSizeArr[slot])
+                {
+                    slotMaxSizeArr[slot] = tensorSize;
+                    slotShapes[slot] = _tensorShapes[tensorId];
+                }
+            }
+
+            for (int i = 0; i < slotShapes.Length; i++)
+            {
+                if (slotShapes[i] == null)
+                    slotShapes[i] = new[] { allocPlan.SlotSizes[i] };
+            }
+
+            return new MemoryPlan(allocPlan, slotShapes, _tensorShapes.ToArray());
+        }
+        finally
         {
-            if (slotShapes[i] == null)
-                slotShapes[i] = [allocPlan.SlotSizes[i]];
+            System.Buffers.ArrayPool<TensorLifetimeAnalyzer.Operation>.Shared.Return(opsArr, clearArray: true);
+            System.Buffers.ArrayPool<int>.Shared.Return(inputIdsArr);
+            if (slotMaxSizeArr is not null)
+                System.Buffers.ArrayPool<int>.Shared.Return(slotMaxSizeArr);
         }
-
-        return new MemoryPlan(allocPlan, slotShapes, _tensorShapes.ToArray());
     }
 
     /// <summary>
