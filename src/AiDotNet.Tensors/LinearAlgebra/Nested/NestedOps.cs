@@ -168,7 +168,7 @@ public static class NestedOps
                 for (int i = 0; i < src.Length; i++)
                 {
                     double v = Unsafe.Add(ref sF, i);
-                    Unsafe.Add(ref dF, i) = (float)Math.Log(v > 1e-30 ? v : 1e-30);
+                    Unsafe.Add(ref dF, i) = (float)Math.Log(!(v <= 1e-30) ? v : 1e-30);
                 }
             }
         }
@@ -181,7 +181,7 @@ public static class NestedOps
                 for (int i = 0; i < src.Length; i++)
                 {
                     double v = Unsafe.Add(ref sD, i);
-                    Unsafe.Add(ref dD, i) = Math.Log(v > 1e-30 ? v : 1e-30);
+                    Unsafe.Add(ref dD, i) = Math.Log(!(v <= 1e-30) ? v : 1e-30);
                 }
             }
         }

@@ -372,6 +372,10 @@ public static class Losses
         Tensor<T>? weight = null, LossReduction reduction = LossReduction.Mean)
     {
         EnsureSameShape(input, target);
+        // The typed kernels read weight through unchecked refs, so its length is checked here.
+        if (weight is not null && input.Rank > 0 && weight.Length < input._shape[input.Rank - 1])
+            throw new ArgumentException(
+                $"weight has {weight.Length} elements but input has {input._shape[input.Rank - 1]} classes.", nameof(weight));
         if (typeof(T) == typeof(float))
             return MultiLabelSoftMarginLossFloat(input, target, weight, reduction);
         if (typeof(T) == typeof(double))
@@ -711,6 +715,8 @@ public static class Losses
         bool isPlainL1 = beta == 0f;
         float halfBeta = 0.5f * beta;
         float invBeta = isPlainL1 ? 0f : 1f / beta;
+        // A subnormal beta has no finite reciprocal (0 * inf = NaN); divide in that case.
+        bool divBeta = float.IsInfinity(invBeta);
         if (reduction == LossReduction.None)
         {
             var output = new Tensor<T>((int[])input._shape.Clone());
@@ -727,7 +733,7 @@ public static class Losses
                 {
                     float diff = Unsafe.Add(ref inRef, i) - Unsafe.Add(ref tgtRef, i);
                     float absDiff = Math.Abs(diff);
-                    Unsafe.Add(ref outRef, i) = absDiff < beta ? 0.5f * diff * diff * invBeta : absDiff - halfBeta;
+                    Unsafe.Add(ref outRef, i) = absDiff < beta ? (divBeta ? 0.5f * diff * diff / beta : 0.5f * diff * diff * invBeta) : absDiff - halfBeta;
                 }
             }
             return output;
@@ -744,7 +750,7 @@ public static class Losses
             {
                 float diff = Unsafe.Add(ref inRef, i) - Unsafe.Add(ref tgtRef, i);
                 float absDiff = Math.Abs(diff);
-                acc += absDiff < beta ? 0.5f * diff * diff * invBeta : absDiff - halfBeta;
+                acc += absDiff < beta ? (divBeta ? 0.5f * diff * diff / beta : 0.5f * diff * diff * invBeta) : absDiff - halfBeta;
             }
         }
         return MakeScalarFloat<T>(reduction == LossReduction.Mean ? acc / n : acc);
@@ -760,6 +766,8 @@ public static class Losses
         bool isPlainL1 = beta == 0.0;
         double halfBeta = 0.5 * beta;
         double invBeta = isPlainL1 ? 0.0 : 1.0 / beta;
+        // A subnormal beta has no finite reciprocal (0 * inf = NaN); divide in that case.
+        bool divBeta = double.IsInfinity(invBeta);
         if (reduction == LossReduction.None)
         {
             var output = new Tensor<T>((int[])input._shape.Clone());
@@ -776,7 +784,7 @@ public static class Losses
                 {
                     double diff = Unsafe.Add(ref inRef, i) - Unsafe.Add(ref tgtRef, i);
                     double absDiff = Math.Abs(diff);
-                    Unsafe.Add(ref outRef, i) = absDiff < beta ? 0.5 * diff * diff * invBeta : absDiff - halfBeta;
+                    Unsafe.Add(ref outRef, i) = absDiff < beta ? (divBeta ? 0.5 * diff * diff / beta : 0.5 * diff * diff * invBeta) : absDiff - halfBeta;
                 }
             }
             return output;
@@ -793,7 +801,7 @@ public static class Losses
             {
                 double diff = Unsafe.Add(ref inRef, i) - Unsafe.Add(ref tgtRef, i);
                 double absDiff = Math.Abs(diff);
-                acc += absDiff < beta ? 0.5 * diff * diff * invBeta : absDiff - halfBeta;
+                acc += absDiff < beta ? (divBeta ? 0.5 * diff * diff / beta : 0.5 * diff * diff * invBeta) : absDiff - halfBeta;
             }
         }
         return MakeScalarDouble<T>(reduction == LossReduction.Mean ? acc / n : acc);
@@ -949,7 +957,8 @@ public static class Losses
     private static Tensor<T> MultiLabelSoftMarginLossFloat<T>(Tensor<T> input, Tensor<T> target, Tensor<T>? weight, LossReduction reduction)
     {
         int classes = input._shape[input.Rank - 1];
-        int rows = input.Length / classes;
+        int rows = 1; // from the leading dims, not Length / classes, which is 0 / 0 when classes == 0
+        for (int d = 0; d < input.Rank - 1; d++) rows *= input._shape[d];
         using var inLease = input.Lease();
         using var tLease = target.Lease();
         using var wKeep = new KeepAliveScope(weight);
@@ -1003,7 +1012,8 @@ public static class Losses
     private static Tensor<T> MultiLabelSoftMarginLossDouble<T>(Tensor<T> input, Tensor<T> target, Tensor<T>? weight, LossReduction reduction)
     {
         int classes = input._shape[input.Rank - 1];
-        int rows = input.Length / classes;
+        int rows = 1; // from the leading dims, not Length / classes, which is 0 / 0 when classes == 0
+        for (int d = 0; d < input.Rank - 1; d++) rows *= input._shape[d];
         using var inLease = input.Lease();
         using var tLease = target.Lease();
         using var wKeep = new KeepAliveScope(weight);
@@ -1086,7 +1096,7 @@ public static class Losses
                         dNeg += dn * dn;
                     }
                     double loss = Math.Sqrt(dPos + eps) - Math.Sqrt(dNeg + eps) + margin;
-                    Unsafe.Add(ref outRef, r) = loss > 0.0 ? (float)loss : 0f;
+                    Unsafe.Add(ref outRef, r) = !(loss <= 0.0) ? (float)loss : 0f;
                 }
                 else
                 {
@@ -1097,7 +1107,7 @@ public static class Losses
                         dNeg += Math.Pow(Math.Abs(a - Unsafe.Add(ref nRef, baseIdx + c)), p);
                     }
                     double loss = Math.Pow(dPos + eps, invP) - Math.Pow(dNeg + eps, invP) + margin;
-                    Unsafe.Add(ref outRef, r) = loss > 0.0 ? (float)loss : 0f;
+                    Unsafe.Add(ref outRef, r) = !(loss <= 0.0) ? (float)loss : 0f;
                 }
             }
             return output;
@@ -1118,7 +1128,7 @@ public static class Losses
                     dNeg += dn * dn;
                 }
                 double loss = Math.Sqrt(dPos + eps) - Math.Sqrt(dNeg + eps) + margin;
-                if (loss > 0.0) acc += (float)loss;
+                if (!(loss <= 0.0)) acc += (float)loss;
             }
             else
             {
@@ -1129,7 +1139,7 @@ public static class Losses
                     dNeg += Math.Pow(Math.Abs(a - Unsafe.Add(ref nRef, baseIdx + c)), p);
                 }
                 double loss = Math.Pow(dPos + eps, invP) - Math.Pow(dNeg + eps, invP) + margin;
-                if (loss > 0.0) acc += (float)loss;
+                if (!(loss <= 0.0)) acc += (float)loss;
             }
         }
         return MakeScalarFloat<T>(reduction == LossReduction.Mean ? acc / rows : acc);
@@ -1167,7 +1177,7 @@ public static class Losses
                         dNeg += dn * dn;
                     }
                     double loss = Math.Sqrt(dPos + eps) - Math.Sqrt(dNeg + eps) + margin;
-                    Unsafe.Add(ref outRef, r) = loss > 0.0 ? loss : 0.0;
+                    Unsafe.Add(ref outRef, r) = !(loss <= 0.0) ? loss : 0.0;
                 }
                 else
                 {
@@ -1178,7 +1188,7 @@ public static class Losses
                         dNeg += Math.Pow(Math.Abs(a - Unsafe.Add(ref nRef, baseIdx + c)), p);
                     }
                     double loss = Math.Pow(dPos + eps, invP) - Math.Pow(dNeg + eps, invP) + margin;
-                    Unsafe.Add(ref outRef, r) = loss > 0.0 ? loss : 0.0;
+                    Unsafe.Add(ref outRef, r) = !(loss <= 0.0) ? loss : 0.0;
                 }
             }
             return output;
@@ -1199,7 +1209,7 @@ public static class Losses
                     dNeg += dn * dn;
                 }
                 double loss = Math.Sqrt(dPos + eps) - Math.Sqrt(dNeg + eps) + margin;
-                if (loss > 0.0) acc += loss;
+                if (!(loss <= 0.0)) acc += loss;
             }
             else
             {
@@ -1210,7 +1220,7 @@ public static class Losses
                     dNeg += Math.Pow(Math.Abs(a - Unsafe.Add(ref nRef, baseIdx + c)), p);
                 }
                 double loss = Math.Pow(dPos + eps, invP) - Math.Pow(dNeg + eps, invP) + margin;
-                if (loss > 0.0) acc += loss;
+                if (!(loss <= 0.0)) acc += loss;
             }
         }
         return MakeScalarDouble<T>(reduction == LossReduction.Mean ? acc / rows : acc);
@@ -1233,7 +1243,7 @@ public static class Losses
             for (int i = 0; i < n; i++)
             {
                 double v = -(double)Unsafe.Add(ref ry, i) * ((double)Unsafe.Add(ref r1, i) - (double)Unsafe.Add(ref r2, i)) + margin;
-                Unsafe.Add(ref rd, i) = v > 0.0 ? (float)v : 0f;
+                Unsafe.Add(ref rd, i) = !(v <= 0.0) ? (float)v : 0f;
             }
             return output;
         }
@@ -1241,7 +1251,7 @@ public static class Losses
         for (int i = 0; i < n; i++)
         {
             double v = -(double)Unsafe.Add(ref ry, i) * ((double)Unsafe.Add(ref r1, i) - (double)Unsafe.Add(ref r2, i)) + margin;
-            if (v > 0.0) acc += (float)v;
+            if (!(v <= 0.0)) acc += (float)v;
         }
         return MakeScalarFloat<T>(reduction == LossReduction.Mean ? acc / n : acc);
     }
@@ -1263,7 +1273,7 @@ public static class Losses
             for (int i = 0; i < n; i++)
             {
                 double v = -Unsafe.Add(ref ry, i) * (Unsafe.Add(ref r1, i) - Unsafe.Add(ref r2, i)) + margin;
-                Unsafe.Add(ref rd, i) = v > 0.0 ? v : 0.0;
+                Unsafe.Add(ref rd, i) = !(v <= 0.0) ? v : 0.0;
             }
             return output;
         }
@@ -1271,7 +1281,7 @@ public static class Losses
         for (int i = 0; i < n; i++)
         {
             double v = -Unsafe.Add(ref ry, i) * (Unsafe.Add(ref r1, i) - Unsafe.Add(ref r2, i)) + margin;
-            if (v > 0.0) acc += v;
+            if (!(v <= 0.0)) acc += v;
         }
         return MakeScalarDouble<T>(reduction == LossReduction.Mean ? acc / n : acc);
     }

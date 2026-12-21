@@ -267,6 +267,10 @@ public static class Quantization
         using var bLease = dequantized.Lease();
         var b = bLease.Span;
         int len = a.Length;
+        // The AVX path reads b with unchecked loads, so a short b must be rejected up front.
+        if (b.Length < len)
+            throw new ArgumentException(
+                $"dequantized has {b.Length} elements but original has {len}.", nameof(dequantized));
         double sumSqErr = 0;
         int i = 0;
 #if NET8_0_OR_GREATER

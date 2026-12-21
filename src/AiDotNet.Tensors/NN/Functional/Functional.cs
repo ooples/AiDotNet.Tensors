@@ -101,13 +101,15 @@ public static class Functional
 #if NET5_0_OR_GREATER
                 if (useSimd)
                 {
-                    var vSum = System.Numerics.Vector<float>.Zero;
+                    // Widen to double before squaring, as the scalar tail does (float squares overflow past ~1.8e19).
+                    var vSum = System.Numerics.Vector<double>.Zero;
                     for (; a <= axisLen - w; a += w)
                     {
                         var v = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref sRef, rowOff + a)));
-                        vSum += v * v;
+                        System.Numerics.Vector.Widen(v, out var lo, out var hi);
+                        vSum += lo * lo + hi * hi;
                     }
-                    sumSq = System.Numerics.Vector.Dot(vSum, System.Numerics.Vector<float>.One);
+                    sumSq = System.Numerics.Vector.Dot(vSum, System.Numerics.Vector<double>.One);
                 }
 #endif
                 for (; a < axisLen; a++)
@@ -115,7 +117,15 @@ public static class Functional
                     double v = Unsafe.Add(ref sRef, rowOff + a);
                     sumSq += v * v;
                 }
-                float invNorm = (float)(1.0 / Math.Max(eps, Math.Sqrt(sumSq)));
+                double norm = Math.Max(eps, Math.Sqrt(sumSq));
+                float invNorm = (float)(1.0 / norm);
+                if (float.IsInfinity(invNorm))
+                {
+                    // Tiny eps: the reciprocal is not representable (0 * inf = NaN), so divide.
+                    for (a = 0; a < axisLen; a++)
+                        Unsafe.Add(ref dRef, rowOff + a) = (float)(Unsafe.Add(ref sRef, rowOff + a) / norm);
+                    continue;
+                }
                 a = 0;
 #if NET5_0_OR_GREATER
                 if (useSimd)
@@ -147,11 +157,13 @@ public static class Functional
                         double v = Unsafe.Add(ref sRef, (o * axisLen + a) * inner + i);
                         normP += v * v;
                     }
-                    double invNorm = 1.0 / Math.Max(eps, Math.Sqrt(normP));
+                    double norm = Math.Max(eps, Math.Sqrt(normP));
+                    double invNorm = 1.0 / norm;
+                    bool divide = double.IsInfinity(invNorm); // subnormal eps: 0 * inf would be NaN
                     for (int a = 0; a < axisLen; a++)
                     {
                         int idx = (o * axisLen + a) * inner + i;
-                        Unsafe.Add(ref dRef, idx) = (float)(Unsafe.Add(ref sRef, idx) * invNorm);
+                        Unsafe.Add(ref dRef, idx) = (float)(divide ? Unsafe.Add(ref sRef, idx) / norm : Unsafe.Add(ref sRef, idx) * invNorm);
                     }
                 }
                 else
@@ -161,11 +173,13 @@ public static class Functional
                         double v = Unsafe.Add(ref sRef, (o * axisLen + a) * inner + i);
                         normP += Math.Pow(Math.Abs(v), p);
                     }
-                    double invNorm = 1.0 / Math.Max(eps, Math.Pow(normP, invP));
+                    double norm = Math.Max(eps, Math.Pow(normP, invP));
+                    double invNorm = 1.0 / norm;
+                    bool divide = double.IsInfinity(invNorm); // subnormal eps: 0 * inf would be NaN
                     for (int a = 0; a < axisLen; a++)
                     {
                         int idx = (o * axisLen + a) * inner + i;
-                        Unsafe.Add(ref dRef, idx) = (float)(Unsafe.Add(ref sRef, idx) * invNorm);
+                        Unsafe.Add(ref dRef, idx) = (float)(divide ? Unsafe.Add(ref sRef, idx) / norm : Unsafe.Add(ref sRef, idx) * invNorm);
                     }
                 }
             }
@@ -202,7 +216,15 @@ public static class Functional
                     double v = Unsafe.Add(ref sRef, rowOff + a);
                     sumSq += v * v;
                 }
-                double invNorm = 1.0 / Math.Max(eps, Math.Sqrt(sumSq));
+                double norm = Math.Max(eps, Math.Sqrt(sumSq));
+                double invNorm = 1.0 / norm;
+                if (double.IsInfinity(invNorm))
+                {
+                    // Subnormal eps: the reciprocal is not representable (0 * inf = NaN), so divide.
+                    for (a = 0; a < axisLen; a++)
+                        Unsafe.Add(ref dRef, rowOff + a) = Unsafe.Add(ref sRef, rowOff + a) / norm;
+                    continue;
+                }
                 a = 0;
 #if NET5_0_OR_GREATER
                 if (useSimd)
@@ -234,11 +256,13 @@ public static class Functional
                         double v = Unsafe.Add(ref sRef, (o * axisLen + a) * inner + i);
                         normP += v * v;
                     }
-                    double invNorm = 1.0 / Math.Max(eps, Math.Sqrt(normP));
+                    double norm = Math.Max(eps, Math.Sqrt(normP));
+                    double invNorm = 1.0 / norm;
+                    bool divide = double.IsInfinity(invNorm); // subnormal eps: 0 * inf would be NaN
                     for (int a = 0; a < axisLen; a++)
                     {
                         int idx = (o * axisLen + a) * inner + i;
-                        Unsafe.Add(ref dRef, idx) = Unsafe.Add(ref sRef, idx) * invNorm;
+                        Unsafe.Add(ref dRef, idx) = divide ? Unsafe.Add(ref sRef, idx) / norm : Unsafe.Add(ref sRef, idx) * invNorm;
                     }
                 }
                 else
@@ -248,11 +272,13 @@ public static class Functional
                         double v = Unsafe.Add(ref sRef, (o * axisLen + a) * inner + i);
                         normP += Math.Pow(Math.Abs(v), p);
                     }
-                    double invNorm = 1.0 / Math.Max(eps, Math.Pow(normP, invP));
+                    double norm = Math.Max(eps, Math.Pow(normP, invP));
+                    double invNorm = 1.0 / norm;
+                    bool divide = double.IsInfinity(invNorm); // subnormal eps: 0 * inf would be NaN
                     for (int a = 0; a < axisLen; a++)
                     {
                         int idx = (o * axisLen + a) * inner + i;
-                        Unsafe.Add(ref dRef, idx) = Unsafe.Add(ref sRef, idx) * invNorm;
+                        Unsafe.Add(ref dRef, idx) = divide ? Unsafe.Add(ref sRef, idx) / norm : Unsafe.Add(ref sRef, idx) * invNorm;
                     }
                 }
             }
@@ -354,8 +380,7 @@ public static class Functional
         {
             int w = System.Numerics.Vector<float>.Count;
             bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && features >= w;
-            float epsF = (float)eps;
-            var vEps = new System.Numerics.Vector<float>(epsF);
+            var vEps = new System.Numerics.Vector<double>(eps);
             for (int b = 0; b < batch; b++)
             {
                 int off = b * features;
@@ -364,15 +389,19 @@ public static class Functional
 #if NET5_0_OR_GREATER
                 if (useSimd)
                 {
-                    var vSum = System.Numerics.Vector<float>.Zero;
+                    // Widen to double before subtracting and squaring, as the scalar tail does.
+                    var vSum = System.Numerics.Vector<double>.Zero;
                     for (; f <= features - w; f += w)
                     {
                         var v1 = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref r1, off + f)));
                         var v2 = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref r2, off + f)));
-                        var d = (v1 - v2) + vEps;
-                        vSum += d * d;
+                        System.Numerics.Vector.Widen(v1, out var a1, out var b1);
+                        System.Numerics.Vector.Widen(v2, out var a2, out var b2);
+                        var dLo = (a1 - a2) + vEps;
+                        var dHi = (b1 - b2) + vEps;
+                        vSum += dLo * dLo + dHi * dHi;
                     }
-                    accum = System.Numerics.Vector.Dot(vSum, System.Numerics.Vector<float>.One);
+                    accum = System.Numerics.Vector.Dot(vSum, System.Numerics.Vector<double>.One);
                 }
 #endif
                 for (; f < features; f++)

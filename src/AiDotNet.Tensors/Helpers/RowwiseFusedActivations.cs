@@ -133,14 +133,16 @@ internal static class RowwiseFusedActivations
         if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
         {
             int w = System.Numerics.Vector<float>.Count;
-            var vSum = System.Numerics.Vector<float>.Zero;
+            // Widen before squaring: a float square overflows for |x| > ~1.8e19.
+            var vSum = System.Numerics.Vector<double>.Zero;
             ref float r = ref MemoryMarshal.GetReference(s);
             for (; j <= n - w; j += w)
             {
                 var v = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref r, j)));
-                vSum += v * v;
+                System.Numerics.Vector.Widen(v, out var lo, out var hi);
+                vSum += lo * lo + hi * hi;
             }
-            ss = System.Numerics.Vector.Dot(vSum, System.Numerics.Vector<float>.One);
+            ss = System.Numerics.Vector.Dot(vSum, System.Numerics.Vector<double>.One);
         }
 #endif
         for (; j < n; j++) ss += (double)s[j] * s[j];

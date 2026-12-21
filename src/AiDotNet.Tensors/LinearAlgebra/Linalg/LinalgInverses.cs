@@ -115,7 +115,10 @@ internal static class LinalgInverses
                                 if (invS == 0.0) continue;
                                 double vri = ToDouble(vhData[vhBase + r * n + i]);  // Vh[r,i] = V[i,r]
                                 double urj = ToDouble(uData[uRow + r]);              // U[j,r]
-                                val += vri * urj * invS;
+                                // A subnormal sigma has no finite reciprocal; divide directly then.
+                                val += double.IsInfinity(invS)
+                                    ? vri * urj / ToDouble(sData[sBase + r])
+                                    : vri * urj * invS;
                             }
                             pData[pRow + j] = FromDouble<T>(val);
                         }

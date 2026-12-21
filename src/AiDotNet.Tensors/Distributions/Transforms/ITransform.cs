@@ -84,6 +84,12 @@ public sealed class AffineTransform : ITransform
         int n = y.Length;
         var x = new float[n];
         float invScale = 1f / Scale;
+        // A subnormal scale has no finite reciprocal; divide directly in that case.
+        if (float.IsInfinity(invScale))
+        {
+            for (int k = 0; k < n; k++) x[k] = (y[k] - Loc) / Scale;
+            return x;
+        }
         int i = 0;
 #if NET5_0_OR_GREATER
         if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)

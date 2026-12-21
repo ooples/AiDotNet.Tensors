@@ -35,6 +35,20 @@ public sealed class MaskedAutoregressiveFlowTransform : ITransform
         Conditioner = conditioner ?? throw new ArgumentNullException(nameof(conditioner));
         D = d;
     }
+    // Prefix buffers are reused across the batch when their total size is modest. Above the
+    // cap (or for an empty batch) each call gets a transient slice, so a large D does not pin
+    // D*(D-1)/2 floats per evaluation.
+    private const long MaxCachedPrefixFloats = 1L << 20;
+
+    private static float[][]? PrefixSlices(int d, int batch)
+    {
+        if (batch <= 0 || (long)d * (d - 1) / 2 > MaxCachedPrefixFloats) return null;
+        var slices = new float[d][];
+        slices[0] = Array.Empty<float>();
+        for (int i = 1; i < d; i++) slices[i] = new float[i];
+        return slices;
+    }
+
     /// <inheritdoc />
     public IConstraint Domain => RealConstraint.Instance;
     /// <inheritdoc />
@@ -51,15 +65,13 @@ public sealed class MaskedAutoregressiveFlowTransform : ITransform
         if (x.Length % D != 0) throw new ArgumentException($"x.Length must be a multiple of D={D}.");
         int batch = x.Length / D;
         var y = new float[x.Length];
-        var slices = new float[D][];
-        slices[0] = Array.Empty<float>();
-        for (int i = 1; i < D; i++) slices[i] = new float[i];
+        var slices = PrefixSlices(D, batch);
         for (int b = 0; b < batch; b++)
         {
             int off = b * D;
             for (int i = 0; i < D; i++)
             {
-                var slice = slices[i];
+                var slice = slices?[i] ?? (i == 0 ? Array.Empty<float>() : new float[i]);
                 if (i > 0) Array.Copy(x, off, slice, 0, i);
                 var (mu, s) = Conditioner(i, slice);
                 y[off + i] = (x[off + i] - mu) * MathF.Exp(-s);
@@ -74,15 +86,13 @@ public sealed class MaskedAutoregressiveFlowTransform : ITransform
         if (y.Length % D != 0) throw new ArgumentException($"y.Length must be a multiple of D={D}.");
         int batch = y.Length / D;
         var x = new float[y.Length];
-        var slices = new float[D][];
-        slices[0] = Array.Empty<float>();
-        for (int i = 1; i < D; i++) slices[i] = new float[i];
+        var slices = PrefixSlices(D, batch);
         for (int b = 0; b < batch; b++)
         {
             int off = b * D;
             for (int i = 0; i < D; i++)
             {
-                var slice = slices[i];
+                var slice = slices?[i] ?? (i == 0 ? Array.Empty<float>() : new float[i]);
                 if (i > 0) Array.Copy(x, off, slice, 0, i);
                 var (mu, s) = Conditioner(i, slice);
                 x[off + i] = y[off + i] * MathF.Exp(s) + mu;
@@ -97,9 +107,7 @@ public sealed class MaskedAutoregressiveFlowTransform : ITransform
         if (x.Length % D != 0) throw new ArgumentException();
         var ldj = new float[x.Length];
         int batch = x.Length / D;
-        var slices = new float[D][];
-        slices[0] = Array.Empty<float>();
-        for (int i = 1; i < D; i++) slices[i] = new float[i];
+        var slices = PrefixSlices(D, batch);
         float invD = 1f / D;
         for (int b = 0; b < batch; b++)
         {
@@ -107,7 +115,7 @@ public sealed class MaskedAutoregressiveFlowTransform : ITransform
             float per = 0f;
             for (int i = 0; i < D; i++)
             {
-                var slice = slices[i];
+                var slice = slices?[i] ?? (i == 0 ? Array.Empty<float>() : new float[i]);
                 if (i > 0) Array.Copy(x, off, slice, 0, i);
                 var (_, s) = Conditioner(i, slice);
                 per -= s;
@@ -188,27 +196,32 @@ public sealed class NeuralSplineFlowTransform : ITransform
         Heights = (float[])heights.Clone();
         Derivatives = (float[])derivatives.Clone();
         _paramBatch = batch;
-        int stride = bins + 1;
-        _xKnots = new float[batch * stride];
-        _yKnots = new float[batch * stride];
-        for (int b = 0; b < batch; b++)
+    }
+    private readonly int _paramBatch;
+
+    // Knot positions are rebuilt from the current Widths/Heights on every call (O(batch·K),
+    // below the cost of the call itself): those arrays are public and mutable, so knots cached
+    // in the constructor would go stale when a caller updates them in place.
+    private void BuildKnots(out float[] xKnots, out float[] yKnots)
+    {
+        int bins = Bins, stride = bins + 1;
+        xKnots = new float[_paramBatch * stride];
+        yKnots = new float[_paramBatch * stride];
+        for (int b = 0; b < _paramBatch; b++)
         {
-            float xc = lower, yc = lower;
+            float xc = Lower, yc = Lower;
             int kOff = b * stride;
-            _xKnots[kOff] = lower;
-            _yKnots[kOff] = lower;
+            xKnots[kOff] = Lower;
+            yKnots[kOff] = Lower;
             for (int k = 0; k < bins; k++)
             {
                 xc += Widths[b * bins + k];
                 yc += Heights[b * bins + k];
-                _xKnots[kOff + k + 1] = xc;
-                _yKnots[kOff + k + 1] = yc;
+                xKnots[kOff + k + 1] = xc;
+                yKnots[kOff + k + 1] = yc;
             }
         }
     }
-    private readonly int _paramBatch;
-    private readonly float[] _xKnots;
-    private readonly float[] _yKnots;
     /// <inheritdoc />
     public IConstraint Domain => RealConstraint.Instance;
     /// <inheritdoc />
@@ -241,11 +254,12 @@ public sealed class NeuralSplineFlowTransform : ITransform
         ValidateLength(x.Length, nameof(x));
         var y = new float[x.Length];
         int dim = D;
+        BuildKnots(out var xk, out var yk);
         for (int b = 0; b < _paramBatch; b++)
         {
             int off = b * dim;
             for (int d = 0; d < dim; d++)
-                y[off + d] = ApplySpline(x[off + d], b, forward: true, out _);
+                y[off + d] = ApplySpline(x[off + d], b, forward: true, xk, yk, out _);
         }
         return y;
     }
@@ -256,11 +270,12 @@ public sealed class NeuralSplineFlowTransform : ITransform
         ValidateLength(y.Length, nameof(y));
         var x = new float[y.Length];
         int dim = D;
+        BuildKnots(out var xk, out var yk);
         for (int b = 0; b < _paramBatch; b++)
         {
             int off = b * dim;
             for (int d = 0; d < dim; d++)
-                x[off + d] = ApplySpline(y[off + d], b, forward: false, out _);
+                x[off + d] = ApplySpline(y[off + d], b, forward: false, xk, yk, out _);
         }
         return x;
     }
@@ -271,26 +286,27 @@ public sealed class NeuralSplineFlowTransform : ITransform
         ValidateLength(x.Length, nameof(x));
         var ldj = new float[x.Length];
         int dim = D;
+        BuildKnots(out var xk, out var yk);
         for (int b = 0; b < _paramBatch; b++)
         {
             int off = b * dim;
             for (int d = 0; d < dim; d++)
             {
-                ApplySpline(x[off + d], b, forward: true, out float dlog);
+                ApplySpline(x[off + d], b, forward: true, xk, yk, out float dlog);
                 ldj[off + d] = dlog;
             }
         }
         return ldj;
     }
 
-    private float ApplySpline(float input, int batchIdx, bool forward, out float logDeriv)
+    private float ApplySpline(float input, int batchIdx, bool forward, float[] xKnots, float[] yKnots, out float logDeriv)
     {
         // Linear identity outside [Lower, Upper].
         if (input < Lower || input > Upper) { logDeriv = 0f; return input; }
 
         int stride = Bins + 1;
         int kOff = batchIdx * stride;
-        var knots = forward ? _xKnots : _yKnots;
+        var knots = forward ? xKnots : yKnots;
         int lo = 0, hi = Bins - 1;
         while (lo < hi)
         {
@@ -299,8 +315,11 @@ public sealed class NeuralSplineFlowTransform : ITransform
             else hi = mid;
         }
         int bin = lo;
-        float xCum = _xKnots[kOff + bin];
-        float yCum = _yKnots[kOff + bin];
+        // Row sums may fall short of the span by the constructor's tolerance, so an input
+        // inside [Lower, Upper] can still lie past the last knot: treat it as outside.
+        if (input > knots[kOff + bin + 1]) { logDeriv = 0f; return input; }
+        float xCum = xKnots[kOff + bin];
+        float yCum = yKnots[kOff + bin];
         float xWidth = Widths[batchIdx * Bins + bin];
         float yHeight = Heights[batchIdx * Bins + bin];
 

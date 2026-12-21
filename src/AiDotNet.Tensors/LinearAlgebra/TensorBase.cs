@@ -1035,6 +1035,12 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
                 throw new ArgumentException(
                     $"Streaming restore (int8): buffer length {bytes.Length} does not match " +
                     $"expected {expectedInt8} bytes (header {StreamingStoreCodec.Int8HeaderBytes(Int8QuantRows)} + Length={Length}).");
+            // The decoders size their row loop from the header, and the AVX2 path loads without
+            // bounds checks, so the header's row count must match the one the length was checked for.
+            int encodedRows = StreamingStoreCodec.Int8RowsOf(bytes);
+            if (encodedRows != Int8QuantRows)
+                throw new ArgumentException(
+                    $"Streaming restore (int8): header row count {encodedRows} does not match expected {Int8QuantRows}.");
             // For a 2-D weight the store is the TRANSPOSE [out,in]; dequant in stored order then
             // transpose back to the logical [in,out] so the fp32 view matches the tensor shape.
             bool transposed = Int8StoreTransposed;

@@ -811,7 +811,9 @@ public sealed class WeibullDistribution : DistributionBase
                 continue;
             }
             float logRatio = MathF.Log(value[i] / l);
-            float zk = MathF.Exp(k * logRatio);
+            // Pow, not Exp(k*logRatio): the rounded log can push Exp past float.MaxValue
+            // at the top of the range where the exact power is still finite.
+            float zk = MathF.Pow(value[i] / l, k);
             lp[i] = MathF.Log(k) - MathF.Log(l) + (k - 1f) * logRatio - zk;
         }
         return lp;

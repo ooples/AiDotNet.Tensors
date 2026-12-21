@@ -244,7 +244,7 @@ public sealed class CauchyDistribution : DistributionBase
         for (int i = 0; i < BatchSize; i++)
         {
             float z = (value[i] - Loc[i]) / Scale[i];
-            lp[i] = NegLogPi - MathF.Log(Scale[i] * (1f + z * z));
+            lp[i] = NegLogPi - MathF.Log(Scale[i]) - MathF.Log(1f + z * z);
         }
         return lp;
     }
@@ -331,7 +331,7 @@ public sealed class HalfCauchyDistribution : DistributionBase
         {
             if (value[i] < 0) { lp[i] = float.NegativeInfinity; continue; }
             float z = value[i] / Scale[i];
-            lp[i] = LogTwoOverPi - MathF.Log(Scale[i] * (1f + z * z));
+            lp[i] = LogTwoOverPi - MathF.Log(Scale[i]) - MathF.Log(1f + z * z);
         }
         return lp;
     }

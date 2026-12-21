@@ -117,13 +117,13 @@ public static class QuantizationHelpers
             int pairEnd = end - 1;
             for (; i < pairEnd; i += 2)
             {
-                int q0 = ClampInt4((int)Math.Round(src[i] * invScale));
-                int q1 = ClampInt4((int)Math.Round(src[i + 1] * invScale));
+                int q0 = ClampInt4((int)Math.Round(ScaleQ(src[i], scale, invScale)));
+                int q1 = ClampInt4((int)Math.Round(ScaleQ(src[i + 1], scale, invScale)));
                 dst[i >> 1] = new PackedInt4((byte)((q0 & 0x0F) | ((q1 & 0x0F) << 4)));
             }
             if (i < end)
             {
-                int q0 = ClampInt4((int)Math.Round(src[i] * invScale));
+                int q0 = ClampInt4((int)Math.Round(ScaleQ(src[i], scale, invScale)));
                 int dstByte = i >> 1;
                 dst[dstByte] = new PackedInt4((byte)((dst[dstByte].RawValue & 0xF0) | (q0 & 0x0F)));
             }
@@ -131,6 +131,11 @@ public static class QuantizationHelpers
 
         return new QuantizationScale(scales, groupSize);
     }
+
+    /// <summary>x / s via the cached reciprocal, falling back to division when s is subnormal and
+    /// the reciprocal overflows (x * inf would turn 0 into NaN and push every code to the extreme).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float ScaleQ(float x, float s, float inv) => float.IsInfinity(inv) ? x / s : x * inv;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int ClampInt4(int q)
@@ -478,17 +483,17 @@ public static class QuantizationHelpers
             int quadLimit = end - 3;
             for (; i < quadLimit; i += 4)
             {
-                int q0 = ClampInt2((int)Math.Round(src[i + 0] * invScale));
-                int q1 = ClampInt2((int)Math.Round(src[i + 1] * invScale));
-                int q2 = ClampInt2((int)Math.Round(src[i + 2] * invScale));
-                int q3 = ClampInt2((int)Math.Round(src[i + 3] * invScale));
+                int q0 = ClampInt2((int)Math.Round(ScaleQ(src[i + 0], s, invScale)));
+                int q1 = ClampInt2((int)Math.Round(ScaleQ(src[i + 1], s, invScale)));
+                int q2 = ClampInt2((int)Math.Round(ScaleQ(src[i + 2], s, invScale)));
+                int q3 = ClampInt2((int)Math.Round(ScaleQ(src[i + 3], s, invScale)));
                 dst[i >> 2] = PackedInt2.FromInts(q0, q1, q2, q3);
             }
             if (i < end)
             {
-                int q0 = ClampInt2((int)Math.Round(src[i] * invScale));
-                int q1 = i + 1 < end ? ClampInt2((int)Math.Round(src[i + 1] * invScale)) : 0;
-                int q2 = i + 2 < end ? ClampInt2((int)Math.Round(src[i + 2] * invScale)) : 0;
+                int q0 = ClampInt2((int)Math.Round(ScaleQ(src[i], s, invScale)));
+                int q1 = i + 1 < end ? ClampInt2((int)Math.Round(ScaleQ(src[i + 1], s, invScale))) : 0;
+                int q2 = i + 2 < end ? ClampInt2((int)Math.Round(ScaleQ(src[i + 2], s, invScale))) : 0;
                 dst[i >> 2] = PackedInt2.FromInts(q0, q1, q2, 0);
             }
         }
@@ -595,7 +600,7 @@ public static class QuantizationHelpers
                 if (idx >= src.Length) break;
                 int g = idx / groupSize;
                 float invScale = scales[g] == 0f ? 0f : 1f / scales[g];
-                int q = (int)Math.Round(src[idx] * invScale);
+                int q = (int)Math.Round(ScaleQ(src[idx], scales[g], invScale));
                 if (q < PackedInt3Block.MinValue) q = PackedInt3Block.MinValue;
                 if (q > PackedInt3Block.MaxValue) q = PackedInt3Block.MaxValue;
                 block[lane] = q;
@@ -668,13 +673,13 @@ public static class QuantizationHelpers
             int pairEnd = end - 1;
             for (; i < pairEnd; i += 2)
             {
-                int idx0 = NormalFloat4.ToIndex(src[i] * invScale) & 0x0F;
-                int idx1 = NormalFloat4.ToIndex(src[i + 1] * invScale) & 0x0F;
+                int idx0 = NormalFloat4.ToIndex(ScaleQ(src[i], s, invScale)) & 0x0F;
+                int idx1 = NormalFloat4.ToIndex(ScaleQ(src[i + 1], s, invScale)) & 0x0F;
                 dst[i >> 1] = new PackedInt4((byte)(idx0 | (idx1 << 4)));
             }
             if (i < end)
             {
-                int idx0 = NormalFloat4.ToIndex(src[i] * invScale) & 0x0F;
+                int idx0 = NormalFloat4.ToIndex(ScaleQ(src[i], s, invScale)) & 0x0F;
                 int dstByte = i >> 1;
                 dst[dstByte] = new PackedInt4((byte)((dst[dstByte].RawValue & 0xF0) | idx0));
             }
@@ -760,13 +765,13 @@ public static class QuantizationHelpers
             int pairEnd = end - 1;
             for (; i < pairEnd; i += 2)
             {
-                int idx0 = Fp4E2M1.ToIndex(src[i] * invScale) & 0x0F;
-                int idx1 = Fp4E2M1.ToIndex(src[i + 1] * invScale) & 0x0F;
+                int idx0 = Fp4E2M1.ToIndex(ScaleQ(src[i], s, invScale)) & 0x0F;
+                int idx1 = Fp4E2M1.ToIndex(ScaleQ(src[i + 1], s, invScale)) & 0x0F;
                 dst[i >> 1] = new PackedInt4((byte)(idx0 | (idx1 << 4)));
             }
             if (i < end)
             {
-                int idx0 = Fp4E2M1.ToIndex(src[i] * invScale) & 0x0F;
+                int idx0 = Fp4E2M1.ToIndex(ScaleQ(src[i], s, invScale)) & 0x0F;
                 int dstByte = i >> 1;
                 dst[dstByte] = new PackedInt4((byte)((dst[dstByte].RawValue & 0xF0) | idx0));
             }
