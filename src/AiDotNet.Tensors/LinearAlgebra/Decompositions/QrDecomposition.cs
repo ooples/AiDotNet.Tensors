@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
@@ -47,10 +49,42 @@ internal static class QrDecomposition
         int qStride = m * qCols;
         int rStride = qCols * n;
 
-        for (int b = 0; b < batch; b++)
+        bool computeQ = mode != "r";
+        if (batch == 0) return (Q, R);
+        if (typeof(T) != typeof(float) && typeof(T) != typeof(double))
         {
-            ComputeSingle(inData, b * inStride, qData, Q.Length == 0 ? 0 : b * qStride,
-                rData, b * rStride, m, n, qCols, mode != "r");
+            for (int b = 0; b < batch; b++)
+            {
+                GenericLinalg<T>.Qr(inData, b * inStride, qData, Q.Length == 0 ? 0 : b * qStride,
+                    rData, b * rStride, m, n, qCols, computeQ);
+            }
+            return (Q, R);
+        }
+
+        int aSize = m * n;
+        int vTotal = k * m;
+        int qSize = computeQ ? m * qCols : 0;
+        double[] aD = aSize == 0 ? Array.Empty<double>() : ArrayPool<double>.Shared.Rent(aSize);
+        double[] vsFlat = Array.Empty<double>();
+        double[] betas = Array.Empty<double>();
+        double[] qD = Array.Empty<double>();
+        try
+        {
+            if (vTotal > 0) vsFlat = ArrayPool<double>.Shared.Rent(vTotal);
+            if (k > 0) betas = ArrayPool<double>.Shared.Rent(k);
+            if (qSize > 0) qD = ArrayPool<double>.Shared.Rent(qSize);
+            for (int b = 0; b < batch; b++)
+            {
+                ComputeSingle(inData, b * inStride, qData, Q.Length == 0 ? 0 : b * qStride,
+                    rData, b * rStride, m, n, qCols, computeQ, aD, vsFlat, betas, qD);
+            }
+        }
+        finally
+        {
+            if (qD.Length > 0) ArrayPool<double>.Shared.Return(qD);
+            if (betas.Length > 0) ArrayPool<double>.Shared.Return(betas);
+            if (vsFlat.Length > 0) ArrayPool<double>.Shared.Return(vsFlat);
+            if (aD.Length > 0) ArrayPool<double>.Shared.Return(aD);
         }
 
         return (Q, R);
@@ -58,59 +92,51 @@ internal static class QrDecomposition
 
     private static void ComputeSingle<T>(
         [ReadOnlyOperand] T[] a, int offA, T[] q, int offQ, T[] r, int offR,
-        int m, int n, int qCols, bool computeQ)
+        int m, int n, int qCols, bool computeQ,
+        double[] aD, double[] vsFlat, double[] betas, double[] qD)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         // Householder QR: for each column j, compute a reflector that zeros
         // the sub-diagonal of A[:, j] from row j+1 down, apply to trailing
         // submatrix, and (optionally) accumulate into Q.
-        // decimal / Half / BFloat16: the same Householder QR carried out in T.
-        if (typeof(T) != typeof(float) && typeof(T) != typeof(double))
-        {
-            GenericLinalg<T>.Qr(a, offA, q, offQ, r, offR, m, n, qCols, computeQ);
-            return;
-        }
-
         int k = Math.Min(m, n);
-        var work = new double[m];
-        var trail = new double[n];
 
-        // Copy A into R (upper part accumulates R; scratch region below diagonal
-        // temporarily holds the reflector vectors).
-        var aD = new double[m * n];
+        // Copy A into aD (upper part accumulates R).
         for (int i = 0; i < m * n; i++) aD[i] = ToDouble(a[offA + i]);
-
-        var vs = new double[k][];
-        var betas = new double[k];
 
         for (int j = 0; j < k; j++)
         {
             int colLen = m - j;
-            var v = new double[colLen];
+            int vOff = j * m;
             double norm2 = 0;
             for (int i = 0; i < colLen; i++)
             {
-                v[i] = aD[(j + i) * n + j];
-                norm2 += v[i] * v[i];
+                double val = aD[(j + i) * n + j];
+                vsFlat[vOff + i] = val;
+                norm2 += val * val;
             }
             double norm = Math.Sqrt(norm2);
-            double alpha = -Math.Sign(v[0]) * norm;
-            if (v[0] == 0.0 && alpha == 0.0) alpha = norm; // edge case
-            v[0] -= alpha;
+            double v0 = vsFlat[vOff];
+            double alpha = -Math.Sign(v0) * norm;
+            if (v0 == 0.0 && alpha == 0.0) alpha = norm; // edge case
+            vsFlat[vOff] = v0 - alpha;
             double vNorm2 = 0;
-            for (int i = 0; i < colLen; i++) vNorm2 += v[i] * v[i];
+            for (int i = 0; i < colLen; i++)
+            {
+                double vi = vsFlat[vOff + i];
+                vNorm2 += vi * vi;
+            }
             double beta = vNorm2 == 0.0 ? 0.0 : 2.0 / vNorm2;
-            vs[j] = v;
             betas[j] = beta;
 
             // Apply to trailing submatrix.
             for (int c = j; c < n; c++)
             {
                 double dot = 0;
-                for (int i = 0; i < colLen; i++) dot += v[i] * aD[(j + i) * n + c];
+                for (int i = 0; i < colLen; i++) dot += vsFlat[vOff + i] * aD[(j + i) * n + c];
                 double scale = beta * dot;
                 for (int i = 0; i < colLen; i++)
-                    aD[(j + i) * n + c] -= scale * v[i];
+                    aD[(j + i) * n + c] -= scale * vsFlat[vOff + i];
             }
         }
 
@@ -126,27 +152,28 @@ internal static class QrDecomposition
         if (!computeQ) return;
 
         // Accumulate Q by applying reflectors in reverse to the identity (size m × qCols).
-        var qD = new double[m * qCols];
+        int qSize = m * qCols;
+        Array.Clear(qD, 0, qSize);
         for (int i = 0; i < Math.Min(m, qCols); i++) qD[i * qCols + i] = 1.0;
 
         for (int j = k - 1; j >= 0; j--)
         {
-            var v = vs[j];
             double beta = betas[j];
             if (beta == 0.0) continue;
             int colLen = m - j;
+            int vOff = j * m;
 
             for (int c = 0; c < qCols; c++)
             {
                 double dot = 0;
-                for (int i = 0; i < colLen; i++) dot += v[i] * qD[(j + i) * qCols + c];
+                for (int i = 0; i < colLen; i++) dot += vsFlat[vOff + i] * qD[(j + i) * qCols + c];
                 double scale = beta * dot;
                 for (int i = 0; i < colLen; i++)
-                    qD[(j + i) * qCols + c] -= scale * v[i];
+                    qD[(j + i) * qCols + c] -= scale * vsFlat[vOff + i];
             }
         }
 
-        for (int i = 0; i < m * qCols; i++) q[offQ + i] = FromDouble<T>(qD[i]);
+        for (int i = 0; i < qSize; i++) q[offQ + i] = FromDouble<T>(qD[i]);
     }
 
     private static int BatchSize(int[] shape, int rank)
@@ -156,17 +183,23 @@ internal static class QrDecomposition
         return n;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double ToDouble<T>(T v)
     {
-        if (typeof(T) == typeof(float)) return (float)(object)v!;
-        if (typeof(T) == typeof(double)) return (double)(object)v!;
+        if (typeof(T) == typeof(float)) return Unsafe.As<T, float>(ref v);
+        if (typeof(T) == typeof(double)) return Unsafe.As<T, double>(ref v);
         throw new NotSupportedException($"QR requires float or double, got {typeof(T).Name}.");
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static T FromDouble<T>(double v)
     {
-        if (typeof(T) == typeof(float)) return (T)(object)(float)v;
-        if (typeof(T) == typeof(double)) return (T)(object)v;
+        if (typeof(T) == typeof(float))
+        {
+            float f = (float)v;
+            return Unsafe.As<float, T>(ref f);
+        }
+        if (typeof(T) == typeof(double)) return Unsafe.As<double, T>(ref v);
         throw new NotSupportedException($"QR requires float or double, got {typeof(T).Name}.");
     }
 }

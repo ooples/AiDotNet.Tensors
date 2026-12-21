@@ -22,18 +22,27 @@ public partial class DirectGpuTensorEngine
             return base.GatedDeltaNetStep(state, query, key, value, alpha, beta, rule);
         // The state's own persistent buffer, holding its current value: the kernel writes it in place.
         var stateBuffer = PinInputResident(state) ?? throw new InvalidOperationException("The state could not be made device-resident.");
-        using var q = GetOrAllocateBuffer(backend, query);
-        using var k = GetOrAllocateBuffer(backend, key);
-        using var v = GetOrAllocateBuffer(backend, value);
-        using var a = GetOrAllocateBuffer(backend, alpha);
-        using var b = GetOrAllocateBuffer(backend, beta);
+        using var q = new QueuedLease(backend, GetOrAllocateBuffer(backend, query));
+        using var k = new QueuedLease(backend, GetOrAllocateBuffer(backend, key));
+        using var v = new QueuedLease(backend, GetOrAllocateBuffer(backend, value));
+        using var a = new QueuedLease(backend, GetOrAllocateBuffer(backend, alpha));
+        using var b = new QueuedLease(backend, GetOrAllocateBuffer(backend, beta));
         var output = AllocateFullyWrittenOutputBuffer(backend, rows * dv);   // every element written
         var (keyScale, decayFirst) = GatedDeltaRuleTerms(rule, dk);
-        step.GatedDeltaNetStep(stateBuffer, q.Buffer, k.Buffer, v.Buffer, a.Buffer, b.Buffer, output.Buffer, rows, dv, dk,
-            (float)keyScale, decayFirst);
-        state.IncrementVersion();
-        BindResidentBuffer(state, stateBuffer, backend);
-        return DeferTensorResult<T>(backend, output.Buffer, rows * dv, new[] { rows, dv });
+        try
+        {
+            step.GatedDeltaNetStep(stateBuffer, q.Buffer, k.Buffer, v.Buffer, a.Buffer, b.Buffer, output.Buffer, rows, dv, dk,
+                (float)keyScale, decayFirst);
+            state.IncrementVersion();
+            BindResidentBuffer(state, stateBuffer, backend);
+            var result = DeferTensorResult<T>(backend, output.Buffer, rows * dv, new[] { rows, dv });
+            output.RelinquishOwnership();
+            return result;
+        }
+        finally
+        {
+            output.DisposeAfterQueuedUse(backend);
+        }
     }
 
     /// <inheritdoc />

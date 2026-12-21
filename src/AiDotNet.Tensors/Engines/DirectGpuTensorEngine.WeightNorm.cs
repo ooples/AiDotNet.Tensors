@@ -22,8 +22,9 @@ public partial class DirectGpuTensorEngine
 
         var output = CreateResidentOutput<T>(backend, direction._shape);
         ExecuteWeightNormInto(output, direction, gain, rows, columns, (float)epsilon, backend, native, callerOwned: false);
-        DifferentiableOps.RecordBinary("TensorWeightNorm", output, direction, gain,
-            BackwardFunctions<T>.WeightNormBackward, new object[] { epsilon });
+        if (DifferentiableOps.IsRecording<T>())
+            DifferentiableOps.RecordBinary("TensorWeightNorm", output, direction, gain,
+                BackwardFunctions<T>.WeightNormBackward, new object[] { epsilon });
         return output;
     }
 
@@ -49,13 +50,13 @@ public partial class DirectGpuTensorEngine
         float epsilon, IDirectGpuBackend backend, IGpuBatchExecution native, bool callerOwned)
     {
         output.EnsureOwnedForDeviceWrite();
-        using var sourceDirection = GetWeightNormInput(backend, direction);
-        using var sourceGain = GetWeightNormInput(backend, gain);
+        using var sourceDirection = new QueuedLease(backend, GetWeightNormInput(backend, direction));
+        using var sourceGain = new QueuedLease(backend, GetWeightNormInput(backend, gain));
         var destination = GetOrCreateResidentBuffer(backend, output, output.Length, fullyWritten: true);
         // A writable alias may straddle several rows. Snapshot only actual native
         // allocation overlap; ordinary normalized weights allocate no such scratch.
-        using var savedDirection = SnapshotWeightNormAlias(backend, sourceDirection.Buffer, direction.Length, destination);
-        using var savedGain = SnapshotWeightNormAlias(backend, sourceGain.Buffer, gain.Length, destination);
+        using var savedDirection = new QueuedLease(backend, SnapshotWeightNormAlias(backend, sourceDirection.Buffer, direction.Length, destination));
+        using var savedGain = new QueuedLease(backend, SnapshotWeightNormAlias(backend, sourceGain.Buffer, gain.Length, destination));
         native.WeightNorm(savedDirection.Buffer, savedGain.Buffer, destination, rows, columns, epsilon);
         ResidentSyncCheck("WeightNorm");
         output.IncrementVersion();
@@ -82,45 +83,56 @@ public partial class DirectGpuTensorEngine
 
         gradDirection?.EnsureOwnedForDeviceWrite();
         gradGain?.EnsureOwnedForDeviceWrite();
-        using var sourceOutput = GetWeightNormInput(backend, gradOutput);
-        using var sourceDirection = GetWeightNormInput(backend, direction);
-        using var sourceGain = GetWeightNormInput(backend, gain);
+        using var sourceOutput = new QueuedLease(backend, GetWeightNormInput(backend, gradOutput));
+        using var sourceDirection = new QueuedLease(backend, GetWeightNormInput(backend, direction));
+        using var sourceGain = new QueuedLease(backend, GetWeightNormInput(backend, gain));
         bool gainFollowsDirection = gradDirection is not null && gradGain is not null
             && (ReferenceEquals(gradDirection, gradGain) || gradDirection.SharesStorageWith(gradGain));
-        using var oldDirection = gradDirection is not null && accumulateDirection
-            ? GetWeightNormInput(backend, gradDirection) : default;
-        using var oldGain = gradGain is not null && accumulateGain && !gainFollowsDirection
-            ? GetWeightNormInput(backend, gradGain) : default;
-        var targetDirection = gradDirection is null ? null : accumulateDirection ? oldDirection.Buffer
-            : GetOrCreateResidentBuffer(backend, gradDirection, gradDirection.Length, fullyWritten: true);
-        var targetGain = gainFollowsDirection ? targetDirection : gradGain is null ? null : accumulateGain ? oldGain.Buffer
-            : GetOrCreateResidentBuffer(backend, gradGain, gradGain.Length, fullyWritten: true);
+        // Both prior-gradient uploads are acquired inside the try, so a throw while acquiring the second still
+        // releases the first.
+        OwnedBuffer oldDirection = default, oldGain = default;
+        try
+        {
+            if (gradDirection is not null && accumulateDirection)
+                oldDirection = GetWeightNormInput(backend, gradDirection);
+            if (gradGain is not null && accumulateGain && !gainFollowsDirection)
+                oldGain = GetWeightNormInput(backend, gradGain);
+            var targetDirection = gradDirection is null ? null : accumulateDirection ? oldDirection.Buffer
+                : GetOrCreateResidentBuffer(backend, gradDirection, gradDirection.Length, fullyWritten: true);
+            var targetGain = gainFollowsDirection ? targetDirection : gradGain is null ? null : accumulateGain ? oldGain.Buffer
+                : GetOrCreateResidentBuffer(backend, gradGain, gradGain.Length, fullyWritten: true);
 
-        using var savedOutput = SnapshotWeightNormAlias(backend, sourceOutput.Buffer, gradOutput.Length, targetDirection, targetGain);
-        using var savedDirection = SnapshotWeightNormAlias(backend, sourceDirection.Buffer, direction.Length, targetDirection, targetGain);
-        using var savedGain = SnapshotWeightNormAlias(backend, sourceGain.Buffer, gain.Length, targetDirection, targetGain);
-        using var stats = AllocateTransientScratch(backend, checked(rows * 2), fullyWritten: true);
-        native.WeightNormStats(savedOutput.Buffer, savedDirection.Buffer, stats.Buffer, rows, columns, (float)epsilon);
-        if (targetDirection is not null)
-        {
-            native.WeightNormDirectionGradient(savedOutput.Buffer, savedDirection.Buffer, savedGain.Buffer,
-                stats.Buffer, targetDirection, rows, columns, accumulateDirection);
-            gradDirection!.IncrementVersion();
-            BindResidentBuffer(gradDirection, targetDirection, backend);
-            if (accumulateDirection) AdoptAccumulationUpload(gradDirection, oldDirection, backend);
-            MarkCallerOwnedDestination(gradDirection);
+            using var savedOutput = new QueuedLease(backend, SnapshotWeightNormAlias(backend, sourceOutput.Buffer, gradOutput.Length, targetDirection, targetGain));
+            using var savedDirection = new QueuedLease(backend, SnapshotWeightNormAlias(backend, sourceDirection.Buffer, direction.Length, targetDirection, targetGain));
+            using var savedGain = new QueuedLease(backend, SnapshotWeightNormAlias(backend, sourceGain.Buffer, gain.Length, targetDirection, targetGain));
+            using var stats = new QueuedLease(backend, AllocateTransientScratch(backend, checked(rows * 2), fullyWritten: true));
+            native.WeightNormStats(savedOutput.Buffer, savedDirection.Buffer, stats.Buffer, rows, columns, (float)epsilon);
+            if (targetDirection is not null)   // non-null exactly when gradDirection is
+            {
+                native.WeightNormDirectionGradient(savedOutput.Buffer, savedDirection.Buffer, savedGain.Buffer,
+                    stats.Buffer, targetDirection, rows, columns, accumulateDirection);
+                gradDirection!.IncrementVersion();
+                BindResidentBuffer(gradDirection, targetDirection, backend);
+                if (accumulateDirection) AdoptAccumulationUpload(gradDirection, oldDirection, backend);
+                MarkCallerOwnedDestination(gradDirection);
+            }
+            // Complete dV before dG. For a tied target, accumulation observes the dV
+            // just committed, while all primal values were protected before either write.
+            if (targetGain is not null && gradGain is not null)
+            {
+                native.WeightNormGainGradient(stats.Buffer, targetGain, rows, accumulateGain);
+                gradGain.IncrementVersion();
+                BindResidentBuffer(gradGain, targetGain, backend);
+                if (accumulateGain && !gainFollowsDirection) AdoptAccumulationUpload(gradGain, oldGain, backend);
+                MarkCallerOwnedDestination(gradGain);
+            }
+            ResidentSyncCheck("WeightNormBackward");
         }
-        // Complete dV before dG. For a tied target, accumulation observes the dV
-        // just committed, while all primal values were protected before either write.
-        if (targetGain is not null)
+        finally
         {
-            native.WeightNormGainGradient(stats.Buffer, targetGain, rows, accumulateGain);
-            gradGain!.IncrementVersion();
-            BindResidentBuffer(gradGain, targetGain, backend);
-            if (accumulateGain && !gainFollowsDirection) AdoptAccumulationUpload(gradGain, oldGain, backend);
-            MarkCallerOwnedDestination(gradGain);
+            oldDirection.DisposeAfterQueuedUse(backend);
+            oldGain.DisposeAfterQueuedUse(backend);
         }
-        ResidentSyncCheck("WeightNormBackward");
     }
 
     private OwnedBuffer GetWeightNormInput<T>(IDirectGpuBackend backend, Tensor<T> input)

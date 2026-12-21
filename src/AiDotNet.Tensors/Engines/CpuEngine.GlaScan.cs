@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
@@ -111,11 +112,14 @@ public partial class CpuEngine
                 output.GetDataArray()!, batch, seqLen, modelDim, numHeads, headDim);
         }
 
-        DifferentiableOps.RecordIfActive<T>(
-            "GlaScan", output,
-            new[] { qProj, kProj, vProj, gate },
-            GlaScanBackward<T>,
-            savedState: new object[] { numHeads });
+        if (DifferentiableOps.IsRecording<T>())
+        {
+            DifferentiableOps.RecordIfActive<T>(
+                "GlaScan", output,
+                new[] { qProj, kProj, vProj, gate },
+                GlaScanBackward<T>,
+                savedState: new object[] { numHeads });
+        }
 
         return output;
     }
@@ -129,9 +133,12 @@ public partial class CpuEngine
         int hh = headDim * headDim;
         // Every (batch, head) pair is fully independent (private state S, disjoint output region), so the
         // combined (b*numHeads) axis is embarrassingly parallel with no cross-channel reduction.
+        var pool = ArrayPool<double>.Shared;
         CpuParallelSettings.ParallelForChunks(batch * numHeads, GlaBhGrain, [MethodImpl(Hot)] (bhStart, bhCount) =>
         {
-            var S = new double[hh];
+            var S = pool.Rent(hh);
+            try
+            {
             int bhEnd = bhStart + bhCount;
             for (int bh = bhStart; bh < bhEnd; bh++)
             {
@@ -160,6 +167,11 @@ public partial class CpuEngine
                     }
                 }
             }
+            }
+            finally
+            {
+                pool.Return(S);
+            }
         });
     }
 
@@ -179,11 +191,15 @@ public partial class CpuEngine
         // Each (batch, head) pair is fully independent: dQ/dK/dV are indexed by an offset that already
         // includes the head, dG by (b,t,h), and S/Straj/dS are per-pair scratch. Parallelize lock-free
         // over the combined (b*numHeads) axis with per-chunk private scratch buffers.
+        var pool = ArrayPool<double>.Shared;
+        int trajLen = seqLen * hh;
         CpuParallelSettings.ParallelForChunks(batch * numHeads, GlaBhGrain, [MethodImpl(Hot)] (bhStart, bhCount) =>
         {
-            var Straj = new double[seqLen * hh];
-            var S = new double[hh];
-            var dS = new double[hh];
+            var Straj = pool.Rent(trajLen);
+            var S = pool.Rent(hh);
+            var dS = pool.Rent(hh);
+            try
+            {
             int bhEnd = bhStart + bhCount;
             for (int bh = bhStart; bh < bhEnd; bh++)
             {
@@ -250,6 +266,13 @@ public partial class CpuEngine
                     // Propagate adjoint to the previous step: dS_{t-1} = g * dS_t.
                     for (int i = 0; i < hh; i++) dS[i] *= g;
                 }
+            }
+            }
+            finally
+            {
+                pool.Return(Straj);
+                pool.Return(S);
+                pool.Return(dS);
             }
         });
     }
@@ -422,9 +445,13 @@ public partial class CpuEngine
         var ops = MathHelper.GetNumericOperations<T>();
         int hh = headDim * headDim;
         // Parallelize lock-free over the independent (b*numHeads) axis; see the double path.
+        var pool = ArrayPool<T>.Shared;
+        bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
         CpuParallelSettings.ParallelForChunks(batch * numHeads, GlaBhGrain, (bhStart, bhCount) =>
         {
-            var S = new T[hh];
+            var S = pool.Rent(hh);
+            try
+            {
             int bhEnd = bhStart + bhCount;
             for (int bh = bhStart; bh < bhEnd; bh++)
             {
@@ -453,6 +480,11 @@ public partial class CpuEngine
                     }
                 }
             }
+            }
+            finally
+            {
+                pool.Return(S, clear);
+            }
         });
     }
 
@@ -464,11 +496,16 @@ public partial class CpuEngine
         var ops = MathHelper.GetNumericOperations<T>();
         int hh = headDim * headDim;
         // Parallelize lock-free over the independent (b*numHeads) axis with per-chunk scratch; see double path.
+        var pool = ArrayPool<T>.Shared;
+        bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
+        int trajLen = seqLen * hh;
         CpuParallelSettings.ParallelForChunks(batch * numHeads, GlaBhGrain, (bhStart, bhCount) =>
         {
-            var Straj = new T[seqLen * hh];
-            var S = new T[hh];
-            var dS = new T[hh];
+            var Straj = pool.Rent(trajLen);
+            var S = pool.Rent(hh);
+            var dS = pool.Rent(hh);
+            try
+            {
             int bhEnd = bhStart + bhCount;
             for (int bh = bhStart; bh < bhEnd; bh++)
             {
@@ -529,6 +566,13 @@ public partial class CpuEngine
 
                     for (int i = 0; i < hh; i++) dS[i] = ops.Multiply(dS[i], g);
                 }
+            }
+            }
+            finally
+            {
+                pool.Return(Straj, clear);
+                pool.Return(S, clear);
+                pool.Return(dS, clear);
             }
         });
     }

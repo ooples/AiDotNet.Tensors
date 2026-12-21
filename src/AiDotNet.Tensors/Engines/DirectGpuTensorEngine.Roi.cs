@@ -55,18 +55,25 @@ public partial class DirectGpuTensorEngine
                 int K = boxes._shape[0];
                 if (K == 0) return new Tensor<T>(new[] { 0, C, outputHeight, outputWidth });
                 int outLen = CheckedOutLen(K, C, outputHeight, outputWidth);
-                using var inBuf = GetOrAllocateBuffer(backend, input);
-                using var bBuf = GetOrAllocateBuffer(backend, boxes);
-                var outBuf = AllocateOutputBuffer(backend, outLen);
+                OwnedBuffer inBuf = default, bBuf = default, outBuf = default;
                 try
                 {
+                    inBuf = GetOrAllocateBuffer(backend, input);
+                    bBuf = GetOrAllocateBuffer(backend, boxes);
+                    outBuf = AllocateFullyWrittenOutputBuffer(backend, outLen);
                     roi.RoIAlign(inBuf.Buffer, bBuf.Buffer, outBuf.Buffer,
                         N, C, H, W, K, outputHeight, outputWidth,
                         spatialScale, samplingRatio, aligned);
-                    var arr = FinishGpuOp<T>(backend, outBuf, outLen);
-                    return new Tensor<T>(arr, new[] { K, C, outputHeight, outputWidth });
+                    var result = DeferTensorResult<T>(backend, outBuf.Buffer, outLen, new[] { K, C, outputHeight, outputWidth });
+                    outBuf.RelinquishOwnership();
+                    return result;
                 }
-                catch { outBuf.Dispose(); throw; }
+                finally
+                {
+                    outBuf.DisposeAfterQueuedUse(backend);
+                    bBuf.DisposeAfterQueuedUse(backend);
+                    inBuf.DisposeAfterQueuedUse(backend);
+                }
             }
         }
         return base.RoIAlign(input, boxes, outputHeight, outputWidth, spatialScale, samplingRatio, aligned);
@@ -131,18 +138,25 @@ public partial class DirectGpuTensorEngine
                 int K = boxes._shape[0];
                 if (K == 0) return new Tensor<T>(new[] { 0, outputChannels, outputHeight, outputWidth });
                 int outLen = CheckedOutLen(K, outputChannels, outputHeight, outputWidth);
-                using var inBuf = GetOrAllocateBuffer(backend, input);
-                using var bBuf = GetOrAllocateBuffer(backend, boxes);
-                var outBuf = AllocateOutputBuffer(backend, outLen);
+                OwnedBuffer inBuf = default, bBuf = default, outBuf = default;
                 try
                 {
+                    inBuf = GetOrAllocateBuffer(backend, input);
+                    bBuf = GetOrAllocateBuffer(backend, boxes);
+                    outBuf = AllocateFullyWrittenOutputBuffer(backend, outLen);
                     roi.PsRoIAlign(inBuf.Buffer, bBuf.Buffer, outBuf.Buffer,
                         N, C, H, W, K, outputHeight, outputWidth, outputChannels,
                         spatialScale, samplingRatio);
-                    var arr = FinishGpuOp<T>(backend, outBuf, outLen);
-                    return new Tensor<T>(arr, new[] { K, outputChannels, outputHeight, outputWidth });
+                    var result = DeferTensorResult<T>(backend, outBuf.Buffer, outLen, new[] { K, outputChannels, outputHeight, outputWidth });
+                    outBuf.RelinquishOwnership();
+                    return result;
                 }
-                catch { outBuf.Dispose(); throw; }
+                finally
+                {
+                    outBuf.DisposeAfterQueuedUse(backend);
+                    bBuf.DisposeAfterQueuedUse(backend);
+                    inBuf.DisposeAfterQueuedUse(backend);
+                }
             }
         }
         return base.PsRoIAlign(input, boxes, outputHeight, outputWidth, outputChannels, spatialScale, samplingRatio);
@@ -181,17 +195,24 @@ public partial class DirectGpuTensorEngine
                 int K = boxes._shape[0];
                 if (K == 0) return new Tensor<T>(new[] { 0, outputChannels, outputHeight, outputWidth });
                 int outLen = CheckedOutLen(K, outputChannels, outputHeight, outputWidth);
-                using var inBuf = GetOrAllocateBuffer(backend, input);
-                using var bBuf = GetOrAllocateBuffer(backend, boxes);
-                var outBuf = AllocateOutputBuffer(backend, outLen);
+                OwnedBuffer inBuf = default, bBuf = default, outBuf = default;
                 try
                 {
+                    inBuf = GetOrAllocateBuffer(backend, input);
+                    bBuf = GetOrAllocateBuffer(backend, boxes);
+                    outBuf = AllocateFullyWrittenOutputBuffer(backend, outLen);
                     roi.PsRoIPool(inBuf.Buffer, bBuf.Buffer, outBuf.Buffer,
                         N, C, H, W, K, outputHeight, outputWidth, outputChannels, spatialScale);
-                    var arr = FinishGpuOp<T>(backend, outBuf, outLen);
-                    return new Tensor<T>(arr, new[] { K, outputChannels, outputHeight, outputWidth });
+                    var result = DeferTensorResult<T>(backend, outBuf.Buffer, outLen, new[] { K, outputChannels, outputHeight, outputWidth });
+                    outBuf.RelinquishOwnership();
+                    return result;
                 }
-                catch { outBuf.Dispose(); throw; }
+                finally
+                {
+                    outBuf.DisposeAfterQueuedUse(backend);
+                    bBuf.DisposeAfterQueuedUse(backend);
+                    inBuf.DisposeAfterQueuedUse(backend);
+                }
             }
         }
         return base.PsRoIPool(input, boxes, outputHeight, outputWidth, outputChannels, spatialScale);
@@ -231,17 +252,24 @@ public partial class DirectGpuTensorEngine
                 int K = boxes._shape[0];
                 if (K == 0) return new Tensor<T>(new[] { 0, C, outputHeight, outputWidth });
                 int outLen = CheckedOutLen(K, C, outputHeight, outputWidth);
-                using var inBuf = GetOrAllocateBuffer(backend, input);
-                using var bBuf = GetOrAllocateBuffer(backend, boxes);
-                var outBuf = AllocateOutputBuffer(backend, outLen);
+                OwnedBuffer inBuf = default, bBuf = default, outBuf = default;
                 try
                 {
+                    inBuf = GetOrAllocateBuffer(backend, input);
+                    bBuf = GetOrAllocateBuffer(backend, boxes);
+                    outBuf = AllocateFullyWrittenOutputBuffer(backend, outLen);
                     roi.RoIPool(inBuf.Buffer, bBuf.Buffer, outBuf.Buffer,
                         N, C, H, W, K, outputHeight, outputWidth, spatialScale);
-                    var arr = FinishGpuOp<T>(backend, outBuf, outLen);
-                    return new Tensor<T>(arr, new[] { K, C, outputHeight, outputWidth });
+                    var result = DeferTensorResult<T>(backend, outBuf.Buffer, outLen, new[] { K, C, outputHeight, outputWidth });
+                    outBuf.RelinquishOwnership();
+                    return result;
                 }
-                catch { outBuf.Dispose(); throw; }
+                finally
+                {
+                    outBuf.DisposeAfterQueuedUse(backend);
+                    bBuf.DisposeAfterQueuedUse(backend);
+                    inBuf.DisposeAfterQueuedUse(backend);
+                }
             }
         }
         return base.RoIPool(input, boxes, outputHeight, outputWidth, spatialScale);

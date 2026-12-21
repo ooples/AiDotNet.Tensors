@@ -1,3 +1,6 @@
+using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Helpers;
@@ -13,7 +16,7 @@ public partial class CpuEngine
         if (input is null)
             throw new ArgumentNullException(nameof(input));
 
-        if (TryRecordCompiledOp(
+        if (GraphMode.IsActive && TryRecordCompiledOp(
                 "TensorFastWalshHadamard",
                 new Tensor<T>?[] { input },
                 e => e.TensorFastWalshHadamard(input, blockSize, axis),
@@ -269,24 +272,46 @@ public partial class CpuEngine
             // Half, BFloat16, the 8-bit floats: the unnormalized butterflies grow by sqrt(blockSize) past the input
             // (64 values of 8 sum to 512, past Float8E4M3's 448) and the scale itself can underflow the type (1/sqrt(8192)
             // in Float8E4M3), so each block is transformed in double and rounded to T once, as the result.
-            var block = new double[blockElements];
-            for (int o = 0; o < outer; o++)
-                for (int b = 0; b < numBlocks; b++)
-                {
-                    int baseOff = o * axisLen * inner + b * blockElements;
-                    for (int k = 0; k < blockElements; k++) block[k] = ops.ToDouble(data[baseOff + k]);
-                    FastWalshHadamardInPlaceDouble(block, 1, blockSize, inner, blockSize, 1);
-                    for (int k = 0; k < blockElements; k++) data[baseOff + k] = ops.FromDouble(block[k]);
-                }
+            var block = ArrayPool<double>.Shared.Rent(blockElements);
+            try
+            {
+                var blockSpan = block.AsSpan(0, blockElements);
+                for (int o = 0; o < outer; o++)
+                    for (int b = 0; b < numBlocks; b++)
+                    {
+                        int baseOff = o * axisLen * inner + b * blockElements;
+                        for (int k = 0; k < blockElements; k++) block[k] = ops.ToDouble(data[baseOff + k]);
+                        FastWalshHadamardInPlaceDouble(blockSpan, 1, blockSize, inner, blockSize, 1);
+                        for (int k = 0; k < blockElements; k++) data[baseOff + k] = ops.FromDouble(block[k]);
+                    }
+            }
+            finally
+            {
+                ArrayPool<double>.Shared.Return(block);
+            }
             return;
         }
         if (ComplexFastWalshHadamard<T>.Run is { } complex)
         {
             // The transform has real coefficients, so a complex block is two real transforms: each component takes its own
             // type's path (a narrow component is widened and rounded once, like the real narrow types above).
-            var all = data.ToArray();
-            complex(all, outer, axisLen, inner, blockSize, numBlocks);
-            all.AsSpan().CopyTo(data);
+            int len = data.Length;
+            var all = ArrayPool<T>.Shared.Rent(len);
+#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
+            bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
+#else
+            bool clear = !typeof(T).IsValueType;
+#endif
+            try
+            {
+                data.CopyTo(all);
+                complex(all, outer, axisLen, inner, blockSize, numBlocks);
+                all.AsSpan(0, len).CopyTo(data);
+            }
+            finally
+            {
+                ArrayPool<T>.Shared.Return(all, clear);
+            }
             return;
         }
         // decimal and the other fractional types: their own arithmetic (wider than double).

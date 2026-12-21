@@ -67,4 +67,65 @@ public class SumOfSquaresHorizontalSumTests
 
         Assert.True(Math.Abs(actual - expected) <= 1e-5 * expected, $"length {length}: {actual} vs {expected}");
     }
+
+    // Non-contiguous views of the same values: a transpose, a permute, a narrow and slice of a padded vector, and a
+    // strided column. Every target framework sums the view's own elements (net471's span fallback threw).
+    [Theory]
+    [InlineData(16)]
+    [InlineData(40)]
+    [InlineData(1000)]
+    public void Double_NonContiguousViews_MatchScalarSum(int n)
+    {
+        var padded = new double[n + 7];
+        for (int i = 0; i < padded.Length; i++) padded[i] = Value(i);
+        double expected = 0.0;
+        for (int i = 3; i < n + 3; i++) expected += padded[i] * padded[i];
+        var body = new double[n];
+        Array.Copy(padded, 3, body, 0, n);
+        var wide = new double[n * 3];
+        for (int i = 0; i < n; i++)
+        {
+            wide[i * 3] = 7.0;
+            wide[i * 3 + 1] = body[i];
+            wide[i * 3 + 2] = -3.0;
+        }
+
+        Tensor<double> Rank2() => new(new[] { 4, n / 4 }, new Vector<double>((double[])body.Clone()));
+        Tensor<double> Padded() => new(new[] { n + 7 }, new Vector<double>((double[])padded.Clone()));
+        var views = new[]
+        {
+            Rank2().Transpose(),
+            _engine.TensorPermute(Rank2(), new[] { 1, 0 }),
+            _engine.TensorNarrow(Padded(), 0, 3, n),
+            _engine.TensorSlice(Padded(), new[] { 3 }, new[] { n }),
+            _engine.TensorNarrow(new Tensor<double>(new[] { n, 3 }, new Vector<double>(wide)), 1, 1, 1),
+        };
+
+        foreach (var view in views)
+        {
+            double actual = _engine.TensorSumOfSquares(view);
+            Assert.True(Math.Abs(actual - expected) <= 1e-12 * expected, $"n {n}: {actual} vs {expected}");
+        }
+    }
+
+    [Fact]
+    public void Float_StridedColumn_MatchesScalarSum()
+    {
+        const int n = 40;
+        var wide = new float[n * 3];
+        double expected = 0.0;
+        for (int i = 0; i < n; i++)
+        {
+            float v = (float)Value(i);
+            wide[i * 3] = 5f;
+            wide[i * 3 + 1] = v;
+            wide[i * 3 + 2] = -2f;
+            expected += (double)v * v;
+        }
+
+        var column = _engine.TensorNarrow(new Tensor<float>(new[] { n, 3 }, new Vector<float>(wide)), 1, 1, 1);
+        float actual = _engine.TensorSumOfSquares(column);
+
+        Assert.True(Math.Abs(actual - expected) <= 1e-5 * expected, $"{actual} vs {expected}");
+    }
 }

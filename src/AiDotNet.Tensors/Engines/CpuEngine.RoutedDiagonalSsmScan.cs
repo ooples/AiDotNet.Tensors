@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
@@ -46,10 +47,13 @@ public partial class CpuEngine
             input.GetDataArray()!, activeMask.GetDataArray()!, transition.GetDataArray()!,
             inputMap.GetDataArray()!, outputMap.GetDataArray()!, skip.GetDataArray()!,
             output.GetDataArray()!, batch, time, model, experts, state, null);
-        DifferentiableOps.RecordIfActive(
-            "RoutedDiagonalSsmScanForward", output,
-            new[] { input, activeMask, transition, inputMap, outputMap, skip },
-            RoutedDiagonalSsmBackward<T>);
+        if (DifferentiableOps.IsRecording<T>())
+        {
+            DifferentiableOps.RecordIfActive(
+                "RoutedDiagonalSsmScanForward", output,
+                new[] { input, activeMask, transition, inputMap, outputMap, skip },
+                RoutedDiagonalSsmBackward<T>);
+        }
         return output;
     }
 
@@ -87,10 +91,19 @@ public partial class CpuEngine
         T[]? output, int batch, int time, int model, int experts, int state, T[]? trajectory)
     {
         var ops = MathHelper.GetNumericOperations<T>();
+        var pool = ArrayPool<T>.Shared;
+#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
+        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
+#else
+        bool clear = !typeof(T).IsValueType;
+#endif
+        var h = pool.Rent(state);
+        try
+        {
         for (int b = 0; b < batch; b++)
             for (int e = 0; e < experts; e++)
             {
-                var h = new T[state];
+                Array.Clear(h, 0, state);
                 int trajectoryBase = (b * experts + e) * (time + 1) * state;
                 for (int t = 0; t < time; t++)
                 {
@@ -111,17 +124,25 @@ public partial class CpuEngine
                         h[s] = ops.Multiply(active, next);
                         if (trajectory is not null) trajectory[trajectoryBase + (t + 1) * state + s] = h[s];
                     }
-                    int yBase = ((b * time + t) * experts + e) * model;
-                    int cBase = e * model * state, dBase = e * model;
-                    for (int d = 0; d < model; d++)
+                    if (output is not null)
                     {
-                        T y = ops.Multiply(skip[dBase + d], input[xBase + d]);
-                        for (int s = 0; s < state; s++)
-                            y = ops.Add(y, ops.Multiply(outputMap[cBase + d * state + s], h[s]));
-                        if (output is not null) output[yBase + d] = ops.Multiply(active, y);
+                        int yBase = ((b * time + t) * experts + e) * model;
+                        int cBase = e * model * state, dBase = e * model;
+                        for (int d = 0; d < model; d++)
+                        {
+                            T y = ops.Multiply(skip[dBase + d], input[xBase + d]);
+                            for (int s = 0; s < state; s++)
+                                y = ops.Add(y, ops.Multiply(outputMap[cBase + d * state + s], h[s]));
+                            output[yBase + d] = ops.Multiply(active, y);
+                        }
                     }
                 }
             }
+        }
+        finally
+        {
+            pool.Return(h, clear);
+        }
     }
 
     [MethodImpl(Hot)]
@@ -139,19 +160,34 @@ public partial class CpuEngine
         var dx = new Tensor<T>(input.Shape.ToArray()); var dm = new Tensor<T>(mask.Shape.ToArray());
         var da = new Tensor<T>(transition.Shape.ToArray()); var db = new Tensor<T>(inputMap.Shape.ToArray());
         var dc = new Tensor<T>(outputMap.Shape.ToArray()); var dd = new Tensor<T>(skip.Shape.ToArray());
-        var trajectory = new T[batch * experts * (time + 1) * state];
-        RoutedDiagonalSsmForwardCore(
-            input.GetDataArray()!, mask.GetDataArray()!, transition.GetDataArray()!,
-            inputMap.GetDataArray()!, outputMap.GetDataArray()!, skip.GetDataArray()!,
-            // The backward replays the forward only to rebuild `trajectory`; the
-            // outputs are discarded, so do not allocate a batch*time*experts*model
-            // array to throw away.
-            null, batch, time, model, experts, state, trajectory);
-        RoutedDiagonalSsmBackwardCore(
-            gradOutput.GetDataArray()!, input.GetDataArray()!, mask.GetDataArray()!, transition.GetDataArray()!,
-            inputMap.GetDataArray()!, outputMap.GetDataArray()!, skip.GetDataArray()!, trajectory,
-            dx.GetDataArray()!, dm.GetDataArray()!, da.GetDataArray()!, db.GetDataArray()!, dc.GetDataArray()!, dd.GetDataArray()!,
-            batch, time, model, experts, state);
+        int trajLen = checked(batch * experts * (time + 1) * state);
+        var pool = ArrayPool<T>.Shared;
+#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
+        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
+#else
+        bool clear = !typeof(T).IsValueType;
+#endif
+        var trajectory = pool.Rent(trajLen);
+        try
+        {
+            Array.Clear(trajectory, 0, trajLen);
+            RoutedDiagonalSsmForwardCore(
+                input.GetDataArray(), mask.GetDataArray(), transition.GetDataArray(),
+                inputMap.GetDataArray(), outputMap.GetDataArray(), skip.GetDataArray(),
+                // The backward replays the forward only to rebuild `trajectory`; the
+                // outputs are discarded, so do not allocate a batch*time*experts*model
+                // array to throw away.
+                null, batch, time, model, experts, state, trajectory);
+            RoutedDiagonalSsmBackwardCore(
+                gradOutput.GetDataArray(), input.GetDataArray(), mask.GetDataArray(), transition.GetDataArray(),
+                inputMap.GetDataArray(), outputMap.GetDataArray(), skip.GetDataArray(), trajectory,
+                dx.GetDataArray(), dm.GetDataArray(), da.GetDataArray(), db.GetDataArray(), dc.GetDataArray(), dd.GetDataArray(),
+                batch, time, model, experts, state);
+        }
+        finally
+        {
+            pool.Return(trajectory, clear);
+        }
         Tensor<T>[] computed = { dx, dm, da, db, dc, dd };
         for (int i = 0; i < inputs.Length; i++) DifferentiableOps.AccumulateGrad(grads, inputs[i], computed[i], engine);
     }
@@ -205,10 +241,19 @@ public partial class CpuEngine
         int batch, int time, int model, int experts, int state)
     {
         var ops = MathHelper.GetNumericOperations<T>();
+        var pool = ArrayPool<T>.Shared;
+#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
+        bool clear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
+#else
+        bool clear = !typeof(T).IsValueType;
+#endif
+        var adjH = pool.Rent(state);
+        try
+        {
         for (int b = 0; b < batch; b++)
             for (int e = 0; e < experts; e++)
             {
-                var adjH = new T[state];
+                Array.Clear(adjH, 0, state);
                 int trajectoryBase = (b * experts + e) * (time + 1) * state;
                 int aBase = e * state, bBase = e * state * model, cBase = e * model * state, dBase = e * model;
                 for (int t = time - 1; t >= 0; t--)
@@ -233,17 +278,17 @@ public partial class CpuEngine
                             adjH[s] = ops.Add(adjH[s], ops.Multiply(scaled, outputMap[cBase + d * state + s]));
                         }
                     }
-                    var adjPrevious = new T[state];
                     for (int s = 0; s < state; s++)
                     {
+                        T adjHs = adjH[s];
                         T preMask = ops.Multiply(transition[aBase + s], trajectory[trajectoryBase + t * state + s]);
                         for (int d = 0; d < model; d++)
                             preMask = ops.Add(preMask, ops.Multiply(inputMap[bBase + s * model + d], input[xBase + d]));
-                        adjMask = ops.Add(adjMask, ops.Multiply(adjH[s], preMask));
-                        T g = ops.Multiply(adjH[s], active);
+                        adjMask = ops.Add(adjMask, ops.Multiply(adjHs, preMask));
+                        T g = ops.Multiply(adjHs, active);
                         dTransition[aBase + s] = ops.Add(dTransition[aBase + s],
                             ops.Multiply(g, trajectory[trajectoryBase + t * state + s]));
-                        adjPrevious[s] = ops.Multiply(g, transition[aBase + s]);
+                        adjH[s] = ops.Multiply(g, transition[aBase + s]);
                         for (int d = 0; d < model; d++)
                         {
                             dInputMap[bBase + s * model + d] = ops.Add(dInputMap[bBase + s * model + d],
@@ -252,8 +297,12 @@ public partial class CpuEngine
                         }
                     }
                     dMask[maskIndex] = ops.Add(dMask[maskIndex], adjMask);
-                    adjH = adjPrevious;
                 }
             }
+        }
+        finally
+        {
+            pool.Return(adjH, clear);
+        }
     }
 }

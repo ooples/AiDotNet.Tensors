@@ -16,8 +16,19 @@ public partial class CpuEngine
             throw new ArgumentException("input must be [batch, channels, 1-3 spatial axes] and weight of the same rank.", nameof(input));
         int[] Axis(int[]? v, string name, int fill)
         {
-            if (v == null) return Enumerable.Repeat(fill, dims).ToArray();
-            if (v.Length == 1) return Enumerable.Repeat(v[0], dims).ToArray();
+            if (v == null)
+            {
+                var arr = new int[dims];
+                for (int a = 0; a < dims; a++) arr[a] = fill;
+                return arr;
+            }
+            if (v.Length == 1)
+            {
+                var arr = new int[dims];
+                int val = v[0];
+                for (int a = 0; a < dims; a++) arr[a] = val;
+                return arr;
+            }
             if (v.Length != dims) throw new ArgumentException($"{name} needs 1 or {dims} entries.", name);
             return v;
         }
@@ -37,35 +48,40 @@ public partial class CpuEngine
         }
         if (groups < 1 || input._shape[1] % groups != 0 || weight._shape[0] % groups != 0)
             throw new ArgumentException("groups must divide the input channels and weight's first axis.", nameof(groups));
-        var k = weight._shape.Skip(2).ToArray();
         var x = input;
         if (transposed)
         {
             // The input spread below is a host index map that reads the input's values eagerly, so a graph trace would
             // bake them into the plan as a constant. As the other index-map ops: a training trace records the whole op as
             // one replayed node, and an inference trace fails closed instead of replaying stale values.
-            var (capturedInput, capturedWeight, capturedBias) = (input, weight, bias);
-            if (TryRecordCompiledOp("TensorConvolution", new Tensor<T>?[] { capturedInput, capturedWeight, capturedBias },
-                    e => e.TensorConvolution(capturedInput, capturedWeight, capturedBias, stride, padding, dilation, true, outputPadding, groups),
-                    out var compiledNode))
-                return compiledNode;
-            GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
+            if (GraphMode.IsActive)
+            {
+                var (capturedInput, capturedWeight, capturedBias) = (input, weight, bias);
+                if (TryRecordCompiledOp("TensorConvolution", new Tensor<T>?[] { capturedInput, capturedWeight, capturedBias },
+                        e => e.TensorConvolution(capturedInput, capturedWeight, capturedBias, stride, padding, dilation, true, outputPadding, groups),
+                        out var compiledNode))
+                    return compiledNode;
+                GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
+            }
             // A transposed convolution is a stride-1 convolution of the input spread out by the stride, padded by
             // d(k-1)-p on each side (plus the output padding on the far side), with the kernel flipped and its
             // channel axes swapped.
-            var spatial = input._shape.Skip(2).ToArray();
-            var lead = new int[dims];
-            var spread = new int[dims];
+            Span<int> lead = stackalloc int[dims];
+            Span<int> spread = stackalloc int[dims];
+            int inPlane = 1, outPlane = 1;
             for (int a = 0; a < dims; a++)
             {
-                lead[a] = d[a] * (k[a] - 1) - p[a];
-                spread[a] = (spatial[a] - 1) * s[a] + 1 + 2 * lead[a] + op[a];
-                if (spread[a] < d[a] * (k[a] - 1) + 1) throw new ArgumentException("the transposed convolution's output would be empty.");
+                int sp = input._shape[2 + a];
+                int ka = weight._shape[2 + a];
+                lead[a] = d[a] * (ka - 1) - p[a];
+                spread[a] = (sp - 1) * s[a] + 1 + 2 * lead[a] + op[a];
+                if (spread[a] < d[a] * (ka - 1) + 1) throw new ArgumentException("the transposed convolution's output would be empty.");
+                inPlane *= sp;
+                outPlane *= spread[a];
             }
-            int planes = input._shape[0] * input._shape[1], inPlane = spatial.Aggregate(1, (a, b) => a * b);
-            int outPlane = spread.Aggregate(1, (a, b) => a * b);
+            int planes = input._shape[0] * input._shape[1];
             var source = new int[planes * outPlane];
-            var at = new int[dims];
+            Span<int> at = stackalloc int[dims];
             for (int q = 0; q < outPlane; q++)
             {
                 int flat = 0, rest = q;
@@ -74,35 +90,67 @@ public partial class CpuEngine
                 for (int a = 0; a < dims && hit; a++)
                 {
                     int shifted = at[a] - lead[a];
-                    if (shifted < 0 || shifted % s[a] != 0 || shifted / s[a] >= spatial[a]) hit = false;
-                    else flat = flat * spatial[a] + shifted / s[a];
+                    int sp = input._shape[2 + a];
+                    if (shifted < 0 || shifted % s[a] != 0 || shifted / s[a] >= sp) hit = false;
+                    else flat = flat * sp + shifted / s[a];
                 }
                 for (int plane = 0; plane < planes; plane++) source[plane * outPlane + q] = hit ? plane * inPlane + flat : -1;
             }
-            x = IndexMap("TensorConvolution", input, input._shape.Take(2).Concat(spread).ToArray(), source);
+            var spreadShape = new int[2 + dims];
+            spreadShape[0] = input._shape[0];
+            spreadShape[1] = input._shape[1];
+            for (int a = 0; a < dims; a++) spreadShape[2 + a] = spread[a];
+            x = IndexMap("TensorConvolution", input, spreadShape, source);
             // [in, out/g, k...] -> per group [out/g, in/g, k...] flipped, regrouped to [out, in/g, k...].
             int inPerGroup = weight._shape[0] / groups, outPerGroup = weight._shape[1];
-            var w = Reshape(weight, new[] { groups, inPerGroup, outPerGroup }.Concat(k).ToArray());
-            w = TensorPermute(w, new[] { 0, 2, 1 }.Concat(Enumerable.Range(3, dims)).ToArray());
-            w = TensorFlip(w, Enumerable.Range(3, dims).ToArray());
-            weight = Reshape(w, new[] { groups * outPerGroup, inPerGroup }.Concat(k).ToArray());
-            s = Enumerable.Repeat(1, dims).ToArray();
+            var wShape1 = new int[3 + dims];
+            wShape1[0] = groups; wShape1[1] = inPerGroup; wShape1[2] = outPerGroup;
+            var perm = new int[3 + dims];
+            perm[0] = 0; perm[1] = 2; perm[2] = 1;
+            var flipAxes = new int[dims];
+            var wShape2 = new int[2 + dims];
+            wShape2[0] = groups * outPerGroup; wShape2[1] = inPerGroup;
+            for (int a = 0; a < dims; a++)
+            {
+                int ka = weight._shape[2 + a];
+                wShape1[3 + a] = ka;
+                perm[3 + a] = 3 + a;
+                flipAxes[a] = 3 + a;
+                wShape2[2 + a] = ka;
+            }
+            var w = Reshape(weight, wShape1);
+            w = TensorPermute(w, perm);
+            w = TensorFlip(w, flipAxes);
+            weight = Reshape(w, wShape2);
+            s = new int[dims];
+            for (int a = 0; a < dims; a++) s[a] = 1;
             p = new int[dims];
         }
         int inGroup = x._shape[1] / groups, outGroup = weight._shape[0] / groups;
         if (weight._shape[1] != inGroup) throw new ArgumentException($"weight expects {weight._shape[1]} channels per group, input has {inGroup}.", nameof(weight));
-        var outputs = new Tensor<T>[groups];
-        for (int g = 0; g < groups; g++)
+        Tensor<T> y;
+        if (groups == 1)
         {
-            var xg = groups == 1 ? x : TensorNarrow(x, 1, g * inGroup, inGroup);
-            var wg = groups == 1 ? weight : TensorNarrow(weight, 0, g * outGroup, outGroup);
-            outputs[g] = ConvolveSpatial(xg, wg, s, p, d);
+            y = ConvolveSpatial(x, weight, s, p, d);
         }
-        var y = groups == 1 ? outputs[0] : TensorConcatenate(outputs, 1);
+        else
+        {
+            var outputs = new Tensor<T>[groups];
+            for (int g = 0; g < groups; g++)
+            {
+                var xg = TensorNarrow(x, 1, g * inGroup, inGroup);
+                var wg = TensorNarrow(weight, 0, g * outGroup, outGroup);
+                outputs[g] = ConvolveSpatial(xg, wg, s, p, d);
+            }
+            y = TensorConcatenate(outputs, 1);
+        }
         if (bias == null) return y;
         if (bias.Length != y._shape[1])
             throw new ArgumentException($"bias has {bias.Length} entries; the convolution has {y._shape[1]} output channels.", nameof(bias));
-        var biasShape = new[] { 1, bias.Length }.Concat(Enumerable.Repeat(1, dims)).ToArray();
+        var biasShape = new int[2 + dims];
+        biasShape[0] = 1;
+        biasShape[1] = bias.Length;
+        for (int a = 0; a < dims; a++) biasShape[2 + a] = 1;
         return TensorAdd(y, TensorBroadcastTo(Reshape(bias, biasShape), (int[])y._shape.Clone()));
     }
 

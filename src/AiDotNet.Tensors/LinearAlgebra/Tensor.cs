@@ -630,7 +630,7 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
         // A permuted view of a tensor whose only current copy is on the GPU: permute on the device (and record the
         // same Contiguous node) instead of downloading the base to walk it here -- the host walk made every
         // permute's backward (and any other Contiguous caller) a device-to-host-to-device round trip.
-        if (!IsContiguous && _storageOffset == 0
+        if (!IsContiguous && _storageOffset >= 0
             && Engines.AiDotNetEngine.Current.TryGet<Engines.DirectGpuTensorEngine>(out var gpuEngine)
             && gpuEngine.TryContiguousOnDevice(this, out var onDevice))
             return FinalizeContiguousCopy(onDevice);

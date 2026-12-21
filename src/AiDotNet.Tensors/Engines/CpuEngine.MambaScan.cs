@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
@@ -105,11 +106,14 @@ public partial class CpuEngine
                 batch, seqLen, innerDim, stateDim);
         }
 
-        DifferentiableOps.RecordIfActive<T>(
-            "MambaSelectiveScan", output,
-            new[] { x, delta, aLog, bParam, cParam, dParam },
-            MambaSelectiveScanBackward<T>,
-            savedState: null);
+        if (DifferentiableOps.IsRecording<T>())
+        {
+            DifferentiableOps.RecordIfActive<T>(
+                "MambaSelectiveScan", output,
+                new[] { x, delta, aLog, bParam, cParam, dParam },
+                MambaSelectiveScanBackward<T>,
+                savedState: null);
+        }
 
         return output;
     }
@@ -120,8 +124,12 @@ public partial class CpuEngine
         double[] X, double[] delta, double[] aLog, double[] B, double[] C, double[] D, double[] outp,
         int batch, int seqLen, int innerDim, int stateDim)
     {
-        var negA = new double[innerDim * stateDim];
-        for (int i = 0; i < negA.Length; i++) negA[i] = -Math.Exp(aLog[i]);
+        var pool = ArrayPool<double>.Shared;
+        int isd = innerDim * stateDim;
+        var negA = pool.Rent(isd);
+        try
+        {
+        for (int i = 0; i < isd; i++) negA[i] = -Math.Exp(aLog[i]);
 
         // The recurrence is sequential over t, but every di (inner channel) evolves an independent
         // state row h[di,:], so di is an embarrassingly-parallel axis. Parallelize over di within each
@@ -131,7 +139,9 @@ public partial class CpuEngine
             int bb = b;
             CpuParallelSettings.ParallelForChunks(innerDim, MambaDiGrain, [MethodImpl(Hot)] (diStart, diCount) =>
             {
-                var hRow = new double[stateDim];
+                var hRow = pool.Rent(stateDim);
+                try
+                {
                 int diEnd = diStart + diCount;
                 for (int di = diStart; di < diEnd; di++)
                 {
@@ -154,7 +164,17 @@ public partial class CpuEngine
                         outp[baseID + di] = y + D[di] * xv;
                     }
                 }
+                }
+                finally
+                {
+                    pool.Return(hRow);
+                }
             });
+        }
+        }
+        finally
+        {
+            pool.Return(negA);
         }
     }
 
@@ -171,8 +191,11 @@ public partial class CpuEngine
         double[] dX, double[] dDelta, double[] dALog, double[] dB, double[] dC, double[] dD,
         int batch, int seqLen, int innerDim, int stateDim)
     {
+        var pool = ArrayPool<double>.Shared;
         int isd = innerDim * stateDim;
-        var negA = new double[isd];
+        var negA = pool.Rent(isd);
+        try
+        {
         for (int i = 0; i < isd; i++) negA[i] = -Math.Exp(aLog[i]);
 
         // Parallelize over di (each di-row's forward recompute + reverse sweep is independent). dX, dDelta,
@@ -186,11 +209,15 @@ public partial class CpuEngine
             int bb = b;
             CpuParallelSettings.ParallelForChunks(innerDim, MambaDiGrain, [MethodImpl(Hot)] (diStart, diCount) =>
             {
-                var hTrajRow = new double[seqLen * stateDim]; // this di's state trajectory over time
-                var st = new double[stateDim];
-                var dhRow = new double[stateDim];
-                var dBpart = new double[sd];
-                var dCpart = new double[sd];
+                var hTrajRow = pool.Rent(sd); // this di's state trajectory over time
+                var st = pool.Rent(stateDim);
+                var dhRow = pool.Rent(stateDim);
+                var dBpart = pool.Rent(sd);
+                var dCpart = pool.Rent(sd);
+                try
+                {
+                Array.Clear(dBpart, 0, sd);
+                Array.Clear(dCpart, 0, sd);
                 int diEnd = diStart + diCount;
                 for (int di = diStart; di < diEnd; di++)
                 {
@@ -274,7 +301,21 @@ public partial class CpuEngine
                         }
                     }
                 }
+                }
+                finally
+                {
+                    pool.Return(hTrajRow);
+                    pool.Return(st);
+                    pool.Return(dhRow);
+                    pool.Return(dBpart);
+                    pool.Return(dCpart);
+                }
             });
+        }
+        }
+        finally
+        {
+            pool.Return(negA);
         }
     }
 
@@ -284,8 +325,12 @@ public partial class CpuEngine
         int batch, int seqLen, int innerDim, int stateDim)
     {
         var ops = MathHelper.GetNumericOperations<T>();
+        var pool = ArrayPool<T>.Shared;
+        bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
         int isd = innerDim * stateDim;
-        var negA = new T[isd];
+        var negA = pool.Rent(isd);
+        try
+        {
         for (int i = 0; i < isd; i++) negA[i] = ops.Negate(ops.Exp(aLog[i]));
 
         // Parallelize over di (each inner channel evolves an independent state row); see the double path.
@@ -294,7 +339,9 @@ public partial class CpuEngine
             int bb = b;
             CpuParallelSettings.ParallelForChunks(innerDim, MambaDiGrain, (diStart, diCount) =>
             {
-                var hRow = new T[stateDim];
+                var hRow = pool.Rent(stateDim);
+                try
+                {
                 int diEnd = diStart + diCount;
                 for (int di = diStart; di < diEnd; di++)
                 {
@@ -318,7 +365,17 @@ public partial class CpuEngine
                         outp[baseID + di] = ops.Add(y, ops.Multiply(D[di], xv));
                     }
                 }
+                }
+                finally
+                {
+                    pool.Return(hRow, clear);
+                }
             });
+        }
+        }
+        finally
+        {
+            pool.Return(negA, clear);
         }
     }
 
@@ -328,8 +385,12 @@ public partial class CpuEngine
         int batch, int seqLen, int innerDim, int stateDim)
     {
         var ops = MathHelper.GetNumericOperations<T>();
+        var pool = ArrayPool<T>.Shared;
+        bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
         int isd = innerDim * stateDim;
-        var negA = new T[isd];
+        var negA = pool.Rent(isd);
+        try
+        {
         for (int i = 0; i < isd; i++) negA[i] = ops.Negate(ops.Exp(aLog[i]));
 
         // Parallelize over di with per-chunk dB/dC partials (cross-di reduction); see the double path.
@@ -340,11 +401,13 @@ public partial class CpuEngine
             int bb = b;
             CpuParallelSettings.ParallelForChunks(innerDim, MambaDiGrain, (diStart, diCount) =>
             {
-                var hTrajRow = new T[seqLen * stateDim];
-                var st = new T[stateDim];
-                var dhRow = new T[stateDim];
-                var dBpart = new T[sd];
-                var dCpart = new T[sd];
+                var hTrajRow = pool.Rent(sd);
+                var st = pool.Rent(stateDim);
+                var dhRow = pool.Rent(stateDim);
+                var dBpart = pool.Rent(sd);
+                var dCpart = pool.Rent(sd);
+                try
+                {
                 for (int i = 0; i < sd; i++) { dBpart[i] = ops.Zero; dCpart[i] = ops.Zero; }
                 int diEnd = diStart + diCount;
                 for (int di = diStart; di < diEnd; di++)
@@ -423,7 +486,21 @@ public partial class CpuEngine
                         }
                     }
                 }
+                }
+                finally
+                {
+                    pool.Return(hTrajRow, clear);
+                    pool.Return(st, clear);
+                    pool.Return(dhRow, clear);
+                    pool.Return(dBpart, clear);
+                    pool.Return(dCpart, clear);
+                }
             });
+        }
+        }
+        finally
+        {
+            pool.Return(negA, clear);
         }
     }
 

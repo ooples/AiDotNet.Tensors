@@ -1,5 +1,7 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.LinearAlgebra.Decompositions;
@@ -263,44 +265,64 @@ internal static class LinalgBackward
             var gradVData = ReadOnlyKernelArray.Of(gradVDataLease.Memory);
 
             const double eps = 1e-12;
-
-            for (int b = 0; b < batch; b++)
+            int nn = n * n;
+            var pool = ArrayPool<double>.Shared;
+            double[] F = pool.Rent(nn);
+            double[] Vbatch = pool.Rent(nn);
+            double[] Vt = pool.Rent(nn);
+            double[] gVbatch = pool.Rent(nn);
+            double[] M = pool.Rent(nn);
+            double[] Asym = pool.Rent(nn);
+            double[] VA = pool.Rent(nn);
+            double[] VAVt = pool.Rent(nn);
+            try
             {
-                int matOff = b * n * n;
-                int wOff = b * n;
-
-                // F[i,j] = 1/(w[j]-w[i]) for i≠j, else 0.
-                var F = new double[n * n];
-                for (int i = 0; i < n; i++)
+                for (int b = 0; b < batch; b++)
                 {
-                    for (int j = 0; j < n; j++)
-                    {
-                        if (i == j) { F[i * n + j] = 0; continue; }
-                        double diff = ToD(wData[wOff + j]) - ToD(wData[wOff + i]);
-                        F[i * n + j] = Math.Abs(diff) < eps ? 0.0 : 1.0 / diff;
-                    }
-                }
+                    int matOff = b * nn;
+                    int wOff = b * n;
 
-                // VᵀV⁻¹ gradV = ... complicated; use the simpler orthogonal case.
-                // Compute M = Vᵀ · gradV and then antisymmetric(M) ⊙ F, then sym step.
-                var Vbatch = new double[n * n];
-                var gVbatch = new double[n * n];
-                for (int i = 0; i < n * n; i++) { Vbatch[i] = ToD(VData[matOff + i]); gVbatch[i] = ToD(gradVData[matOff + i]); }
-                var M = MatMulD(TransposeD(Vbatch, n, n), gVbatch, n, n, n);
-                // A_sym = F ⊙ ½(M - Mᵀ)
-                var Asym = new double[n * n];
-                for (int i = 0; i < n; i++)
-                    for (int j = 0; j < n; j++)
-                        Asym[i * n + j] = F[i * n + j] * 0.5 * (M[i * n + j] - M[j * n + i]);
-                // Add diag(gradW).
-                for (int i = 0; i < n; i++) Asym[i * n + i] += ToD(gradWData[wOff + i]);
-                // gradA = V · Asym · Vᵀ, then symmetrize.
-                var VA = MatMulD(Vbatch, Asym, n, n, n);
-                var VAVt = MatMulD(VA, TransposeD(Vbatch, n, n), n, n, n);
-                // Symmetric part.
-                for (int i = 0; i < n; i++)
-                    for (int j = 0; j < n; j++)
-                        gradAData[matOff + i * n + j] = FromD<T>(0.5 * (VAVt[i * n + j] + VAVt[j * n + i]));
+                    // F[i,j] = 1/(w[j]-w[i]) for i≠j, else 0.
+                    for (int i = 0; i < n; i++)
+                    {
+                        double wi = ToD(wData[wOff + i]);
+                        for (int j = 0; j < n; j++)
+                        {
+                            if (i == j) { F[i * n + j] = 0; continue; }
+                            double diff = ToD(wData[wOff + j]) - wi;
+                            F[i * n + j] = Math.Abs(diff) < eps ? 0.0 : 1.0 / diff;
+                        }
+                    }
+
+                    // Compute M = Vᵀ · gradV and then antisymmetric(M) ⊙ F, then sym step.
+                    for (int i = 0; i < nn; i++) { Vbatch[i] = ToD(VData[matOff + i]); gVbatch[i] = ToD(gradVData[matOff + i]); }
+                    TransposeDInto(Vbatch, Vt, n, n);
+                    MatMulDInto(Vt, gVbatch, M, n, n, n);
+                    // A_sym = F ⊙ ½(M - Mᵀ)
+                    for (int i = 0; i < n; i++)
+                        for (int j = 0; j < n; j++)
+                            Asym[i * n + j] = F[i * n + j] * 0.5 * (M[i * n + j] - M[j * n + i]);
+                    // Add diag(gradW).
+                    for (int i = 0; i < n; i++) Asym[i * n + i] += ToD(gradWData[wOff + i]);
+                    // gradA = V · Asym · Vᵀ, then symmetrize.
+                    MatMulDInto(Vbatch, Asym, VA, n, n, n);
+                    MatMulDInto(VA, Vt, VAVt, n, n, n);
+                    // Symmetric part.
+                    for (int i = 0; i < n; i++)
+                        for (int j = 0; j < n; j++)
+                            gradAData[matOff + i * n + j] = FromD<T>(0.5 * (VAVt[i * n + j] + VAVt[j * n + i]));
+                }
+            }
+            finally
+            {
+                pool.Return(F);
+                pool.Return(Vbatch);
+                pool.Return(Vt);
+                pool.Return(gVbatch);
+                pool.Return(M);
+                pool.Return(Asym);
+                pool.Return(VA);
+                pool.Return(VAVt);
             }
 
             Accumulate(grads, A, gradA);
@@ -644,38 +666,68 @@ internal static class LinalgBackward
                 }
     }
 
+    private static void MatMulDInto(double[] a, double[] b, double[] dst, int m, int k, int n)
+    {
+        Array.Clear(dst, 0, m * n);
+        for (int i = 0; i < m; i++)
+        {
+            int iRow = i * n;
+            int aRow = i * k;
+            for (int l = 0; l < k; l++)
+            {
+                double ail = a[aRow + l];
+                int bRow = l * n;
+                for (int j = 0; j < n; j++)
+                    dst[iRow + j] += ail * b[bRow + j];
+            }
+        }
+    }
+
+    private static void TransposeDInto(double[] a, double[] dst, int m, int n)
+    {
+        for (int i = 0; i < m; i++)
+        {
+            int iRow = i * n;
+            for (int j = 0; j < n; j++)
+                dst[j * m + i] = a[iRow + j];
+        }
+    }
+
     private static double[] MatMulD(double[] a, double[] b, int m, int k, int n)
     {
         var r = new double[m * n];
-        for (int i = 0; i < m; i++)
-            for (int j = 0; j < n; j++)
-            {
-                double s = 0;
-                for (int l = 0; l < k; l++) s += a[i * k + l] * b[l * n + j];
-                r[i * n + j] = s;
-            }
+        MatMulDInto(a, b, r, m, k, n);
         return r;
     }
 
     private static double[] TransposeD(double[] a, int m, int n)
     {
         var r = new double[n * m];
-        for (int i = 0; i < m; i++) for (int j = 0; j < n; j++) r[j * m + i] = a[i * n + j];
+        TransposeDInto(a, r, m, n);
         return r;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double ToD<T>(T v)
     {
-        if (typeof(T) == typeof(float)) return (float)(object)v!;
-        if (typeof(T) == typeof(double)) return (double)(object)v!;
+        if (typeof(T) == typeof(float)) return Unsafe.As<T, float>(ref v);
+        if (typeof(T) == typeof(double)) return Unsafe.As<T, double>(ref v);
         // Half, BFloat16, decimal and the other numeric types the forwards accept: through their numeric operations.
         return MathHelper.GetNumericOperations<T>().ToDouble(v);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static T FromD<T>(double v)
     {
-        if (typeof(T) == typeof(float)) return (T)(object)(float)v;
-        if (typeof(T) == typeof(double)) return (T)(object)v;
+        if (typeof(T) == typeof(float))
+        {
+            float f = (float)v;
+            return Unsafe.As<float, T>(ref f);
+        }
+        if (typeof(T) == typeof(double))
+        {
+            return Unsafe.As<double, T>(ref v);
+        }
         return MathHelper.GetNumericOperations<T>().FromDouble(v);
     }
 }

@@ -3595,6 +3595,28 @@ public interface IDirectGpuBackend : IGpuDevice
     void PacPhaseBinMi(IGpuBuffer thetaPhase, IGpuBuffer gammaAmp, IGpuBuffer output,
         int batch, int numSamples, int numGammaBands, int gammaIdx);
 
+    /// <summary>
+    /// Dequantizes symmetric packed signed INT4 weights (2 signed nibbles/byte in [-7..+7], low nibble even)
+    /// with per-group FP32 scales directly into <paramref name="outFp32"/>.
+    /// </summary>
+    void DequantInt4ToFp32(IGpuBuffer weightsInt4Packed, IGpuBuffer scalesFp32, IGpuBuffer outFp32,
+        int numElements, int groupSize);
+
+    /// <summary>
+    /// Dequantizes exact OCP FP8 E4M3FN weights (including subnormals) with 2D block FP32 scales
+    /// directly into <paramref name="outFp32"/>.
+    /// </summary>
+    void DequantFp8E4M3Scaled2DToFp32(IGpuBuffer weightsFp8, IGpuBuffer scales2DFp32, IGpuBuffer outFp32,
+        int rows, int cols, int blockRows, int blockCols);
+
+    /// <summary>
+    /// Computes zero-padded left causal depthwise 1D convolution fused with SiLU activation.
+    /// <paramref name="input"/> and <paramref name="output"/> are <c>[batch, seqLen, channels]</c>;
+    /// <paramref name="weight"/> is <c>[channels, kernelSize]</c> with tap 0 oldest.
+    /// </summary>
+    void CausalDepthwiseConv1dSilu(IGpuBuffer input, IGpuBuffer weight, IGpuBuffer output,
+        int batch, int seqLen, int channels, int kernelSize);
+
     #endregion
 
     #region Mixed-Precision Capability Discovery (Issue #337)
@@ -3700,7 +3722,9 @@ public interface IGpuBatchExecution : IDirectGpuBackend
     // =====================================================================
     // Fused Broadcast / Scalar Kernels
     // =====================================================================
+    /// <summary>Computes <c>output[i, j] = a[i] + b[i, j]</c> for vector <paramref name="a"/> of length <paramref name="outerSize"/> and matrix <paramref name="b"/> of shape <c>[outerSize, innerSize]</c>.</summary>
     void BroadcastAddFirst(IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int outerSize, int innerSize);
+    /// <summary>Computes <c>output[i, j] = a[i] * b[i, j]</c> for vector <paramref name="a"/> of length <paramref name="outerSize"/> and matrix <paramref name="b"/> of shape <c>[outerSize, innerSize]</c>.</summary>
     void BroadcastMulFirst(IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int outerSize, int innerSize);
     void DivScalar(IGpuBuffer input, IGpuBuffer output, float scalar, int size);
     void RsqrtKernel(IGpuBuffer input, IGpuBuffer output, int size);

@@ -47,16 +47,16 @@ public partial class DirectGpuTensorEngine
     {
         int inFeatures = input.Shape[2];
         var (allHSize, gatesSize, ghnSize, rhSize) = PortableGruSequence.CacheSizes(seqLen, batch, hidden);
+        OwnedBuffer x = default, hInit = default, wi = default, wh = default, bi = default, bh = default;
         OwnedBuffer y = default, allH = default, gates = default, ghn = default, rh = default;
-        bool handedOff = false;
         try
         {
-            using var x = GetOrAllocateBuffer(backend, input);
-            using var hInit = h0 is null ? ZeroBuffer(backend, batch * hidden) : GetOrAllocateBuffer(backend, h0);
-            using var wi = GetWeightBufferPreferResident(backend, wIh, PersistentTensorRole.Weights);
-            using var wh = GetWeightBufferPreferResident(backend, wHh, PersistentTensorRole.Weights);
-            using var bi = bIh is null ? ZeroBuffer(backend, 3 * hidden) : GetWeightBufferPreferResident(backend, bIh, PersistentTensorRole.Biases);
-            using var bh = bHh is null ? ZeroBuffer(backend, 3 * hidden) : GetWeightBufferPreferResident(backend, bHh, PersistentTensorRole.Biases);
+            x = GetOrAllocateBuffer(backend, input);
+            hInit = h0 is null ? ZeroBuffer(backend, batch * hidden) : GetOrAllocateBuffer(backend, h0);
+            wi = GetWeightBufferPreferResident(backend, wIh, PersistentTensorRole.Weights);
+            wh = GetWeightBufferPreferResident(backend, wHh, PersistentTensorRole.Weights);
+            bi = bIh is null ? ZeroBuffer(backend, 3 * hidden) : GetWeightBufferPreferResident(backend, bIh, PersistentTensorRole.Biases);
+            bh = bHh is null ? ZeroBuffer(backend, 3 * hidden) : GetWeightBufferPreferResident(backend, bHh, PersistentTensorRole.Biases);
             y = AllocateFullyWrittenOutputBuffer(backend, batch * seqLen * hidden);
             allH = AllocateFullyWrittenOutputBuffer(backend, allHSize);
             gates = AllocateFullyWrittenOutputBuffer(backend, gatesSize);
@@ -77,9 +77,6 @@ public partial class DirectGpuTensorEngine
             {
                 // No backward will read the caches (about 5x the output): back to the pool once the forward has run,
                 // not when a collection finalizes them.
-                allH.DisposeAfterQueuedUse(backend); gates.DisposeAfterQueuedUse(backend); ghn.DisposeAfterQueuedUse(backend);
-                if (!resetAfter) rh.DisposeAfterQueuedUse(backend);
-                handedOff = true;
                 return sequence;
             }
             // The caches live as long as the recorded node: owned tensors over their buffers.
@@ -89,7 +86,6 @@ public partial class DirectGpuTensorEngine
             var rhTensor = resetAfter ? null : DeferTensorResult<float>(backend, rh.Buffer, rhSize, new[] { rhSize });
             allH.RelinquishOwnership(); gates.RelinquishOwnership(); ghn.RelinquishOwnership();
             if (!resetAfter) rh.RelinquishOwnership();
-            handedOff = true;
 
             var inputs = GruSequenceInputs(input, h0, wIh, wHh, bIh, bHh, out var present);
             DifferentiableOps.RecordIfActive("GruSequenceForward", sequence, inputs, GruSequenceBackwardOnDevice<T>,
@@ -103,19 +99,31 @@ public partial class DirectGpuTensorEngine
         catch (NotSupportedException capabilityGap)
         {
             GpuLaunchProbe.OnFallback("GruSequenceForward", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
             return null;
         }
         finally
         {
-            if (!handedOff) { y.Dispose(); allH.Dispose(); gates.Dispose(); ghn.Dispose(); rh.Dispose(); }
+            // No-ops for any buffer whose ownership was relinquished to a returned/saved tensor.
+            rh.DisposeAfterQueuedUse(backend);
+            ghn.DisposeAfterQueuedUse(backend);
+            gates.DisposeAfterQueuedUse(backend);
+            allH.DisposeAfterQueuedUse(backend);
+            y.DisposeAfterQueuedUse(backend);
+            bh.DisposeAfterQueuedUse(backend);
+            bi.DisposeAfterQueuedUse(backend);
+            wh.DisposeAfterQueuedUse(backend);
+            wi.DisposeAfterQueuedUse(backend);
+            hInit.DisposeAfterQueuedUse(backend);
+            x.DisposeAfterQueuedUse(backend);
         }
     }
 
     private static OwnedBuffer ZeroBuffer(IDirectGpuBackend backend, int length)
     {
-        var buffer = backend.AllocateBuffer(length);
-        backend.Fill(buffer, 0f, length);
-        return new OwnedBuffer(buffer, ownsBuffer: true);
+        var buffer = AllocateTransientScratch(backend, length, fullyWritten: true);
+        backend.Fill(buffer.Buffer, 0f, length);
+        return buffer;
     }
 
     private static void GruSequenceBackwardOnDevice<T>(Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
@@ -134,23 +142,31 @@ public partial class DirectGpuTensorEngine
         int batch = dims[0], seqLen = dims[1], inFeatures = dims[2], hidden = dims[3], g3 = 3 * hidden;
         var (input, h0, wIh, wHh, bIh, bHh) = UnpackGruSequenceInputs(inputs, present);
 
-        using var gy = gpu.GetOrAllocateBuffer(backend, gradOutput);
-        using var cH = gpu.GetOrAllocateBuffer(backend, allH);
-        using var cG = gpu.GetOrAllocateBuffer(backend, gates);
-        using var cN = gpu.GetOrAllocateBuffer(backend, ghn);
-        using var cR = rhTensor is null ? default : gpu.GetOrAllocateBuffer(backend, rhTensor);
-        using var x = gpu.GetOrAllocateBuffer(backend, input);
-        using var wi = gpu.GetWeightBufferPreferResident(backend, wIh, PersistentTensorRole.Weights);
-        using var wh = gpu.GetWeightBufferPreferResident(backend, wHh, PersistentTensorRole.Weights);
-        var dx = AllocateFullyWrittenOutputBuffer(backend, batch * seqLen * inFeatures);
-        var dh0 = AllocateFullyWrittenOutputBuffer(backend, batch * hidden);
-        var dwi = AllocateFullyWrittenOutputBuffer(backend, g3 * inFeatures);
-        var dwh = AllocateFullyWrittenOutputBuffer(backend, g3 * hidden);
-        var dbi = AllocateFullyWrittenOutputBuffer(backend, g3);
-        var dbh = AllocateFullyWrittenOutputBuffer(backend, g3);
-        var owned = new[] { dx, dh0, dwi, dwh, dbi, dbh };
+        OwnedBuffer gy = default, cH = default, cG = default, cN = default, cR = default;
+        OwnedBuffer x = default, wi = default, wh = default;
+        OwnedBuffer dx = default, dh0 = default, dwi = default, dwh = default, dbi = default, dbh = default;
         try
         {
+            gy = gpu.GetOrAllocateBuffer(backend, gradOutput);
+            cH = gpu.GetOrAllocateBuffer(backend, allH);
+            cG = gpu.GetOrAllocateBuffer(backend, gates);
+            cN = gpu.GetOrAllocateBuffer(backend, ghn);
+            cR = rhTensor is null ? default : gpu.GetOrAllocateBuffer(backend, rhTensor);
+            x = gpu.GetOrAllocateBuffer(backend, input);
+            wi = gpu.GetWeightBufferPreferResident(backend, wIh, PersistentTensorRole.Weights);
+            wh = gpu.GetWeightBufferPreferResident(backend, wHh, PersistentTensorRole.Weights);
+            dx = AllocateFullyWrittenOutputBuffer(backend, batch * seqLen * inFeatures);
+            dh0 = h0 is null
+                ? AllocateTransientScratch(backend, batch * hidden, fullyWritten: true)
+                : AllocateFullyWrittenOutputBuffer(backend, batch * hidden);
+            dwi = AllocateFullyWrittenOutputBuffer(backend, g3 * inFeatures);
+            dwh = AllocateFullyWrittenOutputBuffer(backend, g3 * hidden);
+            dbi = bIh is null
+                ? AllocateTransientScratch(backend, g3, fullyWritten: true)
+                : AllocateFullyWrittenOutputBuffer(backend, g3);
+            dbh = bHh is null
+                ? AllocateTransientScratch(backend, g3, fullyWritten: true)
+                : AllocateFullyWrittenOutputBuffer(backend, g3);
             if (resetAfter && backend is IFusedGruSequence fusedGru)
                 fusedGru.GruBackwardSequence(gy.Buffer, cH.Buffer, cG.Buffer, cN.Buffer, wi.Buffer, wh.Buffer, x.Buffer,
                     dx.Buffer, dh0.Buffer, dwi.Buffer, dwh.Buffer, dbi.Buffer, dbh.Buffer, seqLen, batch, inFeatures, hidden, lastStepOnly: false);
@@ -158,25 +174,35 @@ public partial class DirectGpuTensorEngine
                 PortableGruSequence.Backward(backend, fused.StatefulLstmLauncher, gy.Buffer, cH.Buffer, cG.Buffer, cN.Buffer,
                     rhTensor is null ? null : cR.Buffer, wi.Buffer, wh.Buffer, x.Buffer, dx.Buffer, dh0.Buffer, dwi.Buffer,
                     dwh.Buffer, dbi.Buffer, dbh.Buffer, seqLen, batch, inFeatures, hidden, resetAfter: resetAfter);
-            Tensor<T> Result(int index, int length, int[] shape)
+            Tensor<T> Result(OwnedBuffer buffer, int length, int[] shape)
             {
-                var tensor = gpu.DeferTensorResult<T>(backend, owned[index].Buffer, length, shape);
-                owned[index].RelinquishOwnership();
+                var tensor = gpu.DeferTensorResult<T>(backend, buffer.Buffer, length, shape);
+                buffer.RelinquishOwnership();
                 return tensor;
             }
-            DifferentiableOps.AccumulateGrad(grads, input, Result(0, batch * seqLen * inFeatures, new[] { batch, seqLen, inFeatures }), engine);
-            var gradH0 = Result(1, batch * hidden, new[] { batch, hidden });
-            if (h0 is not null) DifferentiableOps.AccumulateGrad(grads, h0, gradH0, engine);
-            DifferentiableOps.AccumulateGrad(grads, wIh, Result(2, g3 * inFeatures, new[] { g3, inFeatures }), engine);
-            DifferentiableOps.AccumulateGrad(grads, wHh, Result(3, g3 * hidden, new[] { g3, hidden }), engine);
-            var gradBi = Result(4, g3, new[] { g3 });
-            var gradBh = Result(5, g3, new[] { g3 });
-            if (bIh is not null) DifferentiableOps.AccumulateGrad(grads, bIh, gradBi, engine);
-            if (bHh is not null) DifferentiableOps.AccumulateGrad(grads, bHh, gradBh, engine);
+            DifferentiableOps.AccumulateGrad(grads, input, Result(dx, batch * seqLen * inFeatures, new[] { batch, seqLen, inFeatures }), engine);
+            if (h0 is not null) DifferentiableOps.AccumulateGrad(grads, h0, Result(dh0, batch * hidden, new[] { batch, hidden }), engine);
+            DifferentiableOps.AccumulateGrad(grads, wIh, Result(dwi, g3 * inFeatures, new[] { g3, inFeatures }), engine);
+            DifferentiableOps.AccumulateGrad(grads, wHh, Result(dwh, g3 * hidden, new[] { g3, hidden }), engine);
+            if (bIh is not null) DifferentiableOps.AccumulateGrad(grads, bIh, Result(dbi, g3, new[] { g3 }), engine);
+            if (bHh is not null) DifferentiableOps.AccumulateGrad(grads, bHh, Result(dbh, g3, new[] { g3 }), engine);
         }
         finally
         {
-            foreach (var o in owned) o.Dispose();   // a no-op for the ones handed to tensors
+            dbh.DisposeAfterQueuedUse(backend);
+            dbi.DisposeAfterQueuedUse(backend);
+            dwh.DisposeAfterQueuedUse(backend);
+            dwi.DisposeAfterQueuedUse(backend);
+            dh0.DisposeAfterQueuedUse(backend);
+            dx.DisposeAfterQueuedUse(backend);
+            wh.DisposeAfterQueuedUse(backend);
+            wi.DisposeAfterQueuedUse(backend);
+            x.DisposeAfterQueuedUse(backend);
+            cR.DisposeAfterQueuedUse(backend);
+            cN.DisposeAfterQueuedUse(backend);
+            cG.DisposeAfterQueuedUse(backend);
+            cH.DisposeAfterQueuedUse(backend);
+            gy.DisposeAfterQueuedUse(backend);
         }
     }
 }

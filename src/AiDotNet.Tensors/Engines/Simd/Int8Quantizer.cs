@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using static AiDotNet.Tensors.Compatibility.MethodImplHelper;
 #if NET5_0_OR_GREATER
@@ -226,8 +227,14 @@ public static class Int8Quantizer
         {
             var row = a.Slice(i * k, k);
             float scale = ComputeSymmetricScale(row);
+            // max|x|/127 can be subnormal for a row of tiny values: 1/scale then overflows to infinity and every code
+            // would clamp to ±127, so such rows divide by the scale instead. Below about 8.9e-44 the scale rounds to
+            // 0; float.Epsilon takes its place, and since every subnormal is a whole multiple of it those rows
+            // quantize exactly.
+            if (scale < float.Epsilon) scale = float.Epsilon;
             outScale[i] = scale;
             float inv = 1f / scale;
+            bool divide = float.IsInfinity(inv);
             var rowOut = outU8.Slice(i * k, k);
 #if NET5_0_OR_GREATER
             if (Avx.IsSupported && k >= 8)
@@ -238,12 +245,14 @@ public static class Int8Quantizer
                     fixed (byte* pOut = rowOut)
                     {
                         var vInv = Vector256.Create(inv);
+                        var vScale = Vector256.Create(scale);
                         var vMin = Vector256.Create(-127f);
                         var vMax = Vector256.Create(127f);
                         int t = 0, simd = k & ~7;
                         for (; t < simd; t += 8)
                         {
-                            var v = Avx.Multiply(Avx.LoadVector256(pIn + t), vInv);
+                            var x = Avx.LoadVector256(pIn + t);
+                            var v = divide ? Avx.Divide(x, vScale) : Avx.Multiply(x, vInv);
                             v = Avx.RoundToNearestInteger(v);            // round-to-even (ONNX)
                             v = Avx.Min(Avx.Max(v, vMin), vMax);
                             var vi = Avx.ConvertToVector256Int32(v);
@@ -252,7 +261,7 @@ public static class Int8Quantizer
                         }
                         for (; t < k; t++)
                         {
-                            float q = MathF.Round(pIn[t] * inv);
+                            float q = MathF.Round(divide ? pIn[t] / scale : pIn[t] * inv);
                             if (q < -127f) q = -127f; if (q > 127f) q = 127f;
                             pOut[t] = (byte)((int)q + 128);
                         }
@@ -263,7 +272,7 @@ public static class Int8Quantizer
 #endif
             for (int t = 0; t < k; t++)
             {
-                float q = (float)Math.Round(row[t] * inv, MidpointRounding.ToEven);
+                float q = (float)Math.Round(divide ? row[t] / scale : row[t] * inv, MidpointRounding.ToEven);
                 if (q < -127f) q = -127f; if (q > 127f) q = 127f;
                 rowOut[t] = (byte)((int)q + 128);
             }
@@ -291,36 +300,47 @@ public static class Int8Quantizer
         ReadOnlySpan<float> input)
     {
         if (input.Length == 0) return (0, 0, double.PositiveInfinity);
+        int len = input.Length;
         float scale = ComputeSymmetricScale(input);
-        var q = new sbyte[input.Length];
-        var dq = new float[input.Length];
-        QuantizeFloat32ToInt8(input, q, scale);
-        DequantizeInt8ToFloat32(q, dq, scale);
-
-        double sumSqErr = 0;
-        double sumSqSig = 0;
-        double maxRel = 0;
-        // Values beyond 100× scale have rel error ≤ 0.5% — that's the
-        // headroom band where quantization noise is well-bounded vs
-        // signal magnitude. Below that, rel-error grows linearly to 100%
-        // at zero (as expected from rounding to a fixed quantum).
-        double largeThresh = 100.0 * scale;
-        for (int i = 0; i < input.Length; i++)
+        var q = ArrayPool<sbyte>.Shared.Rent(len);
+        var dq = ArrayPool<float>.Shared.Rent(len);
+        try
         {
-            double err = dq[i] - input[i];
-            sumSqErr += err * err;
-            sumSqSig += (double)input[i] * input[i];
-            double mag = Math.Abs(input[i]);
-            if (mag > largeThresh)
+            var qSpan = q.AsSpan(0, len);
+            var dqSpan = dq.AsSpan(0, len);
+            QuantizeFloat32ToInt8(input, qSpan, scale);
+            DequantizeInt8ToFloat32(qSpan, dqSpan, scale);
+
+            double sumSqErr = 0;
+            double sumSqSig = 0;
+            double maxRel = 0;
+            // Values beyond 100× scale have rel error ≤ 0.5% — that's the
+            // headroom band where quantization noise is well-bounded vs
+            // signal magnitude. Below that, rel-error grows linearly to 100%
+            // at zero (as expected from rounding to a fixed quantum).
+            double largeThresh = 100.0 * scale;
+            for (int i = 0; i < len; i++)
             {
-                double rel = Math.Abs(err) / mag;
-                if (rel > maxRel) maxRel = rel;
+                double err = dq[i] - input[i];
+                sumSqErr += err * err;
+                sumSqSig += (double)input[i] * input[i];
+                double mag = Math.Abs(input[i]);
+                if (mag > largeThresh)
+                {
+                    double rel = Math.Abs(err) / mag;
+                    if (rel > maxRel) maxRel = rel;
+                }
             }
+            double rms = Math.Sqrt(sumSqErr / len);
+            double snrDb = sumSqErr > 0
+                ? 10.0 * Math.Log10(sumSqSig / sumSqErr)
+                : double.PositiveInfinity;
+            return (maxRel, rms, snrDb);
         }
-        double rms = Math.Sqrt(sumSqErr / input.Length);
-        double snrDb = sumSqErr > 0
-            ? 10.0 * Math.Log10(sumSqSig / sumSqErr)
-            : double.PositiveInfinity;
-        return (maxRel, rms, snrDb);
+        finally
+        {
+            ArrayPool<sbyte>.Shared.Return(q);
+            ArrayPool<float>.Shared.Return(dq);
+        }
     }
 }

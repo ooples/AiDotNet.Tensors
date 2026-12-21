@@ -1034,6 +1034,27 @@ public class RecordingGpuBackend : DelegatingGpuBackend, ISparseRoutingBackend
             () => sr.MinMaxInt32(int32Data, outMinMaxInt32, length));
     }
 
+    internal override void DispatchDequantInt4ToFp32(
+        IGpuBuffer weightsInt4Packed, IGpuBuffer scalesFp32, IGpuBuffer outFp32, int numElements, int groupSize)
+    {
+        RecordOrExecute(KernelType.ElementWise, new[] { weightsInt4Packed, scalesFp32 }, new[] { outFp32 },
+            () => Inner.DequantInt4ToFp32(weightsInt4Packed, scalesFp32, outFp32, numElements, groupSize));
+    }
+
+    internal override void DispatchDequantFp8E4M3Scaled2DToFp32(
+        IGpuBuffer weightsFp8, IGpuBuffer scales2DFp32, IGpuBuffer outFp32, int rows, int cols, int blockRows, int blockCols)
+    {
+        RecordOrExecute(KernelType.ElementWise, new[] { weightsFp8, scales2DFp32 }, new[] { outFp32 },
+            () => Inner.DequantFp8E4M3Scaled2DToFp32(weightsFp8, scales2DFp32, outFp32, rows, cols, blockRows, blockCols));
+    }
+
+    internal override void DispatchCausalDepthwiseConv1dSilu(
+        IGpuBuffer input, IGpuBuffer weight, IGpuBuffer output, int batch, int seqLen, int channels, int kernelSize)
+    {
+        RecordOrExecute(KernelType.ElementWise, new[] { input, weight }, new[] { output },
+            () => Inner.CausalDepthwiseConv1dSilu(input, weight, output, batch, seqLen, channels, kernelSize));
+    }
+
     #endregion
 }
 

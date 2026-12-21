@@ -51,13 +51,25 @@ public sealed class LBFGSOptimizer
 
     private readonly int _flatLen;
 
-    // History buffers; each holds <see cref="HistorySize"/> flattened parameter-sized vectors.
-    private readonly Queue<float[]> _oldS = new Queue<float[]>();
-    private readonly Queue<float[]> _oldY = new Queue<float[]>();
-    private readonly Queue<float> _oldRho = new Queue<float>();
+    // History buffers; each holds up to HistorySize flattened parameter-sized vectors.
+    // Using List<T> avoids per-iteration Queue.ToArray() copies in TwoLoopRecursion
+    // and lets evicted vectors be recycled on subsequent iterations.
+    private readonly List<float[]> _oldS = new List<float[]>();
+    private readonly List<float[]> _oldY = new List<float[]>();
+    private readonly List<float> _oldRho = new List<float>();
     private float _h0 = 1f; // diagonal Hessian estimate
 
     private float[]? _prevFlatGrad;
+    private float[]? _scratchGrad;
+    private float[]? _scratchGradNew;
+    private float[]? _scratchGradPrev;
+    private float[]? _scratchDir;
+    private float[]? _scratchXInit;
+    private float[]? _scratchQ;
+    private float[]? _scratchR;
+    private float[]? _scratchY;
+    private float[]? _scratchS;
+    private float[]? _scratchAlpha;
 
     /// <summary>Total number of <see cref="Step"/> calls made.</summary>
     public int StepCount { get; private set; }
@@ -131,16 +143,18 @@ public sealed class LBFGSOptimizer
         _funcEvalsAtStepStart = funcEvalsAtStepStart;
         float loss = closure();
         FuncEvals++;
-        float[] flatGrad = FlattenGradient();
+        float[] flatGrad = _scratchGrad ??= new float[_flatLen];
+        FlattenGradientInto(flatGrad);
         float gMax = MaxAbs(flatGrad);
         if (gMax <= ToleranceGrad) return loss;
 
-        float[] d = new float[_flatLen]; // search direction (negative two-loop result)
+        float[] d = _scratchDir ??= new float[_flatLen]; // search direction (negative two-loop result)
+        float[] xInit = _scratchXInit ??= new float[_flatLen];
+        float[] gradNew = _scratchGradNew ??= new float[_flatLen];
         int nIter = 0;
         float t = LearningRate;
         // Treat the iteration as a fresh start whenever EITHER prev-grad or prev-direction
-        // is missing. Without the _prevD check, a previous Step() that exited early after
-        // setting _prevFlatGrad but before assigning _prevD would null-deref _prevD! below.
+        // is missing.
         bool firstIter = _prevFlatGrad == null || _prevD == null;
 
         while (nIter < MaxIter)
@@ -155,23 +169,35 @@ public sealed class LBFGSOptimizer
             }
             else
             {
-                // y = grad - prev_grad
-                float[] y = new float[_flatLen];
-                for (int j = 0; j < _flatLen; j++) y[j] = flatGrad[j] - _prevFlatGrad![j];
-                // s = t · d_prev (we stored d_prev as the previous direction; it's overwritten below)
-                // BUT: in PyTorch's implementation, s = t * d (the step actually taken).
-                // We rebuild s here from the buffer we save below as `prevD`.
-                float[] s = ScaleCopy(_prevD!, _prevT);
+                float[] prevGrad = _prevFlatGrad ?? flatGrad;
+                float[] prevD = _prevD ?? d;
+                float[] y = _scratchY ??= new float[_flatLen];
+                for (int j = 0; j < _flatLen; j++) y[j] = flatGrad[j] - prevGrad[j];
+                float[] s = _scratchS ??= new float[_flatLen];
+                for (int j = 0; j < _flatLen; j++) s[j] = prevD[j] * _prevT;
                 float ys = Dot(y, s);
                 if (ys > 1e-10f)
                 {
-                    if (_oldS.Count == HistorySize)
+                    float[] storedS;
+                    float[] storedY;
+                    if (_oldS.Count >= HistorySize)
                     {
-                        _oldS.Dequeue(); _oldY.Dequeue(); _oldRho.Dequeue();
+                        storedS = _oldS[0];
+                        storedY = _oldY[0];
+                        _oldS.RemoveAt(0);
+                        _oldY.RemoveAt(0);
+                        _oldRho.RemoveAt(0);
                     }
-                    _oldS.Enqueue(s);
-                    _oldY.Enqueue(y);
-                    _oldRho.Enqueue(1f / ys);
+                    else
+                    {
+                        storedS = new float[_flatLen];
+                        storedY = new float[_flatLen];
+                    }
+                    Array.Copy(s, storedS, _flatLen);
+                    Array.Copy(y, storedY, _flatLen);
+                    _oldS.Add(storedS);
+                    _oldY.Add(storedY);
+                    _oldRho.Add(1f / ys);
                     _h0 = ys / Dot(y, y);
                 }
 
@@ -191,36 +217,38 @@ public sealed class LBFGSOptimizer
             // Reset t on the first inner step to lr; afterwards use 1.0 (matches PyTorch).
             t = nIter == 1 ? Math.Min(1f, 1f / Math.Max(1f, AbsSum(flatGrad))) * LearningRate : 1f;
 
-            float[] xInit = FlattenParams();
+            FlattenParamsInto(xInit);
 
             float lossNew;
-            float[] gradNew;
             float tApplied;
             if (LineSearchFn == "strong_wolfe")
             {
-                (lossNew, gradNew, tApplied) = StrongWolfe(xInit, t, d, loss, flatGrad, gtd, closure);
+                (lossNew, tApplied) = StrongWolfe(xInit, t, d, loss, flatGrad, gtd, closure, gradNew);
             }
             else
             {
                 SetParamsFrom(xInit, d, t);
                 lossNew = closure();
                 FuncEvals++;
-                gradNew = FlattenGradient();
+                FlattenGradientInto(gradNew);
                 tApplied = t;
             }
 
             // Save what step we actually took, for the next iteration's s reconstruction.
-            _prevD = (float[])d.Clone();
+            if (_prevD == null) _prevD = new float[_flatLen];
+            Array.Copy(d, _prevD, _flatLen);
             _prevT = tApplied;
             t = tApplied;
 
-            float[] dNorm = Abs(d);
-            float dAbsMax = MaxAbs(dNorm);
-            if (Math.Abs(t) * dAbsMax <= ToleranceChange) { loss = lossNew; flatGrad = gradNew; break; }
-            if (Math.Abs(lossNew - prevLoss) < ToleranceChange) { loss = lossNew; flatGrad = gradNew; break; }
+            float dAbsMax = MaxAbs(d);
+            if (Math.Abs(t) * dAbsMax <= ToleranceChange) { loss = lossNew; break; }
+            if (Math.Abs(lossNew - prevLoss) < ToleranceChange) { loss = lossNew; break; }
 
             loss = lossNew;
-            flatGrad = gradNew;
+            // Swap flatGrad and gradNew references (zero copy).
+            (flatGrad, gradNew) = (gradNew, flatGrad);
+            _scratchGrad = flatGrad;
+            _scratchGradNew = gradNew;
             gMax = MaxAbs(flatGrad);
             if (gMax <= ToleranceGrad) break;
             if (FuncEvals - funcEvalsAtStepStart >= MaxEval) break;
@@ -256,29 +284,33 @@ public sealed class LBFGSOptimizer
         //   r ← H₀ q
         //   for i = 0..m-1:  β = ρ_i y_iᵀ r;     r ← r + s_i (α_i − β)
         //   direction = −r
-        float[] q = (float[])grad.Clone();
+        float[] q = _scratchQ ??= new float[_flatLen];
+        Array.Copy(grad, q, _flatLen);
         int m = _oldS.Count;
-        var sArr = _oldS.ToArray();
-        var yArr = _oldY.ToArray();
-        var rhoArr = _oldRho.ToArray();
-        var alpha = new float[m];
+        if (_scratchAlpha == null || _scratchAlpha.Length < m)
+            _scratchAlpha = new float[m];
+        float[] alpha = _scratchAlpha;
         for (int i = m - 1; i >= 0; i--)
         {
-            alpha[i] = rhoArr[i] * Dot(sArr[i], q);
-            for (int j = 0; j < _flatLen; j++) q[j] -= alpha[i] * yArr[i][j];
+            float ai = _oldRho[i] * Dot(_oldS[i], q);
+            alpha[i] = ai;
+            float[] yi = _oldY[i];
+            for (int j = 0; j < _flatLen; j++) q[j] -= ai * yi[j];
         }
-        var r = new float[_flatLen];
+        float[] r = _scratchR ??= new float[_flatLen];
         for (int j = 0; j < _flatLen; j++) r[j] = _h0 * q[j];
         for (int i = 0; i < m; i++)
         {
-            float beta = rhoArr[i] * Dot(yArr[i], r);
-            for (int j = 0; j < _flatLen; j++) r[j] += sArr[i][j] * (alpha[i] - beta);
+            float beta = _oldRho[i] * Dot(_oldY[i], r);
+            float diff = alpha[i] - beta;
+            float[] si = _oldS[i];
+            for (int j = 0; j < _flatLen; j++) r[j] += si[j] * diff;
         }
         for (int j = 0; j < _flatLen; j++) d[j] = -r[j];
     }
 
-    private (float lossNew, float[] gradNew, float t) StrongWolfe(
-        float[] xInit, float t, float[] d, float fInit, float[] gInit, float gtd, Func<float> closure)
+    private (float lossNew, float t) StrongWolfe(
+        float[] xInit, float t, float[] d, float fInit, float[] gInit, float gtd, Func<float> closure, float[] gNew)
     {
         // Compact strong-Wolfe (Nocedal & Wright Algorithm 3.5/3.6).
         const float c1 = 1e-4f;
@@ -289,11 +321,12 @@ public sealed class LBFGSOptimizer
         // Probe φ(t)
         SetParamsFrom(xInit, d, t);
         float fNew = closure(); FuncEvals++;
-        float[] gNew = FlattenGradient();
+        FlattenGradientInto(gNew);
         float gtdNew = Dot(gNew, d);
 
         float tPrev = 0f, fPrev = fInit, gtdPrev = gtd;
-        float[]? gPrev = null;
+        float[] gPrev = _scratchGradPrev ??= new float[_flatLen];
+        bool hasGPrev = false;
         bool done = false;
         int ls = 0;
         while (!done && ls < maxLs && !BudgetExhausted)
@@ -301,35 +334,38 @@ public sealed class LBFGSOptimizer
             ls++;
             if (fNew > fInit + c1 * t * gtd || (ls > 1 && fNew >= fPrev))
             {
-                (fNew, gNew, t) = Zoom(xInit, d, fInit, gtd, tPrev, t, fPrev, fNew, gtdPrev, gtdNew, c1, c2, xtol, closure, gPrev, gNew);
+                (fNew, t) = Zoom(xInit, d, fInit, gtd, tPrev, t, fPrev, fNew, gtdPrev, gtdNew, c1, c2, xtol, closure, hasGPrev ? gPrev : null, gNew);
                 done = true; break;
             }
             if (Math.Abs(gtdNew) <= -c2 * gtd) { done = true; break; }
             if (gtdNew >= 0f)
             {
-                (fNew, gNew, t) = Zoom(xInit, d, fInit, gtd, t, tPrev, fNew, fPrev, gtdNew, gtdPrev, c1, c2, xtol, closure, gNew, gPrev);
+                (fNew, t) = Zoom(xInit, d, fInit, gtd, t, tPrev, fNew, fPrev, gtdNew, gtdPrev, c1, c2, xtol, closure, gNew, gNew);
                 done = true; break;
             }
 
             // expand t
             float tNew = Math.Min(t * 2.5f, t + 100f);
-            tPrev = t; fPrev = fNew; gtdPrev = gtdNew; gPrev = gNew;
+            tPrev = t; fPrev = fNew; gtdPrev = gtdNew;
+            Array.Copy(gNew, gPrev, _flatLen);
+            hasGPrev = true;
             t = tNew;
             SetParamsFrom(xInit, d, t);
             fNew = closure(); FuncEvals++;
-            gNew = FlattenGradient();
+            FlattenGradientInto(gNew);
             gtdNew = Dot(gNew, d);
         }
-        return (fNew, gNew, t);
+        return (fNew, t);
     }
 
-    private (float, float[], float) Zoom(
+    private (float, float) Zoom(
         float[] xInit, float[] d, float fInit, float gtd,
         float lo, float hi, float fLo, float fHi, float gtdLo, float gtdHi,
         float c1, float c2, float xtol, Func<float> closure,
-        float[]? gLoOpt, float[]? gHiOpt)
+        float[]? gLoOpt, float[] gOut)
     {
-        float fNew = fLo; float[] gNew = gLoOpt ?? new float[_flatLen]; float t = lo;
+        float fNew = fLo; float t = lo;
+        bool evaluated = false;
         for (int it = 0; it < 25; it++)
         {
             if (BudgetExhausted) break;
@@ -337,8 +373,9 @@ public sealed class LBFGSOptimizer
             if (Math.Abs(hi - lo) < xtol) break;
             SetParamsFrom(xInit, d, t);
             fNew = closure(); FuncEvals++;
-            gNew = FlattenGradient();
-            float gtdNew = Dot(gNew, d);
+            FlattenGradientInto(gOut);
+            evaluated = true;
+            float gtdNew = Dot(gOut, d);
             if (fNew > fInit + c1 * t * gtd || fNew >= fLo)
             {
                 hi = t; fHi = fNew; gtdHi = gtdNew;
@@ -350,14 +387,20 @@ public sealed class LBFGSOptimizer
                 lo = t; fLo = fNew; gtdLo = gtdNew;
             }
         }
-        return (fNew, gNew, t);
+        if (!evaluated)
+        {
+            if (gLoOpt != null && !ReferenceEquals(gLoOpt, gOut))
+                Array.Copy(gLoOpt, gOut, _flatLen);
+            else if (gLoOpt == null)
+                Array.Clear(gOut, 0, _flatLen);
+        }
+        return (fNew, t);
     }
 
     // ----------------- helpers (flat <-> per-buffer) -----------------
 
-    private float[] FlattenGradient()
+    private void FlattenGradientInto(float[] flat)
     {
-        var flat = new float[_flatLen];
         int off = 0;
         for (int i = 0; i < GradientBuffers.Count; i++)
         {
@@ -365,12 +408,10 @@ public sealed class LBFGSOptimizer
             Array.Copy(src, 0, flat, off, src.Length);
             off += src.Length;
         }
-        return flat;
     }
 
-    private float[] FlattenParams()
+    private void FlattenParamsInto(float[] flat)
     {
-        var flat = new float[_flatLen];
         int off = 0;
         for (int i = 0; i < ParameterBuffers.Count; i++)
         {
@@ -378,7 +419,6 @@ public sealed class LBFGSOptimizer
             Array.Copy(src, 0, flat, off, src.Length);
             off += src.Length;
         }
-        return flat;
     }
 
     private void CopyToParams(float[] flat)

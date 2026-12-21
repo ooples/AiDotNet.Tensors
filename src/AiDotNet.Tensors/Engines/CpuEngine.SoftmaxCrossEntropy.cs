@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Linq;
 using AiDotNet.Tensors.Engines.Autodiff;
@@ -53,9 +54,16 @@ public partial class CpuEngine
                 SoftmaxCrossEntropyBackwardFloat, new object[] { state });
         }
 
-        var eagerState = new SoftmaxCrossEntropyState(rows, cols);
         var zc = z.IsContiguous ? z : z.Contiguous();
         var tc = t.IsContiguous ? t : t.Contiguous();
+        if (!DifferentiableOps.IsRecording<T>())
+        {
+            return (Tensor<T>)(object)new Tensor<float>(
+                new[] { SoftmaxCrossEntropyInferenceFloat(zc, tc, rows, cols) },
+                Array.Empty<int>());
+        }
+
+        var eagerState = new SoftmaxCrossEntropyState(rows, cols);
         var result = new Tensor<float>(new[] { SoftmaxCrossEntropyForwardFloat(zc, tc, rows, cols, eagerState) },
             Array.Empty<int>());
         var resultT = (Tensor<T>)(object)result;
@@ -87,7 +95,8 @@ public partial class CpuEngine
     {
         var numOps = MathHelper.GetNumericOperations<T>();
         int classAxis = logits.Rank - 1;
-        var batchAxes = Enumerable.Range(0, classAxis).ToArray();
+        var batchAxes = new int[classAxis];
+        for (int i = 0; i < classAxis; i++) batchAxes[i] = i;
         var logSoftmax = TensorLogSoftmax(logits, classAxis);
         var perSample = ReduceSum(TensorMultiply(target, logSoftmax), new[] { classAxis }, keepDims: false);
         var total = ReduceSum(perSample, batchAxes, keepDims: false);
@@ -142,6 +151,78 @@ public partial class CpuEngine
         }
         state.Count = double.IsNaN(count) ? float.NaN : (float)Math.Max(1, count);
         return (float)(-total / state.Count);
+    }
+
+    private static float SoftmaxCrossEntropyInferenceFloat(Tensor<float> logits, Tensor<float> target, int rows, int cols)
+    {
+        var z = ReadableBacking(logits, out int zOff);
+        var t = ReadableBacking(target, out int tOff);
+        var pool = ArrayPool<float>.Shared;
+        var rowLosses = pool.Rent(rows);
+        var rowAbsMasses = pool.Rent(rows);
+        try
+        {
+            CpuParallelSettings.ParallelForOrSerial(0, rows, 4L * rows * cols, r =>
+            {
+                int zo = zOff + r * cols, to = tOff + r * cols;
+                int w = System.Numerics.Vector<float>.Count, c = 0;
+                float max = float.NegativeInfinity;
+                if (cols >= w)
+                {
+                    var vmax = new System.Numerics.Vector<float>(z, zo);
+                    for (c = w; c + w <= cols; c += w) vmax = System.Numerics.Vector.Max(vmax, new System.Numerics.Vector<float>(z, zo + c));
+                    for (int l = 0; l < w; l++) max = Math.Max(max, vmax[l]);
+                }
+                for (; c < cols; c++) max = Math.Max(max, z[zo + c]);
+
+                var p = pool.Rent(cols);
+                try
+                {
+                    for (c = 0; c < cols; c++) p[c] = z[zo + c] - max;
+                    var pSpan = new Span<float>(p, 0, cols);
+                    Simd.SimdKernels.Exp(pSpan, pSpan);
+                    float sum = 0f;
+                    c = 0;
+                    if (cols >= w)
+                    {
+                        var acc = System.Numerics.Vector<float>.Zero;
+                        for (; c + w <= cols; c += w) acc += new System.Numerics.Vector<float>(p, c);
+                        sum = System.Numerics.Vector.Dot(acc, System.Numerics.Vector<float>.One);
+                    }
+                    for (; c < cols; c++) sum += p[c];
+                    float lse = max + (float)Math.Log(sum);
+
+                    float rowLoss = 0f, absMass = 0f;
+                    for (c = 0; c < cols; c++)
+                    {
+                        float tv = t[to + c];
+                        rowLoss += tv * (z[zo + c] - lse);
+                        absMass += Math.Abs(tv);
+                    }
+                    rowLosses[r] = rowLoss;
+                    rowAbsMasses[r] = absMass;
+                }
+                finally
+                {
+                    pool.Return(p);
+                }
+            }, deterministicSafe: true);
+
+            double total = 0, count = 0;
+            for (int r = 0; r < rows; r++)
+            {
+                total += rowLosses[r];
+                float abs = rowAbsMasses[r];
+                count += float.IsNaN(abs) ? double.NaN : abs > 0f ? 1 : 0;
+            }
+            float denom = double.IsNaN(count) ? float.NaN : (float)Math.Max(1, count);
+            return (float)(-total / denom);
+        }
+        finally
+        {
+            pool.Return(rowLosses);
+            pool.Return(rowAbsMasses);
+        }
     }
 
     private static void SoftmaxCrossEntropyForwardRow(

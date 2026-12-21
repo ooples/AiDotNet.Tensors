@@ -29,6 +29,11 @@ env:
   COVERAGE_REGRESSION_TOLERANCE: 1.0
   COVERAGE_RATCHET_INCREMENT: 5.0
 
+# Least privilege: these jobs only read the repository. When ci.yml calls this workflow its own
+# grant is already contents: read; this also covers a direct workflow_dispatch run.
+permissions:
+  contents: read
+
 jobs:
   build:
     # SKIP entirely on the release-please Release PR ("release-please--…" head branch): it only bumps
@@ -63,7 +68,7 @@ jobs:
         dotnet-quality: 'preview'
 
     - name: Restore dependencies
-      run: dotnet restore
+      run: dotnet restore --locked-mode
 
     - name: Build (net10.0)
       run: |
@@ -83,7 +88,7 @@ jobs:
         dotnet build src/AiDotNet.Tensors/AiDotNet.Tensors.csproj --configuration Release --no-restore --framework net462
         dotnet build src/AiDotNet.Tensors/AiDotNet.Tensors.csproj --configuration Release --no-restore --framework netstandard2.0
         # Onnx is not in AiDotNet.Tensors.slnx, so the solution restore above does not cover it.
-        dotnet restore src/AiDotNet.Tensors.Onnx/AiDotNet.Tensors.Onnx.csproj
+        dotnet restore --locked-mode src/AiDotNet.Tensors.Onnx/AiDotNet.Tensors.Onnx.csproj
         dotnet build src/AiDotNet.Tensors.Onnx/AiDotNet.Tensors.Onnx.csproj --configuration Release --no-restore --framework net462
         dotnet build src/AiDotNet.Tensors.Onnx/AiDotNet.Tensors.Onnx.csproj --configuration Release --no-restore --framework netstandard2.0
         dotnet build tests/AiDotNet.Tensors.Tests/AiDotNet.Tensors.Tests.csproj --configuration Release --no-restore --framework net462
@@ -187,7 +192,7 @@ jobs:
       env:
         AIDOTNET_REQUIRE_ORT: '1'
       run: |
-        dotnet restore tests/AiDotNet.Tensors.Onnx.Tests/AiDotNet.Tensors.Onnx.Tests.csproj
+        dotnet restore --locked-mode tests/AiDotNet.Tensors.Onnx.Tests/AiDotNet.Tensors.Onnx.Tests.csproj
         dotnet test tests/AiDotNet.Tensors.Onnx.Tests/AiDotNet.Tensors.Onnx.Tests.csproj --configuration Release --no-restore --framework net10.0 --verbosity normal \
           --filter "FullyQualifiedName!~PerformanceComparison&FullyQualifiedName!~LatencyBenchmark"
 
@@ -428,19 +433,18 @@ jobs:
         SDE_DIR="$RUNNER_TEMP/sde"
         SDE_TAR="$RUNNER_TEMP/sde.tar.xz"
         mkdir -p "$SDE_DIR"
-        # Try mirrors in order; first one that yields a valid .tar.xz with sde64 wins.
-        SDE_URLS="https://downloadmirror.intel.com/859732/sde-external-9.58.0-2025-06-16-lin.tar.xz https://downloadmirror.intel.com/843185/sde-external-9.48.0-2024-11-25-lin.tar.xz https://downloadmirror.intel.com/788820/sde-external-9.33.0-2024-01-07-lin.tar.xz"
+        # One pinned SDE release, verified by SHA-256 before it is unpacked or executed (the same
+        # release and hash as avx512-step-count.yml). The older 9.48/9.33 mirror URLs now return 403.
+        SDE_URL="https://downloadmirror.intel.com/859732/sde-external-9.58.0-2025-06-16-lin.tar.xz"
+        SDE_SHA256="f849acecad4c9b108259c643b2688fd65c35723cd23368abe5dd64b917cc18c0"
         SDE_OK=0
-        for url in $SDE_URLS; do
-          echo "Fetching Intel SDE: $url"
-          if curl -fsSL --retry 3 --retry-delay 5 "$url" -o "$SDE_TAR" \
-             && tar -tJf "$SDE_TAR" >/dev/null 2>&1 \
-             && tar -xf "$SDE_TAR" -C "$SDE_DIR" --strip-components=1 \
-             && [ -x "$SDE_DIR/sde64" ]; then
-            SDE_OK=1; break
-          fi
-          echo "  ... that mirror did not yield a usable SDE; trying the next."
-        done
+        echo "Fetching Intel SDE: $SDE_URL"
+        if curl -fsSL --retry 3 --retry-delay 5 "$SDE_URL" -o "$SDE_TAR" \
+           && echo "$SDE_SHA256  $SDE_TAR" | sha256sum --check --strict \
+           && tar -xf "$SDE_TAR" -C "$SDE_DIR" --strip-components=1 \
+           && [ -x "$SDE_DIR/sde64" ]; then
+          SDE_OK=1
+        fi
         if [ "$SDE_OK" = "1" ]; then
           echo "Under Intel SDE (-spr, emulates Sapphire Rapids AVX-512):"
           "$SDE_DIR/sde64" -spr -- dotnet "$DLL" --verify-microkernels
@@ -448,7 +452,7 @@ jobs:
           echo "kernel grants this process the tile state, AMX-BF16 against fp64 and the managed kernel:"
           "$SDE_DIR/sde64" -spr -- dotnet "$DLL" --verify-lowp --require-native
         else
-          echo "::warning::Intel SDE download/extract failed for all mirrors (Intel rotated the URL). Skipping the SDE-emulated AVX-512 verification — the native --verify-microkernels above still ran. Update SDE_URLS in .github/workflows/build.yml with a current mirror link to re-enable it."
+          echo "::warning::Intel SDE download, SHA-256 check or extract failed (Intel may have rotated the URL; a hash mismatch means the archive changed and was not run). Skipping the SDE-emulated AVX-512 verification — the native --verify-microkernels above still ran. Update SDE_URL and SDE_SHA256 in .github/workflows/build.yml to re-enable it."
         fi
 
     # #685, #1445: without AVX-512 hardware the machine-kernel GEMM tests and the AVX-512 direct-conv
@@ -514,6 +518,46 @@ jobs:
       if: always()
       run: python scripts/ci/summarize-test-skips.py --title "CpuJit (Windows x64)" --fail-on-skip "${{ runner.temp }}/trx/*.trx"
 
+  netfx-tests:
+    # The build job compiles the net471 test project on ubuntu but cannot run .NET Framework tests there, and no other
+    # lane ran them, so net471-only failures (a MAX_PATH-length autotune cache path, DispatchProxy mocks, signed-zero
+    # min/max) accumulated unseen. This runs the same suite as the net10.0 coverage run, on the .NET Framework test
+    # host. No coverage: the net10.0 run owns coverage.
+    if: "${{ !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore(main): release')) && !startsWith(github.head_ref, 'release-please--') }}"
+    runs-on: windows-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Setup .NET
+      uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+      with:
+        dotnet-version: '10.0.x'
+        dotnet-quality: 'preview'
+
+    - name: Build tests (net471)
+      run: dotnet build tests/AiDotNet.Tensors.Tests/AiDotNet.Tensors.Tests.csproj --configuration Release --framework net471
+
+    - name: Test (net471)
+      run: |
+        dotnet test tests/AiDotNet.Tensors.Tests/AiDotNet.Tensors.Tests.csproj --configuration Release --no-build --verbosity normal --framework net471 `
+          --filter "Category!=Benchmark&Category!=Performance&Category!=PyTorchParity&Category!=PyTorchParityGpu&Category!=PyTorchParityGpuTarget&Category!=RequiresOpenCL" `
+          --blame-hang --blame-hang-timeout 600s --blame-crash `
+          --results-directory "${{ runner.temp }}/netfx" --logger "trx;LogFileName=net471.trx"
+
+    - name: Upload hang/crash dumps
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: failure()
+      with:
+        name: netfx-blame-dumps
+        path: |
+          ${{ runner.temp }}/netfx/**/*.dmp
+          ${{ runner.temp }}/netfx/**/Sequence*.xml
+        if-no-files-found: ignore
+
   publish:
     needs: build
     runs-on: ubuntu-latest
@@ -529,7 +573,7 @@ jobs:
         dotnet-quality: 'preview'
 
     - name: Restore dependencies
-      run: dotnet restore
+      run: dotnet restore --locked-mode
 
     - name: Build
       run: dotnet build --configuration Release --no-restore -p:TelemetryUrl="${{ secrets.AIDOTNET_TELEMETRY_URL }}" -p:TelemetryKey="${{ secrets.AIDOTNET_TELEMETRY_KEY }}"
@@ -569,7 +613,7 @@ jobs:
         $allPresent = (Test-Path $moltenVKProj) -and ($moltenVKFiles | ForEach-Object { Test-Path $_ }) -notcontains $false
         if ($allPresent) {
           Write-Host "Restoring and building AiDotNet.Native.MoltenVK..."
-          dotnet restore $moltenVKProj
+          dotnet restore --locked-mode $moltenVKProj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet build $moltenVKProj --configuration Release --no-restore
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

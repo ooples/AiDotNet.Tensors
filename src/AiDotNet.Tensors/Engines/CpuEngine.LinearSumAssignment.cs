@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -102,28 +103,35 @@ public partial class CpuEngine
             ? BitConverter.Int64BitsToDouble(BitConverter.DoubleToInt64Bits(maxAbs) & 0x7ff0000000000000L)
             : 1.0;
         double big = (size + 1.0) * (2 * (maxAbs / scale) + 1);
-        var c2 = new double[size * size];
-        for (int k = 0; k < c2.Length; k++)
+        int nn = size * size;
+        var dPool = ArrayPool<double>.Shared;
+        var iPool = ArrayPool<int>.Shared;
+        var bPool = ArrayPool<bool>.Shared;
+        var c2 = dPool.Rent(nn);
+        var u = dPool.Rent(size);
+        var v = dPool.Rent(size);
+        var spc = dPool.Rent(size);
+        var path = iPool.Rent(size);
+        var row4col = iPool.Rent(size);
+        var col4row = iPool.Rent(size);
+        var sr = bPool.Rent(size);
+        var sc = bPool.Rent(size);
+        try
+        {
+        for (int k = 0; k < nn; k++)
         {
             double c = cost[offset + k];
             c2[k] = double.IsNaN(c) || double.IsPositiveInfinity(c) ? big : double.IsNegativeInfinity(c) ? -big : c / scale;
         }
-
-        var u = new double[size];
-        var v = new double[size];
-        var spc = new double[size];
-        var path = new int[size];
-        var row4col = new int[size];
-        var col4row = new int[size];
-        var sr = new bool[size];
-        var sc = new bool[size];
-        row4col.AsSpan().Fill(-1);
-        col4row.AsSpan().Fill(-1);
-        path.AsSpan().Fill(-1);
+        Array.Clear(u, 0, size);
+        Array.Clear(v, 0, size);
+        row4col.AsSpan(0, size).Fill(-1);
+        col4row.AsSpan(0, size).Fill(-1);
+        path.AsSpan(0, size).Fill(-1);
 
         for (int curRow = 0; curRow < size; curRow++)
         {
-            spc.AsSpan().Fill(double.PositiveInfinity);
+            spc.AsSpan(0, size).Fill(double.PositiveInfinity);
             Array.Clear(sr, 0, size);
             Array.Clear(sc, 0, size);
             double minVal = 0;
@@ -164,6 +172,19 @@ public partial class CpuEngine
             }
         }
         Array.Copy(col4row, 0, result, resultOffset, size);
+        }
+        finally
+        {
+            dPool.Return(c2);
+            dPool.Return(u);
+            dPool.Return(v);
+            dPool.Return(spc);
+            iPool.Return(path);
+            iPool.Return(row4col);
+            iPool.Return(col4row);
+            bPool.Return(sr);
+            bPool.Return(sc);
+        }
     }
 
     /// <summary>
@@ -173,21 +194,28 @@ public partial class CpuEngine
     /// </summary>
     private static void SolveAssignmentExact(decimal[] cost, int offset, int size, int[] result, int resultOffset)
     {
-        var u = new decimal[size];
-        var v = new decimal[size];
-        var spc = new decimal[size];
-        var path = new int[size];
-        var row4col = new int[size];
-        var col4row = new int[size];
-        var sr = new bool[size];
-        var sc = new bool[size];
-        row4col.AsSpan().Fill(-1);
-        col4row.AsSpan().Fill(-1);
-        path.AsSpan().Fill(-1);
+        var mPool = ArrayPool<decimal>.Shared;
+        var iPool = ArrayPool<int>.Shared;
+        var bPool = ArrayPool<bool>.Shared;
+        var u = mPool.Rent(size);
+        var v = mPool.Rent(size);
+        var spc = mPool.Rent(size);
+        var path = iPool.Rent(size);
+        var row4col = iPool.Rent(size);
+        var col4row = iPool.Rent(size);
+        var sr = bPool.Rent(size);
+        var sc = bPool.Rent(size);
+        try
+        {
+        Array.Clear(u, 0, size);
+        Array.Clear(v, 0, size);
+        row4col.AsSpan(0, size).Fill(-1);
+        col4row.AsSpan(0, size).Fill(-1);
+        path.AsSpan(0, size).Fill(-1);
 
         for (int curRow = 0; curRow < size; curRow++)
         {
-            spc.AsSpan().Fill(decimal.MaxValue);
+            spc.AsSpan(0, size).Fill(decimal.MaxValue);
             Array.Clear(sr, 0, size);
             Array.Clear(sc, 0, size);
             decimal minVal = 0m;
@@ -228,5 +256,17 @@ public partial class CpuEngine
             }
         }
         Array.Copy(col4row, 0, result, resultOffset, size);
+        }
+        finally
+        {
+            mPool.Return(u);
+            mPool.Return(v);
+            mPool.Return(spc);
+            iPool.Return(path);
+            iPool.Return(row4col);
+            iPool.Return(col4row);
+            bPool.Return(sr);
+            bPool.Return(sc);
+        }
     }
 }

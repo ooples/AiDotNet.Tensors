@@ -239,18 +239,15 @@ public static class PersistenceGuard
         return AsymmetricEntitlementVerifier.TryVerifyConfigured();
     }
 
-    // Per-key "pending allowance consumed" set. The first
-    // ValidationPending result for a key is allowed (lets users on a
-    // flaky network bootstrap into the offline-grace window), but
-    // subsequent pending results are rejected — the validator caches
-    // a pending result for the full grace period, so without this cap
-    // a user with persistent network failure would get unlimited free
-    // operations for the entire grace window.
+    // The process's one "validation pending" allowance during a network outage: 1 once consumed. The first
+    // ValidationPending result is allowed (lets users on a flaky network bootstrap into the offline-grace window),
+    // but later pending results are rejected -- the validator caches a pending result for the full grace period, so
+    // without this cap a user with persistent network failure would get unlimited free operations. The allowance is
+    // per process, not per key string: per key, every fabricated well-formed key string earned one more operation.
     //
-    // Cleared whenever validation transitions to Active, so a transient
-    // network blip followed by a successful re-check restores the
-    // single-allowance budget for the next outage.
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _pendingConsumed = new();
+    // Reset whenever validation reaches Active, so a transient network blip followed by a successful re-check
+    // restores the allowance for the next outage. Deliberate offline mode never consumes it: it is denied outright.
+    private static int _pendingAllowanceConsumed;
 
     // Single-process gate around the trial state's read-check-increment-
     // write sequence. Without this, two concurrent EnforceCore calls can
@@ -380,11 +377,9 @@ public static class PersistenceGuard
 
             if (result.Status == LicenseKeyStatus.Active && result.HasCapability(requiredCapability))
             {
-                // Active validation clears any prior pending-consumed
-                // marker for this key — a transient outage that
-                // recovers should restore the single-pending allowance
-                // for the next outage.
-                _pendingConsumed.TryRemove(key.Key, out _);
+                // Active validation restores the pending allowance: a transient outage that recovers should
+                // leave one allowance for the next outage.
+                System.Threading.Interlocked.Exchange(ref _pendingAllowanceConsumed, 0);
                 return;
             }
             if (result.Status == LicenseKeyStatus.Active && !result.HasCapability(requiredCapability))
@@ -398,20 +393,27 @@ public static class PersistenceGuard
 
             if (result.Status == LicenseKeyStatus.ValidationPending)
             {
-                // First pending result per key is allowed (bootstraps
-                // users on a flaky network). Subsequent pending
-                // results — which the validator returns from its
-                // cached pending throughout the offline grace window
-                // — are rejected, so a user with persistent network
-                // failure can't loop through unlimited operations.
-                // TryAdd returns false if the key was already
-                // present, i.e. we've already consumed the allowance.
-                if (_pendingConsumed.TryAdd(key.Key, 0))
+                // Deliberate offline mode never checked the key and never will: deny it before any allowance.
+                if (LicenseValidator.IsDeliberatelyOffline(key))
+                    throw new LicenseRequiredException(
+                        "Licensing is offline (AIDOTNET_LICENSE_OFFLINE, or an empty ServerUrl) and the tensor layer " +
+                        "cannot verify this key without its server. Turn offline mode off to validate it, or use an " +
+                        "offline aidn2 entitlement.",
+                        trialDaysElapsed: null,
+                        operationsPerformed: null,
+                        keyStatus: LicenseKeyStatus.ValidationPending,
+                        requiredCapability: requiredCapability);
+
+                // A genuine outage: the process's first pending result is allowed (bootstraps users on a flaky
+                // network); later ones -- which the validator returns from its cached pending throughout the grace
+                // window, for this key or any other -- are rejected, so persistent network failure cannot loop
+                // through unlimited operations.
+                if (System.Threading.Interlocked.CompareExchange(ref _pendingAllowanceConsumed, 1, 0) == 0)
                     return;
 
                 throw new LicenseRequiredException(
                     "License server unreachable and the one-call validation-pending allowance " +
-                    "has already been consumed for this key. Restore network connectivity to " +
+                    "has already been consumed in this process. Restore network connectivity to " +
                     "re-validate, or fall back to upstream AiDotNet for offline HMAC verification.",
                     trialDaysElapsed: null,
                     operationsPerformed: null,
@@ -498,7 +500,7 @@ public static class PersistenceGuard
     internal static void ClearValidatorCacheForTesting()
     {
         _validators.Clear();
-        _pendingConsumed.Clear();
+        System.Threading.Interlocked.Exchange(ref _pendingAllowanceConsumed, 0);
         lock (_entitlementLock)
         {
             _entitlementResolved = false;

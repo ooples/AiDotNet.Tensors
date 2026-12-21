@@ -27,21 +27,22 @@ public partial class DirectGpuTensorEngine
         if (backend is not IParity210Backend p210 || !DeviceKeepsPrecision<T>(backend, "Parity210"))
             return null;
 
-        using var inBuf = GetOrAllocateBuffer(backend, input);
         int outSize = 1;
         foreach (var d in outputShape) outSize *= d;
-        var outBuf = AllocateOutputBuffer(backend, outSize);
+        OwnedBuffer inBuf = default, outBuf = default;
         try
         {
+            inBuf = GetOrAllocateBuffer(backend, input);
+            outBuf = AllocateFullyWrittenOutputBuffer(backend, outSize);
             launch(p210, inBuf.Buffer, outBuf.Buffer, input.Length);
             var r = DeferTensorResult<T>(backend, outBuf.Buffer, outSize, outputShape);
             outBuf.RelinquishOwnership();
             return r;
         }
-        catch
+        finally
         {
-            outBuf.Dispose();
-            throw;
+            outBuf.DisposeAfterQueuedUse(backend);
+            inBuf.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -57,22 +58,24 @@ public partial class DirectGpuTensorEngine
         if (a.Length != b.Length)
             return null;
 
-        using var aBuf = GetOrAllocateBuffer(backend, a);
-        using var bBuf = GetOrAllocateBuffer(backend, b);
         int outSize = 1;
         foreach (var d in outputShape) outSize *= d;
-        var outBuf = AllocateOutputBuffer(backend, outSize);
+        OwnedBuffer aBuf = default, bBuf = default, outBuf = default;
         try
         {
+            aBuf = GetOrAllocateBuffer(backend, a);
+            bBuf = GetOrAllocateBuffer(backend, b);
+            outBuf = AllocateFullyWrittenOutputBuffer(backend, outSize);
             launch(p210, aBuf.Buffer, bBuf.Buffer, outBuf.Buffer, a.Length);
             var r = DeferTensorResult<T>(backend, outBuf.Buffer, outSize, outputShape);
             outBuf.RelinquishOwnership();
             return r;
         }
-        catch
+        finally
         {
-            outBuf.Dispose();
-            throw;
+            outBuf.DisposeAfterQueuedUse(backend);
+            bBuf.DisposeAfterQueuedUse(backend);
+            aBuf.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -93,7 +96,7 @@ public partial class DirectGpuTensorEngine
                 return r;
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorErfc", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorErfc", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorErfc(tensor);
     }
 
@@ -110,7 +113,7 @@ public partial class DirectGpuTensorEngine
                 return r;
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorLgamma", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorLgamma", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorLgamma(tensor);
     }
 
@@ -127,7 +130,7 @@ public partial class DirectGpuTensorEngine
                 return r;
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorDigamma", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorDigamma", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorDigamma(tensor);
     }
 
@@ -144,7 +147,7 @@ public partial class DirectGpuTensorEngine
                 return r;
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorErfinv", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorErfinv", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorErfinv(tensor);
     }
 
@@ -161,7 +164,7 @@ public partial class DirectGpuTensorEngine
                 return r;
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorI0", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorI0", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorI0(tensor);
     }
 
@@ -178,7 +181,7 @@ public partial class DirectGpuTensorEngine
                 return r;
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorI1", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorI1", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorI1(tensor);
     }
 
@@ -199,7 +202,7 @@ public partial class DirectGpuTensorEngine
                 return r;
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorHypot", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorHypot", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorHypot(a, b);
     }
 
@@ -216,7 +219,7 @@ public partial class DirectGpuTensorEngine
                 return r;
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorCopysign", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorCopysign", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorCopysign(a, b);
     }
 
@@ -233,7 +236,7 @@ public partial class DirectGpuTensorEngine
                 return r;
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorLogAddExp", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorLogAddExp", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorLogAddExp(a, b);
     }
 
@@ -250,7 +253,7 @@ public partial class DirectGpuTensorEngine
                 return r;
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorXlogy", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorXlogy", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorXlogy(x, y);
     }
 
@@ -270,10 +273,11 @@ public partial class DirectGpuTensorEngine
                 int rows = tensor._shape[rank - 2];
                 int cols = tensor._shape[rank - 1];
                 int batch = 1; for (int i = 0; i < rank - 2; i++) batch *= tensor._shape[i];
-                using var inBuf = GetOrAllocateBuffer(backend, tensor);
-                var outBuf = AllocateOutputBuffer(backend, tensor.Length);
+                OwnedBuffer inBuf = default, outBuf = default;
                 try
                 {
+                    inBuf = GetOrAllocateBuffer(backend, tensor);
+                    outBuf = AllocateFullyWrittenOutputBuffer(backend, tensor.Length);
                     p210.Parity210Triu(inBuf.Buffer, outBuf.Buffer, batch, rows, cols, diagonal);
                     var r = DeferTensorResult<T>(backend, outBuf.Buffer, tensor.Length,
                         (int[])tensor._shape.Clone());
@@ -283,14 +287,14 @@ public partial class DirectGpuTensorEngine
                         savedState: new object[] { diagonal });
                     return r;
                 }
-                catch
+                finally
                 {
-                    outBuf.Dispose();
-                    throw;
+                    outBuf.DisposeAfterQueuedUse(backend);
+                    inBuf.DisposeAfterQueuedUse(backend);
                 }
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorTriu", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorTriu", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorTriu(tensor, diagonal);
     }
 
@@ -306,10 +310,11 @@ public partial class DirectGpuTensorEngine
                 int rows = tensor._shape[rank - 2];
                 int cols = tensor._shape[rank - 1];
                 int batch = 1; for (int i = 0; i < rank - 2; i++) batch *= tensor._shape[i];
-                using var inBuf = GetOrAllocateBuffer(backend, tensor);
-                var outBuf = AllocateOutputBuffer(backend, tensor.Length);
+                OwnedBuffer inBuf = default, outBuf = default;
                 try
                 {
+                    inBuf = GetOrAllocateBuffer(backend, tensor);
+                    outBuf = AllocateFullyWrittenOutputBuffer(backend, tensor.Length);
                     p210.Parity210Tril(inBuf.Buffer, outBuf.Buffer, batch, rows, cols, diagonal);
                     var r = DeferTensorResult<T>(backend, outBuf.Buffer, tensor.Length,
                         (int[])tensor._shape.Clone());
@@ -319,14 +324,14 @@ public partial class DirectGpuTensorEngine
                         savedState: new object[] { diagonal });
                     return r;
                 }
-                catch
+                finally
                 {
-                    outBuf.Dispose();
-                    throw;
+                    outBuf.DisposeAfterQueuedUse(backend);
+                    inBuf.DisposeAfterQueuedUse(backend);
                 }
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorTril", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorTril", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorTril(tensor, diagonal);
     }
 
@@ -353,10 +358,11 @@ public partial class DirectGpuTensorEngine
                 int outer = 1; for (int i = 0; i < axis; i++) outer *= tensor._shape[i];
                 int axisSize = tensor._shape[axis];
                 int inner = 1; for (int i = axis + 1; i < rank; i++) inner *= tensor._shape[i];
-                using var inBuf = GetOrAllocateBuffer(backend, tensor);
-                var outBuf = AllocateOutputBuffer(backend, tensor.Length);
+                OwnedBuffer inBuf = default, outBuf = default;
                 try
                 {
+                    inBuf = GetOrAllocateBuffer(backend, tensor);
+                    outBuf = AllocateFullyWrittenOutputBuffer(backend, tensor.Length);
                     p210.Parity210CumSum(inBuf.Buffer, outBuf.Buffer, outer, axisSize, inner);
                     var r = DeferTensorResult<T>(backend, outBuf.Buffer, tensor.Length, (int[])tensor._shape.Clone());
                     outBuf.RelinquishOwnership();
@@ -364,14 +370,14 @@ public partial class DirectGpuTensorEngine
                         Autodiff.BackwardFunctions<T>.CumSumBackward, new object[] { axis });
                     return r;
                 }
-                catch
+                finally
                 {
-                    outBuf.Dispose();
-                    throw;
+                    outBuf.DisposeAfterQueuedUse(backend);
+                    inBuf.DisposeAfterQueuedUse(backend);
                 }
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorCumSum", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorCumSum", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorCumSum(tensor, axis);
     }
 
@@ -391,19 +397,20 @@ public partial class DirectGpuTensorEngine
         int outer = 1; for (int i = 0; i < axis; i++) outer *= tensor._shape[i];
         int axisSize = tensor._shape[axis];
         int inner = 1; for (int i = axis + 1; i < rank; i++) inner *= tensor._shape[i];
-        using var inBuf = GetOrAllocateBuffer(backend, tensor);
-        var outBuf = AllocateOutputBuffer(backend, tensor.Length);
+        OwnedBuffer inBuf = default, outBuf = default;
         try
         {
+            inBuf = GetOrAllocateBuffer(backend, tensor);
+            outBuf = AllocateFullyWrittenOutputBuffer(backend, tensor.Length);
             launch(p210, inBuf.Buffer, outBuf.Buffer, outer, axisSize, inner);
             var r = DeferTensorResult<T>(backend, outBuf.Buffer, tensor.Length, (int[])tensor._shape.Clone());
             outBuf.RelinquishOwnership();
             return r;
         }
-        catch
+        finally
         {
-            outBuf.Dispose();
-            throw;
+            outBuf.DisposeAfterQueuedUse(backend);
+            inBuf.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -420,7 +427,7 @@ public partial class DirectGpuTensorEngine
                 return r;
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorCumProd", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorCumProd", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorCumProd(tensor, axis);
     }
 
@@ -437,7 +444,7 @@ public partial class DirectGpuTensorEngine
                 return r;
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorCumMax", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorCumMax", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorCumMax(tensor, axis);
     }
 
@@ -454,7 +461,7 @@ public partial class DirectGpuTensorEngine
                 return r;
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorCumMin", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorCumMin", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorCumMin(tensor, axis);
     }
 
@@ -471,7 +478,7 @@ public partial class DirectGpuTensorEngine
                 return r;
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorLogCumSumExp", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorLogCumSumExp", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorLogCumSumExp(tensor, axis);
     }
 
@@ -497,10 +504,11 @@ public partial class DirectGpuTensorEngine
                     int outer = 1; for (int i = 0; i < axis; i++) outer *= tensor._shape[i];
                     int axisSize = tensor._shape[axis];
                     int inner = 1; for (int i = axis + 1; i < rank; i++) inner *= tensor._shape[i];
-                    using var inBuf = GetOrAllocateBuffer(backend, tensor);
-                    var outBuf = AllocateOutputBuffer(backend, tensor.Length);
+                    OwnedBuffer inBuf = default, outBuf = default;
                     try
                     {
+                        inBuf = GetOrAllocateBuffer(backend, tensor);
+                        outBuf = AllocateFullyWrittenOutputBuffer(backend, tensor.Length);
                         p210.Parity210Roll1D(inBuf.Buffer, outBuf.Buffer, outer, axisSize, inner, shifts[0]);
                         var r = DeferTensorResult<T>(backend, outBuf.Buffer, tensor.Length, (int[])tensor._shape.Clone());
                         outBuf.RelinquishOwnership();
@@ -509,13 +517,13 @@ public partial class DirectGpuTensorEngine
                             savedState: new object[] { (int[])shifts.Clone(), (int[])axes.Clone() });
                         return r;
                     }
-                    catch
+                    finally
                     {
-                        outBuf.Dispose();
-                        throw;
+                        outBuf.DisposeAfterQueuedUse(backend);
+                        inBuf.DisposeAfterQueuedUse(backend);
                     }
                 }
-                catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorRoll", capabilityGap); }
+                catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorRoll", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
             }
         }
         return base.TensorRoll(tensor, shifts, axes);
@@ -538,10 +546,11 @@ public partial class DirectGpuTensorEngine
                     int outer = 1; for (int i = 0; i < axis; i++) outer *= tensor._shape[i];
                     int axisSize = tensor._shape[axis];
                     int inner = 1; for (int i = axis + 1; i < rank; i++) inner *= tensor._shape[i];
-                    using var inBuf = GetOrAllocateBuffer(backend, tensor);
-                    var outBuf = AllocateOutputBuffer(backend, tensor.Length);
+                    OwnedBuffer inBuf = default, outBuf = default;
                     try
                     {
+                        inBuf = GetOrAllocateBuffer(backend, tensor);
+                        outBuf = AllocateFullyWrittenOutputBuffer(backend, tensor.Length);
                         p210.Parity210FlipAxis(inBuf.Buffer, outBuf.Buffer, outer, axisSize, inner);
                         var r = DeferTensorResult<T>(backend, outBuf.Buffer, tensor.Length, (int[])tensor._shape.Clone());
                         outBuf.RelinquishOwnership();
@@ -550,13 +559,13 @@ public partial class DirectGpuTensorEngine
                             savedState: new object[] { (int[])axes.Clone() });
                         return r;
                     }
-                    catch
+                    finally
                     {
-                        outBuf.Dispose();
-                        throw;
+                        outBuf.DisposeAfterQueuedUse(backend);
+                        inBuf.DisposeAfterQueuedUse(backend);
                     }
                 }
-                catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorFlip", capabilityGap); }
+                catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorFlip", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
             }
         }
         return base.TensorFlip(tensor, axes);
@@ -579,10 +588,11 @@ public partial class DirectGpuTensorEngine
                 outShape[rank - 1] = matSize;
                 outShape[rank] = matSize;
                 int outLen = batch * matSize * matSize;
-                using var inBuf = GetOrAllocateBuffer(backend, tensor);
-                var outBuf = AllocateOutputBuffer(backend, outLen);
+                OwnedBuffer inBuf = default, outBuf = default;
                 try
                 {
+                    inBuf = GetOrAllocateBuffer(backend, tensor);
+                    outBuf = AllocateFullyWrittenOutputBuffer(backend, outLen);
                     p210.Parity210DiagEmbed(inBuf.Buffer, outBuf.Buffer, batch, diagLen, matSize, offset);
                     var r = DeferTensorResult<T>(backend, outBuf.Buffer, outLen, outShape);
                     outBuf.RelinquishOwnership();
@@ -591,13 +601,13 @@ public partial class DirectGpuTensorEngine
                         savedState: new object[] { offset });
                     return r;
                 }
-                catch
+                finally
                 {
-                    outBuf.Dispose();
-                    throw;
+                    outBuf.DisposeAfterQueuedUse(backend);
+                    inBuf.DisposeAfterQueuedUse(backend);
                 }
             }
-            catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorDiagEmbed", capabilityGap); }
+            catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorDiagEmbed", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         }
         return base.TensorDiagEmbed(tensor, offset);
     }
@@ -619,7 +629,7 @@ public partial class DirectGpuTensorEngine
                 return r;
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorFmod", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorFmod", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorFmod(a, b);
     }
 
@@ -644,7 +654,7 @@ public partial class DirectGpuTensorEngine
                 return r;
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorRemainder", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorRemainder", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorRemainder(a, b);
     }
 
@@ -661,7 +671,7 @@ public partial class DirectGpuTensorEngine
                 return r;
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorFloatPower", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorFloatPower", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorFloatPower(a, b);
     }
 
@@ -678,7 +688,7 @@ public partial class DirectGpuTensorEngine
                 return r;
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorLogAddExp2", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorLogAddExp2", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorLogAddExp2(a, b);
     }
 
@@ -695,7 +705,7 @@ public partial class DirectGpuTensorEngine
                 return r;
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorXlog1py", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorXlog1py", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorXlog1py(x, y);
     }
 
@@ -716,7 +726,7 @@ public partial class DirectGpuTensorEngine
                 return r;
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorI0e", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorI0e", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorI0e(tensor);
     }
 
@@ -733,7 +743,7 @@ public partial class DirectGpuTensorEngine
                 return r;
             }
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorI1e", capabilityGap); }
+        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorI1e", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         return base.TensorI1e(tensor);
     }
 
@@ -754,10 +764,11 @@ public partial class DirectGpuTensorEngine
                 float nanVal = (float)(nan ?? 0.0);
                 float posV = (float)(posinf ?? (double)float.MaxValue);
                 float negV = (float)(neginf ?? -(double)float.MaxValue);
-                using var inBuf = GetOrAllocateBuffer(backend, tensor);
-                var outBuf = AllocateOutputBuffer(backend, tensor.Length);
+                OwnedBuffer inBuf = default, outBuf = default;
                 try
                 {
+                    inBuf = GetOrAllocateBuffer(backend, tensor);
+                    outBuf = AllocateFullyWrittenOutputBuffer(backend, tensor.Length);
                     p210.Parity210NanToNum(inBuf.Buffer, outBuf.Buffer, tensor.Length, nanVal, posV, negV);
                     var r = DeferTensorResult<T>(backend, outBuf.Buffer, tensor.Length, (int[])tensor._shape.Clone());
                     outBuf.RelinquishOwnership();
@@ -765,13 +776,13 @@ public partial class DirectGpuTensorEngine
                         Autodiff.BackwardFunctions<T>.NanToNumBackward);
                     return r;
                 }
-                catch
+                finally
                 {
-                    outBuf.Dispose();
-                    throw;
+                    outBuf.DisposeAfterQueuedUse(backend);
+                    inBuf.DisposeAfterQueuedUse(backend);
                 }
             }
-            catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorNanToNum", capabilityGap); }
+            catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorNanToNum", capabilityGap); if (ThrowOnGpuKernelFallback) throw; }
         }
         return base.TensorNanToNum(tensor, nan, posinf, neginf);
     }

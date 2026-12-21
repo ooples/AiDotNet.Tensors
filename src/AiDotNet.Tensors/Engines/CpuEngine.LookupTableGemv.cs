@@ -1,4 +1,8 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
+using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Helpers;
@@ -29,7 +33,7 @@ public partial class CpuEngine
         if (IsComplexElement<T>())
             GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
 
-        if (TryRecordCompiledOp(
+        if (GraphMode.IsActive && TryRecordCompiledOp(
                 "TensorLookupTableGemv",
                 new Tensor<T>?[] { input, codebook, rowScales },
                 e => e.TensorLookupTableGemv(input, packedIndices, codebook, rowScales, outFeatures, inFeatures, vecDim),
@@ -80,11 +84,31 @@ public partial class CpuEngine
             using var inLease = inputContig.Lease();
             using var cbLease = codebookContig.Lease();
             using var scLease = scalesContig.Lease();
-            var outWide = new float[outFeatures];
-            LookupTableGemvFloat(WidenToFloat(inLease.Span), indices, WidenToFloat(cbLease.Span),
-                WidenToFloat(scLease.Span), outWide, outFeatures, inFeatures, numGroups, vecDim);
-            for (int m = 0; m < outFeatures; m++)
-                outArr[m] = LowPrecisionFromFloat<T>(outWide[m]);
+            int inLen = inLease.Span.Length;
+            int cbLen = cbLease.Span.Length;
+            int scLen = scLease.Span.Length;
+            var pool = ArrayPool<float>.Shared;
+            float[]? inWide = null, cbWide = null, scWide = null, outWide = null;
+            try
+            {
+                inWide = pool.Rent(inLen);
+                cbWide = pool.Rent(cbLen);
+                scWide = pool.Rent(scLen);
+                outWide = pool.Rent(outFeatures);
+                WidenSpanToFloat(inLease.Span, inWide);
+                WidenSpanToFloat(cbLease.Span, cbWide);
+                WidenSpanToFloat(scLease.Span, scWide);
+                LookupTableGemvFloat(inWide.AsSpan(0, inLen), indices, cbWide.AsSpan(0, cbLen),
+                    scWide.AsSpan(0, scLen), outWide, outFeatures, inFeatures, numGroups, vecDim);
+                NarrowInto(outWide, 0, outArr, 0, outFeatures);
+            }
+            finally
+            {
+                if (inWide is not null) pool.Return(inWide);
+                if (cbWide is not null) pool.Return(cbWide);
+                if (scWide is not null) pool.Return(scWide);
+                if (outWide is not null) pool.Return(outWide);
+            }
         }
         else
         {
@@ -101,13 +125,11 @@ public partial class CpuEngine
         return output;
     }
 
-    [ScalarKernel("Widens a low-precision operand to float once per element.")]
-    private static float[] WidenToFloat<T>(ReadOnlySpan<T> source)
+    [ScalarKernel("Widens a low-precision operand span into a caller-supplied float buffer once per element.")]
+    private static void WidenSpanToFloat<T>(ReadOnlySpan<T> source, float[] destination)
     {
-        var wide = new float[source.Length];
         for (int i = 0; i < source.Length; i++)
-            wide[i] = LowPrecisionToFloat(source[i]);
-        return wide;
+            destination[i] = LowPrecisionToFloat(source[i]);
     }
 
     /// <summary>
@@ -182,34 +204,74 @@ public partial class CpuEngine
         }
 
         var ops = MathHelper.GetNumericOperations<T>();
-        double[] x = ReadAsDoubles(input, ops);
-        double[] cb = ReadAsDoubles(codebook, ops);
-        double[] s = ReadAsDoubles(rowScales, ops);
-        double[] g = ReadAsDoubles(gradOutput, ops);
-
-        double[]? dx = needInput ? new double[inFeatures] : null;
-        double[]? dcb = needCodebook ? new double[cb.Length] : null;
-        double[]? ds = needScales ? new double[outFeatures] : null;
-        for (int m = 0; m < outFeatures; m++)
+        var pool = ArrayPool<double>.Shared;
+        int cbLen = codebook.Length;
+        double[]? x = null, cb = null, s = null, g = null, dx = null, dcb = null, ds = null;
+        try
         {
-            double gs = g[m] * s[m];
-            double acc = 0.0;
-            int rowBase = m * numGroups;
-            for (int k = 0; k < inFeatures; k++)
+            x = RentAsDoubles(input, ops, out _);
+            cb = RentAsDoubles(codebook, ops, out _);
+            s = RentAsDoubles(rowScales, ops, out _);
+            g = RentAsDoubles(gradOutput, ops, out _);
+            if (needInput) dx = pool.Rent(inFeatures);
+            if (needCodebook) dcb = pool.Rent(cbLen);
+            if (needScales) ds = pool.Rent(outFeatures);
+            if (dx is not null) Array.Clear(dx, 0, inFeatures);
+            if (dcb is not null) Array.Clear(dcb, 0, cbLen);
+            int fullGroups = inFeatures / vecDim;
+            int tail = inFeatures - fullGroups * vecDim;
+            for (int m = 0; m < outFeatures; m++)
             {
-                int t = k / vecDim;
-                int cbIdx = indices[rowBase + t] * vecDim + (k - t * vecDim);
-                double w = cb[cbIdx];
-                acc += w * x[k];
-                if (dx is not null) dx[k] += gs * w;
-                if (dcb is not null) dcb[cbIdx] += gs * x[k];
+                double gs = g[m] * s[m];
+                double acc = 0.0;
+                int rowBase = m * numGroups;
+                for (int t = 0; t < fullGroups; t++)
+                {
+                    int cbBase = indices[rowBase + t] * vecDim;
+                    int kBase = t * vecDim;
+                    for (int d = 0; d < vecDim; d++)
+                    {
+                        int cbIdx = cbBase + d;
+                        int k = kBase + d;
+                        double w = cb[cbIdx];
+                        double xk = x[k];
+                        acc += w * xk;
+                        if (dx is not null) dx[k] += gs * w;
+                        if (dcb is not null) dcb[cbIdx] += gs * xk;
+                    }
+                }
+                if (tail > 0)
+                {
+                    int cbBase = indices[rowBase + fullGroups] * vecDim;
+                    int kBase = fullGroups * vecDim;
+                    for (int d = 0; d < tail; d++)
+                    {
+                        int cbIdx = cbBase + d;
+                        int k = kBase + d;
+                        double w = cb[cbIdx];
+                        double xk = x[k];
+                        acc += w * xk;
+                        if (dx is not null) dx[k] += gs * w;
+                        if (dcb is not null) dcb[cbIdx] += gs * xk;
+                    }
+                }
+                if (ds is not null) ds[m] = g[m] * acc;
             }
-            if (ds is not null) ds[m] = g[m] * acc;
-        }
 
-        if (dx is not null) DifferentiableOps.AccumulateGrad(grads, input, FromDoubles(dx, input._shape, ops), engine);
-        if (dcb is not null) DifferentiableOps.AccumulateGrad(grads, codebook, FromDoubles(dcb, codebook._shape, ops), engine);
-        if (ds is not null) DifferentiableOps.AccumulateGrad(grads, rowScales, FromDoubles(ds, rowScales._shape, ops), engine);
+            if (dx is not null) DifferentiableOps.AccumulateGrad(grads, input, FromDoubles(dx, inFeatures, input._shape, ops), engine);
+            if (dcb is not null) DifferentiableOps.AccumulateGrad(grads, codebook, FromDoubles(dcb, cbLen, codebook._shape, ops), engine);
+            if (ds is not null) DifferentiableOps.AccumulateGrad(grads, rowScales, FromDoubles(ds, outFeatures, rowScales._shape, ops), engine);
+        }
+        finally
+        {
+            if (x is not null) pool.Return(x);
+            if (cb is not null) pool.Return(cb);
+            if (s is not null) pool.Return(s);
+            if (g is not null) pool.Return(g);
+            if (dx is not null) pool.Return(dx);
+            if (dcb is not null) pool.Return(dcb);
+            if (ds is not null) pool.Return(ds);
+        }
     }
 
     /// <summary>The most decoded weights one tile of the recorded backward materializes (4 Mi elements).</summary>
@@ -320,23 +382,34 @@ public partial class CpuEngine
             new[] { rows, columns });
     }
 
-    [ScalarKernel("Backward of a small decode GEMV, widened to double once per element so every T sums exactly alike.")]
-    private static double[] ReadAsDoubles<T>(Tensor<T> tensor, Interfaces.INumericOperations<T> ops)
+    [ScalarKernel("Backward of a small decode GEMV, widened into a pooled double buffer so every T sums exactly alike.")]
+    private static double[] RentAsDoubles<T>(Tensor<T> tensor, Interfaces.INumericOperations<T> ops, out int length)
     {
         var contig = tensor.IsContiguous ? tensor : tensor.Contiguous();
         using var lease = contig.Lease();
         var span = lease.Span;
-        var values = new double[span.Length];
-        for (int i = 0; i < span.Length; i++)
-            values[i] = ops.ToDouble(span[i]);
+        length = span.Length;
+        var values = ArrayPool<double>.Shared.Rent(length);
+        try
+        {
+            // ToDouble throws for a non-scalar element (OctonionOperations, Complex with an imaginary part): the
+            // caller owns the buffer only once it is filled, so hand it back here first.
+            for (int i = 0; i < length; i++)
+                values[i] = ops.ToDouble(span[i]);
+        }
+        catch
+        {
+            ArrayPool<double>.Shared.Return(values);
+            throw;
+        }
         return values;
     }
 
     [ScalarKernel("Narrows each double gradient back to T once.")]
-    private static Tensor<T> FromDoubles<T>(double[] values, int[] shape, Interfaces.INumericOperations<T> ops)
+    private static Tensor<T> FromDoubles<T>(double[] values, int length, int[] shape, Interfaces.INumericOperations<T> ops)
     {
-        var data = new T[values.Length];
-        for (int i = 0; i < values.Length; i++)
+        var data = new T[length];
+        for (int i = 0; i < length; i++)
             data[i] = ops.FromDouble(values[i]);
         return new Tensor<T>(data, (int[])shape.Clone());
     }
@@ -417,28 +490,43 @@ public partial class CpuEngine
         float[] output,
         int outFeatures, int inFeatures, int numGroups, int vecDim)
     {
+        ref float inRef = ref MemoryMarshal.GetReference(input);
+        ref byte idxRef = ref MemoryMarshal.GetReference(packedIndices);
+        ref float cbRef = ref MemoryMarshal.GetReference(codebook);
+        ref float scRef = ref MemoryMarshal.GetReference(rowScales);
+        if (vecDim == 1)
+        {
+            for (int m = 0; m < outFeatures; m++)
+            {
+                float acc = 0f;
+                int rowBase = m * numGroups;
+                for (int k = 0; k < inFeatures; k++)
+                    acc += Unsafe.Add(ref cbRef, Unsafe.Add(ref idxRef, rowBase + k)) * Unsafe.Add(ref inRef, k);
+                output[m] = acc * Unsafe.Add(ref scRef, m);
+            }
+            return;
+        }
         int fullGroups = inFeatures / vecDim;
+        int tail = inFeatures - fullGroups * vecDim;
         for (int m = 0; m < outFeatures; m++)
         {
             float acc = 0f;
             int rowBase = m * numGroups;
             for (int t = 0; t < fullGroups; t++)
             {
-                int cbBase = packedIndices[rowBase + t] * vecDim;
+                int cbBase = Unsafe.Add(ref idxRef, rowBase + t) * vecDim;
                 int kBase = t * vecDim;
                 for (int d = 0; d < vecDim; d++)
-                    acc += codebook[cbBase + d] * input[kBase + d];
+                    acc += Unsafe.Add(ref cbRef, cbBase + d) * Unsafe.Add(ref inRef, kBase + d);
             }
-            if (fullGroups < numGroups)
+            if (tail > 0)
             {
-                int cbBase = packedIndices[rowBase + fullGroups] * vecDim;
-                int kStart = fullGroups * vecDim;
-                int tail = inFeatures - kStart;
-                int kBase = kStart;
+                int cbBase = Unsafe.Add(ref idxRef, rowBase + fullGroups) * vecDim;
+                int kBase = fullGroups * vecDim;
                 for (int d = 0; d < tail; d++)
-                    acc += codebook[cbBase + d] * input[kBase + d];
+                    acc += Unsafe.Add(ref cbRef, cbBase + d) * Unsafe.Add(ref inRef, kBase + d);
             }
-            output[m] = acc * rowScales[m];
+            output[m] = acc * Unsafe.Add(ref scRef, m);
         }
     }
 
@@ -450,28 +538,43 @@ public partial class CpuEngine
         double[] output,
         int outFeatures, int inFeatures, int numGroups, int vecDim)
     {
+        ref double inRef = ref MemoryMarshal.GetReference(input);
+        ref byte idxRef = ref MemoryMarshal.GetReference(packedIndices);
+        ref double cbRef = ref MemoryMarshal.GetReference(codebook);
+        ref double scRef = ref MemoryMarshal.GetReference(rowScales);
+        if (vecDim == 1)
+        {
+            for (int m = 0; m < outFeatures; m++)
+            {
+                double acc = 0.0;
+                int rowBase = m * numGroups;
+                for (int k = 0; k < inFeatures; k++)
+                    acc += Unsafe.Add(ref cbRef, Unsafe.Add(ref idxRef, rowBase + k)) * Unsafe.Add(ref inRef, k);
+                output[m] = acc * Unsafe.Add(ref scRef, m);
+            }
+            return;
+        }
         int fullGroups = inFeatures / vecDim;
+        int tail = inFeatures - fullGroups * vecDim;
         for (int m = 0; m < outFeatures; m++)
         {
             double acc = 0.0;
             int rowBase = m * numGroups;
             for (int t = 0; t < fullGroups; t++)
             {
-                int cbBase = packedIndices[rowBase + t] * vecDim;
+                int cbBase = Unsafe.Add(ref idxRef, rowBase + t) * vecDim;
                 int kBase = t * vecDim;
                 for (int d = 0; d < vecDim; d++)
-                    acc += codebook[cbBase + d] * input[kBase + d];
+                    acc += Unsafe.Add(ref cbRef, cbBase + d) * Unsafe.Add(ref inRef, kBase + d);
             }
-            if (fullGroups < numGroups)
+            if (tail > 0)
             {
-                int cbBase = packedIndices[rowBase + fullGroups] * vecDim;
-                int kStart = fullGroups * vecDim;
-                int tail = inFeatures - kStart;
-                int kBase = kStart;
+                int cbBase = Unsafe.Add(ref idxRef, rowBase + fullGroups) * vecDim;
+                int kBase = fullGroups * vecDim;
                 for (int d = 0; d < tail; d++)
-                    acc += codebook[cbBase + d] * input[kBase + d];
+                    acc += Unsafe.Add(ref cbRef, cbBase + d) * Unsafe.Add(ref inRef, kBase + d);
             }
-            output[m] = acc * rowScales[m];
+            output[m] = acc * Unsafe.Add(ref scRef, m);
         }
     }
 

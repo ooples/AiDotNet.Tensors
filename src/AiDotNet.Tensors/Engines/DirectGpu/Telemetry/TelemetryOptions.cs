@@ -19,8 +19,13 @@ public static class TelemetryOptions
         static v => string.Equals(v, "true", StringComparison.OrdinalIgnoreCase), readEveryTime: true);
 
     /// <summary>The opt-in: telemetry runs only when this is true (and an endpoint and key are configured). Default:
-    /// off. Replaces <c>AIDOTNET_TELEMETRY=true</c>.</summary>
-    public static bool Enabled { get => EnabledOption.Value; set => EnabledOption.Set(value); }
+    /// off. Replaces <c>AIDOTNET_TELEMETRY=true</c>. Always reads false while <c>AIDOTNET_LICENSE_OFFLINE</c> is on.</summary>
+    public static bool Enabled
+    {
+        // AIDOTNET_LICENSE_OFFLINE keeps the machine off the network, so it overrides the opt-in.
+        get => EnabledOption.Value && !Licensing.LicensingOfflineMode.IsEnabled;
+        set => EnabledOption.Set(value);
+    }
 
     internal static readonly LegacyEnvironmentOption<string?> EndpointOption = LegacyEnvironmentParse.Path(
         "AIDOTNET_TELEMETRY_URL", "TelemetryOptions.Endpoint", readEveryTime: true);

@@ -96,9 +96,12 @@ public sealed class TunedKernelRegistryTests : IDisposable
         /// <summary>Scripted stalls: (candidate id, 1-based measurement number of that candidate) -> time factor.</summary>
         public Dictionary<(string Id, int Call), double> Stalls { get; } = new();
         private readonly Dictionary<string, int> _calls = new();
+        /// <summary>Real time each measurement of a candidate takes (charged to the tuning budget).</summary>
+        public Dictionary<string, int> SleepMilliseconds { get; } = new();
         public double MeasureMilliseconds(ITunedKernelCandidate<Args> candidate, in Args args, int repetitions)
         {
             Measurements++;
+            if (SleepMilliseconds.TryGetValue(candidate.Id, out int sleep)) System.Threading.Thread.Sleep(sleep);
             candidate.Execute(args);
             _calls[candidate.Id] = _calls.TryGetValue(candidate.Id, out int n) ? n + 1 : 1;
             double factor = Stalls.TryGetValue((candidate.Id, _calls[candidate.Id]), out double f) ? f : 1.0;
@@ -587,6 +590,41 @@ public sealed class TunedKernelRegistryTests : IDisposable
         Assert.Contains(decision.Rejected, r => r.StartsWith("slow: abandoned after 3 pairs", System.StringComparison.Ordinal));
         // One correctness run, one warm-up timing and three pairs: not the nine pairs a contender gets.
         Assert.Equal(1 + 1 + 3, slow.Executions);
+    }
+
+    [Fact]
+    public void APathologicallySlowCandidate_IsAbandonedAfterItsWarmUpRun_NotTimedAtTheReferencesRepetitions()
+    {
+        // On the 3090 Ti a conv gate sat in one candidate's timing graph for 11+ minutes: each pair runs a candidate at
+        // the reference's repetitions, so a candidate 1000x slower than a microsecond reference was unbounded.
+        var harness = new Harness();
+        var pathological = new Fake("pathological", 1f, 1000.0);
+        var slot = Slot(harness, false, new Fake("ref", 1f, 1.0), pathological, new Fake("fast", 1f, 0.5));
+
+        Assert.Equal("fast", slot.Resolve(Shape(), NewArgs())?.Id);
+        var decision = Assert.Single(slot.CachedDecisions);
+        Assert.Contains(decision.Rejected,
+            r => r.StartsWith("pathological: abandoned after its warm-up run", System.StringComparison.Ordinal));
+        // One correctness run and one single-repetition warm-up: no pairs.
+        Assert.Equal(1 + 1, pathological.Executions);
+    }
+
+    [Fact]
+    public void AGateThatSpendsTheBudget_StopsBeforeTheNextCandidate_ServesItsWinner_AndPersistsNothing()
+    {
+        TunedKernelPolicy.BudgetMilliseconds = 50;
+        var harness = new Harness();
+        harness.SleepMilliseconds["a"] = 20;   // every timing of "a" takes 20 ms of real time: its gate spends the budget
+        var a = new Fake("a", 1f, 0.5);
+        var b = new Fake("b", 1f, 0.25);
+        var slot = Slot(harness, false, new Fake("ref", 1f, 1.0), a, b);
+
+        Assert.Same(a, slot.Resolve(Shape(), NewArgs()));
+        Assert.Equal(0, b.Executions);
+        var decision = Assert.Single(slot.CachedDecisions);
+        Assert.Equal(TunedKernelDecisionReason.Inconclusive, decision.Reason);
+        Assert.Contains(decision.Rejected,
+            r => r.StartsWith("b: not measured, the tuning budget ran out", System.StringComparison.Ordinal));
     }
 
     [Fact]

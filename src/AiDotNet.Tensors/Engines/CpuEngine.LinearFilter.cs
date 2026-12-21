@@ -1,5 +1,8 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -19,10 +22,7 @@ public partial class CpuEngine
     public virtual Tensor<T> TensorLinearFilter<T>(Tensor<T> b, Tensor<T> a, Tensor<T> x, Tensor<T>? zi = null)
     {
         var (signals, length, order) = LinearFilterShape(b, a, x, zi);
-        var y = RoIAlignPlan.FromDoubles<T>(
-            LinearFilterHost(RoIAlignPlan.ToDoubles(b), RoIAlignPlan.ToDoubles(a), RoIAlignPlan.ToDoubles(x),
-                zi is null ? null : RoIAlignPlan.ToDoubles(zi), signals, length, order, double.NaN),
-            (int[])x._shape.Clone());
+        var y = LinearFilterTensor(b, a, x, zi, signals, length, order, double.NaN);
         RecordLinearFilter(y, b, a, x, zi);
         return y;
     }
@@ -33,10 +33,90 @@ public partial class CpuEngine
     {
         ValidateGuard(maxAbs);
         var (signals, length, order) = LinearFilterShape(b, a, x, zi);
-        return RoIAlignPlan.FromDoubles<T>(
-            LinearFilterHost(RoIAlignPlan.ToDoubles(b), RoIAlignPlan.ToDoubles(a), RoIAlignPlan.ToDoubles(x),
-                zi is null ? null : RoIAlignPlan.ToDoubles(zi), signals, length, order, maxAbs),
-            (int[])x._shape.Clone());
+        return LinearFilterTensor(b, a, x, zi, signals, length, order, maxAbs);
+    }
+
+    private static Tensor<T> LinearFilterTensor<T>(Tensor<T> b, Tensor<T> a, Tensor<T> x, Tensor<T>? zi,
+        int signals, int length, int order, double guard)
+    {
+        var ops = MathHelper.GetNumericOperations<T>();
+        double[] bBuf = RentFilterDoubles(b, ops, out int nb);
+        double[] aBuf = Array.Empty<double>();
+        double[] xBuf = Array.Empty<double>();
+        double[]? ziBuf = null;
+        double[] yBuf = Array.Empty<double>();
+        try
+        {
+            aBuf = RentFilterDoubles(a, ops, out int na);
+            xBuf = RentFilterDoubles(x, ops, out int xLen);
+            if (zi is not null) ziBuf = RentFilterDoubles(zi, ops, out _);
+            yBuf = xLen == 0 ? Array.Empty<double>() : ArrayPool<double>.Shared.Rent(xLen);
+            LinearFilterHostInto(bBuf, nb, aBuf, na, xBuf, ziBuf, yBuf, signals, length, order, guard);
+            var y = new Tensor<T>((int[])x._shape.Clone());
+            if (xLen > 0)
+            {
+                CopyFilterDoublesToTensor(y, yBuf, xLen, ops);
+            }
+            return y;
+        }
+        finally
+        {
+            if (yBuf.Length > 0) ArrayPool<double>.Shared.Return(yBuf);
+            if (ziBuf is not null && ziBuf.Length > 0) ArrayPool<double>.Shared.Return(ziBuf);
+            if (xBuf.Length > 0) ArrayPool<double>.Shared.Return(xBuf);
+            if (aBuf.Length > 0) ArrayPool<double>.Shared.Return(aBuf);
+            if (bBuf.Length > 0) ArrayPool<double>.Shared.Return(bBuf);
+        }
+    }
+
+    [ScalarKernel("Generic element fallback after float and double span fast paths.")]
+    private static void CopyFilterDoublesToTensor<T>(Tensor<T> y, double[] yBuf, int xLen, Interfaces.INumericOperations<T> ops)
+    {
+        using var write = y.LeaseWritable();
+        Span<T> dst = write.Span;
+        if (typeof(T) == typeof(double))
+        {
+            ref double srcRef = ref MemoryMarshal.GetReference(yBuf.AsSpan(0, xLen));
+            ref double dstRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst));
+            for (int i = 0; i < xLen; i++) Unsafe.Add(ref dstRef, i) = Unsafe.Add(ref srcRef, i);
+        }
+        else if (typeof(T) == typeof(float))
+        {
+            ref double srcRef = ref MemoryMarshal.GetReference(yBuf.AsSpan(0, xLen));
+            ref float dstRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst));
+            for (int i = 0; i < xLen; i++) Unsafe.Add(ref dstRef, i) = (float)Unsafe.Add(ref srcRef, i);
+        }
+        else
+        {
+            for (int i = 0; i < xLen; i++) dst[i] = ops.FromDouble(yBuf[i]);
+        }
+    }
+
+    [ScalarKernel("Generic element fallback after float and double span fast paths.")]
+    private static double[] RentFilterDoubles<T>(Tensor<T> t, Interfaces.INumericOperations<T> ops, out int length)
+    {
+        length = t.Length;
+        if (length == 0) return Array.Empty<double>();
+        double[] buffer = ArrayPool<double>.Shared.Rent(length);
+        using var lease = t.Lease();
+        ReadOnlySpan<T> span = lease.Span;
+        if (typeof(T) == typeof(double))
+        {
+            ref double srcRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(span));
+            ref double dstRef = ref MemoryMarshal.GetReference(buffer.AsSpan(0, length));
+            for (int i = 0; i < length; i++) Unsafe.Add(ref dstRef, i) = Unsafe.Add(ref srcRef, i);
+        }
+        else if (typeof(T) == typeof(float))
+        {
+            ref float srcRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(span));
+            ref double dstRef = ref MemoryMarshal.GetReference(buffer.AsSpan(0, length));
+            for (int i = 0; i < length; i++) Unsafe.Add(ref dstRef, i) = Unsafe.Add(ref srcRef, i);
+        }
+        else
+        {
+            for (int i = 0; i < length; i++) buffer[i] = ops.ToDouble(span[i]);
+        }
+        return buffer;
     }
 
     internal static void ValidateGuard(double maxAbs)
@@ -86,45 +166,73 @@ public partial class CpuEngine
     internal static double[] LinearFilterHost(double[] b, double[] a, double[] x, double[]? zi, int signals, int length,
         int order, double guard)
     {
-        double a0 = a[0];
-        if (a0 == 0.0 || double.IsNaN(a0))
-            throw new ArgumentException("a[0] must be nonzero (scipy.signal.lfilter normalizes by it).", nameof(a));
-        var bn = new double[order];
-        var an = new double[order];
-        for (int k = 0; k < b.Length; k++) bn[k] = b[k] / a0;
-        for (int k = 0; k < a.Length; k++) an[k] = a[k] / a0;
-        bool guarded = !double.IsNaN(guard);
-        int nb = b.Length, na = a.Length;
         var y = new double[x.Length];
-        CpuParallelSettings.ParallelForOrSerial(0, signals, (long)signals * length * order * 2, s =>
-        {
-            var z = new double[Math.Max(1, order)];
-            if (zi is not null) Array.Copy(zi, s * (order - 1), z, 0, order - 1);
-            int o = s * length;
-            for (int n = 0; n < length; n++)
-            {
-                double xn = x[o + n];
-                double yn = bn[0] * xn + z[0];
-                if (guarded) yn = double.IsNaN(yn) ? 0.0 : yn > guard ? guard : yn < -guard ? -guard : yn;
-                // Only the coefficients the caller gave contribute: a shorter b or a must not turn a NaN input (or a
-                // guarded-away NaN output) into a NaN state through 0 * NaN.
-                for (int k = 1; k < order; k++)
-                {
-                    double t = 0.0;
-                    if (k < nb) t = bn[k] * xn;
-                    if (k < na) t -= an[k] * yn;
-                    z[k - 1] = t + z[k];
-                }
-                y[o + n] = yn;
-            }
-        }, deterministicSafe: true);
+        LinearFilterHostInto(b, b.Length, a, a.Length, x, zi, y, signals, length, order, guard);
         return y;
     }
 
+    private static void LinearFilterHostInto(double[] b, int nb, double[] a, int na, double[] x, double[]? zi,
+        double[] y, int signals, int length, int order, double guard)
+    {
+        double a0 = a[0];
+        if (a0 == 0.0 || double.IsNaN(a0))
+            throw new ArgumentException("a[0] must be nonzero (scipy.signal.lfilter normalizes by it).", nameof(a));
+        double[] bn = ArrayPool<double>.Shared.Rent(order);
+        double[] an = Array.Empty<double>();
+        try
+        {
+            an = ArrayPool<double>.Shared.Rent(order);
+            Array.Clear(bn, 0, order);
+            Array.Clear(an, 0, order);
+            for (int k = 0; k < nb; k++) bn[k] = b[k] / a0;
+            for (int k = 0; k < na; k++) an[k] = a[k] / a0;
+            bool guarded = !double.IsNaN(guard);
+            int zLen = Math.Max(1, order);
+            CpuParallelSettings.ParallelForOrSerial(0, signals, (long)signals * length * order * 2, s =>
+            {
+                double[] z = ArrayPool<double>.Shared.Rent(zLen);
+                try
+                {
+                    Array.Clear(z, 0, zLen);
+                    if (zi is not null) Array.Copy(zi, s * (order - 1), z, 0, order - 1);
+                    int o = s * length;
+                    for (int n = 0; n < length; n++)
+                    {
+                        double xn = x[o + n];
+                        double yn = bn[0] * xn + z[0];
+                        if (guarded) yn = double.IsNaN(yn) ? 0.0 : yn > guard ? guard : yn < -guard ? -guard : yn;
+                        // Only the coefficients the caller gave contribute: a shorter b or a must not turn a NaN input (or a
+                        // guarded-away NaN output) into a NaN state through 0 * NaN.
+                        for (int k = 1; k < order; k++)
+                        {
+                            double t = 0.0;
+                            if (k < nb) t = bn[k] * xn;
+                            if (k < na) t -= an[k] * yn;
+                            z[k - 1] = t + z[k];
+                        }
+                        y[o + n] = yn;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<double>.Shared.Return(z);
+                }
+            }, deterministicSafe: true);
+        }
+        finally
+        {
+            if (an.Length > 0) ArrayPool<double>.Shared.Return(an);
+            ArrayPool<double>.Shared.Return(bn);
+        }
+    }
+
     /// <summary>Records the filter's tape node (b, a, x and zi when present).</summary>
-    private protected static void RecordLinearFilter<T>(Tensor<T> y, Tensor<T> b, Tensor<T> a, Tensor<T> x, Tensor<T>? zi) =>
-        DifferentiableOps.RecordIfActive("LinearFilter", y, zi is null ? new[] { b, a, x } : new[] { b, a, x, zi },
-            LinearFilterBackward<T>);
+    private protected static void RecordLinearFilter<T>(Tensor<T> y, Tensor<T> b, Tensor<T> a, Tensor<T> x, Tensor<T>? zi)
+    {
+        if (DifferentiableOps.IsRecording<T>())
+            DifferentiableOps.RecordIfActive("LinearFilter", y, zi is null ? new[] { b, a, x } : new[] { b, a, x, zi },
+                LinearFilterBackward<T>);
+    }
 
     /// <summary>
     /// Backward of <see cref="TensorLinearFilter{T}"/>. In unnormalized form the filter is

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
@@ -79,9 +80,25 @@ public partial class CpuEngine
         }
 
         var result = new Tensor<float>(new[] { batch, seqQ, modelV });
+        var qc = q.IsContiguous ? q : q.Contiguous();
+        var kc = k.IsContiguous ? k : k.Contiguous();
+        var vc = v.IsContiguous ? v : v.Contiguous();
+        if (!DifferentiableOps.IsRecording<T>())
+        {
+            var lseScratch = ArrayPool<float>.Shared.Rent(batch * numHeads * seqQ);
+            try
+            {
+                AttentionCoreForwardFloat(qc, kc, vc, result, lseScratch, shape);
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(lseScratch);
+            }
+            return (Tensor<T>)(object)result;
+        }
+
         var lseEager = new float[batch * numHeads * seqQ];
-        AttentionCoreForwardFloat(q.IsContiguous ? q : q.Contiguous(), k.IsContiguous ? k : k.Contiguous(),
-            v.IsContiguous ? v : v.Contiguous(), result, lseEager, shape);
+        AttentionCoreForwardFloat(qc, kc, vc, result, lseEager, shape);
         var resultT = (Tensor<T>)(object)result;
         DifferentiableOps.RecordIfActive("MultiHeadAttentionCore", resultT, new[] { query, key, value },
             (BackwardFunction<T>)(object)(BackwardFunction<float>)AttentionCoreBackwardFloat,

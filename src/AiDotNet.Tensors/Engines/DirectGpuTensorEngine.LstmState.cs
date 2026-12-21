@@ -65,31 +65,35 @@ public partial class DirectGpuTensorEngine
         var meta = (int[])saved[3];
         int b = meta[0], t = meta[1], n = meta[2], h = meta[3], state = b * h;
         int outputLength = meta[4] != 0 ? b * t * h : state;
-        using var x = GetOrAllocateBuffer(backend, inputs[0]);
-        using var wi = GetWeightBufferPreferResident(backend, inputs[1], PersistentTensorRole.Weights);
-        using var wh = GetWeightBufferPreferResident(backend, inputs[2], PersistentTensorRole.Weights);
-        using var bi = meta[5] < 0 ? DeviceZeros(backend, 4 * h) : GetWeightBufferPreferResident(backend, inputs[meta[5]], PersistentTensorRole.Biases);
-        using var bh = meta[6] < 0 ? DeviceZeros(backend, 4 * h) : GetWeightBufferPreferResident(backend, inputs[meta[6]], PersistentTensorRole.Biases);
-        using var hi = meta[7] < 0 ? DeviceZeros(backend, state) : GetOrAllocateBuffer(backend, inputs[meta[7]]);
-        using var ci = meta[8] < 0 ? DeviceZeros(backend, state) : GetOrAllocateBuffer(backend, inputs[meta[8]]);
-        var owned = new List<IGpuBuffer>();
-        IGpuBuffer Allocate(int length) { var buffer = backend.AllocateBuffer(length); owned.Add(buffer); return buffer; }
+        OwnedBuffer x = default, wi = default, wh = default, bi = default, bh = default, hi = default, ci = default;
+        OwnedBuffer y = default, hf = default, cf = default, allH = default, allC = default, gates = default, packet = default;
         try
         {
-            var y = Allocate(b * t * h); var hf = Allocate(state); var cf = Allocate(state);
-            var allH = Allocate((t + 1) * state); var allC = Allocate((t + 1) * state);
-            var gates = Allocate(t * state * 4); var packet = Allocate(outputLength + 2 * state);
+            x = GetOrAllocateBuffer(backend, inputs[0]);
+            wi = GetWeightBufferPreferResident(backend, inputs[1], PersistentTensorRole.Weights);
+            wh = GetWeightBufferPreferResident(backend, inputs[2], PersistentTensorRole.Weights);
+            bi = meta[5] < 0 ? AllocateTransientScratch(backend, 4 * h) : GetWeightBufferPreferResident(backend, inputs[meta[5]], PersistentTensorRole.Biases);
+            bh = meta[6] < 0 ? AllocateTransientScratch(backend, 4 * h) : GetWeightBufferPreferResident(backend, inputs[meta[6]], PersistentTensorRole.Biases);
+            hi = meta[7] < 0 ? AllocateTransientScratch(backend, state) : GetOrAllocateBuffer(backend, inputs[meta[7]]);
+            ci = meta[8] < 0 ? AllocateTransientScratch(backend, state) : GetOrAllocateBuffer(backend, inputs[meta[8]]);
+            y = AllocateTransientScratch(backend, b * t * h);
+            hf = AllocateTransientScratch(backend, state);
+            cf = AllocateTransientScratch(backend, state);
+            allH = AllocateOutputBuffer(backend, (t + 1) * state);
+            allC = AllocateOutputBuffer(backend, (t + 1) * state);
+            gates = AllocateOutputBuffer(backend, t * state * 4);
+            packet = AllocateOutputBuffer(backend, outputLength + 2 * state);
             PortableLstmSequence.Forward(backend, ((IFusedLstmSequenceTraining)backend).StatefulLstmLauncher,
                 x.Buffer, hi.Buffer, ci.Buffer, wi.Buffer, wh.Buffer, bi.Buffer, bh.Buffer,
-                y, hf, cf, allH, allC, gates, t, b, n, h);
-            backend.Copy(meta[4] != 0 ? y : hf, 0, packet, 0, outputLength);
-            backend.Copy(hf, 0, packet, outputLength, state);
-            backend.Copy(cf, 0, packet, outputLength + state, state);
-            backend.Synchronize();
-            Tensor<float> HandOff(IGpuBuffer buffer, int length)
+                y.Buffer, hf.Buffer, cf.Buffer, allH.Buffer, allC.Buffer, gates.Buffer, t, b, n, h);
+            backend.Copy(meta[4] != 0 ? y.Buffer : hf.Buffer, 0, packet.Buffer, 0, outputLength);
+            backend.Copy(hf.Buffer, 0, packet.Buffer, outputLength, state);
+            backend.Copy(cf.Buffer, 0, packet.Buffer, outputLength + state, state);
+            Tensor<float> HandOff(OwnedBuffer owned, int length)
             {
-                var result = DeferTensorResult<float>(backend, buffer, length, new[] { length });
-                owned.Remove(buffer); return result;
+                var result = DeferTensorResult<float>(backend, owned.Buffer, length, new[] { length });
+                owned.RelinquishOwnership();
+                return result;
             }
             saved[0] = HandOff(gates, t * state * 4);
             saved[1] = HandOff(allH, (t + 1) * state);
@@ -98,8 +102,20 @@ public partial class DirectGpuTensorEngine
         }
         finally
         {
-            backend.Synchronize();
-            foreach (var buffer in owned) buffer.Dispose();
+            y.DisposeAfterQueuedUse(backend);
+            hf.DisposeAfterQueuedUse(backend);
+            cf.DisposeAfterQueuedUse(backend);
+            allH.DisposeAfterQueuedUse(backend);
+            allC.DisposeAfterQueuedUse(backend);
+            gates.DisposeAfterQueuedUse(backend);
+            packet.DisposeAfterQueuedUse(backend);
+            ci.DisposeAfterQueuedUse(backend);
+            hi.DisposeAfterQueuedUse(backend);
+            bh.DisposeAfterQueuedUse(backend);
+            bi.DisposeAfterQueuedUse(backend);
+            wh.DisposeAfterQueuedUse(backend);
+            wi.DisposeAfterQueuedUse(backend);
+            x.DisposeAfterQueuedUse(backend);
         }
     }
 }
