@@ -38,7 +38,8 @@ public partial class CpuEngine
         Tensor<T> result;
         if (typeof(T) == typeof(float))
         {
-            var srcSpan = tensor.ReadFlattened().Span;
+            using var srcLease = tensor.Lease();
+            var srcSpan = srcLease.Span;
             var res = TensorAllocator.Rent<T>(tensor._shape);
             using var dstLease = res.LeaseWritable();
             var dstSpan = dstLease.Span;
@@ -51,7 +52,8 @@ public partial class CpuEngine
         }
         else if (typeof(T) == typeof(double))
         {
-            var srcSpan = tensor.ReadFlattened().Span;
+            using var srcLease = tensor.Lease();
+            var srcSpan = srcLease.Span;
             var res = TensorAllocator.Rent<T>(tensor._shape);
             using var dstLease = res.LeaseWritable();
             var dstSpan = dstLease.Span;
@@ -92,8 +94,10 @@ public partial class CpuEngine
         Tensor<T> result;
         if (a._shape.AsSpan().SequenceEqual(b._shape) && (typeof(T) == typeof(float) || typeof(T) == typeof(double)))
         {
-            var aSpan = a.ReadFlattened().Span;
-            var bSpan = b.ReadFlattened().Span;
+            using var aLease = a.Lease();
+            using var bLease = b.Lease();
+            var aSpan = aLease.Span;
+            var bSpan = bLease.Span;
             var res = TensorAllocator.Rent<T>(a._shape);
             using var dstLease = res.LeaseWritable();
             var dstSpan = dstLease.Span;
@@ -310,8 +314,10 @@ public partial class CpuEngine
     {
         if (typeof(T) == typeof(int))
         {
-            var aSpan = a.ReadFlattened().Span;
-            var bSpan = b.ReadFlattened().Span;
+            using var aLease = a.Lease();
+            using var bLease = b.Lease();
+            var aSpan = aLease.Span;
+            var bSpan = bLease.Span;
             result = TensorAllocator.Rent<T>(a._shape);
             using var dLease = result.LeaseWritable();
             var dSpan = dLease.Span;
@@ -341,8 +347,10 @@ public partial class CpuEngine
         }
         if (typeof(T) == typeof(long))
         {
-            var aSpan = a.ReadFlattened().Span;
-            var bSpan = b.ReadFlattened().Span;
+            using var aLease = a.Lease();
+            using var bLease = b.Lease();
+            var aSpan = aLease.Span;
+            var bSpan = bLease.Span;
             result = TensorAllocator.Rent<T>(a._shape);
             using var dLease = result.LeaseWritable();
             var dSpan = dLease.Span;
@@ -372,8 +380,10 @@ public partial class CpuEngine
         }
         if (typeof(T) == typeof(byte))
         {
-            var aSpan = a.ReadFlattened().Span;
-            var bSpan = b.ReadFlattened().Span;
+            using var aLease = a.Lease();
+            using var bLease = b.Lease();
+            var aSpan = aLease.Span;
+            var bSpan = bLease.Span;
             result = TensorAllocator.Rent<T>(a._shape);
             using var dLease = result.LeaseWritable();
             var dSpan = dLease.Span;
@@ -409,7 +419,8 @@ public partial class CpuEngine
     {
         if (typeof(T) == typeof(int))
         {
-            var sSpan = tensor.ReadFlattened().Span;
+            using var sLease = tensor.Lease();
+            var sSpan = sLease.Span;
             result = TensorAllocator.Rent<T>(tensor._shape);
             using var dLease = result.LeaseWritable();
             var dSpan = dLease.Span;
@@ -432,7 +443,8 @@ public partial class CpuEngine
         }
         if (typeof(T) == typeof(long))
         {
-            var sSpan = tensor.ReadFlattened().Span;
+            using var sLease = tensor.Lease();
+            var sSpan = sLease.Span;
             result = TensorAllocator.Rent<T>(tensor._shape);
             using var dLease = result.LeaseWritable();
             var dSpan = dLease.Span;
@@ -455,7 +467,8 @@ public partial class CpuEngine
         }
         if (typeof(T) == typeof(byte))
         {
-            var sSpan = tensor.ReadFlattened().Span;
+            using var sLease = tensor.Lease();
+            var sSpan = sLease.Span;
             result = TensorAllocator.Rent<T>(tensor._shape);
             using var dLease = result.LeaseWritable();
             var dSpan = dLease.Span;
