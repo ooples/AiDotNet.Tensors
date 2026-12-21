@@ -287,9 +287,16 @@ internal static class TrainingPlanReader
                 var restoredInputs = restoredNode.GetInputsArray();
                 // A registered composite (for example FusedLinear) can expand to several native nodes. Its final
                 // node has different input positions; the operand stops above already preserve the original edges.
-                if (restoredInputs.Length == inputs.Length
-                    && restoredInputs.Zip(inputs, ReferenceEquals).All(equal => equal))
-                    restoredNode.SetDifferentiableInputIndices(op.DifferentiableInputIndices);
+                if (restoredInputs.Length == inputs.Length)
+                {
+                    bool allSame = true;
+                    for (int ri = 0; ri < inputs.Length; ri++)
+                    {
+                        if (!ReferenceEquals(restoredInputs[ri], inputs[ri])) { allSame = false; break; }
+                    }
+                    if (allSame)
+                        restoredNode.SetDifferentiableInputIndices(op.DifferentiableInputIndices);
+                }
 
                 liveTensors[op.OutputId] = output;
             }
@@ -325,11 +332,32 @@ internal static class TrainingPlanReader
         int nameLen = reader.ReadInt32();
         RequireNonNegative(nameLen, nameof(nameLen));
         RequireWithinStream(bodyStream, nameLen, nameof(nameLen));
-        var nameBytes = reader.ReadBytes(nameLen);
-        if (nameBytes.Length != nameLen)
-            throw new InvalidDataException(
-                $"Training plan op name was truncated: expected {nameLen} bytes, got {nameBytes.Length}.");
-        string opName = Encoding.UTF8.GetString(nameBytes);
+        string opName;
+        if (nameLen == 0)
+        {
+            opName = string.Empty;
+        }
+        else
+        {
+            byte[] nameBuf = System.Buffers.ArrayPool<byte>.Shared.Rent(nameLen);
+            try
+            {
+                int got = 0;
+                while (got < nameLen)
+                {
+                    int n = reader.Read(nameBuf, got, nameLen - got);
+                    if (n == 0)
+                        throw new InvalidDataException(
+                            $"Training plan op name was truncated: expected {nameLen} bytes, got {got}.");
+                    got += n;
+                }
+                opName = Encoding.UTF8.GetString(nameBuf, 0, nameLen);
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(nameBuf);
+            }
+        }
         byte gradientFlags = reader.ReadByte();
         if ((gradientFlags & ~PlanFormatConstants.OpGradientFlagsMask) != 0)
             throw new InvalidDataException($"Training plan op '{opName}' has invalid gradient flags {gradientFlags}.");

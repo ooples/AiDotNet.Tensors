@@ -7,6 +7,10 @@ using System;
 using System.Collections.Generic;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
+#if NET5_0_OR_GREATER
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+#endif
 
 namespace AiDotNet.Tensors.Engines.Autodiff;
 
@@ -363,31 +367,142 @@ public static class SavedTensorRecipes
             {
                 using var dataLease = tensor.Lease();
                 var data = dataLease.Span;
-                float absMax = 0f;
-                for (int i = 0; i < data.Length; i++)
-                {
-                    var v = data[i];
-                    if (v < 0) v = -v;
-                    if (v > absMax) absMax = v;
-                }
+                float absMax = ComputeAbsMaxFloat(data);
                 float scale = absMax > 0f ? absMax / 127f : 1f;
                 var quant = new sbyte[data.Length];
                 float invScale = 1f / scale;
-                for (int i = 0; i < data.Length; i++)
-                {
-                    var q = data[i] * invScale;
-                    if (q > 127f) q = 127f; else if (q < -127f) q = -127f;
-                    quant[i] = (sbyte)(q >= 0 ? q + 0.5f : q - 0.5f);
-                }
+                QuantizeInt8Simd(data, quant, invScale);
                 return new QuantizedSaved(quant, scale, tensor.Shape.ToArray());
             },
             unpack: packed =>
             {
                 var saved = (QuantizedSaved)packed;
                 var data = new float[saved.Data.Length];
-                for (int i = 0; i < data.Length; i++) data[i] = saved.Data[i] * saved.Scale;
+                DequantizeInt8Simd(saved.Data, data, saved.Scale);
                 return new Tensor<float>(data, saved.Shape);
             });
+
+    private static float ComputeAbsMaxFloat(ReadOnlySpan<float> data)
+    {
+        int len = data.Length;
+        int i = 0;
+        float absMax = 0f;
+#if NET5_0_OR_GREATER
+        if (Avx.IsSupported && len >= 8)
+        {
+            var absMask = Vector256.Create(0x7FFFFFFFu).AsSingle();
+            var vMax = Vector256<float>.Zero;
+            ref float r = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(data);
+            int simdLen = len & ~7;
+            for (; i < simdLen; i += 8)
+                vMax = Avx.Max(vMax, Avx.And(Vector256.LoadUnsafe(ref r, (nuint)i), absMask));
+            var v128 = Sse.Max(vMax.GetLower(), vMax.GetUpper());
+            v128 = Sse.Max(v128, Sse.MoveHighToLow(v128, v128));
+            v128 = Sse.Max(v128, Sse.Shuffle(v128, v128, 0x55));
+            absMax = v128.ToScalar();
+        }
+#endif
+        for (; i < len; i++)
+        {
+            float v = data[i];
+            if (v < 0f) v = -v;
+            if (v > absMax) absMax = v;
+        }
+        return absMax;
+    }
+
+    private static void QuantizeInt8Simd(ReadOnlySpan<float> src, sbyte[] dst, float invScale)
+    {
+        int len = src.Length;
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (Avx2.IsSupported && len >= 8)
+        {
+            var vInv = Vector256.Create(invScale);
+            var vMin = Vector256.Create(-127f);
+            var vMax = Vector256.Create(127f);
+            var vHalf = Vector256.Create(0.5f);
+            var vNegHalf = Vector256.Create(-0.5f);
+            var vZero = Vector256<float>.Zero;
+            ref float srcRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(src);
+            ref byte dstRef = ref System.Runtime.CompilerServices.Unsafe.As<sbyte, byte>(
+                ref System.Runtime.InteropServices.MemoryMarshal.GetReference(dst.AsSpan()));
+            int simdLen = len & ~7;
+            for (; i < simdLen; i += 8)
+            {
+                var q = Avx.Multiply(Vector256.LoadUnsafe(ref srcRef, (nuint)i), vInv);
+                q = Avx.Min(Avx.Max(q, vMin), vMax);
+                var geZero = Avx.Compare(q, vZero, FloatComparisonMode.OrderedGreaterThanOrEqualNonSignaling);
+                var bias = Avx.BlendVariable(vNegHalf, vHalf, geZero);
+                var iv = Avx.ConvertToVector256Int32WithTruncation(Avx.Add(q, bias));
+                // Pack 8x int32 -> 8x int16 -> 8x sbyte
+                var lo = iv.GetLower();
+                var hi = iv.GetUpper();
+                var packed16 = Sse2.PackSignedSaturate(lo, hi);
+                var packed8 = Sse2.PackSignedSaturate(packed16, packed16);
+                ulong bits = packed8.AsUInt64().ToScalar();
+                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(
+                    ref System.Runtime.CompilerServices.Unsafe.Add(ref dstRef, i), bits);
+            }
+        }
+#endif
+        for (; i < len; i++)
+        {
+            float q = src[i] * invScale;
+            if (q > 127f) q = 127f; else if (q < -127f) q = -127f;
+            dst[i] = (sbyte)(q >= 0 ? q + 0.5f : q - 0.5f);
+        }
+    }
+
+    private static void DequantizeInt8Simd(sbyte[] src, float[] dst, float scale)
+    {
+        int len = src.Length;
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (Avx2.IsSupported && len >= 8)
+        {
+            var vScale = Vector256.Create(scale);
+            ref byte srcRef = ref System.Runtime.CompilerServices.Unsafe.As<sbyte, byte>(
+                ref System.Runtime.InteropServices.MemoryMarshal.GetReference(src.AsSpan()));
+            ref float dstRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(dst.AsSpan());
+            int simdLen = len & ~7;
+            for (; i < simdLen; i += 8)
+            {
+                ulong bits = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<ulong>(
+                    ref System.Runtime.CompilerServices.Unsafe.Add(ref srcRef, i));
+                var vBytes = Vector128.CreateScalarUnsafe(bits).AsSByte();
+                var vInt32 = Avx2.ConvertToVector256Int32(vBytes);
+                var vFloat = Avx.Multiply(Avx.ConvertToVector256Single(vInt32), vScale);
+                vFloat.StoreUnsafe(ref dstRef, (nuint)i);
+            }
+        }
+#endif
+        for (; i < len; i++)
+            dst[i] = src[i] * scale;
+    }
+
+    private static void XorBytesSimd(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b, Span<byte> dst)
+    {
+        int len = dst.Length;
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (Avx2.IsSupported && len >= 32)
+        {
+            ref byte rA = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(a);
+            ref byte rB = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(b);
+            ref byte rD = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(dst);
+            int simdLen = len & ~31;
+            for (; i < simdLen; i += 32)
+            {
+                var va = Vector256.LoadUnsafe(ref rA, (nuint)i);
+                var vb = Vector256.LoadUnsafe(ref rB, (nuint)i);
+                Avx2.Xor(va, vb).StoreUnsafe(ref rD, (nuint)i);
+            }
+        }
+#endif
+        for (; i < len; i++)
+            dst[i] = (byte)(a[i] ^ b[i]);
+    }
 
     /// <summary>
     /// Activates lossless compression of float activations using
@@ -413,38 +528,54 @@ public static class SavedTensorRecipes
             {
                 using var srcLease = tensor.Lease();
                 var src = srcLease.Span;
-                var bytes = new byte[src.Length * sizeof(float)];
-                System.Runtime.InteropServices.MemoryMarshal
-                    .AsBytes(src).CopyTo(bytes);
-                using var ms = new System.IO.MemoryStream();
-                using (var ds = new System.IO.Compression.DeflateStream(
-                    ms, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+                int byteLen = src.Length * sizeof(float);
+                byte[] bytes = System.Buffers.ArrayPool<byte>.Shared.Rent(byteLen);
+                try
                 {
-                    ds.Write(bytes, 0, bytes.Length);
+                    System.Runtime.InteropServices.MemoryMarshal
+                        .AsBytes(src).CopyTo(bytes.AsSpan(0, byteLen));
+                    using var ms = new System.IO.MemoryStream(Math.Max(64, byteLen / 2));
+                    using (var ds = new System.IO.Compression.DeflateStream(
+                        ms, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+                    {
+                        ds.Write(bytes, 0, byteLen);
+                    }
+                    return new CompressedSaved(
+                        ms.ToArray(), src.Length, tensor.Shape.ToArray());
                 }
-                return new CompressedSaved(
-                    ms.ToArray(), src.Length, tensor.Shape.ToArray());
+                finally
+                {
+                    System.Buffers.ArrayPool<byte>.Shared.Return(bytes);
+                }
             },
             unpack: packed =>
             {
                 var saved = (CompressedSaved)packed;
-                var bytes = new byte[saved.Length * sizeof(float)];
-                using (var ms = new System.IO.MemoryStream(saved.Data))
-                using (var ds = new System.IO.Compression.DeflateStream(
-                    ms, System.IO.Compression.CompressionMode.Decompress))
+                int byteLen = saved.Length * sizeof(float);
+                byte[] bytes = System.Buffers.ArrayPool<byte>.Shared.Rent(byteLen);
+                try
                 {
-                    int read = 0;
-                    while (read < bytes.Length)
+                    using (var ms = new System.IO.MemoryStream(saved.Data))
+                    using (var ds = new System.IO.Compression.DeflateStream(
+                        ms, System.IO.Compression.CompressionMode.Decompress))
                     {
-                        int n = ds.Read(bytes, read, bytes.Length - read);
-                        if (n == 0) break;
-                        read += n;
+                        int read = 0;
+                        while (read < byteLen)
+                        {
+                            int n = ds.Read(bytes, read, byteLen - read);
+                            if (n == 0) break;
+                            read += n;
+                        }
                     }
+                    var data = new float[saved.Length];
+                    System.Runtime.InteropServices.MemoryMarshal
+                        .Cast<byte, float>(bytes.AsSpan(0, byteLen)).CopyTo(data);
+                    return new Tensor<float>(data, saved.Shape);
                 }
-                var data = new float[saved.Length];
-                System.Runtime.InteropServices.MemoryMarshal
-                    .Cast<byte, float>(bytes).CopyTo(data);
-                return new Tensor<float>(data, saved.Shape);
+                finally
+                {
+                    System.Buffers.ArrayPool<byte>.Shared.Return(bytes);
+                }
             });
 
     /// <summary>
@@ -493,26 +624,19 @@ public static class SavedTensorRecipes
                 byte[] payload;
                 bool isDelta = reference is not null && reference.Length == bytes.Length;
                 byte[] referenceForUnpack;
-                if (isDelta)
+                if (isDelta && reference is not null)
                 {
                     payload = new byte[bytes.Length];
-                    for (int i = 0; i < bytes.Length; i++)
-                        payload[i] = (byte)(bytes[i] ^ reference![i]);
-                    // Snapshot the *reference we diffed against* so
-                    // unpack can XOR the payload against the same bytes
-                    // and recover the original. Cloning is required —
-                    // the cache slot below is about to be overwritten.
-                    referenceForUnpack = (byte[])reference!.Clone();
+                    XorBytesSimd(bytes, reference, payload);
+                    // Reference is replaced in prev[key] = bytes below and never mutated after this point,
+                    // so we can hand ownership directly without an extra Clone() copy.
+                    referenceForUnpack = reference;
                 }
                 else
                 {
-                    payload = (byte[])bytes.Clone();
+                    payload = bytes;
                     referenceForUnpack = Array.Empty<byte>();
                 }
-                // Update reference *after* computing the delta so the
-                // next call's diff is against the version we just
-                // observed — delta chain converges as activations
-                // stabilise.
                 prev[key] = bytes;
                 return new DeltaSaved(
                     payload, isDelta,
@@ -521,21 +645,18 @@ public static class SavedTensorRecipes
             unpack: packed =>
             {
                 var saved = (DeltaSaved)packed;
-                byte[] bytes;
+                int n = saved.Payload.Length / sizeof(float);
+                var data = new float[n];
                 if (saved.IsDelta)
                 {
-                    bytes = new byte[saved.Payload.Length];
-                    for (int i = 0; i < bytes.Length; i++)
-                        bytes[i] = (byte)(saved.Payload[i] ^ saved.PreviousReference[i]);
+                    XorBytesSimd(saved.Payload, saved.PreviousReference,
+                        System.Runtime.InteropServices.MemoryMarshal.AsBytes(data.AsSpan()));
                 }
                 else
                 {
-                    bytes = (byte[])saved.Payload.Clone();
+                    System.Runtime.InteropServices.MemoryMarshal
+                        .Cast<byte, float>(saved.Payload).CopyTo(data);
                 }
-                int n = bytes.Length / sizeof(float);
-                var data = new float[n];
-                System.Runtime.InteropServices.MemoryMarshal
-                    .Cast<byte, float>(bytes).CopyTo(data);
                 return new Tensor<float>(data, saved.Shape);
             });
     }
