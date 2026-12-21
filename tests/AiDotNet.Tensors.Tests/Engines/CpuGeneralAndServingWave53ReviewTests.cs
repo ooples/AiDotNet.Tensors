@@ -1,7 +1,10 @@
 using System;
 using System.IO;
 using System.Text;
+using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Compilation;
+using AiDotNet.Tensors.Engines.Compilation.Serialization;
+using AiDotNet.Tensors.LinearAlgebra;
 using AiDotNet.Tensors.Engines.Simd;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra.Fft;
@@ -145,6 +148,45 @@ public sealed class CpuGeneralAndServingWave53ReviewTests
             Assert.False(float.IsInfinity(v[i]), $"v[{i}] overflowed");
             Assert.Equal(v[n - 1], v[i], v[n - 1] * 1e-6f);
             Assert.Equal(param[n - 1], param[i], Math.Abs(param[n - 1]) * 1e-5f);
+        }
+    }
+
+    [Fact]
+    public void FusedOptimizerCheckpoint_StateLargerThanOneBulkChunk_RoundTripsExactly()
+    {
+        // 300,001 floats = 1.2 MB of Adam moment state per array: several bulk chunks plus a partial one.
+        const int n = 300_001;
+        var data = new float[n];
+        for (int i = 0; i < n; i++) data[i] = (i % 97) * 0.01f - 0.5f;
+        var engine = new CpuEngine();
+        var weight = new Tensor<float>(data, new[] { n });
+        ICompiledTrainingPlan<float> plan;
+        using (var scope = GraphMode.Enable())
+        {
+            engine.ReduceSum(engine.TensorMultiply(weight, weight), null);
+            plan = scope.CompileTraining(new[] { weight });
+        }
+        using (plan)
+        {
+            plan.ConfigureOptimizer(OptimizerType.Adam, 0.01f, 0.9f, 0.999f, 1e-8f, 0f);
+            plan.Step();
+            var checkpoint = Assert.IsType<FusedOptimizerCheckpoint>(
+                Assert.IsType<CompiledTrainingPlan<float>>(plan).CaptureFusedOptimizerCheckpoint());
+
+            using var stream = new MemoryStream();
+            using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true))
+                FusedOptimizerCheckpointSerializer.Write(writer, checkpoint);
+            stream.Position = 0;
+            using var reader = new BinaryReader(stream);
+            var restored = FusedOptimizerCheckpointSerializer.Read(reader);
+            Assert.NotNull(restored);
+            Assert.Equal(stream.Length, stream.Position);
+            for (int p = 0; p < checkpoint.Parameters.Length; p++)
+            {
+                Assert.Equal(checkpoint.Parameters[p].MFloat, restored!.Parameters[p].MFloat);
+                Assert.Equal(checkpoint.Parameters[p].VFloat, restored.Parameters[p].VFloat);
+            }
+            Assert.Contains(checkpoint.Parameters, s => s.MFloat is { Length: n });
         }
     }
 

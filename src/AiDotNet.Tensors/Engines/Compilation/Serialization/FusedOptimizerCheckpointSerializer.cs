@@ -478,26 +478,31 @@ internal static class FusedOptimizerCheckpointSerializer
         };
     }
 
+    // Bulk copies go through element slices of at most BulkChunkBytes, so an array of any length the runtime can
+    // hold (more than 2 GiB of payload included) streams the same way the element-by-element path did.
+    private const int BulkChunkBytes = 1 << 20;
+
     private static void WritePrimitiveArrayBulk<T>(BinaryWriter writer, T[] values, int elemSize) where T : unmanaged
     {
-        int totalBytes = checked(values.Length * elemSize);
-        if (totalBytes == 0) return;
-#if NET5_0_OR_GREATER
-        writer.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(values.AsSpan()));
-#else
-        const int ChunkBytes = 65536;
-        int bufSize = Math.Min(totalBytes, ChunkBytes);
-        byte[] buf = System.Buffers.ArrayPool<byte>.Shared.Rent(bufSize);
+        if (values.Length == 0) return;
+        int chunkElems = BulkChunkBytes / elemSize;
+#if !NET5_0_OR_GREATER
+        byte[] buf = System.Buffers.ArrayPool<byte>.Shared.Rent(BulkChunkBytes);
         try
         {
-            int byteOffset = 0;
-            while (byteOffset < totalBytes)
+#endif
+            for (int start = 0; start < values.Length; start += chunkElems)
             {
-                int chunk = Math.Min(bufSize, totalBytes - byteOffset);
-                Buffer.BlockCopy(values, byteOffset, buf, 0, chunk);
-                writer.Write(buf, 0, chunk);
-                byteOffset += chunk;
+                int count = Math.Min(chunkElems, values.Length - start);
+                var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(new ReadOnlySpan<T>(values, start, count));
+#if NET5_0_OR_GREATER
+                writer.Write(bytes);
+#else
+                bytes.CopyTo(buf);
+                writer.Write(buf, 0, bytes.Length);
+#endif
             }
+#if !NET5_0_OR_GREATER
         }
         finally
         {
@@ -508,39 +513,35 @@ internal static class FusedOptimizerCheckpointSerializer
 
     private static void ReadPrimitiveArrayBulk<T>(BinaryReader reader, T[] values, int elemSize, string field) where T : unmanaged
     {
-        int totalBytes = checked(values.Length * elemSize);
-        if (totalBytes == 0) return;
-#if NET5_0_OR_GREATER
-        var dst = System.Runtime.InteropServices.MemoryMarshal.AsBytes(values.AsSpan());
-        int offset = 0;
-        while (offset < totalBytes)
-        {
-            int n = reader.Read(dst.Slice(offset));
-            if (n == 0)
-                throw new EndOfStreamException($"Fused optimizer {field} payload was truncated: expected {totalBytes} bytes, got {offset}.");
-            offset += n;
-        }
-#else
-        const int ChunkBytes = 65536;
-        int bufSize = Math.Min(totalBytes, ChunkBytes);
-        byte[] buf = System.Buffers.ArrayPool<byte>.Shared.Rent(bufSize);
+        if (values.Length == 0) return;
+        long totalBytes = (long)values.Length * elemSize;
+        long done = 0;
+        int chunkElems = BulkChunkBytes / elemSize;
+#if !NET5_0_OR_GREATER
+        byte[] buf = System.Buffers.ArrayPool<byte>.Shared.Rent(BulkChunkBytes);
         try
         {
-            int byteOffset = 0;
-            while (byteOffset < totalBytes)
+#endif
+            for (int start = 0; start < values.Length; start += chunkElems)
             {
-                int chunk = Math.Min(bufSize, totalBytes - byteOffset);
-                int read = 0;
-                while (read < chunk)
+                int count = Math.Min(chunkElems, values.Length - start);
+                var dst = System.Runtime.InteropServices.MemoryMarshal.AsBytes(new Span<T>(values, start, count));
+                int offset = 0;
+                while (offset < dst.Length)
                 {
-                    int n = reader.Read(buf, read, chunk - read);
+#if NET5_0_OR_GREATER
+                    int n = reader.Read(dst.Slice(offset));
+#else
+                    int n = reader.Read(buf, 0, dst.Length - offset);
+                    new ReadOnlySpan<byte>(buf, 0, n).CopyTo(dst.Slice(offset));
+#endif
                     if (n == 0)
-                        throw new EndOfStreamException($"Fused optimizer {field} payload was truncated: expected {totalBytes} bytes, got {byteOffset + read}.");
-                    read += n;
+                        throw new EndOfStreamException($"Fused optimizer {field} payload was truncated: expected {totalBytes} bytes, got {done + offset}.");
+                    offset += n;
                 }
-                Buffer.BlockCopy(buf, 0, values, byteOffset, chunk);
-                byteOffset += chunk;
+                done += dst.Length;
             }
+#if !NET5_0_OR_GREATER
         }
         finally
         {
