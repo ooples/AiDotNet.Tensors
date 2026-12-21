@@ -38,6 +38,8 @@ public sealed class DAdaptAdamOptimizer : OptimizerBase
     /// <summary>The current adapted scalar <c>d</c> (one per param group).</summary>
     public double[] CurrentD { get; private set; } = Array.Empty<double>();
 
+    private readonly double[] _groupSums = new double[2];
+
     /// <inheritdoc />
     protected override Dictionary<string, OptimizerStateValue> GetGroupExtraState(int groupIndex)
     {
@@ -138,33 +140,34 @@ public sealed class DAdaptAdamOptimizer : OptimizerBase
 
                 var grad = DenseGradient(gi, pi, p, wd).Span;
 
-                double dg, dgSq;
+                double oneMinusB1 = 1.0 - b1;
+                double oneMinusB2 = 1.0 - b2;
+                double epsD = eps * d;
                 for (int i = 0; i < p.Length; i++)
                 {
-                    dg = d * grad[i];
-                    dgSq = dg * dg;
-                    m[i] = (float)(b1 * m[i] + (1.0 - b1) * dg);
-                    v[i] = (float)(b2 * v[i] + (1.0 - b2) * dgSq);
+                    double dg = d * grad[i];
+                    double dgSq = dg * dg;
+                    float mi = (float)(b1 * m[i] + oneMinusB1 * dg);
+                    float vi = (float)(b2 * v[i] + oneMinusB2 * dgSq);
                     // s acts as a running 'gradient times d' L1 sum signal
-                    s[i] = (float)(b2 * s[i] + (1.0 - b2) * (lr * dg));
-                    sk_l1 += Math.Abs(s[i]);
-                    numerator += lr * dg * s[i];
-                }
-
-                // Apply the parameter update with current d.
-                for (int i = 0; i < p.Length; i++)
-                {
-                    float denom = (float)(MathF.Sqrt(v[i]) + eps * d);
-                    p[i] -= lr * m[i] / denom;
+                    float si = (float)(b2 * s[i] + oneMinusB2 * (lr * dg));
+                    m[i] = mi;
+                    v[i] = vi;
+                    s[i] = si;
+                    sk_l1 += Math.Abs(si);
+                    numerator += lr * dg * si;
+                    float denom = (float)(MathF.Sqrt(vi) + epsD);
+                    p[i] -= lr * mi / denom;
                 }
             }
 
             // d update — only ever grows. growth_rate caps how fast d can rise per step.
             // Sharded (ZeRO): the d-update reads sums over the whole group, so combine every rank's share.
-            var groupSums = new[] { sk_l1, numerator };
-            ReduceGroupStatistics(groupSums);
-            sk_l1 = groupSums[0];
-            numerator = groupSums[1];
+            _groupSums[0] = sk_l1;
+            _groupSums[1] = numerator;
+            ReduceGroupStatistics(_groupSums);
+            sk_l1 = _groupSums[0];
+            numerator = _groupSums[1];
             if (sk_l1 > 0)
             {
                 double dHat = numerator / ((1.0 - b2) * sk_l1);
@@ -209,6 +212,8 @@ public sealed class ProdigyOptimizer : OptimizerBase
 
     /// <summary>Numerator EMA used for the d-update (one per group).</summary>
     public double[] DNumerator { get; private set; } = Array.Empty<double>();
+
+    private readonly double[] _groupSums = new double[2];
 
     /// <inheritdoc />
     protected override Dictionary<string, OptimizerStateValue> GetGroupExtraState(int groupIndex)
@@ -329,28 +334,32 @@ public sealed class ProdigyOptimizer : OptimizerBase
 
                 var grad = DenseGradient(gi, pi, p, wd).Span;
 
+                double oneMinusB1 = 1.0 - b1;
+                double oneMinusB2 = 1.0 - b2;
+                double oneMinusB3 = 1.0 - b3;
+                double epsD = eps * d;
                 for (int i = 0; i < p.Length; i++)
                 {
                     double dg = d * grad[i];
-                    m[i]   = (float)(b1 * m[i]   + (1.0 - b1) * dg);
-                    v[i]   = (float)(b2 * v[i]   + (1.0 - b2) * dg * dg);
-                    s[i]   = (float)(b3 * s[i]   + (1.0 - b3) * lr * dg);
-                    sk_l1 += Math.Abs(s[i]);
+                    float mi = (float)(b1 * m[i] + oneMinusB1 * dg);
+                    float vi = (float)(b2 * v[i] + oneMinusB2 * dg * dg);
+                    float si = (float)(b3 * s[i] + oneMinusB3 * lr * dg);
+                    m[i] = mi;
+                    v[i] = vi;
+                    s[i] = si;
+                    sk_l1 += Math.Abs(si);
                     dDelta += d * dg * (p0v[i] - p[i]);
-                }
-
-                for (int i = 0; i < p.Length; i++)
-                {
-                    float denom = (float)(MathF.Sqrt(v[i]) + eps * d);
-                    p[i] -= lr * m[i] / denom;
+                    float denom = (float)(MathF.Sqrt(vi) + epsD);
+                    p[i] -= lr * mi / denom;
                 }
             }
 
             // Sharded (ZeRO): the d-update reads sums over the whole group, so combine every rank's share.
-            var groupSums = new[] { dDelta, sk_l1 };
-            ReduceGroupStatistics(groupSums);
-            dDelta = groupSums[0];
-            sk_l1 = groupSums[1];
+            _groupSums[0] = dDelta;
+            _groupSums[1] = sk_l1;
+            ReduceGroupStatistics(_groupSums);
+            dDelta = _groupSums[0];
+            sk_l1 = _groupSums[1];
             DNumerator[gi] = b3 * DNumerator[gi] + dDelta;
             if (sk_l1 > 0)
             {

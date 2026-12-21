@@ -59,6 +59,7 @@ __device__ inline float decode_e4m3(unsigned char raw){
     if ((r & 0x7F) == 0x7F) return u32_as_float(0x7FC00000u);
     if ((r & 0x7F) == 0) return 0.0f;
     unsigned int sign=(r&0x80)>>7, exp4=(r&0x78)>>3, m3=(r&0x07);
+    if (exp4 == 0) { float v = (float)m3 * 0.001953125f; return sign ? -v : v; }
     int exp32=(int)exp4 - 7 + 127;
     unsigned int bits=(sign<<31)|((unsigned int)(exp32 & 0xFF)<<23)|(m3<<20);
     return u32_as_float(bits);

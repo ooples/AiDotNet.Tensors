@@ -21,19 +21,27 @@ public partial class DirectGpuTensorEngine
         int rows = input.Length / (seqLen * channels), taps = kernel._shape[0];
         try
         {
-            using var xB = GetOrAllocateBuffer(backend, input);
-            using var wB = GetWeightBufferPreferResident(backend, kernel, PersistentTensorRole.Weights);
-            using var yB = AllocateFullyWrittenOutputBuffer(backend, input.Length);
-            conv.CausalDepthwiseConv1DForward(xB.Buffer, wB.Buffer, yB.Buffer, rows, seqLen, channels, taps);
-            var result = DeferTensorResult<T>(backend, yB.Buffer, input.Length, (int[])input._shape.Clone());
-            yB.RelinquishOwnership();
-            Autodiff.DifferentiableOps.RecordBinary("CausalDepthwiseConv1D", result, input, kernel,
-                CpuEngine.CausalDepthwiseConv1DBackward<T>);
-            return result;
+            using var xB = new QueuedLease(backend, GetOrAllocateBuffer(backend, input));
+            using var wB = new QueuedLease(backend, GetWeightBufferPreferResident(backend, kernel, PersistentTensorRole.Weights));
+            var yB = AllocateFullyWrittenOutputBuffer(backend, input.Length);
+            try
+            {
+                conv.CausalDepthwiseConv1DForward(xB.Buffer, wB.Buffer, yB.Buffer, rows, seqLen, channels, taps);
+                var result = DeferTensorResult<T>(backend, yB.Buffer, input.Length, (int[])input._shape.Clone());
+                yB.RelinquishOwnership();
+                Autodiff.DifferentiableOps.RecordBinary("CausalDepthwiseConv1D", result, input, kernel,
+                    CpuEngine.CausalDepthwiseConv1DBackward<T>);
+                return result;
+            }
+            finally
+            {
+                yB.DisposeAfterQueuedUse(backend);
+            }
         }
         catch (NotSupportedException capabilityGap)
         {
             GpuLaunchProbe.OnFallback("CausalDepthwiseConv1D", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
             return base.CausalDepthwiseConv1D(input, kernel);
         }
     }
@@ -51,17 +59,25 @@ public partial class DirectGpuTensorEngine
         int rows = gradOutput.Length / (seqLen * channels), taps = kernel._shape[0];
         try
         {
-            using var gB = GetOrAllocateBuffer(backend, gradOutput);
-            using var wB = GetWeightBufferPreferResident(backend, kernel, PersistentTensorRole.Weights);
-            using var dxB = AllocateFullyWrittenOutputBuffer(backend, gradOutput.Length);
-            conv.CausalDepthwiseConv1DBackwardInput(gB.Buffer, wB.Buffer, dxB.Buffer, rows, seqLen, channels, taps);
-            var result = DeferTensorResult<T>(backend, dxB.Buffer, gradOutput.Length, (int[])gradOutput._shape.Clone());
-            dxB.RelinquishOwnership();
-            return result;
+            using var gB = new QueuedLease(backend, GetOrAllocateBuffer(backend, gradOutput));
+            using var wB = new QueuedLease(backend, GetWeightBufferPreferResident(backend, kernel, PersistentTensorRole.Weights));
+            var dxB = AllocateFullyWrittenOutputBuffer(backend, gradOutput.Length);
+            try
+            {
+                conv.CausalDepthwiseConv1DBackwardInput(gB.Buffer, wB.Buffer, dxB.Buffer, rows, seqLen, channels, taps);
+                var result = DeferTensorResult<T>(backend, dxB.Buffer, gradOutput.Length, (int[])gradOutput._shape.Clone());
+                dxB.RelinquishOwnership();
+                return result;
+            }
+            finally
+            {
+                dxB.DisposeAfterQueuedUse(backend);
+            }
         }
         catch (NotSupportedException capabilityGap)
         {
             GpuLaunchProbe.OnFallback("CausalDepthwiseConv1DBackwardInput", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
             return base.CausalDepthwiseConv1DBackwardInput(gradOutput, kernel);
         }
     }
@@ -79,17 +95,25 @@ public partial class DirectGpuTensorEngine
         int rows = input.Length / (seqLen * channels);
         try
         {
-            using var gB = GetOrAllocateBuffer(backend, gradOutput);
-            using var xB = GetOrAllocateBuffer(backend, input);
-            using var dwB = AllocateFullyWrittenOutputBuffer(backend, taps * channels);
-            conv.CausalDepthwiseConv1DBackwardKernel(gB.Buffer, xB.Buffer, dwB.Buffer, rows, seqLen, channels, taps);
-            var result = DeferTensorResult<T>(backend, dwB.Buffer, taps * channels, new[] { taps, channels });
-            dwB.RelinquishOwnership();
-            return result;
+            using var gB = new QueuedLease(backend, GetOrAllocateBuffer(backend, gradOutput));
+            using var xB = new QueuedLease(backend, GetOrAllocateBuffer(backend, input));
+            var dwB = AllocateFullyWrittenOutputBuffer(backend, taps * channels);
+            try
+            {
+                conv.CausalDepthwiseConv1DBackwardKernel(gB.Buffer, xB.Buffer, dwB.Buffer, rows, seqLen, channels, taps);
+                var result = DeferTensorResult<T>(backend, dwB.Buffer, taps * channels, new[] { taps, channels });
+                dwB.RelinquishOwnership();
+                return result;
+            }
+            finally
+            {
+                dwB.DisposeAfterQueuedUse(backend);
+            }
         }
         catch (NotSupportedException capabilityGap)
         {
             GpuLaunchProbe.OnFallback("CausalDepthwiseConv1DBackwardKernel", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
             return base.CausalDepthwiseConv1DBackwardKernel(gradOutput, input, taps);
         }
     }

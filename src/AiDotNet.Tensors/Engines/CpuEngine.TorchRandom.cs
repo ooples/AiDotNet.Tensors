@@ -499,20 +499,22 @@ public partial class CpuEngine
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
         int d = NormalizeDim(dim, tensor.Rank);
         var ops = MathHelper.GetNumericOperations<T>();
-        var slices = Enumerable.Range(0, tensor._shape[d])
-            .Select(i => (Index: i, Key: TensorSelect(tensor, d, i).AsSpan().ToArray().Select(v => ops.ToDouble(v)).ToArray()))
-            .ToList();
-        int Compare(double[] a, double[] b)
-        {
-            for (int i = 0; i < a.Length; i++) { int c = a[i].CompareTo(b[i]); if (c != 0) return c; }
-            return 0;
-        }
-        slices.Sort((a, b) => Compare(a.Key, b.Key));
-        var keep = new List<int>();
-        for (int i = 0; i < slices.Count; i++)
-            if (i == 0 || Compare(slices[i].Key, slices[i - 1].Key) != 0) keep.Add(slices[i].Index);
         using (new NoGradScope<T>())
+        {
+            var slices = Enumerable.Range(0, tensor._shape[d])
+                .Select(i => (Index: i, Key: TensorSelect(tensor, d, i).AsSpan().ToArray().Select(v => ops.ToDouble(v)).ToArray()))
+                .ToList();
+            int Compare(double[] a, double[] b)
+            {
+                for (int i = 0; i < a.Length; i++) { int c = a[i].CompareTo(b[i]); if (c != 0) return c; }
+                return 0;
+            }
+            slices.Sort((a, b) => Compare(a.Key, b.Key));
+            var keep = new List<int>();
+            for (int i = 0; i < slices.Count; i++)
+                if (i == 0 || Compare(slices[i].Key, slices[i - 1].Key) != 0) keep.Add(slices[i].Index);
             return TensorConcatenate(keep.Select(i => TensorNarrow(tensor, d, i, 1)).ToArray(), d);
+        }
     }
 
     /// <inheritdoc/>

@@ -36,21 +36,31 @@ public partial class DirectGpuTensorEngine
             return base.TensorTridiagonalSolve(lower, diagonal, upper, rhs);
         }
 
-        using var dB = GetOrAllocateBuffer(backend, diagonal);
-        using var rB = GetOrAllocateBuffer(backend, rhs);
+        using var dB = new QueuedLease(backend, GetOrAllocateBuffer(backend, diagonal));
+        using var rB = new QueuedLease(backend, GetOrAllocateBuffer(backend, rhs));
         // A single unknown has empty bands: the kernel never reads them, so the diagonal stands in.
-        using var lB = n > 1 ? GetOrAllocateBuffer(backend, lower) : (OwnedBuffer?)null;
-        using var uB = n > 1 ? GetOrAllocateBuffer(backend, upper) : (OwnedBuffer?)null;
-        using var work = AllocateTransientScratch(backend, Math.Max(1, batch * (n - 1)), fullyWritten: true);
-        using var xB = AllocateFullyWrittenOutputBuffer(backend, batch * n);
-        if (!recurrences.TryTridiagonalSolve(lB?.Buffer ?? dB.Buffer, dB.Buffer, uB?.Buffer ?? dB.Buffer, rB.Buffer, xB.Buffer,
-                work.Buffer, batch, n))
+        using var lB = new QueuedLease(backend, n > 1 ? GetOrAllocateBuffer(backend, lower) : default);
+        using var uB = new QueuedLease(backend, n > 1 ? GetOrAllocateBuffer(backend, upper) : default);
+        using var work = new QueuedLease(backend, AllocateTransientScratch(backend, Math.Max(1, batch * (n - 1)), fullyWritten: true));
+        var xB = AllocateFullyWrittenOutputBuffer(backend, batch * n);
+        Tensor<T> result;
+        try
         {
-            GpuLaunchProbe.OnFallback("TridiagonalSolve", null);
-            return base.TensorTridiagonalSolve(lower, diagonal, upper, rhs);
+            if (!recurrences.TryTridiagonalSolve(n > 1 ? lB.Buffer : dB.Buffer, dB.Buffer, n > 1 ? uB.Buffer : dB.Buffer, rB.Buffer, xB.Buffer,
+                    work.Buffer, batch, n))
+            {
+                GpuLaunchProbe.OnFallback("TridiagonalSolve", null);
+                if (ThrowOnGpuKernelFallback)
+                    throw new NotSupportedException("TridiagonalSolve");
+                return base.TensorTridiagonalSolve(lower, diagonal, upper, rhs);
+            }
+            result = DeferTensorResult<T>(backend, xB.Buffer, batch * n, (int[])diagonal._shape.Clone());
+            xB.RelinquishOwnership();
         }
-        var result = DeferTensorResult<T>(backend, xB.Buffer, batch * n, (int[])diagonal._shape.Clone());
-        xB.RelinquishOwnership();
+        finally
+        {
+            xB.DisposeAfterQueuedUse(backend);
+        }
         RecordTridiagonalSolve(result, lower, diagonal, upper, rhs);
         return result;
     }
@@ -68,17 +78,26 @@ public partial class DirectGpuTensorEngine
             return base.TensorFritschCarlsonLimit(slopes, secants);
         }
 
-        using var mB = GetOrAllocateBuffer(backend, slopes);
-        using var dB = n > 1 ? GetOrAllocateBuffer(backend, secants) : (OwnedBuffer?)null;
-        using var oB = AllocateFullyWrittenOutputBuffer(backend, batch * n);
-        if (!recurrences.TryFritschCarlsonLimit(mB.Buffer, dB?.Buffer ?? mB.Buffer, oB.Buffer, batch, n))
+        using var mB = new QueuedLease(backend, GetOrAllocateBuffer(backend, slopes));
+        using var dB = new QueuedLease(backend, n > 1 ? GetOrAllocateBuffer(backend, secants) : default);
+        var oB = AllocateFullyWrittenOutputBuffer(backend, batch * n);
+        try
         {
-            GpuLaunchProbe.OnFallback("FritschCarlsonLimit", null);
-            return base.TensorFritschCarlsonLimit(slopes, secants);
+            if (!recurrences.TryFritschCarlsonLimit(mB.Buffer, n > 1 ? dB.Buffer : mB.Buffer, oB.Buffer, batch, n))
+            {
+                GpuLaunchProbe.OnFallback("FritschCarlsonLimit", null);
+                if (ThrowOnGpuKernelFallback)
+                    throw new NotSupportedException("FritschCarlsonLimit");
+                return base.TensorFritschCarlsonLimit(slopes, secants);
+            }
+            var result = DeferTensorResult<T>(backend, oB.Buffer, batch * n, (int[])slopes._shape.Clone());
+            oB.RelinquishOwnership();
+            return result;
         }
-        var result = DeferTensorResult<T>(backend, oB.Buffer, batch * n, (int[])slopes._shape.Clone());
-        oB.RelinquishOwnership();
-        return result;
+        finally
+        {
+            oB.DisposeAfterQueuedUse(backend);
+        }
     }
 
     // The targets and the per-item input lengths, target lengths and target offsets, as the exactly-valued floats the
@@ -127,24 +146,35 @@ public partial class DirectGpuTensorEngine
 
         var (targetValues, lengthValues) = CtcDeviceInputs(p);
         int count = p.Batch * p.MaxTime * p.MaxStates;
-        using var lpB = GetOrAllocateBuffer(backend, logProbs);
-        using var tgB = GetOrAllocateBuffer(backend, targetValues);
-        using var lenB = GetOrAllocateBuffer(backend, lengthValues);
-        using var lz = AllocateTransientScratch(backend, p.Batch, fullyWritten: true);
-        using var laB = AllocateFullyWrittenOutputBuffer(backend, count);
-        using var lbB = AllocateFullyWrittenOutputBuffer(backend, count);
-        if (!recurrences.TryCtcForwardBackward(lpB.Buffer, tgB.Buffer, lenB.Buffer, laB.Buffer, lbB.Buffer, lz.Buffer,
-                p.MaxTime, p.Batch, p.Classes, p.MaxStates, blank))
+        using var lpB = new QueuedLease(backend, GetOrAllocateBuffer(backend, logProbs));
+        using var tgB = new QueuedLease(backend, GetOrAllocateBuffer(backend, targetValues));
+        using var lenB = new QueuedLease(backend, GetOrAllocateBuffer(backend, lengthValues));
+        using var lz = new QueuedLease(backend, AllocateTransientScratch(backend, p.Batch, fullyWritten: true));
+        var laB = AllocateFullyWrittenOutputBuffer(backend, count);
+        OwnedBuffer lbB = default;
+        try
         {
-            GpuLaunchProbe.OnFallback("CTCForwardBackward", null);
-            return base.TensorCTCForwardBackward(logProbs, targets, inputLengths, targetLengths, blank);
+            lbB = AllocateFullyWrittenOutputBuffer(backend, count);
+            if (!recurrences.TryCtcForwardBackward(lpB.Buffer, tgB.Buffer, lenB.Buffer, laB.Buffer, lbB.Buffer, lz.Buffer,
+                    p.MaxTime, p.Batch, p.Classes, p.MaxStates, blank))
+            {
+                GpuLaunchProbe.OnFallback("CTCForwardBackward", null);
+                if (ThrowOnGpuKernelFallback)
+                    throw new NotSupportedException("CTCForwardBackward");
+                return base.TensorCTCForwardBackward(logProbs, targets, inputLengths, targetLengths, blank);
+            }
+            int[] shape = { p.Batch, p.MaxTime, p.MaxStates };
+            var alpha = DeferTensorResult<T>(backend, laB.Buffer, count, shape);
+            laB.RelinquishOwnership();
+            var beta = DeferTensorResult<T>(backend, lbB.Buffer, count, (int[])shape.Clone());
+            lbB.RelinquishOwnership();
+            return (alpha, beta);
         }
-        int[] shape = { p.Batch, p.MaxTime, p.MaxStates };
-        var alpha = DeferTensorResult<T>(backend, laB.Buffer, count, shape);
-        laB.RelinquishOwnership();
-        var beta = DeferTensorResult<T>(backend, lbB.Buffer, count, (int[])shape.Clone());
-        lbB.RelinquishOwnership();
-        return (alpha, beta);
+        finally
+        {
+            laB.DisposeAfterQueuedUse(backend);
+            lbB.DisposeAfterQueuedUse(backend);
+        }
     }
 
     /// <inheritdoc />
@@ -164,25 +194,34 @@ public partial class DirectGpuTensorEngine
 
         var (targetValues, lengthValues) = CtcDeviceInputs(p);
         int count = p.Batch * p.MaxTime * p.MaxStates, gammaCount = p.MaxTime * p.Batch * p.Classes;
-        using var lpB = GetOrAllocateBuffer(backend, logProbs);
-        using var tgB = GetOrAllocateBuffer(backend, targetValues);
-        using var lenB = GetOrAllocateBuffer(backend, lengthValues);
+        using var lpB = new QueuedLease(backend, GetOrAllocateBuffer(backend, logProbs));
+        using var tgB = new QueuedLease(backend, GetOrAllocateBuffer(backend, targetValues));
+        using var lenB = new QueuedLease(backend, GetOrAllocateBuffer(backend, lengthValues));
         // Transient scratch: the lattice never leaves the device (AiDotNet#1804).
-        using var lz = AllocateTransientScratch(backend, p.Batch, fullyWritten: true);
-        using var la = AllocateTransientScratch(backend, count, fullyWritten: true);
-        using var lb = AllocateTransientScratch(backend, count, fullyWritten: true);
-        using var gB = AllocateFullyWrittenOutputBuffer(backend, gammaCount);
-        if (!recurrences.TryCtcForwardBackward(lpB.Buffer, tgB.Buffer, lenB.Buffer, la.Buffer, lb.Buffer, lz.Buffer,
-                p.MaxTime, p.Batch, p.Classes, p.MaxStates, blank)
-            || !recurrences.TryCtcLabelPosteriors(la.Buffer, lb.Buffer, tgB.Buffer, lenB.Buffer, lz.Buffer, gB.Buffer,
-                p.MaxTime, p.Batch, p.Classes, p.MaxStates, blank))
+        using var lz = new QueuedLease(backend, AllocateTransientScratch(backend, p.Batch, fullyWritten: true));
+        using var la = new QueuedLease(backend, AllocateTransientScratch(backend, count, fullyWritten: true));
+        using var lb = new QueuedLease(backend, AllocateTransientScratch(backend, count, fullyWritten: true));
+        var gB = AllocateFullyWrittenOutputBuffer(backend, gammaCount);
+        try
         {
-            GpuLaunchProbe.OnFallback("CTCLabelPosteriors", null);
-            return base.TensorCTCLabelPosteriors(logProbs, targets, inputLengths, targetLengths, blank);
+            if (!recurrences.TryCtcForwardBackward(lpB.Buffer, tgB.Buffer, lenB.Buffer, la.Buffer, lb.Buffer, lz.Buffer,
+                    p.MaxTime, p.Batch, p.Classes, p.MaxStates, blank)
+                || !recurrences.TryCtcLabelPosteriors(la.Buffer, lb.Buffer, tgB.Buffer, lenB.Buffer, lz.Buffer, gB.Buffer,
+                    p.MaxTime, p.Batch, p.Classes, p.MaxStates, blank))
+            {
+                GpuLaunchProbe.OnFallback("CTCLabelPosteriors", null);
+                if (ThrowOnGpuKernelFallback)
+                    throw new NotSupportedException("CTCLabelPosteriors");
+                return base.TensorCTCLabelPosteriors(logProbs, targets, inputLengths, targetLengths, blank);
+            }
+            var gamma = DeferTensorResult<T>(backend, gB.Buffer, gammaCount, new[] { p.MaxTime, p.Batch, p.Classes });
+            gB.RelinquishOwnership();
+            return gamma;
         }
-        var gamma = DeferTensorResult<T>(backend, gB.Buffer, gammaCount, new[] { p.MaxTime, p.Batch, p.Classes });
-        gB.RelinquishOwnership();
-        return gamma;
+        finally
+        {
+            gB.DisposeAfterQueuedUse(backend);
+        }
     }
 
     /// <inheritdoc />
@@ -201,17 +240,26 @@ public partial class DirectGpuTensorEngine
             return base.TensorLinearSumAssignment(cost);
         }
 
-        using var cB = GetOrAllocateBuffer(backend, cost);
-        using var aB = AllocateFullyWrittenOutputBuffer(backend, batch * size);
-        // The solver state (duals, path costs, matchings) of every item, in global memory: no size cap.
-        using var work = AllocateTransientScratch(backend, batch * 8 * size, fullyWritten: true);
-        if (!recurrences.TryLinearSumAssignment(cB.Buffer, aB.Buffer, work.Buffer, batch, size))
+        using var cB = new QueuedLease(backend, GetOrAllocateBuffer(backend, cost));
+        using var work = new QueuedLease(backend, AllocateTransientScratch(backend, batch * 8 * size, fullyWritten: true));
+        var aB = AllocateFullyWrittenOutputBuffer(backend, batch * size);
+        try
         {
-            GpuLaunchProbe.OnFallback("LinearSumAssignment", null);
-            return base.TensorLinearSumAssignment(cost);
+            // The solver state (duals, path costs, matchings) of every item, in global memory: no size cap.
+            if (!recurrences.TryLinearSumAssignment(cB.Buffer, aB.Buffer, work.Buffer, batch, size))
+            {
+                GpuLaunchProbe.OnFallback("LinearSumAssignment", null);
+                if (ThrowOnGpuKernelFallback)
+                    throw new NotSupportedException("LinearSumAssignment");
+                return base.TensorLinearSumAssignment(cost);
+            }
+            var result = DeferTensorResult<int>(backend, aB.Buffer, batch * size, cost.Rank == 2 ? new[] { size } : new[] { batch, size });
+            aB.RelinquishOwnership();
+            return result;
         }
-        var result = DeferTensorResult<int>(backend, aB.Buffer, batch * size, cost.Rank == 2 ? new[] { size } : new[] { batch, size });
-        aB.RelinquishOwnership();
-        return result;
+        finally
+        {
+            aB.DisposeAfterQueuedUse(backend);
+        }
     }
 }

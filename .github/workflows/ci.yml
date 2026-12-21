@@ -53,6 +53,7 @@ jobs:
         with:
           sparse-checkout: |
             .github/ci-path-filters.yml
+            .github/requirements-ci.txt
             scripts/ci/ci-changed-filters.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
@@ -63,7 +64,7 @@ jobs:
           PUSH_BEFORE: ${{ github.event.before }}
           PUSH_AFTER: ${{ github.event.after }}
         run: |
-          python3 -m pip install --quiet --disable-pip-version-check 'pyyaml==6.0.2'
+          python3 -m pip install --quiet --disable-pip-version-check --require-hashes --no-deps -r .github/requirements-ci.txt
           python3 scripts/ci/ci-changed-filters.py .github/ci-path-filters.yml
 
   build:

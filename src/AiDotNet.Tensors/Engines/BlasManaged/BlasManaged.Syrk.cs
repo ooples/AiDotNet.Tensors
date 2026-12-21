@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Interfaces;
@@ -35,16 +36,29 @@ public static partial class BlasManaged
         // full = op(A)·op(A)ᵀ  (n×n) via the existing GEMM core.
         // trans=false: A(n×k) · A(n×k)ᵀ → Gemm(a=A, transA=false, b=A, transB=true, k=k)
         // trans=true:  Aᵀ(n×k) · A(k×n) → Gemm(a=A, transA=true, b=A, transB=false, k=k)
-        T[] full = new T[n * n];
-        if (k > 0)
+        int fullLen = n * n;
+        T[] full = ArrayPool<T>.Shared.Rent(fullLen);
+        try
         {
-            var gemmOpts = new BlasOptions<T> { NumThreads = options.NumThreads, Mode = options.Mode };
-            Gemm<T>(a, lda, trans, a, lda, !trans, full, n, n, n, k, gemmOpts);
-        }
+            var fullSpan = full.AsSpan(0, fullLen);
+            if (k > 0)
+            {
+                var gemmOpts = new BlasOptions<T> { NumThreads = options.NumThreads, Mode = options.Mode };
+                Gemm<T>(a, lda, trans, a, lda, !trans, fullSpan, n, n, n, k, gemmOpts);
+            }
+            else
+            {
+                fullSpan.Clear();
+            }
 
-        // Write C[uplo] = α·full + β·C[uplo]; leave the other triangle untouched.
-        // The whole n×n product is one [0,0] block of stride n.
-        SyrkWriteTriangle(uplo, 0, 0, n, n, alpha, full, n, beta, c, ldc, ops);
+            // Write C[uplo] = α·full + β·C[uplo]; leave the other triangle untouched.
+            // The whole n×n product is one [0,0] block of stride n.
+            SyrkWriteTriangle(uplo, 0, 0, n, n, alpha, fullSpan, n, beta, c, ldc, ops);
+        }
+        finally
+        {
+            ArrayPool<T>.Shared.Return(full);
+        }
     }
 
     /// <summary>
@@ -121,39 +135,51 @@ public static partial class BlasManaged
         Span<T> c, int ldc, in BlasOptions<T> options, INumericOperations<T> ops) where T : unmanaged
     {
         var gemmOpts = new BlasOptions<T> { NumThreads = options.NumThreads, Mode = options.Mode };
-        for (int i0 = 0; i0 < n; i0 += SyrkBlock)
+        T[] tile = ArrayPool<T>.Shared.Rent(SyrkBlock * SyrkBlock);
+        try
         {
-            int bm = Math.Min(SyrkBlock, n - i0);
-            for (int j0 = 0; j0 < n; j0 += SyrkBlock)
+            for (int i0 = 0; i0 < n; i0 += SyrkBlock)
             {
-                int bn = Math.Min(SyrkBlock, n - j0);
-                // Skip tiles wholly outside the requested triangle.
-                if (uplo == Uplo.Lower) { if (j0 > i0 + bm - 1) continue; }
-                else                    { if (j0 + bn - 1 < i0) continue; }
-
-                // tile = op(A)[i0:i0+bm, :] · op(A)[j0:j0+bn, :]ᵀ  (bm×bn)
-                T[] tile = new T[bm * bn];
-                if (k > 0)
+                int bm = Math.Min(SyrkBlock, n - i0);
+                for (int j0 = 0; j0 < n; j0 += SyrkBlock)
                 {
-                    if (!trans)
+                    int bn = Math.Min(SyrkBlock, n - j0);
+                    // Skip tiles wholly outside the requested triangle.
+                    if (uplo == Uplo.Lower) { if (j0 > i0 + bm - 1) continue; }
+                    else                    { if (j0 + bn - 1 < i0) continue; }
+
+                    // tile = op(A)[i0:i0+bm, :] · op(A)[j0:j0+bn, :]ᵀ  (bm×bn)
+                    var tileSpan = tile.AsSpan(0, bm * bn);
+                    if (k > 0)
                     {
-                        // op(A) row r = a[r*lda + p]; sub-blocks at rows i0.., j0..
-                        var aI = a.Slice(i0 * lda);          // bm rows × k, lda-strided
-                        var aJ = a.Slice(j0 * lda);          // bn rows × k, lda-strided
-                        Gemm<T>(aI, lda, false, aJ, lda, true, tile, bn, bm, bn, k, gemmOpts);
+                        if (!trans)
+                        {
+                            // op(A) row r = a[r*lda + p]; sub-blocks at rows i0.., j0..
+                            var aI = a.Slice(i0 * lda);          // bm rows × k, lda-strided
+                            var aJ = a.Slice(j0 * lda);          // bn rows × k, lda-strided
+                            Gemm<T>(aI, lda, false, aJ, lda, true, tileSpan, bn, bm, bn, k, gemmOpts);
+                        }
+                        else
+                        {
+                            // trans=true: op(A) = Aᵀ, A is k×n. tile = op(A)[i0:,:]·op(A)[j0:,:]ᵀ.
+                            // op(A)[i0:i0+bm,:] = (A[:, i0:i0+bm])ᵀ → pass A[:, i0:] (k×bm) with transA=true;
+                            // op(A)[j0:j0+bn,:]ᵀ = A[:, j0:j0+bn] (k×bn) → pass with transB=false.
+                            Gemm<T>(a.Slice(i0), lda, true, a.Slice(j0), lda, false, tileSpan, bn, bm, bn, k, gemmOpts);
+                        }
                     }
                     else
                     {
-                        // trans=true: op(A) = Aᵀ, A is k×n. tile = op(A)[i0:,:]·op(A)[j0:,:]ᵀ.
-                        // op(A)[i0:i0+bm,:] = (A[:, i0:i0+bm])ᵀ → pass A[:, i0:] (k×bm) with transA=true;
-                        // op(A)[j0:j0+bn,:]ᵀ = A[:, j0:j0+bn] (k×bn) → pass with transB=false.
-                        Gemm<T>(a.Slice(i0), lda, true, a.Slice(j0), lda, false, tile, bn, bm, bn, k, gemmOpts);
+                        tileSpan.Clear();
                     }
-                }
 
-                // Write tile into C[uplo] with alpha/beta, masking the diagonal tile.
-                SyrkWriteTriangle(uplo, i0, j0, bm, bn, alpha, tile, bn, beta, c, ldc, ops);
+                    // Write tile into C[uplo] with alpha/beta, masking the diagonal tile.
+                    SyrkWriteTriangle(uplo, i0, j0, bm, bn, alpha, tileSpan, bn, beta, c, ldc, ops);
+                }
             }
+        }
+        finally
+        {
+            ArrayPool<T>.Shared.Return(tile);
         }
     }
 }

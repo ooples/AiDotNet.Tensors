@@ -44,10 +44,19 @@ public partial class DirectGpuTensorEngine
             int capsuleDim = input.Shape[rank - 1];
             int numCapsules = input.Length / capsuleDim;
 
-            var outputBuffer = backend.AllocateBuffer(input.Length);
-            backend.Squash(input.Buffer, outputBuffer, numCapsules, capsuleDim, epsilon);
-
-            return Tensor<T>.FromGpuBuffer(backend, outputBuffer, input.Shape.ToArray(), GpuTensorRole.Activation, ownsBuffer: true);
+            OwnedBuffer outputBuffer = default;
+            try
+            {
+                outputBuffer = AllocateFullyWrittenOutputBuffer(backend, input.Length);
+                backend.Squash(input.Buffer, outputBuffer.Buffer, numCapsules, capsuleDim, epsilon);
+                var resultLast = DeferTensorResult<T>(backend, outputBuffer.Buffer, input.Length, input.Shape.ToArray());
+                outputBuffer.RelinquishOwnership();
+                return resultLast;
+            }
+            finally
+            {
+                outputBuffer.DisposeAfterQueuedUse(backend);
+            }
         }
 
         // For squash over a non-last axis, we need to permute the tensor
@@ -66,25 +75,30 @@ public partial class DirectGpuTensorEngine
         int permutedCapsuleDim = permutedInput.Shape[rank - 1];
         int permutedNumCapsules = permutedInput.Length / permutedCapsuleDim;
 
-        var permutedOutputBuffer = backend.AllocateBuffer(permutedInput.Length);
-        backend.Squash(permutedInput.Buffer, permutedOutputBuffer, permutedNumCapsules, permutedCapsuleDim, epsilon);
-
-        var permutedOutput = Tensor<T>.FromGpuBuffer(backend, permutedOutputBuffer, permutedInput.Shape.ToArray(), GpuTensorRole.Intermediate, ownsBuffer: true);
-
-        // Build inverse permutation and permute back
-        var inversePermutation = new int[rank];
-        for (int i = 0; i < rank; i++)
+        OwnedBuffer permutedOutputBuffer = default;
+        Tensor<T>? permutedOutput = null;
+        try
         {
-            inversePermutation[permutation[i]] = i;
+            permutedOutputBuffer = AllocateFullyWrittenOutputBuffer(backend, permutedInput.Length);
+            backend.Squash(permutedInput.Buffer, permutedOutputBuffer.Buffer, permutedNumCapsules, permutedCapsuleDim, epsilon);
+            permutedOutput = DeferTensorResult<T>(backend, permutedOutputBuffer.Buffer, permutedInput.Length, permutedInput.Shape.ToArray());
+            permutedOutputBuffer.RelinquishOwnership();
+
+            // Build inverse permutation and permute back
+            var inversePermutation = new int[rank];
+            for (int i = 0; i < rank; i++)
+            {
+                inversePermutation[permutation[i]] = i;
+            }
+
+            return PermuteGpu(permutedOutput, inversePermutation);
         }
-
-        var result = PermuteGpu(permutedOutput, inversePermutation);
-
-        // Dispose intermediate tensors after permute completes
-        permutedInput.Dispose();
-        permutedOutput.Dispose();
-
-        return result;
+        finally
+        {
+            permutedOutputBuffer.DisposeAfterQueuedUse(backend);
+            permutedInput.Dispose();
+            permutedOutput?.Dispose();
+        }
     }
 
     /// <summary>
@@ -118,10 +132,19 @@ public partial class DirectGpuTensorEngine
             int capsuleDim = input.Shape[rank - 1];
             int numCapsules = input.Length / capsuleDim;
 
-            var gradInputBuffer = backend.AllocateBuffer(input.Length);
-            backend.SquashBackward(gradOutput.Buffer, input.Buffer, gradInputBuffer, numCapsules, capsuleDim, epsilon);
-
-            return Tensor<T>.FromGpuBuffer(backend, gradInputBuffer, input.Shape.ToArray(), GpuTensorRole.Gradient, ownsBuffer: true);
+            OwnedBuffer gradInputBuffer = default;
+            try
+            {
+                gradInputBuffer = AllocateFullyWrittenOutputBuffer(backend, input.Length);
+                backend.SquashBackward(gradOutput.Buffer, input.Buffer, gradInputBuffer.Buffer, numCapsules, capsuleDim, epsilon);
+                var resultLast = DeferTensorResult<T>(backend, gradInputBuffer.Buffer, input.Length, input.Shape.ToArray());
+                gradInputBuffer.RelinquishOwnership();
+                return resultLast;
+            }
+            finally
+            {
+                gradInputBuffer.DisposeAfterQueuedUse(backend);
+            }
         }
 
         // For squash backward over a non-last axis, permute to move axis to end
@@ -139,28 +162,33 @@ public partial class DirectGpuTensorEngine
         int permutedCapsuleDim = permutedInput.Shape[rank - 1];
         int permutedNumCapsules = permutedInput.Length / permutedCapsuleDim;
 
-        var permutedGradInputBuffer = backend.AllocateBuffer(permutedInput.Length);
-        backend.SquashBackward(permutedGradOutput.Buffer, permutedInput.Buffer, permutedGradInputBuffer,
-            permutedNumCapsules, permutedCapsuleDim, epsilon);
-
-        var permutedGradInput = Tensor<T>.FromGpuBuffer(backend, permutedGradInputBuffer, permutedInput.Shape.ToArray(),
-            GpuTensorRole.Intermediate, ownsBuffer: true);
-
-        // Build inverse permutation and permute back
-        var inversePermutation = new int[rank];
-        for (int i = 0; i < rank; i++)
+        OwnedBuffer permutedGradInputBuffer = default;
+        Tensor<T>? permutedGradInput = null;
+        try
         {
-            inversePermutation[permutation[i]] = i;
+            permutedGradInputBuffer = AllocateFullyWrittenOutputBuffer(backend, permutedInput.Length);
+            backend.SquashBackward(permutedGradOutput.Buffer, permutedInput.Buffer, permutedGradInputBuffer.Buffer,
+                permutedNumCapsules, permutedCapsuleDim, epsilon);
+            permutedGradInput = DeferTensorResult<T>(backend, permutedGradInputBuffer.Buffer, permutedInput.Length,
+                permutedInput.Shape.ToArray());
+            permutedGradInputBuffer.RelinquishOwnership();
+
+            // Build inverse permutation and permute back
+            var inversePermutation = new int[rank];
+            for (int i = 0; i < rank; i++)
+            {
+                inversePermutation[permutation[i]] = i;
+            }
+
+            return PermuteGpu(permutedGradInput, inversePermutation);
         }
-
-        var result = PermuteGpu(permutedGradInput, inversePermutation);
-
-        // Dispose intermediate tensors after permute completes
-        permutedGradOutput.Dispose();
-        permutedInput.Dispose();
-        permutedGradInput.Dispose();
-
-        return result;
+        finally
+        {
+            permutedGradInputBuffer.DisposeAfterQueuedUse(backend);
+            permutedGradOutput.Dispose();
+            permutedInput.Dispose();
+            permutedGradInput?.Dispose();
+        }
     }
 
     /// <summary>
@@ -193,10 +221,20 @@ public partial class DirectGpuTensorEngine
 
         // Initialize coupling logits (b_ij) to zero: [batch, inputCapsules, outputCapsules]
         int couplingsSize = batchSize * inputCapsules * outputCapsules;
-        var couplingsBuffer = backend.AllocateBuffer(couplingsSize);
-        backend.Fill(couplingsBuffer, 0.0f, couplingsSize);
-        Tensor<T> couplings = Tensor<T>.FromGpuBuffer(backend, couplingsBuffer,
-            [batchSize, inputCapsules, outputCapsules], GpuTensorRole.Intermediate, ownsBuffer: true);
+        Tensor<T> couplings;
+        OwnedBuffer couplingsBuffer = default;
+        try
+        {
+            couplingsBuffer = AllocateFullyWrittenOutputBuffer(backend, couplingsSize);
+            backend.Fill(couplingsBuffer.Buffer, 0.0f, couplingsSize);
+            couplings = DeferTensorResult<T>(backend, couplingsBuffer.Buffer, couplingsSize,
+                new[] { batchSize, inputCapsules, outputCapsules });
+            couplingsBuffer.RelinquishOwnership();
+        }
+        finally
+        {
+            couplingsBuffer.DisposeAfterQueuedUse(backend);
+        }
 
         Tensor<T>? output = null;
 
@@ -295,25 +333,26 @@ public partial class DirectGpuTensorEngine
         if (inputDim != weightsInputDim)
             throw new ArgumentException($"Input dim mismatch: input has {inputDim}, weights has {weightsInputDim}");
 
-        // Upload weights to GPU
-        using var weightsArrayLease = weights.LeaseReadMemory();
-        var weightsArray = ReadOnlyKernelArray.Of(weightsArrayLease.Memory);
-        var weightsData = new float[weights.Length];
-        for (int i = 0; i < weights.Length; i++)
-            weightsData[i] = Convert.ToSingle(weightsArray[i]);
-        using var weightsBuffer = backend.AllocateBuffer(weightsData);
-
-        // Allocate output: [batch, inputCapsules, outputCapsules, outputDim]
+        // Reuse resident GPU weights directly when available (no host readback or per-element float conversion).
+        var weightsContiguous = weights.IsContiguous ? weights : weights.Contiguous();
         int outputSize = batchSize * inputCapsules * outputCapsules * outputDim;
-        var outputBuffer = backend.AllocateBuffer(outputSize);
-
-        // Call the GPU kernel which parallelizes across all output elements
-        backend.CapsulePredictions(input.Buffer, weightsBuffer, outputBuffer,
-            batchSize, inputCapsules, inputDim, outputCapsules, outputDim);
-
-        return Tensor<T>.FromGpuBuffer(backend, outputBuffer,
-            [batchSize, inputCapsules, outputCapsules, outputDim],
-            GpuTensorRole.Intermediate, ownsBuffer: true);
+        OwnedBuffer weightsBuffer = default, outputBuffer = default;
+        try
+        {
+            weightsBuffer = GetWeightBufferPreferResident(backend, weightsContiguous, PersistentTensorRole.Weights);
+            outputBuffer = AllocateFullyWrittenOutputBuffer(backend, outputSize);
+            backend.CapsulePredictions(input.Buffer, weightsBuffer.Buffer, outputBuffer.Buffer,
+                batchSize, inputCapsules, inputDim, outputCapsules, outputDim);
+            var result = DeferTensorResult<T>(backend, outputBuffer.Buffer, outputSize,
+                new[] { batchSize, inputCapsules, outputCapsules, outputDim });
+            outputBuffer.RelinquishOwnership();
+            return result;
+        }
+        finally
+        {
+            outputBuffer.DisposeAfterQueuedUse(backend);
+            weightsBuffer.DisposeAfterQueuedUse(backend);
+        }
     }
 
     /// <summary>
@@ -338,17 +377,22 @@ public partial class DirectGpuTensorEngine
         int inputCapsules = input.Shape[1];
         int inputDim = input.Shape[2];
 
-        // Allocate output: [batch, inputCapsules, outputCapsules, outputDim]
         int outputSize = batchSize * inputCapsules * outputCapsules * outputDim;
-        var outputBuffer = backend.AllocateBuffer(outputSize);
-
-        // Call the GPU kernel which parallelizes across all output elements
-        backend.CapsulePredictions(input.Buffer, weightsBuffer, outputBuffer,
-            batchSize, inputCapsules, inputDim, outputCapsules, outputDim);
-
-        return Tensor<T>.FromGpuBuffer(backend, outputBuffer,
-            [batchSize, inputCapsules, outputCapsules, outputDim],
-            GpuTensorRole.Intermediate, ownsBuffer: true);
+        OwnedBuffer outputBuffer = default;
+        try
+        {
+            outputBuffer = AllocateFullyWrittenOutputBuffer(backend, outputSize);
+            backend.CapsulePredictions(input.Buffer, weightsBuffer, outputBuffer.Buffer,
+                batchSize, inputCapsules, inputDim, outputCapsules, outputDim);
+            var result = DeferTensorResult<T>(backend, outputBuffer.Buffer, outputSize,
+                new[] { batchSize, inputCapsules, outputCapsules, outputDim });
+            outputBuffer.RelinquishOwnership();
+            return result;
+        }
+        finally
+        {
+            outputBuffer.DisposeAfterQueuedUse(backend);
+        }
     }
 
     /// <summary>
@@ -392,25 +436,26 @@ public partial class DirectGpuTensorEngine
         if (inputDim != weightsInputDim)
             throw new ArgumentException($"Input dim mismatch: input has {inputDim}, weights has {weightsInputDim}");
 
-        // Upload weights to GPU
-        using var weightsArrayLease = weights.LeaseReadMemory();
-        var weightsArray = ReadOnlyKernelArray.Of(weightsArrayLease.Memory);
-        var weightsData = new float[weights.Length];
-        for (int i = 0; i < weights.Length; i++)
-            weightsData[i] = Convert.ToSingle(weightsArray[i]);
-        using var weightsBuffer = backend.AllocateBuffer(weightsData);
-
-        // Allocate output: [batch, inputCapsules, numCapsules, capsuleDim]
+        // Reuse resident GPU weights directly when available (no host readback or per-element float conversion).
+        var weightsContiguous = weights.IsContiguous ? weights : weights.Contiguous();
         int outputSize = batchSize * inputCapsules * numCapsules * capsuleDim;
-        var outputBuffer = backend.AllocateBuffer(outputSize);
-
-        // Call the GPU kernel which parallelizes across all output elements
-        backend.CapsuleTransform(input.Buffer, weightsBuffer, outputBuffer,
-            batchSize, inputCapsules, inputDim, numCapsules, capsuleDim);
-
-        return Tensor<T>.FromGpuBuffer(backend, outputBuffer,
-            [batchSize, inputCapsules, numCapsules, capsuleDim],
-            GpuTensorRole.Intermediate, ownsBuffer: true);
+        OwnedBuffer weightsBuffer = default, outputBuffer = default;
+        try
+        {
+            weightsBuffer = GetWeightBufferPreferResident(backend, weightsContiguous, PersistentTensorRole.Weights);
+            outputBuffer = AllocateFullyWrittenOutputBuffer(backend, outputSize);
+            backend.CapsuleTransform(input.Buffer, weightsBuffer.Buffer, outputBuffer.Buffer,
+                batchSize, inputCapsules, inputDim, numCapsules, capsuleDim);
+            var result = DeferTensorResult<T>(backend, outputBuffer.Buffer, outputSize,
+                new[] { batchSize, inputCapsules, numCapsules, capsuleDim });
+            outputBuffer.RelinquishOwnership();
+            return result;
+        }
+        finally
+        {
+            outputBuffer.DisposeAfterQueuedUse(backend);
+            weightsBuffer.DisposeAfterQueuedUse(backend);
+        }
     }
 
     /// <summary>
@@ -435,17 +480,22 @@ public partial class DirectGpuTensorEngine
         int inputCapsules = input.Shape[1];
         int inputDim = input.Shape[2];
 
-        // Allocate output: [batch, inputCapsules, numCapsules, capsuleDim]
         int outputSize = batchSize * inputCapsules * numCapsules * capsuleDim;
-        var outputBuffer = backend.AllocateBuffer(outputSize);
-
-        // Call the GPU kernel which parallelizes across all output elements
-        backend.CapsuleTransform(input.Buffer, weightsBuffer, outputBuffer,
-            batchSize, inputCapsules, inputDim, numCapsules, capsuleDim);
-
-        return Tensor<T>.FromGpuBuffer(backend, outputBuffer,
-            [batchSize, inputCapsules, numCapsules, capsuleDim],
-            GpuTensorRole.Intermediate, ownsBuffer: true);
+        OwnedBuffer outputBuffer = default;
+        try
+        {
+            outputBuffer = AllocateFullyWrittenOutputBuffer(backend, outputSize);
+            backend.CapsuleTransform(input.Buffer, weightsBuffer, outputBuffer.Buffer,
+                batchSize, inputCapsules, inputDim, numCapsules, capsuleDim);
+            var result = DeferTensorResult<T>(backend, outputBuffer.Buffer, outputSize,
+                new[] { batchSize, inputCapsules, numCapsules, capsuleDim });
+            outputBuffer.RelinquishOwnership();
+            return result;
+        }
+        finally
+        {
+            outputBuffer.DisposeAfterQueuedUse(backend);
+        }
     }
 
     /// <summary>
@@ -478,81 +528,79 @@ public partial class DirectGpuTensorEngine
 
         // Initialize coupling coefficients to uniform: [batch, inputCapsules, numCapsules]
         int couplingsSize = batchSize * inputCapsules * numCapsules;
-        var couplingsBuffer = backend.AllocateBuffer(couplingsSize);
-        float uniformCoeff = 1.0f / numCapsules;
-        backend.Fill(couplingsBuffer, uniformCoeff, couplingsSize);
-
-        Tensor<T> couplings = Tensor<T>.FromGpuBuffer(backend, couplingsBuffer,
-            [batchSize, inputCapsules, numCapsules], GpuTensorRole.Intermediate, ownsBuffer: true);
-
-        // Upload bias to GPU (reshape from [numCapsules*capsuleDim] to [1, numCapsules, capsuleDim])
-        var biasArray = bias.ToArray();
-        var biasData = new float[bias.Length];
-        for (int i = 0; i < bias.Length; i++)
-            biasData[i] = Convert.ToSingle(biasArray[i]);
-        using var biasBuffer = backend.AllocateBuffer(biasData);
-        var biasGpu = Tensor<T>.FromGpuBuffer(backend, biasBuffer,
-            [1, numCapsules, capsuleDim], GpuTensorRole.Bias, ownsBuffer: false);
-
-        Tensor<T>? output = null;
-
-        for (int iter = 0; iter < numIterations; iter++)
+        var biasContiguous = bias.IsContiguous ? bias : bias.Contiguous();
+        OwnedBuffer couplingsBuffer = default, biasBuffer = default;
+        Tensor<T>? couplings = null;
+        try
         {
-            // Step 1: Softmax over numCapsules (axis 2) to normalize couplings
-            var routingWeights = SoftmaxAxisGpu(couplings, axis: 2);
+            couplingsBuffer = AllocateFullyWrittenOutputBuffer(backend, couplingsSize);
+            float uniformCoeff = 1.0f / numCapsules;
+            backend.Fill(couplingsBuffer.Buffer, uniformCoeff, couplingsSize);
+            couplings = DeferTensorResult<T>(backend, couplingsBuffer.Buffer, couplingsSize,
+                new[] { batchSize, inputCapsules, numCapsules });
+            couplingsBuffer.RelinquishOwnership();
 
-            // Step 2: Weighted sum of transformed inputs
-            // routingWeights: [B, I, J] -> expand to [B, I, J, 1]
-            // transformedInput: [B, I, J, D]
-            var routingExpanded = ReshapeGpu(routingWeights, [batchSize, inputCapsules, numCapsules, 1]);
-            var weightedPred = MultiplyGpu(transformedInput, routingExpanded);
+            // Reuse resident GPU bias directly when available (reshape [numCapsules*capsuleDim] -> [1, numCapsules, capsuleDim]).
+            biasBuffer = GetWeightBufferPreferResident(backend, biasContiguous, PersistentTensorRole.Biases);
+            var biasGpu = Tensor<T>.FromGpuBuffer(backend, biasBuffer.Buffer,
+                new[] { 1, numCapsules, capsuleDim }, GpuTensorRole.Bias, ownsBuffer: false);
 
-            // Step 3: Sum over input capsules (axis 1) to get s_j: [B, J, D]
-            var weightedSum = SumAxisGpu(weightedPred, axis: 1);
+            Tensor<T>? output = null;
 
-            // Step 4: Add bias: [B, J, D] + [1, J, D]
-            var withBias = AddGpu(weightedSum, biasGpu);
-
-            // Step 5: Squash activation - dispose old output before reassignment
-            var newOutput = SquashGpu(withBias, axis: -1, epsilon);
-            output?.Dispose();
-            output = newOutput;
-
-            // Step 6: Update couplings (except on last iteration)
-            if (iter < numIterations - 1)
+            for (int iter = 0; iter < numIterations; iter++)
             {
-                // Agreement = transformedInput dot output
-                // transformedInput: [B, I, J, D], output: [B, J, D] -> expand to [B, 1, J, D]
-                var outputExpanded = ReshapeGpu(output, [batchSize, 1, numCapsules, capsuleDim]);
-                var agreement = MultiplyGpu(transformedInput, outputExpanded);
-                var agreementSum = SumAxisGpu(agreement, axis: 3); // [B, I, J]
+                // Step 1: Softmax over numCapsules (axis 2) to normalize couplings
+                var routingWeights = SoftmaxAxisGpu(couplings, axis: 2);
 
-                // couplings += agreement - dispose old couplings before reassignment
-                var oldCouplings = couplings;
-                couplings = AddGpu(couplings, agreementSum);
-                oldCouplings.Dispose();
+                // Step 2: Weighted sum of transformed inputs
+                var routingExpanded = ReshapeGpu(routingWeights, new[] { batchSize, inputCapsules, numCapsules, 1 });
+                var weightedPred = MultiplyGpu(transformedInput, routingExpanded);
 
-                // Dispose intermediate tensors from agreement computation
-                outputExpanded.Dispose();
-                agreement.Dispose();
-                agreementSum.Dispose();
+                // Step 3: Sum over input capsules (axis 1) to get s_j: [B, J, D]
+                var weightedSum = SumAxisGpu(weightedPred, axis: 1);
+
+                // Step 4: Add bias: [B, J, D] + [1, J, D]
+                var withBias = AddGpu(weightedSum, biasGpu);
+
+                // Step 5: Squash activation - dispose old output before reassignment
+                var newOutput = SquashGpu(withBias, axis: -1, epsilon);
+                output?.Dispose();
+                output = newOutput;
+
+                // Step 6: Update couplings (except on last iteration)
+                if (iter < numIterations - 1)
+                {
+                    var outputExpanded = ReshapeGpu(output, new[] { batchSize, 1, numCapsules, capsuleDim });
+                    var agreement = MultiplyGpu(transformedInput, outputExpanded);
+                    var agreementSum = SumAxisGpu(agreement, axis: 3);
+
+                    var oldCouplings = couplings;
+                    couplings = AddGpu(couplings, agreementSum);
+                    oldCouplings.Dispose();
+
+                    outputExpanded.Dispose();
+                    agreement.Dispose();
+                    agreementSum.Dispose();
+                }
+
+                routingWeights.Dispose();
+                routingExpanded.Dispose();
+                weightedPred.Dispose();
+                weightedSum.Dispose();
+                withBias.Dispose();
             }
 
-            // Dispose intermediate tensors
-            routingWeights.Dispose();
-            routingExpanded.Dispose();
-            weightedPred.Dispose();
-            weightedSum.Dispose();
-            withBias.Dispose();
+            if (output is null)
+                throw new InvalidOperationException("Capsule routing failed to produce output. This indicates numIterations was 0 or an internal error occurred.");
+
+            return output;
         }
-
-        if (output is null)
-            throw new InvalidOperationException("Capsule routing failed to produce output. This indicates numIterations was 0 or an internal error occurred.");
-
-        // Dispose the couplings tensor as it is only used internally for routing
-        couplings.Dispose();
-
-        return output;
+        finally
+        {
+            couplings?.Dispose();
+            biasBuffer.DisposeAfterQueuedUse(backend);
+            couplingsBuffer.DisposeAfterQueuedUse(backend);
+        }
     }
 
     /// <summary>

@@ -31,31 +31,30 @@ public partial class DirectGpuTensorEngine
             return base.TensorFastWalshHadamard(input, blockSize, axis);
 
         Tensor<T> result;
+        OwnedBuffer source = default, output = default;
         try
         {
-            using var source = GetOrAllocateBuffer(backend, input);
-            var output = AllocateOutputBuffer(backend, length);
-            try
+            source = GetOrAllocateBuffer(backend, input);
+            output = AllocateFullyWrittenOutputBuffer(backend, length);
+            if (!fwht.TryFastWalshHadamardOutOfPlace(source.Buffer, output.Buffer, outer, axisLen, inner, blockSize))
             {
-                if (!fwht.TryFastWalshHadamardOutOfPlace(source.Buffer, output.Buffer, outer, axisLen, inner, blockSize))
-                {
-                    backend.Copy(source.Buffer, output.Buffer, length);
-                    fwht.FastWalshHadamard(output.Buffer, outer, axisLen, inner, blockSize);
-                }
-                result = DeferTensorResult<T>(backend, output.Buffer, length, (int[])input._shape.Clone());
-                output.RelinquishOwnership();
+                backend.Copy(source.Buffer, output.Buffer, length);
+                fwht.FastWalshHadamard(output.Buffer, outer, axisLen, inner, blockSize);
             }
-            catch
-            {
-                output.Dispose();
-                throw;
-            }
+            result = DeferTensorResult<T>(backend, output.Buffer, length, (int[])input._shape.Clone());
+            output.RelinquishOwnership();
         }
         catch (NotSupportedException capabilityGap)
         {
             // A device whose stage kernel did not compile reports the gap and runs the transform on the CPU.
             GpuLaunchProbe.OnFallback("TensorFastWalshHadamard", capabilityGap);
+            if (ThrowOnGpuKernelFallback) throw;
             return base.TensorFastWalshHadamard(input, blockSize, axis);
+        }
+        finally
+        {
+            output.DisposeAfterQueuedUse(backend);
+            source.DisposeAfterQueuedUse(backend);
         }
 
         DifferentiableOps.RecordUnary(

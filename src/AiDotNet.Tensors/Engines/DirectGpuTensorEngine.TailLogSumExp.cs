@@ -86,25 +86,32 @@ public partial class DirectGpuTensorEngine
         bool published = false;
         try
         {
-            using var xBuf = GetOrAllocateBuffer(backend, xContig);
-            using var idxBuf = GetOrAllocateInt32IndexBuffer(backend, idxContig, originalIndices: topIndices, upperBound: cols);
-            using var tailBuf = AllocateFullyWrittenOutputBuffer(backend, rows);
-            if (!cap.TryTailLogSumExpForward(xBuf.Buffer, idxBuf.Buffer, tailBuf.Buffer, rows, cols, k))
+            using var xBuf = new QueuedLease(backend, GetOrAllocateBuffer(backend, xContig));
+            using var idxBuf = new QueuedLease(backend, GetOrAllocateInt32IndexBuffer(backend, idxContig, originalIndices: topIndices, upperBound: cols));
+            var tailBuf = AllocateFullyWrittenOutputBuffer(backend, rows);
+            try
             {
-                DeclineTailLogSumExp("TailLogSumExp", backend, null);
-                return null;
-            }
+                if (!cap.TryTailLogSumExpForward(xBuf.Buffer, idxBuf.Buffer, tailBuf.Buffer, rows, cols, k))
+                {
+                    DeclineTailLogSumExp("TailLogSumExp", backend, null);
+                    return null;
+                }
 
-            var result = DeferTensorResult<T>(backend, tailBuf.Buffer, rows, new[] { rows, 1 });
-            tailBuf.RelinquishOwnership();
-            if (DifferentiableOps.IsRecording<T>())
-            {
-                snapIdx = SnapshotIndices(backend, idxContig);
-                DifferentiableOps.RecordIfActive(
-                    "TailLogSumExp", result, new[] { logProbs }, TailLogSumExpBackward<T>, new object[] { snapIdx });
-                published = true;
+                var result = DeferTensorResult<T>(backend, tailBuf.Buffer, rows, new[] { rows, 1 });
+                tailBuf.RelinquishOwnership();
+                if (DifferentiableOps.IsRecording<T>())
+                {
+                    snapIdx = SnapshotIndices(backend, idxContig);
+                    DifferentiableOps.RecordIfActive(
+                        "TailLogSumExp", result, new[] { logProbs }, TailLogSumExpBackward<T>, new object[] { snapIdx });
+                    published = true;
+                }
+                return result;
             }
-            return result;
+            finally
+            {
+                tailBuf.DisposeAfterQueuedUse(backend);
+            }
         }
         catch (Exception ex) when (ex is not OutOfMemoryException && !ThrowOnGpuKernelFallback)
         {
@@ -138,20 +145,27 @@ public partial class DirectGpuTensorEngine
         var gContig = gradTail.IsContiguous ? gradTail : gradTail.Contiguous();
         try
         {
-            using var xBuf = GetOrAllocateBuffer(backend, xContig);
-            using var idxBuf = GetOrAllocateInt32IndexBuffer(backend, idxContig, originalIndices: topIndices, upperBound: cols);
-            using var tBuf = GetOrAllocateBuffer(backend, tContig);
-            using var gBuf = GetOrAllocateBuffer(backend, gContig);
-            using var dxBuf = AllocateFullyWrittenOutputBuffer(backend, logProbs.Length);
-            if (!cap.TryTailLogSumExpBackward(xBuf.Buffer, idxBuf.Buffer, tBuf.Buffer, gBuf.Buffer, dxBuf.Buffer, rows, cols, k))
+            using var xBuf = new QueuedLease(backend, GetOrAllocateBuffer(backend, xContig));
+            using var idxBuf = new QueuedLease(backend, GetOrAllocateInt32IndexBuffer(backend, idxContig, originalIndices: topIndices, upperBound: cols));
+            using var tBuf = new QueuedLease(backend, GetOrAllocateBuffer(backend, tContig));
+            using var gBuf = new QueuedLease(backend, GetOrAllocateBuffer(backend, gContig));
+            var dxBuf = AllocateFullyWrittenOutputBuffer(backend, logProbs.Length);
+            try
             {
-                DeclineTailLogSumExp("TailLogSumExpGradient", backend, null);
-                return null;
-            }
+                if (!cap.TryTailLogSumExpBackward(xBuf.Buffer, idxBuf.Buffer, tBuf.Buffer, gBuf.Buffer, dxBuf.Buffer, rows, cols, k))
+                {
+                    DeclineTailLogSumExp("TailLogSumExpGradient", backend, null);
+                    return null;
+                }
 
-            var grad = DeferTensorResult<T>(backend, dxBuf.Buffer, logProbs.Length, new[] { rows, cols });
-            dxBuf.RelinquishOwnership();
-            return grad;
+                var grad = DeferTensorResult<T>(backend, dxBuf.Buffer, logProbs.Length, new[] { rows, cols });
+                dxBuf.RelinquishOwnership();
+                return grad;
+            }
+            finally
+            {
+                dxBuf.DisposeAfterQueuedUse(backend);
+            }
         }
         catch (Exception ex) when (ex is not OutOfMemoryException && !ThrowOnGpuKernelFallback)
         {

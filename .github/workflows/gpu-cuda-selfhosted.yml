@@ -364,6 +364,16 @@ jobs:
         $venv = Join-Path $env:GITHUB_WORKSPACE 'pyenv'
         $marker = Join-Path $venv ('ok-' + ((($pins + (Split-Path $index -Leaf) + "py$pythonVersion") -join '_') -replace '[^A-Za-z0-9_.]', '-'))
         $py = Join-Path $venv 'Scripts\python.exe'
+        # A venv records its base interpreter's absolute path (pyvenv.cfg). When the runner's work directory moves
+        # (e.g. _work -> _work2) the marker survives but the base does not, and every `$py` call prints nothing, so
+        # the marker alone is not proof of a usable venv: probe it, and rebuild when the probe fails.
+        if (Test-Path $marker) {
+          $probe = if (Test-Path $py) { & $py -I -c 'import torch; print(torch.cuda.is_available())' 2>$null } else { $null }
+          if ($LASTEXITCODE -ne 0 -or -not "$probe".Trim()) {
+            Write-Output "::warning::The cached venv at $venv cannot import torch (its base interpreter moved or is missing); rebuilding it."
+            Remove-Item -Recurse -Force $venv
+          }
+        }
         if (-not (Test-Path $marker)) {
           $base = $null
           if (Get-Command py -ErrorAction SilentlyContinue) {
@@ -374,6 +384,14 @@ jobs:
             $uvRoot = Join-Path $env:GITHUB_WORKSPACE 'uv'
             $uvVenv = Join-Path $uvRoot 'tool'
             $uv = Join-Path $uvVenv 'Scripts\uv.exe'
+            # The uv tool venv has the same moved-base failure mode: rebuild it when uv cannot run.
+            if (Test-Path $uv) {
+              & $uv --version *> $null
+              if ($LASTEXITCODE -ne 0) {
+                Write-Output "::warning::The uv tool environment at $uvVenv cannot run uv; rebuilding it."
+                Remove-Item -Recurse -Force $uvVenv
+              }
+            }
             if (-not (Test-Path $uv)) {
               python -m venv $uvVenv
               if ($LASTEXITCODE -ne 0) { Write-Output "::error::Creating the uv tool environment failed."; exit 1 }
@@ -384,6 +402,18 @@ jobs:
             & $uv python install $pythonVersion
             if ($LASTEXITCODE -ne 0) { Write-Output "::error::uv could not install Python $pythonVersion."; exit 1 }
             $base = "$(& $uv python find $pythonVersion)".Trim()
+            if ($LASTEXITCODE -eq 0 -and $base) {
+              & $base -I -c 'import sys' *> $null
+              if ($LASTEXITCODE -ne 0) { $base = $null }
+            } else { $base = $null }
+            if (-not $base) {
+              # A uv-managed Python that no longer runs (moved or partially deleted): reinstall it from scratch.
+              Write-Output "::warning::uv's Python $pythonVersion under $env:UV_PYTHON_INSTALL_DIR does not run; reinstalling it."
+              Remove-Item -Recurse -Force $env:UV_PYTHON_INSTALL_DIR -ErrorAction SilentlyContinue
+              & $uv python install $pythonVersion
+              if ($LASTEXITCODE -ne 0) { Write-Output "::error::uv could not reinstall Python $pythonVersion."; exit 1 }
+              $base = "$(& $uv python find $pythonVersion)".Trim()
+            }
             if ($LASTEXITCODE -ne 0 -or -not $base) { Write-Output "::error::uv installed Python $pythonVersion but cannot find it."; exit 1 }
           }
           Write-Output "Building the venv from $base"

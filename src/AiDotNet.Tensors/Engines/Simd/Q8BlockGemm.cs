@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using static AiDotNet.Tensors.Compatibility.MethodImplHelper;
 #if NET5_0_OR_GREATER
@@ -104,17 +105,27 @@ public static class Q8BlockGemm
 
         // Only the activation is quantized per call (it changes every forward); it is small (M·K) relative to
         // the frozen N·K weight, which is used in place with no copy.
-        var actQs = new sbyte[m * k];
-        var actScales = new float[m * bpr];
-        QuantizeRows(activations, m, k, actQs, actScales);
+        int actLen = m * k;
+        int scaleLen = m * bpr;
+        var actQs = ArrayPool<sbyte>.Shared.Rent(actLen);
+        var actScales = ArrayPool<float>.Shared.Rent(scaleLen);
+        try
+        {
+            QuantizeRows(activations, m, k, actQs.AsSpan(0, actLen), actScales.AsSpan(0, scaleLen));
 
-        // Parallelize over M rows: each row computes its full output vector with the dot accumulator held in
-        // a register and written once (good output locality). Bandwidth-bound: beats fp32 BLAS at small M
-        // (decode) where each weight byte is read once. At large M (prefill) fp32 BLAS's 2D register tiling
-        // wins — callers gate this kernel to small M. A competitive large-M int8 path needs a 2D-tiled
-        // microkernel (tracked separately).
-        AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(
-            0, m, (long)m * n * k, i => RowProduct(actQs, actScales, weightQs, weightScales, output, i, k, n, bpr));
+            // Parallelize over M rows: each row computes its full output vector with the dot accumulator held in
+            // a register and written once (good output locality). Bandwidth-bound: beats fp32 BLAS at small M
+            // (decode) where each weight byte is read once. At large M (prefill) fp32 BLAS's 2D register tiling
+            // wins — callers gate this kernel to small M. A competitive large-M int8 path needs a 2D-tiled
+            // microkernel (tracked separately).
+            AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(
+                0, m, (long)m * n * k, i => RowProduct(actQs, actScales, weightQs, weightScales, output, i, k, n, bpr));
+        }
+        finally
+        {
+            ArrayPool<sbyte>.Shared.Return(actQs);
+            ArrayPool<float>.Shared.Return(actScales);
+        }
     }
 
 #if NET5_0_OR_GREATER

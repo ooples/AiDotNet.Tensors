@@ -87,12 +87,19 @@ public partial class DirectGpuTensorEngine
         {
             try
             {
-                var gi = UploadTensorRaw(backend, input);
-                var gb = UploadTensorRaw(backend, baseOutput);
-                using var ga = GetWeightBufferPreferResident(backend, loraA, PersistentTensorRole.Weights);
-                using var glb = GetWeightBufferPreferResident(backend, loraB, PersistentTensorRole.Weights);
-                var go = GetOrCreateResidentBuffer(backend, output, batch * outFeat);
-                fusedBackend.FusedLoRAForward(gi, gb, ga.Buffer, glb.Buffer, go, batch, inFeat, rank, outFeat, scaling);
+                output.EnsureOwnedForDeviceWrite();
+                using var gi = new QueuedLease(backend, ResidentStepActive
+                    ? GetResidentOrPersistentInputBuffer(backend, input)
+                    : GetOrAllocateContiguousInputBuffer(backend, input));
+                using var gb = new QueuedLease(backend, ResidentStepActive
+                    ? GetResidentOrPersistentInputBuffer(backend, baseOutput)
+                    : GetOrAllocateContiguousInputBuffer(backend, baseOutput));
+                using var ga = new QueuedLease(backend, GetWeightBufferPreferResident(backend, loraA, PersistentTensorRole.Weights));
+                using var glb = new QueuedLease(backend, GetWeightBufferPreferResident(backend, loraB, PersistentTensorRole.Weights));
+                var go = GetOrCreateResidentBuffer(backend, output, batch * outFeat, fullyWritten: true);
+                fusedBackend.FusedLoRAForward(gi.Buffer, gb.Buffer, ga.Buffer, glb.Buffer, go, batch, inFeat, rank, outFeat, scaling);
+                ResidentSyncCheck("FusedLoRAForwardInto");
+                output.IncrementVersion();
                 BindResidentBuffer(output, go, backend);
                 return;
             }
@@ -149,10 +156,17 @@ public partial class DirectGpuTensorEngine
         {
             try
             {
-                var gx = UploadTensorRaw(backend, xT);
-                var ge = UploadTensorRaw(backend, epsilonTheta);
-                var go = GetOrCreateResidentBuffer(backend, output, xT.Length);
-                fusedBackend.FusedDDIMStep(gx, ge, go, xT.Length, alphaBarT, alphaBarTMinus1);
+                output.EnsureOwnedForDeviceWrite();
+                using var gx = new QueuedLease(backend, ResidentStepActive
+                    ? GetResidentOrPersistentInputBuffer(backend, xT)
+                    : GetOrAllocateContiguousInputBuffer(backend, xT));
+                using var ge = new QueuedLease(backend, ResidentStepActive
+                    ? GetResidentOrPersistentInputBuffer(backend, epsilonTheta)
+                    : GetOrAllocateContiguousInputBuffer(backend, epsilonTheta));
+                var go = GetOrCreateResidentBuffer(backend, output, xT.Length, fullyWritten: true);
+                fusedBackend.FusedDDIMStep(gx.Buffer, ge.Buffer, go, xT.Length, alphaBarT, alphaBarTMinus1);
+                ResidentSyncCheck("FusedDDIMStepInto");
+                output.IncrementVersion();
                 BindResidentBuffer(output, go, backend);
                 return;
             }
@@ -206,16 +220,16 @@ public partial class DirectGpuTensorEngine
             try
             {
                 output.EnsureOwnedForDeviceWrite();
-                using var gi = ResidentStepActive
+                using var gi = new QueuedLease(backend, ResidentStepActive
                     ? GetResidentOrPersistentInputBuffer(backend, input)
-                    : GetOrAllocateContiguousInputBuffer(backend, input);
+                    : GetOrAllocateContiguousInputBuffer(backend, input));
                 // A CSR with no non-zeros (an all-zero weight, e.g. a zero-initialized projection traced into a
                 // compiled plan) has an empty values tensor: the weight cache binds the shared zero buffer for it.
-                using var gv = GetWeightBufferPreferResident(backend, sparseValues, PersistentTensorRole.Weights);
+                using var gv = new QueuedLease(backend, GetWeightBufferPreferResident(backend, sparseValues, PersistentTensorRole.Weights));
                 var csrBuf = GetOrCreatePackedCsrBuffer(backend, sparseRowOffsets, sparseColIndices, nnz);
-                using var biasHandle = bias is not null
+                using var biasHandle = new QueuedLease(backend, bias is not null
                     ? GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases)
-                    : default;
+                    : default);
                 var gb = bias is not null ? biasHandle.Buffer : GetOrCreateZeroScalarBuffer(backend);
                 var go = GetOrCreateResidentBuffer(backend, output, batch * outFeat, fullyWritten: true);
 
@@ -255,13 +269,13 @@ public partial class DirectGpuTensorEngine
             try
             {
                 output.EnsureOwnedForDeviceWrite();
-                using var gi = ResidentStepActive
+                using var gi = new QueuedLease(backend, ResidentStepActive
                     ? GetResidentOrPersistentInputBuffer(backend, input)
-                    : GetOrAllocateContiguousInputBuffer(backend, input);
-                using var gw = GetWeightBufferPreferResident(backend, weights, PersistentTensorRole.Weights);
-                using var biasHandle = bias is not null
+                    : GetOrAllocateContiguousInputBuffer(backend, input));
+                using var gw = new QueuedLease(backend, GetWeightBufferPreferResident(backend, weights, PersistentTensorRole.Weights));
+                using var biasHandle = new QueuedLease(backend, bias is not null
                     ? GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases)
-                    : default;
+                    : default);
                 var go = GetOrCreateResidentBuffer(backend, output, batch * outFeat, fullyWritten: true);
                 if (bias is null)
                 {

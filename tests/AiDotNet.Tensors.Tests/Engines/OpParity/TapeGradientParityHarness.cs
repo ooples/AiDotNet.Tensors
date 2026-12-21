@@ -67,6 +67,13 @@ public static class TapeGradientParityHarness
             ["FusedLinearCrossEntropyWithLogits"] = "The direct-GPU fused kernels do not yet expose a "
                         + "tape-compatible backward. The GPU override rejects tape-active execution explicitly "
                         + "instead of silently downloading logits through CpuEngine.",
+            ["TensorNormal"] = "GPU draws epsilon from Philox under a tape while CPU uses System.Random, "
+                        + "so d/d(std) = grad * epsilon differs across backends even when std == 0. "
+                        + "Reparameterization differentiates through TensorAdd(mean, TensorMultiply(std, epsilon)).",
+            ["TensorAlphaDropout"] = "GPU draws the keep mask from Philox under a tape while CPU uses System.Random, "
+                        + "so d/dx differs across backends even for saturated inputs. Verified directly against "
+                        + "the device mask in GpuGeneralAndServingWave6Tests.",
+            ["TensorFeatureAlphaDropout"] = "As TensorAlphaDropout.",
 
             // Measured legacy debt exposed by replacing partial content intersection with complete contract
             // identity matching. These entries keep the rollout baseline-and-ratchet: every operator not named

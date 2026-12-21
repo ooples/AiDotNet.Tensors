@@ -32,18 +32,26 @@ public partial class DirectGpuTensorEngine
         if (backend is IGpuGraphCapture capture && capture.IsStreamCapturing()) return false;
         try
         {
-            using var source = GetOrAllocateBuffer(backend, input);
-            using var biases = GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases);
-            using var destination = AllocateFullyWrittenOutputBuffer(backend, input.Length);
-            int spatial = input.Length / checked(batch * channels);
-            if (!fused.TryChannelBiasLeaky(source.Buffer, biases.Buffer, destination.Buffer, batch, channels, spatial, slope))
-                return false;
-            output = DeferTensorResult<T>(backend, destination.Buffer, input.Length, input.Shape.ToArray());
-            destination.RelinquishOwnership();
-            return true;
+            using var source = new QueuedLease(backend, GetOrAllocateBuffer(backend, input));
+            using var biases = new QueuedLease(backend, GetWeightBufferPreferResident(backend, bias, PersistentTensorRole.Biases));
+            var destination = AllocateFullyWrittenOutputBuffer(backend, input.Length);
+            try
+            {
+                int spatial = input.Length / checked(batch * channels);
+                if (!fused.TryChannelBiasLeaky(source.Buffer, biases.Buffer, destination.Buffer, batch, channels, spatial, slope))
+                    return false;
+                output = DeferTensorResult<T>(backend, destination.Buffer, input.Length, input.Shape.ToArray());
+                destination.RelinquishOwnership();
+                return true;
+            }
+            finally
+            {
+                destination.DisposeAfterQueuedUse(backend);
+            }
         }
         catch (NotSupportedException capabilityGap)
         {
+            if (ThrowOnGpuKernelFallback) throw;
             GpuLaunchProbe.OnFallback("ChannelBiasLeakyInference", capabilityGap);
             return false;
         }

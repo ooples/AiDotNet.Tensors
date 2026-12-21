@@ -1,5 +1,6 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Linq;
 using AiDotNet.Tensors.Engines.DirectGpu;
@@ -42,10 +43,11 @@ namespace AiDotNet.Tensors.Ann
 
         private float[]? _coarse;                 // [nlist * dim] IVF centroids
         private float[]? _pqCodebooks;            // [m * ksub * dsub]
-        private readonly List<float[]> _flatVectors = new(); // Flat/IVF: raw vectors
+        private float[]? _flatBuffer;             // Flat/IVF: contiguous [capacity * dim] storage
         private readonly List<long> _ids = new();
         private readonly List<int> _listOf = new();          // IVF: coarse list per stored vector
         private byte[]? _codes;                              // PQ/IVFPQ: [count * m]
+        private readonly int[] _singleAssign = new int[1];
         private int _count;
         private bool _trained;
         private IDirectGpuBackend? _gpu;                     // optional GPU backend for fused ANN kernels
@@ -98,34 +100,86 @@ namespace AiDotNet.Tensors.Ann
             _trained = true;
         }
 
+        /// <summary>Test hook: makes the next <see cref="Add"/> fail after its storage work and before it commits.</summary>
+        internal bool FailNextAddBeforeCommitForTesting { get; set; }
+
         /// <summary>Adds one vector (must already be trained for IVF/PQ/IVFPQ).</summary>
+        /// <remarks>
+        /// Every fallible step (list-capacity reservation, storage growth, coarse assignment, PQ encoding)
+        /// runs before any metadata changes. Vector and code slots at index <c>Count</c> are invisible until
+        /// <c>_count</c> advances, so a failed add leaves ids, list assignments, storage and count consistent.
+        /// </remarks>
         public void Add(long id, float[] vector)
         {
+            if (vector is null) throw new ArgumentNullException(nameof(vector));
             if (vector.Length != _dim) throw new ArgumentException("dim mismatch", nameof(vector));
             if (!_trained) throw new InvalidOperationException("Index must be trained before Add.");
-            _ids.Add(id);
 
+            bool usesLists = _type == AnnIndexType.Ivf || _type == AnnIndexType.IvfPq;
+            ReserveOneMore(_ids);
+            if (usesLists) ReserveOneMore(_listOf);
+
+            int list = -1;
             if (_type == AnnIndexType.Flat)
             {
-                _flatVectors.Add((float[])vector.Clone());
+                AppendFlatVector(vector);
             }
             else if (_type == AnnIndexType.Ivf)
             {
-                _flatVectors.Add((float[])vector.Clone());
-                _listOf.Add(NearestCoarse(vector));
+                list = NearestCoarse(vector);
+                AppendFlatVector(vector);
             }
             else if (_type == AnnIndexType.Pq)
             {
-                AppendCodes(EncodePq(vector));
+                EncodeAndAppendPq(vector);
             }
             else // IVFPQ
             {
-                int list = NearestCoarse(vector);
-                _listOf.Add(list);
-                var residual = Subtract(vector, _coarse!, list * _dim);
-                AppendCodes(EncodePq(residual));
+                list = NearestCoarse(vector);
+                float[] coarse = _coarse ?? throw new InvalidOperationException("Coarse quantizer not initialized.");
+                var residual = ArrayPool<float>.Shared.Rent(_dim);
+                try
+                {
+                    SubtractInto(vector, coarse, list * _dim, residual, _dim);
+                    EncodeAndAppendPq(residual);
+                }
+                finally
+                {
+                    ArrayPool<float>.Shared.Return(residual);
+                }
             }
+
+            if (FailNextAddBeforeCommitForTesting)
+            {
+                FailNextAddBeforeCommitForTesting = false;
+                throw new InvalidOperationException("Injected AnnIndex.Add failure before commit.");
+            }
+
+            // Commit: capacity was reserved above, so these cannot allocate or fail.
+            _ids.Add(id);
+            if (usesLists) _listOf.Add(list);
             _count++;
+        }
+
+        private static void ReserveOneMore<TItem>(List<TItem> list)
+        {
+            if (list.Count < list.Capacity) return;
+            int grown = list.Capacity == 0 ? 4 : (int)Math.Min(int.MaxValue - 64, (long)list.Capacity * 2);
+            list.Capacity = Math.Max(grown, checked(list.Count + 1));
+        }
+
+        private void AppendFlatVector(float[] vector)
+        {
+            int required = checked((_count + 1) * _dim);
+            if (_flatBuffer is null || _flatBuffer.Length < required)
+            {
+                long preferred = Math.Max((long)_dim * 16, (long)(_flatBuffer?.Length ?? 0) * 2);
+                int newCap = (int)Math.Max(required, Math.Min(preferred, int.MaxValue - 64));
+                var grown = new float[newCap];
+                if (_flatBuffer is not null) Array.Copy(_flatBuffer, grown, _count * _dim);
+                _flatBuffer = grown;
+            }
+            Array.Copy(vector, 0, _flatBuffer, _count * _dim, _dim);
         }
 
         /// <summary>Searches for the <paramref name="k"/> nearest ids to <paramref name="query"/>.</summary>
@@ -147,172 +201,338 @@ namespace AiDotNet.Tensors.Ann
         // ---------------- Flat ----------------
         private (long[], float[]) SearchFlat(float[] query, int k)
         {
-            var db = FlattenAll();
-            var dist = new float[_count];
-            AnnGpuDispatch.ComputeDistances(_gpu, query, db, dist, 1, _count, _dim, _metric);
-            return TopK(dist, k, i => _ids[i]);
+            var db = _flatBuffer ?? Array.Empty<float>();
+            var dist = ArrayPool<float>.Shared.Rent(_count);
+            try
+            {
+                AnnGpuDispatch.ComputeDistances(_gpu, query, db, dist, 1, _count, _dim, _metric);
+                return TopK(dist, _count, k);
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(dist);
+            }
         }
 
         // ---------------- IVF ----------------
         private (long[], float[]) SearchIvf(float[] query, int k)
         {
-            var lists = NearestCoarseLists(query, _nprobe);
-            var cand = new List<int>();
-            for (int i = 0; i < _count; i++)
-                if (lists.Contains(_listOf[i])) cand.Add(i);
-            if (cand.Count == 0) return SearchFlat(query, k); // fall back if lists empty
-            var db = new float[cand.Count * _dim];
-            for (int c = 0; c < cand.Count; c++) Array.Copy(_flatVectors[cand[c]], 0, db, c * _dim, _dim);
-            var dist = new float[cand.Count];
-            AnnGpuDispatch.ComputeDistances(_gpu, query, db, dist, 1, cand.Count, _dim, _metric);
-            return TopK(dist, Math.Min(k, cand.Count), i => _ids[cand[i]]);
+            var coarseDist = ArrayPool<float>.Shared.Rent(_nlist);
+            var listMask = ArrayPool<bool>.Shared.Rent(_nlist);
+            var cand = ArrayPool<int>.Shared.Rent(_count);
+            try
+            {
+                FillNearestCoarseMask(query, _nprobe, coarseDist, listMask);
+                int candCount = 0;
+                for (int i = 0; i < _count; i++)
+                    if (listMask[_listOf[i]]) cand[candCount++] = i;
+                if (candCount == 0) return SearchFlat(query, k); // fall back if lists empty
+
+                var flat = _flatBuffer ?? Array.Empty<float>();
+                var db = ArrayPool<float>.Shared.Rent(candCount * _dim);
+                var dist = ArrayPool<float>.Shared.Rent(candCount);
+                try
+                {
+                    for (int c = 0; c < candCount; c++)
+                        Array.Copy(flat, cand[c] * _dim, db, c * _dim, _dim);
+                    AnnGpuDispatch.ComputeDistances(_gpu, query, db, dist, 1, candCount, _dim, _metric);
+                    return TopKIndexed(dist, cand, candCount, Math.Min(k, candCount));
+                }
+                finally
+                {
+                    ArrayPool<float>.Shared.Return(db);
+                    ArrayPool<float>.Shared.Return(dist);
+                }
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(coarseDist);
+                ArrayPool<bool>.Shared.Return(listMask);
+                ArrayPool<int>.Shared.Return(cand);
+            }
         }
 
         // ---------------- PQ ----------------
         private (long[], float[]) SearchPq(float[] query, int k)
         {
-            var tables = new float[_m * _ksub];
-            AnnGpuDispatch.PqComputeDistanceTables(_gpu, query, _pqCodebooks!, tables, 1, _m, _ksub, _dsub, _metric);
-            var dist = new float[_count];
-            AnnGpuDispatch.PqAdcScan(_gpu, _codes!, tables, dist, 1, _count, _m, _ksub);
-            return TopK(dist, k, i => _ids[i]);
+            float[] codebooks = _pqCodebooks ?? throw new InvalidOperationException("PQ codebooks not initialized.");
+            byte[] codes = _codes ?? Array.Empty<byte>();
+            var tables = ArrayPool<float>.Shared.Rent(_m * _ksub);
+            var dist = ArrayPool<float>.Shared.Rent(_count);
+            try
+            {
+                AnnGpuDispatch.PqComputeDistanceTables(_gpu, query, codebooks, tables, 1, _m, _ksub, _dsub, _metric);
+                AnnGpuDispatch.PqAdcScan(_gpu, codes, tables, dist, 1, _count, _m, _ksub);
+                return TopK(dist, _count, k);
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(tables);
+                ArrayPool<float>.Shared.Return(dist);
+            }
         }
 
         // ---------------- IVFPQ ----------------
         private (long[], float[]) SearchIvfPq(float[] query, int k)
         {
-            var coarseScores = new float[_nlist];
-            var lists = NearestCoarseLists(query, _nprobe, coarseScores);
-            var cand = new List<int>();
-            for (int i = 0; i < _count; i++)
-                if (lists.Contains(_listOf[i])) cand.Add(i);
-            if (cand.Count == 0) return (Array.Empty<long>(), Array.Empty<float>());
-            var dist = new float[cand.Count];
-
-            if (_metric == AnnPrimitives.MetricInnerProduct)
+            float[] codebooks = _pqCodebooks ?? throw new InvalidOperationException("PQ codebooks not initialized.");
+            float[] coarse = _coarse ?? throw new InvalidOperationException("Coarse quantizer not initialized.");
+            byte[] codes = _codes ?? Array.Empty<byte>();
+            var coarseScores = ArrayPool<float>.Shared.Rent(_nlist);
+            var listMask = ArrayPool<bool>.Shared.Rent(_nlist);
+            var cand = ArrayPool<int>.Shared.Rent(_count);
+            try
             {
-                // Inner product of x = c_list + r: <q, x> ~ <q, c_list> + <q, r_hat> (faiss IndexIVFPQ). The
-                // residual table comes from the raw query (no query residual) and is shared by every list; the
-                // per-list <q, c_list> term makes scores from different lists comparable.
-                var table = new float[_m * _ksub];
-                AnnGpuDispatch.PqComputeDistanceTables(_gpu, query, _pqCodebooks!, table, 1, _m, _ksub, _dsub, _metric);
-                for (int c = 0; c < cand.Count; c++)
+                FillNearestCoarseMask(query, _nprobe, coarseScores, listMask);
+                int candCount = 0;
+                for (int i = 0; i < _count; i++)
+                    if (listMask[_listOf[i]]) cand[candCount++] = i;
+                if (candCount == 0) return (Array.Empty<long>(), Array.Empty<float>());
+
+                var dist = ArrayPool<float>.Shared.Rent(candCount);
+                try
                 {
-                    float sum = coarseScores[_listOf[cand[c]]];
-                    int codeOff = cand[c] * _m;
-                    for (int s = 0; s < _m; s++) sum += table[s * _ksub + _codes![codeOff + s]];
-                    dist[c] = sum;
+                    if (_metric == AnnPrimitives.MetricInnerProduct)
+                    {
+                        var table = ArrayPool<float>.Shared.Rent(_m * _ksub);
+                        try
+                        {
+                            AnnGpuDispatch.PqComputeDistanceTables(_gpu, query, codebooks, table, 1, _m, _ksub, _dsub, _metric);
+                            for (int c = 0; c < candCount; c++)
+                            {
+                                int idx = cand[c];
+                                float sum = coarseScores[_listOf[idx]];
+                                int codeOff = idx * _m;
+                                for (int s = 0; s < _m; s++) sum += table[s * _ksub + codes[codeOff + s]];
+                                dist[c] = sum;
+                            }
+                            return TopKIndexed(dist, cand, candCount, Math.Min(k, candCount));
+                        }
+                        finally
+                        {
+                            ArrayPool<float>.Shared.Return(table);
+                        }
+                    }
+
+                    // L2: ADC on residual space, table computed per non-empty probed list.
+                    int tableSize = _m * _ksub;
+                    var listTableSlots = ArrayPool<int>.Shared.Rent(_nlist);
+                    float[] tablesBuf = Array.Empty<float>();
+                    var qres = ArrayPool<float>.Shared.Rent(_dim);
+                    var singleTbl = ArrayPool<float>.Shared.Rent(tableSize);
+                    try
+                    {
+                        listTableSlots.AsSpan(0, _nlist).Fill(-1);
+                        int distinctLists = 0;
+                        for (int c = 0; c < candCount; c++)
+                        {
+                            int list = _listOf[cand[c]];
+                            if (listTableSlots[list] == -1)
+                            {
+                                listTableSlots[list] = -2;
+                                distinctLists++;
+                            }
+                        }
+                        tablesBuf = ArrayPool<float>.Shared.Rent(distinctLists * tableSize);
+                        int nextSlot = 0;
+                        for (int c = 0; c < candCount; c++)
+                        {
+                            int idx = cand[c];
+                            int list = _listOf[idx];
+                            int slot = listTableSlots[list];
+                            if (slot < 0)
+                            {
+                                slot = nextSlot++;
+                                listTableSlots[list] = slot;
+                                SubtractInto(query, coarse, list * _dim, qres, _dim);
+                                AnnGpuDispatch.PqComputeDistanceTables(_gpu, qres, codebooks, singleTbl, 1, _m, _ksub, _dsub, _metric);
+                                Array.Copy(singleTbl, 0, tablesBuf, slot * tableSize, tableSize);
+                            }
+                            int tblOff = slot * tableSize;
+                            float sum = 0f;
+                            int codeOff = idx * _m;
+                            for (int s = 0; s < _m; s++) sum += tablesBuf[tblOff + s * _ksub + codes[codeOff + s]];
+                            dist[c] = sum;
+                        }
+                        return TopKIndexed(dist, cand, candCount, Math.Min(k, candCount));
+                    }
+                    finally
+                    {
+                        ArrayPool<int>.Shared.Return(listTableSlots);
+                        if (tablesBuf.Length > 0) ArrayPool<float>.Shared.Return(tablesBuf);
+                        ArrayPool<float>.Shared.Return(qres);
+                        ArrayPool<float>.Shared.Return(singleTbl);
+                    }
                 }
-
-                return TopK(dist, Math.Min(k, cand.Count), i => _ids[cand[i]]);
+                finally
+                {
+                    ArrayPool<float>.Shared.Return(dist);
+                }
             }
-
-            // L2: ADC on residual space, table computed per probed list (query residual vs that list's centroid).
-            var listTables = new Dictionary<int, float[]>();
-            for (int c = 0; c < cand.Count; c++)
+            finally
             {
-                int list = _listOf[cand[c]];
-                if (!listTables.TryGetValue(list, out var tbl))
-                {
-                    var qres = Subtract(query, _coarse!, list * _dim);
-                    tbl = new float[_m * _ksub];
-                    AnnGpuDispatch.PqComputeDistanceTables(_gpu, qres, _pqCodebooks!, tbl, 1, _m, _ksub, _dsub, _metric);
-                    listTables[list] = tbl;
-                }
-                float sum = 0f;
-                int codeOff = cand[c] * _m;
-                for (int s = 0; s < _m; s++) sum += tbl[s * _ksub + _codes![codeOff + s]];
-                dist[c] = sum;
+                ArrayPool<float>.Shared.Return(coarseScores);
+                ArrayPool<bool>.Shared.Return(listMask);
+                ArrayPool<int>.Shared.Return(cand);
             }
-            return TopK(dist, Math.Min(k, cand.Count), i => _ids[cand[i]]);
         }
 
         // ---------------- helpers ----------------
-        private (long[], float[]) TopK(float[] dist, int k, Func<int, long> idOf)
+        private (long[], float[]) TopK(float[] dist, int count, int k)
         {
-            var idx = Enumerable.Range(0, dist.Length).ToArray();
-            // Lower is nearer for L2; higher is nearer for inner product.
-            Array.Sort(idx, (a, b) => _metric == AnnPrimitives.MetricInnerProduct
-                ? dist[b].CompareTo(dist[a]) : dist[a].CompareTo(dist[b]));
-            var ids = new long[k]; var ds = new float[k];
-            for (int i = 0; i < k; i++) { ids[i] = idOf(idx[i]); ds[i] = dist[idx[i]]; }
-            return (ids, ds);
+            var keys = ArrayPool<float>.Shared.Rent(count);
+            var idx = ArrayPool<int>.Shared.Rent(count);
+            try
+            {
+                if (_metric == AnnPrimitives.MetricInnerProduct)
+                {
+                    for (int i = 0; i < count; i++) idx[i] = i;
+                    Array.Sort(idx, 0, count, Comparer<int>.Create((a, b) => dist[b].CompareTo(dist[a])));
+                }
+                else
+                {
+                    for (int i = 0; i < count; i++) { keys[i] = dist[i]; idx[i] = i; }
+                    Array.Sort(keys, idx, 0, count);
+                }
+                var ids = new long[k];
+                var ds = new float[k];
+                for (int i = 0; i < k; i++)
+                {
+                    int j = idx[i];
+                    ids[i] = _ids[j];
+                    ds[i] = dist[j];
+                }
+                return (ids, ds);
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(keys);
+                ArrayPool<int>.Shared.Return(idx);
+            }
         }
 
-        private float[] FlattenAll()
+        private (long[], float[]) TopKIndexed(float[] dist, int[] cand, int count, int k)
         {
-            var db = new float[_count * _dim];
-            for (int i = 0; i < _count; i++) Array.Copy(_flatVectors[i], 0, db, i * _dim, _dim);
-            return db;
+            var keys = ArrayPool<float>.Shared.Rent(count);
+            var idx = ArrayPool<int>.Shared.Rent(count);
+            try
+            {
+                if (_metric == AnnPrimitives.MetricInnerProduct)
+                {
+                    for (int i = 0; i < count; i++) idx[i] = i;
+                    Array.Sort(idx, 0, count, Comparer<int>.Create((a, b) => dist[b].CompareTo(dist[a])));
+                }
+                else
+                {
+                    for (int i = 0; i < count; i++) { keys[i] = dist[i]; idx[i] = i; }
+                    Array.Sort(keys, idx, 0, count);
+                }
+                var ids = new long[k];
+                var ds = new float[k];
+                for (int i = 0; i < k; i++)
+                {
+                    int j = idx[i];
+                    ids[i] = _ids[cand[j]];
+                    ds[i] = dist[j];
+                }
+                return (ids, ds);
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(keys);
+                ArrayPool<int>.Shared.Return(idx);
+            }
         }
 
         private int NearestCoarse(float[] v)
         {
-            var a = new int[1];
-            AnnGpuDispatch.IvfAssign(_gpu, v, _coarse!, a, 1, _nlist, _dim, AnnPrimitives.MetricL2);
-            return a[0];
+            float[] coarse = _coarse ?? throw new InvalidOperationException("Coarse quantizer not initialized.");
+            AnnGpuDispatch.IvfAssign(_gpu, v, coarse, _singleAssign, 1, _nlist, _dim, AnnPrimitives.MetricL2);
+            return _singleAssign[0];
         }
 
-        private HashSet<int> NearestCoarseLists(float[] query, int nprobe) => NearestCoarseLists(query, nprobe, new float[_nlist]);
-
         // dist receives the query's score against every coarse centroid (distance for L2, <q, c> for IP).
-        private HashSet<int> NearestCoarseLists(float[] query, int nprobe, float[] dist)
+        private void FillNearestCoarseMask(float[] query, int nprobe, float[] dist, bool[] mask)
         {
-            AnnGpuDispatch.ComputeDistances(_gpu, query, _coarse!, dist, 1, _nlist, _dim, _metric);
-            var order = Enumerable.Range(0, _nlist).ToArray();
-            Array.Sort(order, (a, b) => _metric == AnnPrimitives.MetricInnerProduct
-                ? dist[b].CompareTo(dist[a]) : dist[a].CompareTo(dist[b]));
-            return new HashSet<int>(order.Take(Math.Min(nprobe, _nlist)));
+            float[] coarse = _coarse ?? throw new InvalidOperationException("Coarse quantizer not initialized.");
+            AnnGpuDispatch.ComputeDistances(_gpu, query, coarse, dist, 1, _nlist, _dim, _metric);
+            var keys = ArrayPool<float>.Shared.Rent(_nlist);
+            var order = ArrayPool<int>.Shared.Rent(_nlist);
+            try
+            {
+                Array.Clear(mask, 0, _nlist);
+                if (_metric == AnnPrimitives.MetricInnerProduct)
+                {
+                    for (int i = 0; i < _nlist; i++) order[i] = i;
+                    Array.Sort(order, 0, _nlist, Comparer<int>.Create((a, b) => dist[b].CompareTo(dist[a])));
+                }
+                else
+                {
+                    for (int i = 0; i < _nlist; i++) { keys[i] = dist[i]; order[i] = i; }
+                    Array.Sort(keys, order, 0, _nlist);
+                }
+                int take = Math.Min(nprobe, _nlist);
+                for (int i = 0; i < take; i++) mask[order[i]] = true;
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(keys);
+                ArrayPool<int>.Shared.Return(order);
+            }
         }
 
         private float[] ResidualsOf(float[] vectors, int n)
         {
+            float[] coarse = _coarse ?? throw new InvalidOperationException("Coarse quantizer not initialized.");
             var res = new float[n * _dim];
-            var a = new int[n];
-            AnnGpuDispatch.IvfAssign(_gpu, vectors, _coarse!, a, n, _nlist, _dim, AnnPrimitives.MetricL2);
-            for (int i = 0; i < n; i++)
-                for (int d = 0; d < _dim; d++)
-                    res[i * _dim + d] = vectors[i * _dim + d] - _coarse![a[i] * _dim + d];
-            return res;
+            var a = ArrayPool<int>.Shared.Rent(n);
+            try
+            {
+                AnnGpuDispatch.IvfAssign(_gpu, vectors, coarse, a, n, _nlist, _dim, AnnPrimitives.MetricL2);
+                for (int i = 0; i < n; i++)
+                {
+                    int vOff = i * _dim;
+                    int cOff = a[i] * _dim;
+                    for (int d = 0; d < _dim; d++)
+                        res[vOff + d] = vectors[vOff + d] - coarse[cOff + d];
+                }
+                return res;
+            }
+            finally
+            {
+                ArrayPool<int>.Shared.Return(a);
+            }
         }
 
-        private static float[] Subtract(float[] v, float[] baseArr, int baseOff)
+        private static void SubtractInto(float[] v, float[] baseArr, int baseOff, float[] dst, int len)
         {
-            var r = new float[v.Length];
-            for (int i = 0; i < v.Length; i++) r[i] = v[i] - baseArr[baseOff + i];
-            return r;
+            for (int i = 0; i < len; i++) dst[i] = v[i] - baseArr[baseOff + i];
         }
 
-        private void AppendCodes(byte[] code)
+        private void EncodeAndAppendPq(float[] vector)
         {
-            int newLen = (_count + 1) * _m;
+            float[] codebooks = _pqCodebooks ?? throw new InvalidOperationException("PQ codebooks not initialized.");
+            int newLen = checked((_count + 1) * _m);
             if (_codes == null || _codes.Length < newLen)
             {
-                var grown = new byte[Math.Max(newLen, (_codes?.Length ?? 0) * 2)];
+                var grown = new byte[(int)Math.Max(newLen, Math.Min((long)(_codes?.Length ?? 0) * 2, int.MaxValue - 64))];
                 if (_codes != null) Array.Copy(_codes, grown, _count * _m);
                 _codes = grown;
             }
-            Array.Copy(code, 0, _codes, _count * _m, _m);
-        }
-
-        private byte[] EncodePq(float[] vector)
-        {
-            // Encode to the nearest codeword (L2) whatever the search metric: the code must approximate the
-            // vector. Under inner product the codeword with the largest dot product is the one with the largest
-            // norm in the subvector's direction, not the closest one.
-            var code = new byte[_m];
+            int dstOff = _count * _m;
             for (int s = 0; s < _m; s++)
             {
-                int best = 0; float bestScore = AnnPrimitives.WorstScore(AnnPrimitives.MetricL2);
+                int best = 0;
+                float bestScore = AnnPrimitives.WorstScore(AnnPrimitives.MetricL2);
                 int cbOff = s * _ksub * _dsub;
+                int vOff = s * _dsub;
                 for (int c = 0; c < _ksub; c++)
                 {
-                    float score = AnnPrimitives.Distance(vector, s * _dsub, _pqCodebooks!, cbOff + c * _dsub, _dsub, AnnPrimitives.MetricL2);
+                    float score = AnnPrimitives.Distance(vector, vOff, codebooks, cbOff + c * _dsub, _dsub, AnnPrimitives.MetricL2);
                     if (AnnPrimitives.IsBetter(score, bestScore, AnnPrimitives.MetricL2)) { bestScore = score; best = c; }
                 }
-                code[s] = (byte)best;
+                _codes[dstOff + s] = (byte)best;
             }
-            return code;
         }
 
         private float[] TrainPq(float[] vectors, int n)
@@ -348,22 +568,36 @@ namespace AiDotNet.Tensors.Ann
                 int idx; do { idx = rng.Next(n); } while (!picked.Add(idx) && picked.Count < n);
                 Array.Copy(vectors, idx * dim, centroids, c * dim, dim);
             }
-            var assign = new int[n];
-            for (int iter = 0; iter < 12; iter++)
+            var assign = ArrayPool<int>.Shared.Rent(n);
+            var sums = ArrayPool<float>.Shared.Rent(k * dim);
+            var counts = ArrayPool<int>.Shared.Rent(k);
+            try
             {
-                AnnGpuDispatch.IvfAssign(gpu, vectors, centroids, assign, n, k, dim, metric);
-                var sums = new float[k * dim];
-                var counts = new int[k];
-                for (int i = 0; i < n; i++)
+                for (int iter = 0; iter < 12; iter++)
                 {
-                    int a = assign[i]; counts[a]++;
-                    for (int d = 0; d < dim; d++) sums[a * dim + d] += vectors[i * dim + d];
+                    AnnGpuDispatch.IvfAssign(gpu, vectors, centroids, assign, n, k, dim, metric);
+                    Array.Clear(sums, 0, k * dim);
+                    Array.Clear(counts, 0, k);
+                    for (int i = 0; i < n; i++)
+                    {
+                        int a = assign[i]; counts[a]++;
+                        int sOff = a * dim, vOff = i * dim;
+                        for (int d = 0; d < dim; d++) sums[sOff + d] += vectors[vOff + d];
+                    }
+                    for (int c = 0; c < k; c++)
+                    {
+                        if (counts[c] == 0) continue; // keep empty centroid as-is
+                        int cOff = c * dim;
+                        float inv = 1f / counts[c];
+                        for (int d = 0; d < dim; d++) centroids[cOff + d] = sums[cOff + d] * inv;
+                    }
                 }
-                for (int c = 0; c < k; c++)
-                {
-                    if (counts[c] == 0) continue; // keep empty centroid as-is
-                    for (int d = 0; d < dim; d++) centroids[c * dim + d] = sums[c * dim + d] / counts[c];
-                }
+            }
+            finally
+            {
+                ArrayPool<int>.Shared.Return(assign);
+                ArrayPool<float>.Shared.Return(sums);
+                ArrayPool<int>.Shared.Return(counts);
             }
             return centroids;
         }

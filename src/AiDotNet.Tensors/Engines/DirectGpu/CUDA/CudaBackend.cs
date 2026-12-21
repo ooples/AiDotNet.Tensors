@@ -11351,14 +11351,17 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (mask is not null && mask.Size < seqQ * seqK)
             throw new ArgumentException("The attention mask must contain at least seqQ * seqK elements.", nameof(mask));
         int maskMode = mask is null ? 0 : mask.Size >= weightsSize ? 2 : 1;
+        // #890 phase 4d: the declared program (two implicit GEMMs around a row softmax) unless the logits are soft-capped.
+        // It goes first, before the decode kernel too: #1529 builds a geometry's first length at once and a recurring
+        // length from its second call, so identical calls take one route. A decode loop's new lengths decline it and
+        // reach the decode kernel below, so decoding still compiles nothing per token.
+        if (TryDeclaredAttention(query, key, value, output, attentionWeights, mask, batch, numHeads, kvHeads, seqQ, seqK,
+                headDim, scale, isCausal, maskMode, softcap))
+            return;
         // Single-query autoregressive decode (S_q == 1): warp-parallel Flash-Decoding GQA with online softmax
         // and zero [B, H, 1, S_kv] score materialization (causal query position is seqK - 1, so all keys 0..seqK-1 attend).
         if (seqQ == 1 && attentionWeights is null && mask is null &&
             TryFlashDecodeGqa(query, key, value, output, batch, numHeads, kvHeads, seqK, headDim, scale, softcap))
-            return;
-        // #890 phase 4d: the declared program (two implicit GEMMs around a row softmax) unless the logits are soft-capped.
-        if (TryDeclaredAttention(query, key, value, output, attentionWeights, mask, batch, numHeads, kvHeads, seqQ, seqK,
-                headDim, scale, isCausal, maskMode, softcap))
             return;
         // The declared route declined: a shape's first sighting, or its scratch budget already spent by other programs
         // for the backend's lifetime. Where the call keeps no weights and has no mask, soft-cap or grouped K/V, the flash
@@ -11865,14 +11868,15 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         int batch, int numQHeads, int numKVHeads, int seqQ, int seqK, int headDim, float scale, bool isCausal)
     {
         using var _ = PushContext();
+        // #1440: the declared attention program, which takes grouped key/value heads (h reads h / g), the same causal
+        // rule (a KV-cache offset) and stores the normalised weights when asked. It goes first, as in
+        // ScaledDotProductAttention, and the decode kernel below serves every call the declared route declines.
+        if (TryDeclaredAttention(query, key, value, output, attentionWeights, null, batch, numQHeads, numKVHeads, seqQ, seqK,
+                headDim, scale, isCausal, maskMode: 0, softcap: 0f))
+            return;
         // Single-query autoregressive decode (S_q == 1): warp-parallel Flash-Decoding GQA with online softmax.
         if (seqQ == 1 && attentionWeights is null &&
             TryFlashDecodeGqa(query, key, value, output, batch, numQHeads, numKVHeads, seqK, headDim, scale, 0.0f))
-            return;
-        // #1440: the declared attention program, which takes grouped key/value heads (h reads h / g), the same causal
-        // rule (a KV-cache offset) and stores the normalised weights when asked.
-        if (TryDeclaredAttention(query, key, value, output, attentionWeights, null, batch, numQHeads, numKVHeads, seqQ, seqK,
-                headDim, scale, isCausal, maskMode: 0, softcap: 0f))
             return;
         var kernel = _kernelCache["grouped_query_attention"];
         uint gridX = (uint)((seqQ + 31) / 32);
@@ -14689,7 +14693,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// <summary>True when the float-id embedding gather/scatter kernels (atomic and deterministic) compiled.</summary>
     internal bool HasFloatIdEmbeddingKernels =>
         _kernelCache.ContainsKey("embedding_forward_float_ids") && _kernelCache.ContainsKey("embedding_backward_float_ids")
-        && _kernelCache.ContainsKey("embedding_float_ids_links") && _kernelCache.ContainsKey("embedding_backward_float_ids_det");
+        && _kernelCache.ContainsKey("embedding_float_ids_sort_init") && _kernelCache.ContainsKey("embedding_float_ids_sort_step")
+        && _kernelCache.ContainsKey("embedding_float_ids_links_from_sorted") && _kernelCache.ContainsKey("embedding_backward_float_ids_det");
 
     /// <summary>output[i, d] = table[round(ids[i]), d]; 0 for an id outside [0, vocabSize) or NaN.</summary>
     internal unsafe void EmbeddingFromFloatIds(IGpuBuffer ids, IGpuBuffer table, IGpuBuffer output, int numIndices, int embeddingDim, int vocabSize)
@@ -14701,14 +14706,18 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     /// <summary>
     /// Bit-deterministic form of <see cref="EmbeddingBackwardFromFloatIds"/>: each id's positions are summed in
-    /// ascending order by one thread (no atomics). <paramref name="links"/> is int scratch of 2 * numIndices
-    /// elements; gradTable must be zeroed by the caller.
+    /// ascending order by one thread (no atomics). <paramref name="links"/> is int scratch of
+    /// <see cref="FloatIdEmbeddingLinks.Length"/>(numIndices) elements; gradTable must be zeroed by the caller.
     /// </summary>
     internal unsafe void EmbeddingBackwardFromFloatIdsDeterministic(IGpuBuffer gradOutput, IGpuBuffer ids, IGpuBuffer links,
         IGpuBuffer gradTable, int numIndices, int embeddingDim, int vocabSize)
     {
-        if (!_kernelCache.TryGetValue("embedding_float_ids_links", out var linkKernel))
-            throw new GpuCapabilityUnavailableException("CUDA kernel not found: embedding_float_ids_links");
+        if (!_kernelCache.TryGetValue("embedding_float_ids_sort_init", out var initKernel))
+            throw new GpuCapabilityUnavailableException("CUDA kernel not found: embedding_float_ids_sort_init");
+        if (!_kernelCache.TryGetValue("embedding_float_ids_sort_step", out var stepKernel))
+            throw new GpuCapabilityUnavailableException("CUDA kernel not found: embedding_float_ids_sort_step");
+        if (!_kernelCache.TryGetValue("embedding_float_ids_links_from_sorted", out var linkKernel))
+            throw new GpuCapabilityUnavailableException("CUDA kernel not found: embedding_float_ids_links_from_sorted");
         if (!_kernelCache.TryGetValue("embedding_backward_float_ids_det", out var sumKernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: embedding_backward_float_ids_det");
         long total = (long)numIndices * embeddingDim;
@@ -14719,6 +14728,28 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         IntPtr idsPtr = ids.Handle;
         IntPtr linksPtr = links.Handle;
         IntPtr tablePtr = gradTable.Handle;
+        // Sort positions by (id, position) with a bitonic network (launches on one stream run in order), then
+        // link each id's run of the sorted permutation.
+        int sortSize = FloatIdEmbeddingLinks.SortSize(numIndices);
+        uint sortGrid = (uint)((sortSize + DefaultBlockSize - 1) / DefaultBlockSize);
+        void** initArgs = stackalloc void*[3];
+        initArgs[0] = &linksPtr;
+        initArgs[1] = &numIndices;
+        initArgs[2] = &sortSize;
+        LaunchKernel(initKernel, sortGrid, DefaultBlockSize, initArgs);
+
+        int stepJ = 0, stepK = 0;
+        void** stepArgs = stackalloc void*[6];
+        stepArgs[0] = &idsPtr;
+        stepArgs[1] = &linksPtr;
+        stepArgs[2] = &numIndices;
+        stepArgs[3] = &sortSize;
+        stepArgs[4] = &stepJ;
+        stepArgs[5] = &stepK;
+        for (stepK = 2; stepK <= sortSize; stepK <<= 1)
+            for (stepJ = stepK >> 1; stepJ > 0; stepJ >>= 1)
+                LaunchKernel(stepKernel, sortGrid, DefaultBlockSize, stepArgs);
+
         void** linkArgs = stackalloc void*[3];
         linkArgs[0] = &idsPtr;
         linkArgs[1] = &linksPtr;

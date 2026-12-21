@@ -145,9 +145,45 @@ public class FastExp256ForSoftmaxTests
         }
     }
 
+    // A NaN in a wide (> 2048) row makes the exp sum NaN; normalization must still run so the NaN reaches every
+    // element. Returning early on a non-positive sum left the finite exps unnormalized (2048 ones, then NaN).
+    [Theory]
+    [InlineData(2049, 2048)]
+    [InlineData(4096, 0)]
+    [InlineData(4100, 4099)]
+    public unsafe void SoftmaxRow_WideRowWithNaN_PropagatesNaNToEveryElement(int length, int nanIndex)
+    {
+        var input = new float[length];
+        input[nanIndex] = float.NaN;
+        var output = new float[length];
+        fixed (float* pi = input, po = output) SimdKernels.SoftmaxRowUnsafe(pi, po, length);
+        for (int i = 0; i < length; i++)
+            if (!float.IsNaN(output[i]))
+                Assert.Fail($"element {i}: expected NaN, got {output[i]:R}");
+    }
+
+    // Below -87.3 exp is subnormal. The softmax exp used to clamp there and return the smallest normal (~1.2e-38) for
+    // every shift down to -inf's neighbours; it must give the subnormal, within one subnormal step, and 0 below -104.
+    [SkippableFact]
+    public void FastExp256ForSoftmax_GivesSubnormalsAndZeroBelowTheRange()
+    {
+        Skip.IfNot(System.Runtime.Intrinsics.X86.Avx2.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported,
+            "needs AVX2 and FMA");
+        float step = float.Epsilon;
+        for (float x = -110f; x <= -86f; x += 0.0625f)
+        {
+            float got = SimdKernels.FastExp256ForSoftmax(Vector256.Create(x)).GetElement(0);
+            float reference = (float)Math.Exp(x);
+            // One subnormal step, or the polynomial's ~1e-7 relative error where the result is normal.
+            Assert.True(Math.Abs(got - reference) <= Math.Max(step, 4e-7f * reference),
+                $"exp({x:R}): got {got:R}, reference {reference:R}");
+            if (x < -104f) Assert.Equal(0f, got);
+        }
+    }
+
 #if NET8_0_OR_GREATER
     // The two softmax exps must agree bit for bit lane for lane, so the AVX-512 and AVX2 rows can differ only in how
-    // they reduce (pinned above). Covers the clamps, both rounding directions and the subnormal-free range.
+    // they reduce (pinned above). Covers the clamps, both rounding directions and the subnormal range.
     [SkippableFact]
     public void FastExp512ForSoftmax_MatchesFastExp256ForSoftmax_BitForBit()
     {
@@ -156,7 +192,7 @@ public class FastExp256ForSoftmaxTests
         var rng = RandomHelper.CreateSeededRandom(0x512);
         var x = new float[16 * 4096];
         for (int i = 0; i < x.Length; i++) x[i] = (float)(rng.NextDouble() * 200.0 - 100.0);
-        float[] edges = { -87.3365f, 88.7228f, -90f, 90f, 0f, -0f, 0.5f * 0.693359375f, -0.5f * 0.693359375f };
+        float[] edges = { -87.3365f, 88.7228f, -90f, 90f, -103.9f, -104f, -110f, 0f, -0f, 0.5f * 0.693359375f, -0.5f * 0.693359375f };
         Array.Copy(edges, x, edges.Length);
         for (int i = 0; i < x.Length; i += 16)
         {

@@ -1,3 +1,4 @@
+using System.Buffers;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Interfaces;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -84,11 +85,100 @@ public static class InstantNGPOperations
         ValidateHashEncodingArguments(positions, hashTables, featuresPerLevel);
         var levels = ComputeHashGridLevels(hashTables.Length, baseResolution, perLevelScale, alignment);
 
-        var numOps = MathHelper.GetNumericOperations<T>();
         int numPoints = positions._shape[0];
         int numLevels = hashTables.Length;
         int totalFeatures = checked(numLevels * featuresPerLevel);
 
+        if (typeof(T) == typeof(float))
+        {
+            var posF = (Tensor<float>)(object)positions;
+            var posCont = posF;   // kept alive below while posMem (possibly its live storage) is read
+            ReadOnlyMemory<float> posMem = ReadLogicalUntracked(posF);
+            var tableConts = new Tensor<float>[numLevels];
+            var tableMems = new ReadOnlyMemory<float>[numLevels];
+            var tableSizesF = new int[numLevels];
+            for (int level = 0; level < numLevels; level++)
+            {
+                var tblF = (Tensor<float>)(object)hashTables[level];
+                tableConts[level] = tblF;
+                tableMems[level] = ReadLogicalUntracked(tblF);
+                tableSizesF[level] = tblF._shape[0];
+            }
+
+            var outF = new float[checked(numPoints * totalFeatures)];
+            CpuParallelSettings.ParallelForOrSerial(0, numPoints, (long)numPoints * totalFeatures * 8, n =>
+            {
+                var coordSpan = posMem.Span;
+                Span<uint> corners = stackalloc uint[8];
+                Span<double> weights = stackalloc double[8];
+                for (int level = 0; level < numLevels; level++)
+                {
+                    ComputeHashGridCornersSpan(coordSpan, n, levels[level], tableSizesF[level], corners, weights);
+                    var table = tableMems[level].Span;
+                    int featureBase = n * totalFeatures + level * featuresPerLevel;
+                    for (int f = 0; f < featuresPerLevel; f++)
+                    {
+                        double value = 0.0;
+                        for (int c = 0; c < 8; c++)
+                            value += weights[c] * table[(int)corners[c] * featuresPerLevel + f];
+                        outF[featureBase + f] = (float)value;
+                    }
+                }
+            });
+            GC.KeepAlive(posCont);
+            GC.KeepAlive(tableConts);
+            return (Tensor<T>)(object)new Tensor<float>(outF, new[] { numPoints, totalFeatures });
+        }
+
+        if (typeof(T) == typeof(double))
+        {
+            var posD = (Tensor<double>)(object)positions;
+            var posCont = posD;   // kept alive while posSpan (possibly its live storage) is read
+            float[] coords = ArrayPool<float>.Shared.Rent(posD.Length);
+            try
+            {
+                var posSpan = ReadLogicalUntracked(posD).Span;
+                for (int i = 0; i < posSpan.Length; i++) coords[i] = (float)posSpan[i];
+                GC.KeepAlive(posCont);
+                var tableConts = new Tensor<double>[numLevels];
+                var tableMems = new ReadOnlyMemory<double>[numLevels];
+                var tableSizesD = new int[numLevels];
+                for (int level = 0; level < numLevels; level++)
+                {
+                    var tblD = (Tensor<double>)(object)hashTables[level];
+                    tableConts[level] = tblD;
+                    tableMems[level] = ReadLogicalUntracked(tblD);
+                    tableSizesD[level] = tblD._shape[0];
+                }
+                var outD = new double[checked(numPoints * totalFeatures)];
+                CpuParallelSettings.ParallelForOrSerial(0, numPoints, (long)numPoints * totalFeatures * 8, n =>
+                {
+                    Span<uint> corners = stackalloc uint[8];
+                    Span<double> weights = stackalloc double[8];
+                    for (int level = 0; level < numLevels; level++)
+                    {
+                        ComputeHashGridCorners(coords, n, levels[level], tableSizesD[level], corners, weights);
+                        var table = tableMems[level].Span;
+                        int featureBase = n * totalFeatures + level * featuresPerLevel;
+                        for (int f = 0; f < featuresPerLevel; f++)
+                        {
+                            double value = 0.0;
+                            for (int c = 0; c < 8; c++)
+                                value += weights[c] * table[(int)corners[c] * featuresPerLevel + f];
+                            outD[featureBase + f] = value;
+                        }
+                    }
+                });
+                GC.KeepAlive(tableConts);
+                return (Tensor<T>)(object)new Tensor<double>(outD, new[] { numPoints, totalFeatures });
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(coords);
+            }
+        }
+
+        var numOps = MathHelper.GetNumericOperations<T>();
         float[] coordinates = ReadPositions(positions, numOps);
         var tables = new double[numLevels][];
         var tableSizes = new int[numLevels];
@@ -149,6 +239,56 @@ public static class InstantNGPOperations
         if (outputGradient.Length != checked(numPoints * totalFeatures))
             throw new ArgumentException(
                 "Output gradient must have N * levels * featuresPerLevel elements.", nameof(outputGradient));
+
+        if (typeof(T) == typeof(float))
+        {
+            var posF = (Tensor<float>)(object)positions;
+            var gradF = (Tensor<float>)(object)outputGradient;
+            var posCont = posF;     // kept alive below while posMem / gradMem (possibly their live storage) are read
+            var gradCont = gradF;
+            ReadOnlyMemory<float> posMem = ReadLogicalUntracked(posF);
+            ReadOnlyMemory<float> gradMem = ReadLogicalUntracked(gradF);
+            var tableSizesF = new int[numLevels];
+            for (int level = 0; level < numLevels; level++)
+                tableSizesF[level] = hashTables[level]._shape[0];
+
+            var hashGradientsF = new Tensor<T>[numLevels];
+            CpuParallelSettings.ParallelForOrSerial(0, numLevels, (long)numPoints * totalFeatures * 8, level =>
+            {
+                int tblLen = checked(tableSizesF[level] * featuresPerLevel);
+                var accumulated = ArrayPool<double>.Shared.Rent(tblLen);
+                try
+                {
+                    Array.Clear(accumulated, 0, tblLen);
+                    var coordSpan = posMem.Span;
+                    var gradSpan = gradMem.Span;
+                    Span<uint> corners = stackalloc uint[8];
+                    Span<double> weights = stackalloc double[8];
+                    for (int n = 0; n < numPoints; n++)
+                    {
+                        ComputeHashGridCornersSpan(coordSpan, n, levels[level], tableSizesF[level], corners, weights);
+                        int gradientBase = n * totalFeatures + level * featuresPerLevel;
+                        for (int f = 0; f < featuresPerLevel; f++)
+                        {
+                            double g = gradSpan[gradientBase + f];
+                            if (g == 0.0) continue;
+                            for (int c = 0; c < 8; c++)
+                                accumulated[(int)corners[c] * featuresPerLevel + f] += g * weights[c];
+                        }
+                    }
+                    var outArr = new float[tblLen];
+                    for (int i = 0; i < tblLen; i++) outArr[i] = (float)accumulated[i];
+                    hashGradientsF[level] = (Tensor<T>)(object)new Tensor<float>(outArr, new[] { tableSizesF[level], featuresPerLevel });
+                }
+                finally
+                {
+                    ArrayPool<double>.Shared.Return(accumulated);
+                }
+            });
+            GC.KeepAlive(posCont);
+            GC.KeepAlive(gradCont);
+            return hashGradientsF;
+        }
 
         float[] coordinates = ReadPositions(positions, numOps);
         double[] gradient = ReadAsDouble(outputGradient, numOps);
@@ -348,6 +488,22 @@ public static class InstantNGPOperations
     /// The eight corners of a point's cell on one level, as table entries, and their trilinear weights. Corner c takes
     /// the upper vertex on axis d when bit d of c is set, the order of tiny-cuda-nn's interpolation loop.
     /// </summary>
+    private static void ComputeHashGridCornersSpan(
+        ReadOnlySpan<float> coordinates, int point, HashGridLevel level, int tableSize, Span<uint> corners, Span<double> weights)
+    {
+        HashGridAxis(coordinates[point * 3], level, out uint gx, out float fx);
+        HashGridAxis(coordinates[point * 3 + 1], level, out uint gy, out float fy);
+        HashGridAxis(coordinates[point * 3 + 2], level, out uint gz, out float fz);
+        for (int c = 0; c < 8; c++)
+        {
+            bool upperX = (c & 1) != 0, upperY = (c & 2) != 0, upperZ = (c & 4) != 0;
+            weights[c] = (upperX ? fx : 1.0 - fx) * (upperY ? fy : 1.0 - fy) * (upperZ ? fz : 1.0 - fz);
+            corners[c] = HashGridIndex(
+                upperX ? gx + 1u : gx, upperY ? gy + 1u : gy, upperZ ? gz + 1u : gz,
+                level.GridResolution, tableSize);
+        }
+    }
+
     internal static void ComputeHashGridCorners(
         float[] coordinates, int point, HashGridLevel level, int tableSize, Span<uint> corners, Span<double> weights)
     {
@@ -366,6 +522,18 @@ public static class InstantNGPOperations
 
     // The positions as fp32, the precision of the grid arithmetic. float and double are converted directly, other
     // element types through the vectorized float conversion, so no per-element INumericOperations call is made.
+    /// <summary>
+    /// The tensor's elements in logical row-major order for a raw read: the live storage when contiguous, a gathered
+    /// copy for a strided view. Unlike <c>Contiguous()</c> it records nothing on an active gradient tape -- the hash-grid
+    /// kernels only read raw memory, so a recorded copy edge would never connect to the returned encoding or
+    /// gradient. The caller keeps <paramref name="tensor"/> alive (GC.KeepAlive) while it reads the memory.
+    /// </summary>
+    private static ReadOnlyMemory<TE> ReadLogicalUntracked<TE>(Tensor<TE> tensor)
+    {
+        tensor.RealizeLazySource();
+        return tensor.ReadFlattenedUnmarked();
+    }
+
     private static float[] ReadPositions<T>(Tensor<T> positions, INumericOperations<T> numOps)
     {
         T[] data = positions.ToArray();

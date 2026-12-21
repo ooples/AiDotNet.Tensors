@@ -10,8 +10,15 @@ namespace AiDotNet.Tensors.Tests.Engines.Compilation;
 /// The storage-free probe trace behind compiled closure objectives: it records the objective's graph without
 /// renting any output storage or executing a node, and aborts the moment the objective asks for a value.
 /// </summary>
+/// <remarks>
+/// Not run in parallel: on .NET Framework the allocation counter is the AppDomain's, which counts every thread, so a
+/// test running beside this one would be charged to the probe.
+/// </remarks>
+[Collection(ObjectiveProbeScopeTests.Serial)]
 public class ObjectiveProbeScopeTests
 {
+    internal const string Serial = "ObjectiveProbeScopeSerial";
+
     private const int N = 256;
 
     private static Tensor<float> Filled(int rows, int cols, int seed)
@@ -43,10 +50,15 @@ public class ObjectiveProbeScopeTests
         int count = Probe();
         long delta = GC.GetAllocatedBytesForCurrentThread() - before;
 #else
-        // net471 has no allocation counter; the live-heap delta after a forced collection still shows retained storage.
-        long before = GC.GetTotalMemory(forceFullCollection: true);
+        // .NET Framework has no per-thread counter. The AppDomain's counts every byte allocated, including storage that
+        // was rented and dropped (a live-heap delta would miss it); the serial collection keeps other tests out of it.
+        AppDomain.MonitoringIsEnabled = true;
+        long Allocated() => AppDomain.CurrentDomain.MonitoringTotalAllocatedMemorySize;
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        long before = Allocated();
         int count = Probe();
-        long delta = GC.GetTotalMemory(forceFullCollection: false) - before;
+        long delta = Allocated() - before;
 #endif
 
         Assert.Equal(3, count);
@@ -101,3 +113,6 @@ public class ObjectiveProbeScopeTests
         Assert.Equal(expected, traced, 5);
     }
 }
+
+[CollectionDefinition(ObjectiveProbeScopeTests.Serial, DisableParallelization = true)]
+public sealed class ObjectiveProbeScopeSerialCollection { }

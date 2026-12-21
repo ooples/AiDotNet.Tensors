@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
@@ -112,11 +113,14 @@ public partial class CpuEngine
                 batch, seqLen, innerDim, numHeads, headDim, stateDim);
         }
 
-        DifferentiableOps.RecordIfActive<T>(
-            "Mamba2SsdScan", output,
-            new[] { x, delta, aLog, bParam, cParam, dParam },
-            Mamba2SsdScanBackward<T>,
-            savedState: new object[] { numHeads });
+        if (DifferentiableOps.IsRecording<T>())
+        {
+            DifferentiableOps.RecordIfActive<T>(
+                "Mamba2SsdScan", output,
+                new[] { x, delta, aLog, bParam, cParam, dParam },
+                Mamba2SsdScanBackward<T>,
+                savedState: new object[] { numHeads });
+        }
 
         return output;
     }
@@ -127,48 +131,64 @@ public partial class CpuEngine
         double[] X, double[] delta, double[] aLog, double[] B, double[] C, double[] D, double[] outp,
         int batch, int seqLen, int innerDim, int numHeads, int headDim, int sd)
     {
-        var negA = new double[numHeads];
-        for (int hi = 0; hi < numHeads; hi++) negA[hi] = -Math.Exp(aLog[hi]);
-        // Each head hi owns a disjoint state block and output region (B/C are shared but only read here),
-        // so the head axis is parallelizable with no reduction in the forward. Keep b outer; head-local
-        // state. (di within a head share the head's scalar dt/aBar but distinct state rows.)
-        for (int b = 0; b < batch; b++)
+        var pool = ArrayPool<double>.Shared;
+        var negA = pool.Rent(numHeads);
+        try
         {
-            int bIdx = b;
-            CpuParallelSettings.ParallelForChunks(numHeads, MambaDiGrain, [MethodImpl(Hot)] (hStart, hCount) =>
+            for (int hi = 0; hi < numHeads; hi++) negA[hi] = -Math.Exp(aLog[hi]);
+            int hd = headDim * sd;
+            // Each head hi owns a disjoint state block and output region (B/C are shared but only read here),
+            // so the head axis is parallelizable with no reduction in the forward. Keep b outer; head-local
+            // state. (di within a head share the head's scalar dt/aBar but distinct state rows.)
+            for (int b = 0; b < batch; b++)
             {
-                var hHead = new double[headDim * sd];
-                int hEnd = hStart + hCount;
-                for (int hi = hStart; hi < hEnd; hi++)
+                int bIdx = b;
+                CpuParallelSettings.ParallelForChunks(numHeads, MambaDiGrain, [MethodImpl(Hot)] (hStart, hCount) =>
                 {
-                    Array.Clear(hHead, 0, headDim * sd);
-                    double aHi = negA[hi];
-                    double dv = D[hi];
-                    int dimStart = hi * headDim;
-                    for (int t = 0; t < seqLen; t++)
+                    var hHead = pool.Rent(hd);
+                    try
                     {
-                        int btInner = (bIdx * seqLen + t) * innerDim;
-                        int btState = (bIdx * seqLen + t) * sd;
-                        int btHead = (bIdx * seqLen + t) * numHeads;
-                        double dt = delta[btHead + hi];
-                        double aBar = Math.Exp(dt * aHi);
-                        for (int di = 0; di < headDim; di++)
+                        int hEnd = hStart + hCount;
+                        for (int hi = hStart; hi < hEnd; hi++)
                         {
-                            int flatD = dimStart + di;
-                            double xv = X[btInner + flatD];
-                            int hsBase = di * sd; // head-local state row
-                            double y = 0.0;
-                            for (int n = 0; n < sd; n++)
+                            Array.Clear(hHead, 0, hd);
+                            double aHi = negA[hi];
+                            double dv = D[hi];
+                            int dimStart = hi * headDim;
+                            for (int t = 0; t < seqLen; t++)
                             {
-                                double hNew = aBar * hHead[hsBase + n] + dt * B[btState + n] * xv;
-                                hHead[hsBase + n] = hNew;
-                                y += C[btState + n] * hNew;
+                                int btInner = (bIdx * seqLen + t) * innerDim;
+                                int btState = (bIdx * seqLen + t) * sd;
+                                int btHead = (bIdx * seqLen + t) * numHeads;
+                                double dt = delta[btHead + hi];
+                                double aBar = Math.Exp(dt * aHi);
+                                for (int di = 0; di < headDim; di++)
+                                {
+                                    int flatD = dimStart + di;
+                                    double xv = X[btInner + flatD];
+                                    int hsBase = di * sd; // head-local state row
+                                    double y = 0.0;
+                                    for (int n = 0; n < sd; n++)
+                                    {
+                                        double hNew = aBar * hHead[hsBase + n] + dt * B[btState + n] * xv;
+                                        hHead[hsBase + n] = hNew;
+                                        y += C[btState + n] * hNew;
+                                    }
+                                    outp[btInner + flatD] = y + dv * xv;
+                                }
                             }
-                            outp[btInner + flatD] = y + dv * xv;
                         }
                     }
-                }
-            });
+                    finally
+                    {
+                        pool.Return(hHead);
+                    }
+                });
+            }
+        }
+        finally
+        {
+            pool.Return(negA);
         }
     }
 
@@ -178,9 +198,14 @@ public partial class CpuEngine
         double[] dX, double[] dDelta, double[] dALog, double[] dB, double[] dC, double[] dD,
         int batch, int seqLen, int innerDim, int numHeads, int headDim, int sd)
     {
-        var negA = new double[numHeads];
-        for (int hi = 0; hi < numHeads; hi++) negA[hi] = -Math.Exp(aLog[hi]);
+        var pool = ArrayPool<double>.Shared;
+        var negA = pool.Rent(numHeads);
         int hd = headDim * sd; // head-local state size
+        int seqSd = seqLen * sd;
+        int trajLen = seqLen * hd;
+        try
+        {
+        for (int hi = 0; hi < numHeads; hi++) negA[hi] = -Math.Exp(aLog[hi]);
 
         // Parallelize over the head axis hi. dDelta/dALog/dD are per-head and dX per-flatD (all owned by
         // hi), so they're written lock-free; B/C are shared across heads, so dB/dC (summed over heads) use
@@ -191,11 +216,15 @@ public partial class CpuEngine
             int bIdx = b;
             CpuParallelSettings.ParallelForChunks(numHeads, MambaDiGrain, [MethodImpl(Hot)] (hStart, hCount) =>
             {
-                var hHead = new double[hd];
-                var hTrajHead = new double[seqLen * hd];
-                var dhHead = new double[hd];
-                var dBpart = new double[seqLen * sd];
-                var dCpart = new double[seqLen * sd];
+                var hHead = pool.Rent(hd);
+                var hTrajHead = pool.Rent(trajLen);
+                var dhHead = pool.Rent(hd);
+                var dBpart = pool.Rent(seqSd);
+                var dCpart = pool.Rent(seqSd);
+                try
+                {
+                Array.Clear(dBpart, 0, seqSd);
+                Array.Clear(dCpart, 0, seqSd);
                 int hEnd = hStart + hCount;
                 for (int hi = hStart; hi < hEnd; hi++)
                 {
@@ -285,10 +314,22 @@ public partial class CpuEngine
                             dC[btState + n] += dCpart[dbOff + n];
                         }
                     }
-                    Array.Clear(dBpart, 0, seqLen * sd);
-                    Array.Clear(dCpart, 0, seqLen * sd);
+                }
+                }
+                finally
+                {
+                    pool.Return(hHead);
+                    pool.Return(hTrajHead);
+                    pool.Return(dhHead);
+                    pool.Return(dBpart);
+                    pool.Return(dCpart);
                 }
             });
+        }
+        }
+        finally
+        {
+            pool.Return(negA);
         }
     }
 
@@ -298,16 +339,22 @@ public partial class CpuEngine
         int batch, int seqLen, int innerDim, int numHeads, int headDim, int sd)
     {
         var ops = MathHelper.GetNumericOperations<T>();
-        var negA = new T[numHeads];
-        for (int hi = 0; hi < numHeads; hi++) negA[hi] = ops.Negate(ops.Exp(aLog[hi]));
+        var pool = ArrayPool<T>.Shared;
+        bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
+        var negA = pool.Rent(numHeads);
         int hd = headDim * sd;
+        try
+        {
+        for (int hi = 0; hi < numHeads; hi++) negA[hi] = ops.Negate(ops.Exp(aLog[hi]));
         // Head-parallel with b outer; head-local state. See Mamba2ForwardDouble.
         for (int b = 0; b < batch; b++)
         {
             int bIdx = b;
             CpuParallelSettings.ParallelForChunks(numHeads, MambaDiGrain, (hStart, hCount) =>
             {
-                var hHead = new T[hd];
+                var hHead = pool.Rent(hd);
+                try
+                {
                 int hEnd = hStart + hCount;
                 for (int hi = hStart; hi < hEnd; hi++)
                 {
@@ -339,7 +386,17 @@ public partial class CpuEngine
                         }
                     }
                 }
+                }
+                finally
+                {
+                    pool.Return(hHead, clear);
+                }
             });
+        }
+        }
+        finally
+        {
+            pool.Return(negA, clear);
         }
     }
 
@@ -349,9 +406,15 @@ public partial class CpuEngine
         int batch, int seqLen, int innerDim, int numHeads, int headDim, int sd)
     {
         var ops = MathHelper.GetNumericOperations<T>();
-        var negA = new T[numHeads];
-        for (int hi = 0; hi < numHeads; hi++) negA[hi] = ops.Negate(ops.Exp(aLog[hi]));
+        var pool = ArrayPool<T>.Shared;
+        bool clear = AiDotNet.Tensors.Helpers.PooledArrayReferences<T>.ContainsReferences;
+        var negA = pool.Rent(numHeads);
         int hd = headDim * sd;
+        int seqSd = seqLen * sd;
+        int trajLen = seqLen * hd;
+        try
+        {
+        for (int hi = 0; hi < numHeads; hi++) negA[hi] = ops.Negate(ops.Exp(aLog[hi]));
 
         // Head-parallel with b outer; head-local state/trajectory; per-chunk dB/dC partials (cross-head
         // reduction) under a coarse lock. See Mamba2BackwardDouble.
@@ -361,12 +424,14 @@ public partial class CpuEngine
             int bIdx = b;
             CpuParallelSettings.ParallelForChunks(numHeads, MambaDiGrain, (hStart, hCount) =>
             {
-                var hHead = new T[hd];
-                var hTrajHead = new T[seqLen * hd];
-                var dhHead = new T[hd];
-                var dBpart = new T[seqLen * sd];
-                var dCpart = new T[seqLen * sd];
-                for (int i = 0; i < seqLen * sd; i++) { dBpart[i] = ops.Zero; dCpart[i] = ops.Zero; }
+                var hHead = pool.Rent(hd);
+                var hTrajHead = pool.Rent(trajLen);
+                var dhHead = pool.Rent(hd);
+                var dBpart = pool.Rent(seqSd);
+                var dCpart = pool.Rent(seqSd);
+                try
+                {
+                for (int i = 0; i < seqSd; i++) { dBpart[i] = ops.Zero; dCpart[i] = ops.Zero; }
                 int hEnd = hStart + hCount;
                 for (int hi = hStart; hi < hEnd; hi++)
                 {
@@ -447,7 +512,21 @@ public partial class CpuEngine
                         }
                     }
                 }
+                }
+                finally
+                {
+                    pool.Return(hHead, clear);
+                    pool.Return(hTrajHead, clear);
+                    pool.Return(dhHead, clear);
+                    pool.Return(dBpart, clear);
+                    pool.Return(dCpart, clear);
+                }
             });
+        }
+        }
+        finally
+        {
+            pool.Return(negA, clear);
         }
     }
 

@@ -25,20 +25,26 @@ public partial class DirectGpuTensorEngine
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HeterogeneousInput, imaginary ? "TensorImag" : "TensorReal");
         if (input is null) throw new ArgumentNullException(nameof(input));
         if (input.Length == 0 || !TryGetBackend(out var backend) || DirectGpuEngine.ShouldFallbackForPrecision<T>()) return null;
+        OwnedBuffer re = default, im = default;
         try
         {
             int n = input.Length;
             var parts = GetOrAllocateSplitComplexBuffers(backend, input);
-            using var re = parts.Real;
-            using var im = parts.Imaginary;
+            re = parts.Real;
+            im = parts.Imaginary;
             var source = imaginary ? im.Buffer : re.Buffer;
-            var result = DispatchDeferredGpuOp<T>(backend, n, input.Shape.ToArray(), output => backend.Copy(source, output, n));
-            backend.Synchronize();
-            return result;
+            return DispatchDeferredGpuOp<T>(backend, n, (int[])input._shape.Clone(), output => backend.Copy(source, output, n));
         }
-        catch (NotSupportedException ex) {
+        catch (NotSupportedException ex)
+        {
             GpuLaunchProbe.OnFallback(imaginary ? "TensorImag" : "TensorReal", ex);
+            if (ThrowOnGpuKernelFallback) throw;
             return null;
+        }
+        finally
+        {
+            im.DisposeAfterQueuedUse(backend);
+            re.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -50,20 +56,29 @@ public partial class DirectGpuTensorEngine
         if (input is null) throw new ArgumentNullException(nameof(input));
         if (input.Length == 0 || !TryGetBackend(out var backend) || DirectGpuEngine.ShouldFallbackForPrecision<T>())
             return base.TensorViewAsReal(input);
+        OwnedBuffer re = default, im = default;
         try
         {
             int n = input.Length;
             var parts = GetOrAllocateSplitComplexBuffers(backend, input);
-            using var re = parts.Real;
-            using var im = parts.Imaginary;
-            var shape = input.Shape.ToArray().Concat(new[] { 2 }).ToArray();
-            var result = DispatchDeferredGpuOp<T>(backend, 2 * n, shape, output => backend.InterleaveComplex(re.Buffer, im.Buffer, output, n));
-            backend.Synchronize();
-            return result;
+            re = parts.Real;
+            im = parts.Imaginary;
+            int rank = input.Rank;
+            var shape = new int[rank + 1];
+            Array.Copy(input._shape, shape, rank);
+            shape[rank] = 2;
+            return DispatchDeferredGpuOp<T>(backend, 2 * n, shape, output => backend.InterleaveComplex(re.Buffer, im.Buffer, output, n));
         }
-        catch (NotSupportedException ex) {
+        catch (NotSupportedException ex)
+        {
             GpuLaunchProbe.OnFallback("TensorViewAsReal", ex);
+            if (ThrowOnGpuKernelFallback) throw;
             return base.TensorViewAsReal(input);
+        }
+        finally
+        {
+            im.DisposeAfterQueuedUse(backend);
+            re.DisposeAfterQueuedUse(backend);
         }
     }
 
@@ -118,8 +133,10 @@ public partial class DirectGpuTensorEngine
             }
             return (Reshape(values, outShape), new Tensor<int>(indices, outShape));
         }
-        catch (NotSupportedException ex) {
+        catch (NotSupportedException ex)
+        {
             GpuLaunchProbe.OnFallback(opName, ex);
+            if (ThrowOnGpuKernelFallback) throw;
             return null;
         }
     }
@@ -134,8 +151,10 @@ public partial class DirectGpuTensorEngine
             if (GatherPoolWindows(x, plan) is not { } windows) return null;
             return Reshape(ReduceMax(windows.Gathered, new[] { 1 }, false), windows.OutShape);
         }
-        catch (NotSupportedException ex) {
+        catch (NotSupportedException ex)
+        {
             GpuLaunchProbe.OnFallback(opName, ex);
+            if (ThrowOnGpuKernelFallback) throw;
             return null;
         }
     }
@@ -185,8 +204,10 @@ public partial class DirectGpuTensorEngine
             var padded = TensorConcatenate(new[] { Reshape(input, new[] { input.Length }), new Tensor<T>(new[] { 1 }) }, 0);
             return Reshape(TensorTake(padded, new Tensor<int>(map, new[] { map.Length })), shape);
         }
-        catch (NotSupportedException ex) {
+        catch (NotSupportedException ex)
+        {
             GpuLaunchProbe.OnFallback("TensorMaxUnpool", ex);
+            if (ThrowOnGpuKernelFallback) throw;
             return base.TensorMaxUnpool(input, indices, outputSize);
         }
     }

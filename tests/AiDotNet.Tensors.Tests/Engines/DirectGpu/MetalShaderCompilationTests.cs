@@ -51,6 +51,7 @@ public sealed class MetalShaderCompilationTests
         yield return ("SpectralPerf", () => MetalKernels.SpectralPerfKernels, false);
         yield return ("FusedLinear", () => MetalKernels.FusedLinearKernels, false);
         yield return ("QuantGemm", () => MetalKernels.QuantGemmKernels, false);
+        yield return ("QuantDequantKernels", () => MetalQuantDequantKernels.GetSource(), true);
         yield return ("QuantizedGemv", () => MetalQuantizedGemvKernels.GetSource(), false);
         yield return ("ServingDecode", () => MetalServingDecodeKernels.GetSource(), false);
         yield return ("PagedAttention", () => MetalKernels.PagedAttentionKernels, false);
@@ -124,6 +125,7 @@ public sealed class MetalShaderCompilationTests
         // The Int32 kernels (MetalBackend.Integer), compiled by the two-argument overload as well.
         yield return ("Int32", () => MetalInt32Kernels.Source, false);
         yield return ("Packed", () => GpuPackedKernelSource.MetalLibrary, false);
+        yield return ("GeneralLossAndIndex", () => MetalGeneralLossAndIndexKernels.GetSource(), true);
     }
 
     internal static string? FindCompiler()

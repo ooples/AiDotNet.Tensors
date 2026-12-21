@@ -109,6 +109,7 @@ inline float decode_e4m3(uchar raw) {
     uint sign  = (uint)((raw & 0x80) >> 7);
     uint exp4  = (uint)((raw & 0x78) >> 3);
     uint m3    = (uint)(raw & 0x07);
+    if (exp4 == 0) { float v = (float)m3 * 0.001953125f; return sign ? -v : v; }
     int  exp32 = (int)exp4 - 7 + 127;
     uint bits  = (sign << 31) | (((uint)(exp32 & 0xFF)) << 23) | (m3 << 20);
     return as_float(bits);

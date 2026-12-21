@@ -1,5 +1,4 @@
 using System;
-using System.Linq;
 using AiDotNet.Tensors.Engines.DirectGpu;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -47,24 +46,32 @@ public partial class DirectGpuTensorEngine
         var contiguousIndices = indices.IsContiguous ? indices : indices.Contiguous();
         try
         {
-            using var vB = GetOrAllocateBuffer(backend, contiguousValues);
-            using var idxB = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices, originalIndices: indices);
-            using var yB = AllocateFullyWrittenOutputBuffer(backend, indices.Length);
-            sr.GatherRowValuesForward(vB.Buffer, idxB.Buffer, yB.Buffer, rows, cols, k);
-            var result = DeferTensorResult<T>(backend, yB.Buffer, indices.Length, (int[])indices._shape.Clone());
-            yB.RelinquishOwnership();
-            if (Autodiff.DifferentiableOps.IsRecording<T>())
+            using var vB = new QueuedLease(backend, GetOrAllocateBuffer(backend, contiguousValues));
+            using var idxB = new QueuedLease(backend, GetOrAllocateInt32IndexBuffer(backend, contiguousIndices, originalIndices: indices));
+            var yB = AllocateFullyWrittenOutputBuffer(backend, indices.Length);
+            try
             {
-                var savedIndices = SnapshotIndices(backend, contiguousIndices);
-                Autodiff.DifferentiableOps.RecordIfActive(
-                    "TensorGatherRowValues", result, new[] { values },
-                    CpuEngine.TensorGatherRowValuesAutoBackward<T>,
-                    savedState: new object[] { savedIndices, cols });
+                sr.GatherRowValuesForward(vB.Buffer, idxB.Buffer, yB.Buffer, rows, cols, k);
+                var result = DeferTensorResult<T>(backend, yB.Buffer, indices.Length, (int[])indices._shape.Clone());
+                yB.RelinquishOwnership();
+                if (Autodiff.DifferentiableOps.IsRecording<T>())
+                {
+                    var savedIndices = SnapshotIndices(backend, contiguousIndices);
+                    Autodiff.DifferentiableOps.RecordIfActive(
+                        "TensorGatherRowValues", result, new[] { values },
+                        CpuEngine.TensorGatherRowValuesAutoBackward<T>,
+                        savedState: new object[] { savedIndices, cols });
+                }
+                return result;
             }
-            return result;
+            finally
+            {
+                yB.DisposeAfterQueuedUse(backend);
+            }
         }
         catch (NotSupportedException capabilityGap)
         {
+            if (ThrowOnGpuKernelFallback) throw;
             GpuLaunchProbe.OnFallback("TensorGatherRowValues", capabilityGap);
             return base.TensorGatherRowValues(values, indices);
         }
@@ -76,7 +83,7 @@ public partial class DirectGpuTensorEngine
         if (typeof(T) != typeof(float) || !TryGetBackend(out var backend)
             || SparseRoutingResolver.Resolve(backend) is not { } sr
             || gradOutput is null || indices is null || numCols < 1
-            || gradOutput.Rank < 1 || !Enumerable.SequenceEqual(gradOutput._shape, indices._shape)
+            || gradOutput.Rank < 1 || !SameShapeAs(gradOutput._shape, indices._shape)
             || gradOutput.Length == 0)
             return base.TensorGatherRowValuesBackward(gradOutput!, indices!, numCols);
 
@@ -89,16 +96,24 @@ public partial class DirectGpuTensorEngine
         var contiguousIndices = indices.IsContiguous ? indices : indices.Contiguous();
         try
         {
-            using var gB = GetOrAllocateBuffer(backend, contiguousGrad);
-            using var idxB = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices, originalIndices: indices);
-            using var dvB = AllocateFullyWrittenOutputBuffer(backend, outLen);
-            sr.GatherRowValuesBackward(gB.Buffer, idxB.Buffer, dvB.Buffer, rows, numCols, k);
-            var result = DeferTensorResult<T>(backend, dvB.Buffer, outLen, outShape);
-            dvB.RelinquishOwnership();
-            return result;
+            using var gB = new QueuedLease(backend, GetOrAllocateBuffer(backend, contiguousGrad));
+            using var idxB = new QueuedLease(backend, GetOrAllocateInt32IndexBuffer(backend, contiguousIndices, originalIndices: indices));
+            var dvB = AllocateFullyWrittenOutputBuffer(backend, outLen);
+            try
+            {
+                sr.GatherRowValuesBackward(gB.Buffer, idxB.Buffer, dvB.Buffer, rows, numCols, k);
+                var result = DeferTensorResult<T>(backend, dvB.Buffer, outLen, outShape);
+                dvB.RelinquishOwnership();
+                return result;
+            }
+            finally
+            {
+                dvB.DisposeAfterQueuedUse(backend);
+            }
         }
         catch (NotSupportedException capabilityGap)
         {
+            if (ThrowOnGpuKernelFallback) throw;
             GpuLaunchProbe.OnFallback("TensorGatherRowValuesBackward", capabilityGap);
             return base.TensorGatherRowValuesBackward(gradOutput, indices, numCols);
         }
@@ -110,7 +125,7 @@ public partial class DirectGpuTensorEngine
         if (Compilation.GraphMode.IsActive || typeof(T) != typeof(float) || !TryGetBackend(out var backend)
             || SparseRoutingResolver.Resolve(backend) is not { } sr
             || table is null || indices is null || weights is null
-            || table.Rank != 2 || indices.Rank < 1 || !Enumerable.SequenceEqual(indices._shape, weights._shape)
+            || table.Rank != 2 || indices.Rank < 1 || !SameShapeAs(indices._shape, weights._shape)
             || table._shape[0] < 1 || table._shape[1] < 1 || indices._shape[indices.Rank - 1] < 1
             || indices.Length == 0)
             return base.TopKWeightedRowMix(table!, indices!, weights!);
@@ -126,25 +141,33 @@ public partial class DirectGpuTensorEngine
         var contiguousWeights = weights.IsContiguous ? weights : weights.Contiguous();
         try
         {
-            using var tblB = GetOrAllocateBuffer(backend, contiguousTable);
-            using var idxB = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices, originalIndices: indices);
-            using var wB = GetOrAllocateBuffer(backend, contiguousWeights);
-            using var yB = AllocateFullyWrittenOutputBuffer(backend, outLen);
-            sr.TopKWeightedRowMixForward(tblB.Buffer, idxB.Buffer, wB.Buffer, yB.Buffer, rows, numEntries, k, channels);
-            var result = DeferTensorResult<T>(backend, yB.Buffer, outLen, outShape);
-            yB.RelinquishOwnership();
-            if (Autodiff.DifferentiableOps.IsRecording<T>())
+            using var tblB = new QueuedLease(backend, GetOrAllocateBuffer(backend, contiguousTable));
+            using var idxB = new QueuedLease(backend, GetOrAllocateInt32IndexBuffer(backend, contiguousIndices, originalIndices: indices));
+            using var wB = new QueuedLease(backend, GetOrAllocateBuffer(backend, contiguousWeights));
+            var yB = AllocateFullyWrittenOutputBuffer(backend, outLen);
+            try
             {
-                var savedIndices = SnapshotIndices(backend, contiguousIndices);
-                Autodiff.DifferentiableOps.RecordIfActive(
-                    "TopKWeightedRowMix", result, new[] { table, weights },
-                    CpuEngine.TopKWeightedRowMixAutoBackward<T>,
-                    savedState: new object[] { savedIndices });
+                sr.TopKWeightedRowMixForward(tblB.Buffer, idxB.Buffer, wB.Buffer, yB.Buffer, rows, numEntries, k, channels);
+                var result = DeferTensorResult<T>(backend, yB.Buffer, outLen, outShape);
+                yB.RelinquishOwnership();
+                if (Autodiff.DifferentiableOps.IsRecording<T>())
+                {
+                    var savedIndices = SnapshotIndices(backend, contiguousIndices);
+                    Autodiff.DifferentiableOps.RecordIfActive(
+                        "TopKWeightedRowMix", result, new[] { table, weights },
+                        CpuEngine.TopKWeightedRowMixAutoBackward<T>,
+                        savedState: new object[] { savedIndices });
+                }
+                return result;
             }
-            return result;
+            finally
+            {
+                yB.DisposeAfterQueuedUse(backend);
+            }
         }
         catch (NotSupportedException capabilityGap)
         {
+            if (ThrowOnGpuKernelFallback) throw;
             GpuLaunchProbe.OnFallback("TopKWeightedRowMix", capabilityGap);
             return base.TopKWeightedRowMix(table, indices, weights);
         }
@@ -174,18 +197,26 @@ public partial class DirectGpuTensorEngine
         var contiguousIndices = indices.IsContiguous ? indices : indices.Contiguous();
         try
         {
-            using var goB = GetOrAllocateBuffer(backend, contiguousGrad);
-            using var tblB = GetOrAllocateBuffer(backend, contiguousTable);
-            using var idxB = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices, originalIndices: indices);
-            using var dwB = AllocateFullyWrittenOutputBuffer(backend, indices.Length);
-            sr.TopKWeightedRowMixBackwardWeights(goB.Buffer, tblB.Buffer, idxB.Buffer, dwB.Buffer,
-                rows, numEntries, k, channels);
-            var result = DeferTensorResult<T>(backend, dwB.Buffer, indices.Length, (int[])indices._shape.Clone());
-            dwB.RelinquishOwnership();
-            return result;
+            using var goB = new QueuedLease(backend, GetOrAllocateBuffer(backend, contiguousGrad));
+            using var tblB = new QueuedLease(backend, GetOrAllocateBuffer(backend, contiguousTable));
+            using var idxB = new QueuedLease(backend, GetOrAllocateInt32IndexBuffer(backend, contiguousIndices, originalIndices: indices));
+            var dwB = AllocateFullyWrittenOutputBuffer(backend, indices.Length);
+            try
+            {
+                sr.TopKWeightedRowMixBackwardWeights(goB.Buffer, tblB.Buffer, idxB.Buffer, dwB.Buffer,
+                    rows, numEntries, k, channels);
+                var result = DeferTensorResult<T>(backend, dwB.Buffer, indices.Length, (int[])indices._shape.Clone());
+                dwB.RelinquishOwnership();
+                return result;
+            }
+            finally
+            {
+                dwB.DisposeAfterQueuedUse(backend);
+            }
         }
         catch (NotSupportedException capabilityGap)
         {
+            if (ThrowOnGpuKernelFallback) throw;
             GpuLaunchProbe.OnFallback("TopKWeightedRowMixBackwardWeights", capabilityGap);
             return base.TopKWeightedRowMixBackwardWeights(gradOutput, table, indices);
         }
@@ -199,7 +230,7 @@ public partial class DirectGpuTensorEngine
             || SparseRoutingResolver.Resolve(backend) is not { } sr
             || gradOutput is null || indices is null || weights is null || numEntries < 1
             || gradOutput.Rank < 1 || gradOutput.Rank != indices.Rank
-            || !Enumerable.SequenceEqual(indices._shape, weights._shape)
+            || !SameShapeAs(indices._shape, weights._shape)
             || gradOutput._shape[gradOutput.Rank - 1] < 1 || indices._shape[indices.Rank - 1] < 1
             || gradOutput.Length == 0 || indices.Length == 0)
             return base.TopKWeightedRowMixBackwardTable(gradOutput!, indices!, weights!, numEntries);
@@ -217,18 +248,26 @@ public partial class DirectGpuTensorEngine
         var contiguousWeights = weights.IsContiguous ? weights : weights.Contiguous();
         try
         {
-            using var goB = GetOrAllocateBuffer(backend, contiguousGrad);
-            using var idxB = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices, originalIndices: indices);
-            using var wB = GetOrAllocateBuffer(backend, contiguousWeights);
-            using var dtB = AllocateFullyWrittenOutputBuffer(backend, outLen);
-            sr.TopKWeightedRowMixBackwardTable(goB.Buffer, idxB.Buffer, wB.Buffer, dtB.Buffer,
-                rows, numEntries, k, channels);
-            var result = DeferTensorResult<T>(backend, dtB.Buffer, outLen, new[] { numEntries, channels });
-            dtB.RelinquishOwnership();
-            return result;
+            using var goB = new QueuedLease(backend, GetOrAllocateBuffer(backend, contiguousGrad));
+            using var idxB = new QueuedLease(backend, GetOrAllocateInt32IndexBuffer(backend, contiguousIndices, originalIndices: indices));
+            using var wB = new QueuedLease(backend, GetOrAllocateBuffer(backend, contiguousWeights));
+            var dtB = AllocateFullyWrittenOutputBuffer(backend, outLen);
+            try
+            {
+                sr.TopKWeightedRowMixBackwardTable(goB.Buffer, idxB.Buffer, wB.Buffer, dtB.Buffer,
+                    rows, numEntries, k, channels);
+                var result = DeferTensorResult<T>(backend, dtB.Buffer, outLen, new[] { numEntries, channels });
+                dtB.RelinquishOwnership();
+                return result;
+            }
+            finally
+            {
+                dtB.DisposeAfterQueuedUse(backend);
+            }
         }
         catch (NotSupportedException capabilityGap)
         {
+            if (ThrowOnGpuKernelFallback) throw;
             GpuLaunchProbe.OnFallback("TopKWeightedRowMixBackwardTable", capabilityGap);
             return base.TopKWeightedRowMixBackwardTable(gradOutput, indices, weights, numEntries);
         }
@@ -255,15 +294,23 @@ public partial class DirectGpuTensorEngine
         var contiguousIndices = indices.IsContiguous ? indices : indices.Contiguous();
         try
         {
-            using var idxB = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices, originalIndices: indices);
-            using var outB = AllocateFullyWrittenOutputBuffer(backend, numBins);
-            sr.CountIndicesInt32(idxB.Buffer, outB.Buffer, contiguousIndices.Length, numBins);
-            var result = DeferTensorResult<T>(backend, outB.Buffer, numBins, new[] { numBins });
-            outB.RelinquishOwnership();
-            return result;
+            using var idxB = new QueuedLease(backend, GetOrAllocateInt32IndexBuffer(backend, contiguousIndices, originalIndices: indices));
+            var outB = AllocateFullyWrittenOutputBuffer(backend, numBins);
+            try
+            {
+                sr.CountIndicesInt32(idxB.Buffer, outB.Buffer, contiguousIndices.Length, numBins);
+                var result = DeferTensorResult<T>(backend, outB.Buffer, numBins, new[] { numBins });
+                outB.RelinquishOwnership();
+                return result;
+            }
+            finally
+            {
+                outB.DisposeAfterQueuedUse(backend);
+            }
         }
         catch (NotSupportedException capabilityGap)
         {
+            if (ThrowOnGpuKernelFallback) throw;
             GpuLaunchProbe.OnFallback("TensorCountIndices", capabilityGap);
             return base.TensorCountIndices<T>(indices, numBins);
         }

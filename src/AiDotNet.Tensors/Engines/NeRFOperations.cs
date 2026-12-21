@@ -1,3 +1,6 @@
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Interfaces;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -32,34 +35,97 @@ public static class NeRFOperations
         var result = new T[numPoints * outputDim];
 
         // Precompute frequency values: 2^l * π for l = 0 to numFrequencies-1
-        var frequencies = new double[numFrequencies];
-        for (int l = 0; l < numFrequencies; l++)
+        var frequencies = ArrayPool<double>.Shared.Rent(numFrequencies);
+        try
         {
-            frequencies[l] = Math.Pow(2.0, l) * Math.PI;
-        }
-
-        // Vectorized parallel computation
-        AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, numPoints, numPoints, n =>
-        {
-            int posOffset = n * inputDim;
-            int outOffset = n * outputDim;
-
-            for (int d = 0; d < inputDim; d++)
+            double freqScale = Math.PI;
+            for (int l = 0; l < numFrequencies; l++)
             {
-                double value = numOps.ToDouble(positions.GetFlat(posOffset + d));
-                int dimOffset = outOffset + d * 2 * numFrequencies;
-
-                for (int l = 0; l < numFrequencies; l++)
-                {
-                    double angle = frequencies[l] * value;
-                    int idx = dimOffset + l * 2;
-                    result[idx] = numOps.FromDouble(Math.Sin(angle));
-                    result[idx + 1] = numOps.FromDouble(Math.Cos(angle));
-                }
+                frequencies[l] = freqScale;
+                freqScale *= 2.0;
             }
-        });
 
-        return new Tensor<T>(result, [numPoints, outputDim]);
+            if (typeof(T) == typeof(float))
+            {
+                var posF = (Tensor<float>)(object)positions;
+                var posCont = posF.IsContiguous ? posF : posF.Contiguous();
+                ReadOnlyMemory<float> posMem = posCont.ReadOnlyData;
+                var resF = (float[])(object)result;
+                CpuParallelSettings.ParallelForOrSerial(0, numPoints, (long)numPoints * outputDim, n =>
+                {
+                    var posSpan = posMem.Span;
+                    int posOffset = n * inputDim;
+                    int outOffset = n * outputDim;
+                    for (int d = 0; d < inputDim; d++)
+                    {
+                        double value = posSpan[posOffset + d];
+                        int dimOffset = outOffset + d * 2 * numFrequencies;
+                        for (int l = 0; l < numFrequencies; l++)
+                        {
+                            double angle = frequencies[l] * value;
+                            int idx = dimOffset + l * 2;
+                            resF[idx] = (float)Math.Sin(angle);
+                            resF[idx + 1] = (float)Math.Cos(angle);
+                        }
+                    }
+                });
+                return new Tensor<T>(result, [numPoints, outputDim]);
+            }
+
+            if (typeof(T) == typeof(double))
+            {
+                var posD = (Tensor<double>)(object)positions;
+                var posCont = posD.IsContiguous ? posD : posD.Contiguous();
+                ReadOnlyMemory<double> posMem = posCont.ReadOnlyData;
+                var resD = (double[])(object)result;
+                CpuParallelSettings.ParallelForOrSerial(0, numPoints, (long)numPoints * outputDim, n =>
+                {
+                    var posSpan = posMem.Span;
+                    int posOffset = n * inputDim;
+                    int outOffset = n * outputDim;
+                    for (int d = 0; d < inputDim; d++)
+                    {
+                        double value = posSpan[posOffset + d];
+                        int dimOffset = outOffset + d * 2 * numFrequencies;
+                        for (int l = 0; l < numFrequencies; l++)
+                        {
+                            double angle = frequencies[l] * value;
+                            int idx = dimOffset + l * 2;
+                            resD[idx] = Math.Sin(angle);
+                            resD[idx + 1] = Math.Cos(angle);
+                        }
+                    }
+                });
+                return new Tensor<T>(result, [numPoints, outputDim]);
+            }
+
+            // Vectorized parallel computation
+            AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, numPoints, numPoints, n =>
+            {
+                int posOffset = n * inputDim;
+                int outOffset = n * outputDim;
+
+                for (int d = 0; d < inputDim; d++)
+                {
+                    double value = numOps.ToDouble(positions.GetFlat(posOffset + d));
+                    int dimOffset = outOffset + d * 2 * numFrequencies;
+
+                    for (int l = 0; l < numFrequencies; l++)
+                    {
+                        double angle = frequencies[l] * value;
+                        int idx = dimOffset + l * 2;
+                        result[idx] = numOps.FromDouble(Math.Sin(angle));
+                        result[idx + 1] = numOps.FromDouble(Math.Cos(angle));
+                    }
+                }
+            });
+
+            return new Tensor<T>(result, [numPoints, outputDim]);
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(frequencies);
+        }
     }
 
     /// <summary>
@@ -83,44 +149,119 @@ public static class NeRFOperations
 
         var result = new T[numPoints * inputDim];
 
-        var frequencies = new double[numFrequencies];
-        for (int l = 0; l < numFrequencies; l++)
+        var frequencies = ArrayPool<double>.Shared.Rent(numFrequencies);
+        try
         {
-            frequencies[l] = Math.Pow(2.0, l) * Math.PI;
-        }
-
-        AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, numPoints, numPoints, n =>
-        {
-            int posOffset = n * inputDim;
-            int gradOffset = n * outputDim;
-            int outOffset = n * inputDim;
-
-            for (int d = 0; d < inputDim; d++)
+            double freqScale = Math.PI;
+            for (int l = 0; l < numFrequencies; l++)
             {
-                double value = numOps.ToDouble(positions.GetFlat(posOffset + d));
-                int dimGradOffset = gradOffset + d * 2 * numFrequencies;
-                double gradSum = 0.0;
-
-                for (int l = 0; l < numFrequencies; l++)
-                {
-                    double freq = frequencies[l];
-                    double angle = freq * value;
-                    int idx = dimGradOffset + l * 2;
-
-                    double gradSin = numOps.ToDouble(encodedGradient.GetFlat(idx));
-                    double gradCos = numOps.ToDouble(encodedGradient.GetFlat(idx + 1));
-
-                    // d/dx sin(f*x) = f*cos(f*x)
-                    // d/dx cos(f*x) = -f*sin(f*x)
-                    gradSum += gradSin * freq * Math.Cos(angle);
-                    gradSum += gradCos * (-freq) * Math.Sin(angle);
-                }
-
-                result[outOffset + d] = numOps.FromDouble(gradSum);
+                frequencies[l] = freqScale;
+                freqScale *= 2.0;
             }
-        });
 
-        return new Tensor<T>(result, [numPoints, inputDim]);
+            if (typeof(T) == typeof(float))
+            {
+                var posF = (Tensor<float>)(object)positions;
+                var gradF = (Tensor<float>)(object)encodedGradient;
+                var posCont = posF.IsContiguous ? posF : posF.Contiguous();
+                var gradCont = gradF.IsContiguous ? gradF : gradF.Contiguous();
+                ReadOnlyMemory<float> posMem = posCont.ReadOnlyData;
+                ReadOnlyMemory<float> gradMem = gradCont.ReadOnlyData;
+                var resF = (float[])(object)result;
+                CpuParallelSettings.ParallelForOrSerial(0, numPoints, (long)numPoints * outputDim, n =>
+                {
+                    var posSpan = posMem.Span;
+                    var gradSpan = gradMem.Span;
+                    int posOffset = n * inputDim;
+                    int gradOffset = n * outputDim;
+                    for (int d = 0; d < inputDim; d++)
+                    {
+                        double value = posSpan[posOffset + d];
+                        int dimGradOffset = gradOffset + d * 2 * numFrequencies;
+                        double gradSum = 0.0;
+                        for (int l = 0; l < numFrequencies; l++)
+                        {
+                            double freq = frequencies[l];
+                            double angle = freq * value;
+                            int idx = dimGradOffset + l * 2;
+                            gradSum += gradSpan[idx] * freq * Math.Cos(angle) - gradSpan[idx + 1] * freq * Math.Sin(angle);
+                        }
+                        resF[posOffset + d] = (float)gradSum;
+                    }
+                });
+                return new Tensor<T>(result, [numPoints, inputDim]);
+            }
+
+            if (typeof(T) == typeof(double))
+            {
+                var posD = (Tensor<double>)(object)positions;
+                var gradD = (Tensor<double>)(object)encodedGradient;
+                var posCont = posD.IsContiguous ? posD : posD.Contiguous();
+                var gradCont = gradD.IsContiguous ? gradD : gradD.Contiguous();
+                ReadOnlyMemory<double> posMem = posCont.ReadOnlyData;
+                ReadOnlyMemory<double> gradMem = gradCont.ReadOnlyData;
+                var resD = (double[])(object)result;
+                CpuParallelSettings.ParallelForOrSerial(0, numPoints, (long)numPoints * outputDim, n =>
+                {
+                    var posSpan = posMem.Span;
+                    var gradSpan = gradMem.Span;
+                    int posOffset = n * inputDim;
+                    int gradOffset = n * outputDim;
+                    for (int d = 0; d < inputDim; d++)
+                    {
+                        double value = posSpan[posOffset + d];
+                        int dimGradOffset = gradOffset + d * 2 * numFrequencies;
+                        double gradSum = 0.0;
+                        for (int l = 0; l < numFrequencies; l++)
+                        {
+                            double freq = frequencies[l];
+                            double angle = freq * value;
+                            int idx = dimGradOffset + l * 2;
+                            gradSum += gradSpan[idx] * freq * Math.Cos(angle) - gradSpan[idx + 1] * freq * Math.Sin(angle);
+                        }
+                        resD[posOffset + d] = gradSum;
+                    }
+                });
+                return new Tensor<T>(result, [numPoints, inputDim]);
+            }
+
+            AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, numPoints, numPoints, n =>
+            {
+                int posOffset = n * inputDim;
+                int gradOffset = n * outputDim;
+                int outOffset = n * inputDim;
+
+                for (int d = 0; d < inputDim; d++)
+                {
+                    double value = numOps.ToDouble(positions.GetFlat(posOffset + d));
+                    int dimGradOffset = gradOffset + d * 2 * numFrequencies;
+                    double gradSum = 0.0;
+
+                    for (int l = 0; l < numFrequencies; l++)
+                    {
+                        double freq = frequencies[l];
+                        double angle = freq * value;
+                        int idx = dimGradOffset + l * 2;
+
+                        double gradSin = numOps.ToDouble(encodedGradient.GetFlat(idx));
+                        double gradCos = numOps.ToDouble(encodedGradient.GetFlat(idx + 1));
+
+                        // d/dx sin(f*x) = f*cos(f*x)
+                        // d/dx cos(f*x) = -f*sin(f*x)
+                        gradSum += gradSin * freq * Math.Cos(angle);
+                        gradSum += gradCos * (-freq) * Math.Sin(angle);
+                    }
+
+                    result[outOffset + d] = numOps.FromDouble(gradSum);
+                }
+            });
+
+            return new Tensor<T>(result, [numPoints, inputDim]);
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(frequencies);
+        }
     }
 
     #endregion
@@ -162,6 +303,92 @@ public static class NeRFOperations
         }
 
         var colors = new T[numRays * 3];
+
+        if (typeof(T) == typeof(float))
+        {
+            var rgbF = (Tensor<float>)(object)rgbSamples;
+            var denF = (Tensor<float>)(object)densitySamples;
+            var tvF = (Tensor<float>)(object)tValues;
+            var rgbC = rgbF.IsContiguous ? rgbF : rgbF.Contiguous();
+            var denC = denF.IsContiguous ? denF : denF.Contiguous();
+            var tvC = tvF.IsContiguous ? tvF : tvF.Contiguous();
+            ReadOnlyMemory<float> rgbMem = rgbC.ReadOnlyData;
+            ReadOnlyMemory<float> denMem = denC.ReadOnlyData;
+            ReadOnlyMemory<float> tvMem = tvC.ReadOnlyData;
+            var colF = (float[])(object)colors;
+            CpuParallelSettings.ParallelForOrSerial(0, numRays, (long)numRays * numSamples, r =>
+            {
+                var rgbSpan = rgbMem.Span;
+                var denSpan = denMem.Span;
+                var tvSpan = tvMem.Span;
+                double transmittance = 1.0;
+                double accumR = 0.0, accumG = 0.0, accumB = 0.0;
+                int rayBase = r * numSamples;
+                for (int s = 0; s < numSamples; s++)
+                {
+                    double t0 = tvSpan[rayBase + s];
+                    double t1 = (s + 1 < numSamples) ? tvSpan[rayBase + s + 1] : t0 + 0.01;
+                    double deltaT = Math.Max(0.0, t1 - t0);
+                    double alpha = 1.0 - Math.Exp(-denSpan[rayBase + s] * deltaT);
+                    if (alpha <= 1e-10) continue;
+                    int rgbBase = (rayBase + s) * 3;
+                    double w = transmittance * alpha;
+                    accumR += w * rgbSpan[rgbBase];
+                    accumG += w * rgbSpan[rgbBase + 1];
+                    accumB += w * rgbSpan[rgbBase + 2];
+                    transmittance *= (1.0 - alpha);
+                    if (transmittance < 1e-4) break;
+                }
+                int outIdx = r * 3;
+                colF[outIdx] = (float)accumR;
+                colF[outIdx + 1] = (float)accumG;
+                colF[outIdx + 2] = (float)accumB;
+            });
+            return new Tensor<T>(colors, [numRays, 3]);
+        }
+
+        if (typeof(T) == typeof(double))
+        {
+            var rgbD = (Tensor<double>)(object)rgbSamples;
+            var denD = (Tensor<double>)(object)densitySamples;
+            var tvD = (Tensor<double>)(object)tValues;
+            var rgbC = rgbD.IsContiguous ? rgbD : rgbD.Contiguous();
+            var denC = denD.IsContiguous ? denD : denD.Contiguous();
+            var tvC = tvD.IsContiguous ? tvD : tvD.Contiguous();
+            ReadOnlyMemory<double> rgbMem = rgbC.ReadOnlyData;
+            ReadOnlyMemory<double> denMem = denC.ReadOnlyData;
+            ReadOnlyMemory<double> tvMem = tvC.ReadOnlyData;
+            var colD = (double[])(object)colors;
+            CpuParallelSettings.ParallelForOrSerial(0, numRays, (long)numRays * numSamples, r =>
+            {
+                var rgbSpan = rgbMem.Span;
+                var denSpan = denMem.Span;
+                var tvSpan = tvMem.Span;
+                double transmittance = 1.0;
+                double accumR = 0.0, accumG = 0.0, accumB = 0.0;
+                int rayBase = r * numSamples;
+                for (int s = 0; s < numSamples; s++)
+                {
+                    double t0 = tvSpan[rayBase + s];
+                    double t1 = (s + 1 < numSamples) ? tvSpan[rayBase + s + 1] : t0 + 0.01;
+                    double deltaT = Math.Max(0.0, t1 - t0);
+                    double alpha = 1.0 - Math.Exp(-denSpan[rayBase + s] * deltaT);
+                    if (alpha <= 1e-10) continue;
+                    int rgbBase = (rayBase + s) * 3;
+                    double w = transmittance * alpha;
+                    accumR += w * rgbSpan[rgbBase];
+                    accumG += w * rgbSpan[rgbBase + 1];
+                    accumB += w * rgbSpan[rgbBase + 2];
+                    transmittance *= (1.0 - alpha);
+                    if (transmittance < 1e-4) break;
+                }
+                int outIdx = r * 3;
+                colD[outIdx] = accumR;
+                colD[outIdx + 1] = accumG;
+                colD[outIdx + 2] = accumB;
+            });
+            return new Tensor<T>(colors, [numRays, 3]);
+        }
 
         AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, numRays, (long)numRays * numSamples, r =>
         {
@@ -244,6 +471,169 @@ public static class NeRFOperations
 
         var rgbGrad = new T[numRays * numSamples * 3];
         var densityGrad = new T[numRays * numSamples];
+
+        if (typeof(T) == typeof(float))
+        {
+            var rgbF = (Tensor<float>)(object)rgbSamples;
+            var denF = (Tensor<float>)(object)densitySamples;
+            var tvF = (Tensor<float>)(object)tValues;
+            var outGF = (Tensor<float>)(object)outputGradient;
+            var rgbC = rgbF.IsContiguous ? rgbF : rgbF.Contiguous();
+            var denC = denF.IsContiguous ? denF : denF.Contiguous();
+            var tvC = tvF.IsContiguous ? tvF : tvF.Contiguous();
+            var outGC = outGF.IsContiguous ? outGF : outGF.Contiguous();
+            ReadOnlyMemory<float> rgbMem = rgbC.ReadOnlyData;
+            ReadOnlyMemory<float> denMem = denC.ReadOnlyData;
+            ReadOnlyMemory<float> tvMem = tvC.ReadOnlyData;
+            ReadOnlyMemory<float> outGMem = outGC.ReadOnlyData;
+            var rgbGradF = (float[])(object)rgbGrad;
+            var denGradF = (float[])(object)densityGrad;
+            CpuParallelSettings.ParallelForOrSerial(0, numRays, (long)numRays * numSamples, r =>
+            {
+                var pool = ArrayPool<double>.Shared;
+                var transmittances = pool.Rent(numSamples);
+                var alphas = pool.Rent(numSamples);
+                var deltas = pool.Rent(numSamples);
+                var weightedColors = pool.Rent(numSamples);
+                try
+                {
+                    var rgbSpan = rgbMem.Span;
+                    var denSpan = denMem.Span;
+                    var tvSpan = tvMem.Span;
+                    var outGSpan = outGMem.Span;
+                    int rayBase = r * numSamples;
+                    double gradR = outGSpan[r * 3];
+                    double gradG = outGSpan[r * 3 + 1];
+                    double gradB = outGSpan[r * 3 + 2];
+
+                    double T = 1.0;
+                    for (int s = 0; s < numSamples; s++)
+                    {
+                        transmittances[s] = T;
+                        double t0 = tvSpan[rayBase + s];
+                        double t1 = (s + 1 < numSamples) ? tvSpan[rayBase + s + 1] : t0 + 0.01;
+                        double d = Math.Max(0.0, t1 - t0);
+                        deltas[s] = d;
+                        double alpha = 1.0 - Math.Exp(-denSpan[rayBase + s] * d);
+                        alphas[s] = alpha;
+                        int rgbIdx = (rayBase + s) * 3;
+                        weightedColors[s] = gradR * rgbSpan[rgbIdx] + gradG * rgbSpan[rgbIdx + 1] + gradB * rgbSpan[rgbIdx + 2];
+                        T *= (1.0 - alpha);
+                    }
+
+                    // O(N) reverse suffix-sum pass: suffix = sum_{j > s} T_j * alpha_j * weightedColors[j].
+                    double suffix = 0.0;
+                    for (int s = numSamples - 1; s >= 0; s--)
+                    {
+                        double Ti = transmittances[s];
+                        double ai = alphas[s];
+                        double di = deltas[s];
+                        double dL_dci = Ti * ai;
+                        int rgbIdx = (rayBase + s) * 3;
+                        rgbGradF[rgbIdx] = (float)(dL_dci * gradR);
+                        rgbGradF[rgbIdx + 1] = (float)(dL_dci * gradG);
+                        rgbGradF[rgbIdx + 2] = (float)(dL_dci * gradB);
+
+                        double dAlpha_dSigma = di * (1.0 - ai);
+                        double dL_dAlpha_direct = Ti * weightedColors[s];
+                        double dL_dAlpha_indirect = Math.Abs(1.0 - ai) > 1e-10 ? (-suffix / (1.0 - ai)) : 0.0;
+                        denGradF[rayBase + s] = (float)((dL_dAlpha_direct + dL_dAlpha_indirect) * dAlpha_dSigma);
+                        suffix += Ti * ai * weightedColors[s];
+                    }
+                }
+                finally
+                {
+                    pool.Return(transmittances);
+                    pool.Return(alphas);
+                    pool.Return(deltas);
+                    pool.Return(weightedColors);
+                }
+            });
+            rgbGradient = new Tensor<T>(rgbGrad, [numRays * numSamples, 3]);
+            densityGradient = new Tensor<T>(densityGrad, [numRays * numSamples, 1]);
+            return;
+        }
+
+        if (typeof(T) == typeof(double))
+        {
+            var rgbD = (Tensor<double>)(object)rgbSamples;
+            var denD = (Tensor<double>)(object)densitySamples;
+            var tvD = (Tensor<double>)(object)tValues;
+            var outGD = (Tensor<double>)(object)outputGradient;
+            var rgbC = rgbD.IsContiguous ? rgbD : rgbD.Contiguous();
+            var denC = denD.IsContiguous ? denD : denD.Contiguous();
+            var tvC = tvD.IsContiguous ? tvD : tvD.Contiguous();
+            var outGC = outGD.IsContiguous ? outGD : outGD.Contiguous();
+            ReadOnlyMemory<double> rgbMem = rgbC.ReadOnlyData;
+            ReadOnlyMemory<double> denMem = denC.ReadOnlyData;
+            ReadOnlyMemory<double> tvMem = tvC.ReadOnlyData;
+            ReadOnlyMemory<double> outGMem = outGC.ReadOnlyData;
+            var rgbGradD = (double[])(object)rgbGrad;
+            var denGradD = (double[])(object)densityGrad;
+            CpuParallelSettings.ParallelForOrSerial(0, numRays, (long)numRays * numSamples, r =>
+            {
+                var pool = ArrayPool<double>.Shared;
+                var transmittances = pool.Rent(numSamples);
+                var alphas = pool.Rent(numSamples);
+                var deltas = pool.Rent(numSamples);
+                var weightedColors = pool.Rent(numSamples);
+                try
+                {
+                    var rgbSpan = rgbMem.Span;
+                    var denSpan = denMem.Span;
+                    var tvSpan = tvMem.Span;
+                    var outGSpan = outGMem.Span;
+                    int rayBase = r * numSamples;
+                    double gradR = outGSpan[r * 3];
+                    double gradG = outGSpan[r * 3 + 1];
+                    double gradB = outGSpan[r * 3 + 2];
+
+                    double T = 1.0;
+                    for (int s = 0; s < numSamples; s++)
+                    {
+                        transmittances[s] = T;
+                        double t0 = tvSpan[rayBase + s];
+                        double t1 = (s + 1 < numSamples) ? tvSpan[rayBase + s + 1] : t0 + 0.01;
+                        double d = Math.Max(0.0, t1 - t0);
+                        deltas[s] = d;
+                        double alpha = 1.0 - Math.Exp(-denSpan[rayBase + s] * d);
+                        alphas[s] = alpha;
+                        int rgbIdx = (rayBase + s) * 3;
+                        weightedColors[s] = gradR * rgbSpan[rgbIdx] + gradG * rgbSpan[rgbIdx + 1] + gradB * rgbSpan[rgbIdx + 2];
+                        T *= (1.0 - alpha);
+                    }
+
+                    double suffix = 0.0;
+                    for (int s = numSamples - 1; s >= 0; s--)
+                    {
+                        double Ti = transmittances[s];
+                        double ai = alphas[s];
+                        double di = deltas[s];
+                        double dL_dci = Ti * ai;
+                        int rgbIdx = (rayBase + s) * 3;
+                        rgbGradD[rgbIdx] = dL_dci * gradR;
+                        rgbGradD[rgbIdx + 1] = dL_dci * gradG;
+                        rgbGradD[rgbIdx + 2] = dL_dci * gradB;
+
+                        double dAlpha_dSigma = di * (1.0 - ai);
+                        double dL_dAlpha_direct = Ti * weightedColors[s];
+                        double dL_dAlpha_indirect = Math.Abs(1.0 - ai) > 1e-10 ? (-suffix / (1.0 - ai)) : 0.0;
+                        denGradD[rayBase + s] = (dL_dAlpha_direct + dL_dAlpha_indirect) * dAlpha_dSigma;
+                        suffix += Ti * ai * weightedColors[s];
+                    }
+                }
+                finally
+                {
+                    pool.Return(transmittances);
+                    pool.Return(alphas);
+                    pool.Return(deltas);
+                    pool.Return(weightedColors);
+                }
+            });
+            rgbGradient = new Tensor<T>(rgbGrad, [numRays * numSamples, 3]);
+            densityGradient = new Tensor<T>(densityGrad, [numRays * numSamples, 1]);
+            return;
+        }
 
         AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, numRays, (long)numRays * numSamples, r =>
         {

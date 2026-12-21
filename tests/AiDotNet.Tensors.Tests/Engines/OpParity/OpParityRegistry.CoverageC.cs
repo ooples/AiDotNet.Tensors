@@ -304,6 +304,9 @@ public static partial class OpParityRegistry
     private static Tensor<T> ValidateSamples<T>(IEngine engine, Tensor<T> values, double lo, double hi, bool integral,
         double expectedMean, double meanTolerance)
     {
+        // Non-differentiable validation helper over random draws: suppress tape recording so CPU (System.Random) and
+        // GPU (Philox) streams are not compared by content key as synthetic tape leaves.
+        using var noGrad = new AiDotNet.Tensors.Engines.Autodiff.NoGradScope<T>();
         var ops = AiDotNet.Tensors.Helpers.MathHelper.GetNumericOperations<T>();
         // Nothing here is disposed: under a recording tape (the tape-gradient run) the samples and these intermediates
         // are the tape's inputs and saved state, which the harness reads and releases after the backward. A device

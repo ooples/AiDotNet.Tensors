@@ -116,9 +116,13 @@ public readonly struct Float8E4M3 : IEquatable<Float8E4M3>, IComparable<Float8E4
                 return sign == 0 ? MaxFinite : MinFinite;
         }
 
-        // Underflow to zero — anything below the smallest normal collapses.
+        // Below the smallest normal: an OCP subnormal m3 * 2^-9, rounded to nearest-even from the exact value (x * 512 is
+        // exact in double). m3 == 8 carries into exponent field 1, which is 2^-6, the smallest normal; 0 keeps the sign.
         if (exp <= 0)
-            return sign == 0 ? Zero : new Float8E4M3((byte)SignMask);
+        {
+            int m = (int)Math.Round(Math.Abs((double)value) * 512.0, MidpointRounding.ToEven);
+            return new Float8E4M3((byte)((sign << 7) | (uint)m));
+        }
 
         byte raw = (byte)((sign << 7) | ((uint)(exp & 0xF) << 3) | (mantissa3 & 0x7));
         return new Float8E4M3(raw);
@@ -136,6 +140,8 @@ public readonly struct Float8E4M3 : IEquatable<Float8E4M3>, IComparable<Float8E4
             uint sign = (uint)((raw & SignMask) >> 7);
             uint exp4 = (uint)((raw & ExponentMask) >> 3);
             uint m3   = (uint)(raw & MantissaMask);
+            // Exponent field 0 is subnormal (OCP FP8): m3 * 2^-9, not an implicit-1 normal with a wrapped exponent.
+            if (exp4 == 0) { float sub = m3 * 0.001953125f; table[raw] = sign != 0 ? -sub : sub; continue; }
             int exp32 = (int)exp4 - ExponentBias + 127;
             uint bits = (sign << 31) | ((uint)(exp32 & 0xFF) << 23) | (m3 << 20);
             table[raw] = FloatBits.UInt32BitsToSingle(bits);
@@ -186,6 +192,10 @@ public readonly struct Float8E5M2 : IEquatable<Float8E5M2>, IComparable<Float8E5
 
     public byte RawValue => _raw;
     private Float8E5M2(byte raw) { _raw = raw; }
+
+    /// <summary>Constructs the value from its raw 8-bit encoding (inverse of <see cref="RawValue"/>), including
+    /// exponent-zero subnormal raws that <see cref="FromFloat"/> would round away.</summary>
+    public static Float8E5M2 FromRawValue(byte raw) => new(raw);
 
     /// <summary>Maximum representable finite value (≈ 57344).</summary>
     public static Float8E5M2 MaxFinite => new((byte)0x7B); // 0_11110_11
@@ -246,8 +256,13 @@ public readonly struct Float8E5M2 : IEquatable<Float8E5M2>, IComparable<Float8E5
 
         if (exp >= 0b11111)
             return sign == 0 ? PositiveInfinity : NegativeInfinity;
+        // Below the smallest normal: an OCP subnormal m2 * 2^-16, rounded to nearest-even from the exact value (x * 65536
+        // is exact in double). m2 == 4 carries into exponent field 1, which is 2^-14, the smallest normal; 0 keeps the sign.
         if (exp <= 0)
-            return sign == 0 ? Zero : new Float8E5M2((byte)SignMask);
+        {
+            int m = (int)Math.Round(Math.Abs((double)value) * 65536.0, MidpointRounding.ToEven);
+            return new Float8E5M2((byte)((sign << 7) | (uint)m));
+        }
 
         byte raw = (byte)((sign << 7) | ((uint)(exp & 0x1F) << 2) | (mantissa2 & 0x3));
         return new Float8E5M2(raw);
@@ -266,6 +281,8 @@ public readonly struct Float8E5M2 : IEquatable<Float8E5M2>, IComparable<Float8E5
             uint sign = (uint)((raw & SignMask) >> 7);
             uint exp5 = (uint)((raw & ExponentMask) >> 2);
             uint m2   = (uint)(raw & MantissaMask);
+            // Exponent field 0 is subnormal (OCP FP8): m2 * 2^-16, not an implicit-1 normal with a wrapped exponent.
+            if (exp5 == 0) { float sub = m2 * 1.52587890625e-5f; table[raw] = sign != 0 ? -sub : sub; continue; }
             int exp32 = (int)exp5 - ExponentBias + 127;
             uint bits = (sign << 31) | ((uint)(exp32 & 0xFF) << 23) | (m2 << 21);
             table[raw] = FloatBits.UInt32BitsToSingle(bits);

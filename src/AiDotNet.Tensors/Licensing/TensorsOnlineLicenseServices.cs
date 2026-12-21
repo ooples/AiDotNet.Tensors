@@ -409,6 +409,7 @@ internal static class TensorsOnlineLicenseServices
 
     private static string? HttpGet(string url)
     {
+        LicensingOfflineMode.ThrowIfEnabled(url);
 #if !NETCOREAPP
         // WebClient has NO default timeout, so a hung endpoint could pin a background thread far beyond the
         // documented refresh budget. Use HttpWebRequest with an explicit 10s timeout (matching the modern
@@ -428,6 +429,7 @@ internal static class TensorsOnlineLicenseServices
 
     private static string? HttpPost(string url, string json)
     {
+        LicensingOfflineMode.ThrowIfEnabled(url);
 #if !NETCOREAPP
         // Same reasoning as HttpGet: enforce an explicit 10s timeout that WebClient.UploadString lacks.
         var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);

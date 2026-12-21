@@ -9,9 +9,10 @@ namespace AiDotNet.Tensors.Engines;
 /// Device paths for the PyTorch-parity random ops (#1112 tier 7): a counter-based Philox generator per element, so a
 /// seed reproduces the same tensor on the device. The draws differ from the CPU's System.Random stream (as torch's CPU
 /// and CUDA generators differ); the distributions and their algorithms are the CPU's. Per-element parameter errors are
-/// detected on the device and raised as the CPU's exceptions after one 8-byte readback of the validation flag. Under a
-/// tape or graph recording these defer to the CPU, which records the backward; RReLU records its own device backward
-/// instead, so a compiled step's forward and its backward replay draw the same slopes.
+/// detected on the device and raised as the CPU's exceptions after one 8-byte readback of the validation flag. Under
+/// anomaly mode or graph recording these defer to the CPU; under a tape they stay on the device (samplers record no
+/// gradient on any input, dropouts differentiate through TensorMultiply/TensorAdd, and RReLU records its own device
+/// backward so a compiled step's forward and its backward replay draw the same slopes).
 /// </summary>
 public partial class DirectGpuTensorEngine
 {
@@ -38,7 +39,9 @@ public partial class DirectGpuTensorEngine
     {
         using var __gpuOp = EnterGpuOp();
         kernels = null!;
-        if (IsTapeActive<T>(opName) || !TryGetBackend(out backend) || DirectGpuEngine.ShouldFallbackForPrecision<T>())
+        // Random samplers record no gradient on any input, and dropouts differentiate through TensorMultiply/TensorAdd,
+        // so all of them stay on the device under an active tape (deferring only for anomaly mode or graph capture).
+        if (Autodiff.AnomalyModeScope.IsActive || Compilation.GraphMode.IsActive || !TryGetBackend(out backend) || DirectGpuEngine.ShouldFallbackForPrecision<T>())
         {
             backend = null!;
             return false;
@@ -82,12 +85,20 @@ public partial class DirectGpuTensorEngine
         try
         {
             ulong deviceSeed = DeviceSeed(seed);
-            using var keys = AllocateOutputBuffer(backend, n);
+            using var keys = AllocateTransientScratch(backend, n, fullyWritten: true);
             kernels.TorchParityRandomKeys(keys.Buffer, n, deviceSeed);
             var (sorted, indices) = BitonicSortRowsToBuffers(backend, keys.Buffer, 1, n, descending: false);
-            using (sorted)
-            using (indices)
-                return DispatchDeferredGpuOp<T>(backend, n, new[] { n }, output => backend.Copy(indices.Buffer, output, n));
+            try
+            {
+                var result = DeferTensorResult<T>(backend, indices.Buffer, n, new[] { n });
+                indices.RelinquishOwnership();
+                return result;
+            }
+            finally
+            {
+                sorted.DisposeAfterQueuedUse(backend);
+                indices.DisposeAfterQueuedUse(backend);
+            }
         }
         catch (NotSupportedException ex) {
             GpuLaunchProbe.OnFallback("TensorRandperm", ex);
@@ -160,10 +171,12 @@ public partial class DirectGpuTensorEngine
         }
 
         using var noGrad = new Autodiff.NoGradScope<T>();
-        var negSlopes = gpu.TryRreluKernel(Filled(-1.0), lower, upper, training, deviceSeed)
+        var negOnes = gpu.TryFillLikeOnDevice("TensorRrelu", x, -1.0) ?? Filled(-1.0);
+        var ones = gpu.TryFillLikeOnDevice("TensorRrelu", x, 1.0) ?? Filled(1.0);
+        var negSlopes = gpu.TryRreluKernel(negOnes, lower, upper, training, deviceSeed)
             ?? throw new InvalidOperationException(
                 "TensorRrelu's device backward could not run the kernel its forward ran; the backend became unavailable.");
-        var slopes = gpu.TensorWhere(gpu.TensorGreaterThan(x, ops.Zero), Filled(1.0), gpu.TensorNegate(negSlopes));
+        var slopes = gpu.TensorWhere(gpu.TensorGreaterThan(x, ops.Zero), ones, gpu.TensorNegate(negSlopes));
         Autodiff.DifferentiableOps.AccumulateGrad(grads, x, gpu.TensorMultiply(gradOutput, slopes), engine);
     }
 
@@ -267,35 +280,30 @@ public partial class DirectGpuTensorEngine
             else a = p == 1 ? 0 : 1 / (1 - p);
             ulong deviceSeed = DeviceSeed(seed);
             OwnedBuffer scaleBuffer = default, offsetBuffer = default;
-            bool ownsScale = false, ownsOffset = false;
             try
             {
-                scaleBuffer = AllocateOutputBuffer(backend, n);
-                ownsScale = true;
+                scaleBuffer = AllocateFullyWrittenOutputBuffer(backend, n);
                 if (alpha)
-                {
-                    offsetBuffer = AllocateOutputBuffer(backend, n);
-                    ownsOffset = true;
-                }
+                    offsetBuffer = AllocateFullyWrittenOutputBuffer(backend, n);
                 // Channel dropout writes only the scale (the kernel leaves its offset argument untouched).
                 kernels.TorchParityDropoutAffine(scaleBuffer.Buffer, alpha ? offsetBuffer.Buffer : scaleBuffer.Buffer, n, Math.Max(1, block), p, a,
                     seluSaturation, b, alpha, deviceSeed);
                 var shape = (int[])tensor._shape.Clone();
-                var scale = new Tensor<T>(FinishGpuOp<T>(backend, scaleBuffer, n), shape);
-                ownsScale = false;
+                var scale = DeferTensorResult<T>(backend, scaleBuffer.Buffer, n, shape);
+                scaleBuffer.RelinquishOwnership();
                 Tensor<T>? offset = null;
                 if (alpha)
                 {
-                    offset = new Tensor<T>(FinishGpuOp<T>(backend, offsetBuffer, n), (int[])shape.Clone());
-                    ownsOffset = false;
+                    offset = DeferTensorResult<T>(backend, offsetBuffer.Buffer, n, (int[])shape.Clone());
+                    offsetBuffer.RelinquishOwnership();
                 }
                 var scaled = TensorMultiply(tensor, scale);
                 return offset is null ? scaled : TensorAdd(scaled, offset);
             }
             finally
             {
-                if (ownsScale) scaleBuffer.Dispose();
-                if (ownsOffset) offsetBuffer.Dispose();
+                scaleBuffer.DisposeAfterQueuedUse(backend);
+                offsetBuffer.DisposeAfterQueuedUse(backend);
             }
         }
         catch (NotSupportedException ex) {

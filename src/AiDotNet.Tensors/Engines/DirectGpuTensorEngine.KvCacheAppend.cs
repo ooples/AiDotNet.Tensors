@@ -21,22 +21,23 @@ public partial class DirectGpuTensorEngine
         // The cache's and the position's own persistent buffers, holding their current values: written in place.
         var cacheBuffer = PinInputResident(cache) ?? throw new InvalidOperationException("The cache could not be made device-resident.");
         var positionBuffer = PinInputResident(position) ?? throw new InvalidOperationException("The position could not be made device-resident.");
-        using var v = GetOrAllocateBuffer(backend, value);
+        using var v = new QueuedLease(backend, GetOrAllocateBuffer(backend, value));
         var mask = AllocateFullyWrittenOutputBuffer(backend, capacity);   // every slot written
         try
         {
             // Throws, with the cache and the position unwritten, on a bad position (a full cache, as the host does).
             append.KvCacheAppend(cacheBuffer, positionBuffer, v.Buffer, mask.Buffer, batch, capacity, width);
+            cache.IncrementVersion();
+            BindResidentBuffer(cache, cacheBuffer, backend);
+            position.IncrementVersion();
+            BindResidentBuffer(position, positionBuffer, backend);
+            var result = DeferTensorResult<T>(backend, mask.Buffer, capacity, new[] { capacity });
+            mask.RelinquishOwnership();
+            return result;
         }
-        catch
+        finally
         {
-            mask.Dispose();
-            throw;
+            mask.DisposeAfterQueuedUse(backend);
         }
-        cache.IncrementVersion();
-        BindResidentBuffer(cache, cacheBuffer, backend);
-        position.IncrementVersion();
-        BindResidentBuffer(position, positionBuffer, backend);
-        return DeferTensorResult<T>(backend, mask.Buffer, capacity, new[] { capacity });
     }
 }

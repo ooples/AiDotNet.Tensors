@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -218,34 +219,57 @@ public partial class CpuEngine
     /// </summary>
     internal static (double[] Alpha, double[] Beta, double[] LogLikelihood) CtcLatticeHost<T>(Tensor<T> logProbs, CtcLattice.Problem p)
     {
-        var lp = RoIAlignPlan.ToDoubles(logProbs);
         int stride = p.MaxStates, plane = p.MaxTime * stride;
-        var alpha = new double[checked(p.Batch * plane)];
-        var beta = new double[alpha.Length];
-        alpha.AsSpan().Fill(double.NegativeInfinity);
-        beta.AsSpan().Fill(double.NegativeInfinity);
+        int latticeLen = checked(p.Batch * plane);
+        var alpha = new double[latticeLen];
+        var beta = new double[latticeLen];
         var logLikelihood = new double[p.Batch];
-        CpuParallelSettings.ParallelForOrSerial(0, p.Batch, (long)alpha.Length * 4, n =>
+        FillCtcLattice(logProbs, p, alpha, beta, logLikelihood, latticeLen, plane, stride);
+        return (alpha, beta, logLikelihood);
+    }
+
+    private static void FillCtcLattice<T>(
+        Tensor<T> logProbs, CtcLattice.Problem p,
+        double[] alpha, double[] beta, double[] logLikelihood,
+        int latticeLen, int plane, int stride)
+    {
+        var lp = RoIAlignPlan.ToDoubles(logProbs);
+        alpha.AsSpan(0, latticeLen).Fill(double.NegativeInfinity);
+        beta.AsSpan(0, latticeLen).Fill(double.NegativeInfinity);
+        CpuParallelSettings.ParallelForOrSerial(0, p.Batch, (long)latticeLen * 4, n =>
         {
             logLikelihood[n] = CtcLattice.Alpha(lp, p, n, alpha.AsSpan(n * plane, plane), stride);
             CtcLattice.Beta(lp, p, n, beta.AsSpan(n * plane, plane), stride);
         }, deterministicSafe: true);
-        return (alpha, beta, logLikelihood);
     }
 
     /// <summary>gamma [T, N, C] of every item (see <see cref="CtcLattice.Posteriors"/>).</summary>
     internal static double[] CtcPosteriorsHost<T>(Tensor<T> logProbs, CtcLattice.Problem p)
     {
-        var (alpha, beta, logLikelihood) = CtcLatticeHost(logProbs, p);
         int stride = p.MaxStates, plane = p.MaxTime * stride;
-        var gamma = new double[checked(p.MaxTime * p.Batch * p.Classes)];
-        CpuParallelSettings.ParallelForOrSerial(0, p.MaxTime * p.Batch, (long)gamma.Length + alpha.Length, idx =>
+        int latticeLen = checked(p.Batch * plane);
+        var pool = ArrayPool<double>.Shared;
+        var alpha = pool.Rent(latticeLen);
+        var beta = pool.Rent(latticeLen);
+        var logLikelihood = pool.Rent(p.Batch);
+        try
         {
-            int t = idx / p.Batch, n = idx - t * p.Batch;
-            int row = n * plane + t * stride;
-            CtcLattice.Posteriors(p, n, t, alpha.AsSpan(row, stride), beta.AsSpan(row, stride), logLikelihood[n],
-                gamma.AsSpan(idx * p.Classes, p.Classes));
-        }, deterministicSafe: true);
-        return gamma;
+            FillCtcLattice(logProbs, p, alpha, beta, logLikelihood, latticeLen, plane, stride);
+            var gamma = new double[checked(p.MaxTime * p.Batch * p.Classes)];
+            CpuParallelSettings.ParallelForOrSerial(0, p.MaxTime * p.Batch, (long)gamma.Length + latticeLen, idx =>
+            {
+                int t = idx / p.Batch, n = idx - t * p.Batch;
+                int row = n * plane + t * stride;
+                CtcLattice.Posteriors(p, n, t, alpha.AsSpan(row, stride), beta.AsSpan(row, stride), logLikelihood[n],
+                    gamma.AsSpan(idx * p.Classes, p.Classes));
+            }, deterministicSafe: true);
+            return gamma;
+        }
+        finally
+        {
+            pool.Return(alpha);
+            pool.Return(beta);
+            pool.Return(logLikelihood);
+        }
     }
 }

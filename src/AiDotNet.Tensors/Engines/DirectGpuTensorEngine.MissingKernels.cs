@@ -2790,7 +2790,7 @@ public partial class DirectGpuTensorEngine
             using var gradBuffer = GetOrAllocateBuffer(backend, gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous());
             using var idBuffer = GetOrAllocateBuffer(backend, ids);
             bool deterministic = global::AiDotNet.Tensors.Engines.DirectGpu.GpuDeterminism.IsActive;
-            var links = deterministic ? backend.AllocateIntBuffer(checked(2 * numIndices)) : null;
+            var links = deterministic ? backend.AllocateIntBuffer(FloatIdEmbeddingLinks.Length(numIndices)) : null;
             try
             {
                 return DispatchDeferredGpuOp<T>(backend, checked(vocabSize * embeddingDim), new[] { vocabSize, embeddingDim }, result =>
@@ -6854,6 +6854,81 @@ public partial class DirectGpuTensorEngine
             return null;
         }
     }
+
+    /// <summary>
+    /// The adjoint of <c>TensorClamp</c> on the device: passes <paramref name="gradOutput"/> where
+    /// <c>clamp(input, min, max)</c> equals <paramref name="input"/> (i.e. <c>min &lt;= x &lt;= max</c>),
+    /// and zeros elsewhere. The mask is rebuilt from the input and the saved bounds, never from the forward
+    /// <paramref name="output"/>: the tape version-checks inputs only, so a caller that writes into the output
+    /// after the forward would otherwise change the gradient. Replaces the 8-op engine fallback chain with 3
+    /// device kernels and 2 scratch buffers across all backends. Null when the device path cannot take it.
+    /// </summary>
+    internal Tensor<T>? TryClampBackwardOnDevice<T>(Tensor<T> gradOutput, Tensor<T> input, Tensor<T>? output,
+        float minBound, float maxBound)
+    {
+        using var __gpuOp = EnterGpuOp();
+        if (typeof(T) != typeof(float) || Compilation.GraphMode.IsActive || !(minBound <= maxBound)
+            || output is null || input.Length == 0 || gradOutput.Length != input.Length
+            || output.Length != input.Length || !TryGetBackend(out var backend))
+            return null;
+        try
+        {
+            int n = input.Length;
+            // A view's resident binding names its parent storage, read in storage order: a transposed or offset
+            // operand would pair the wrong elements. Views take the eager path below, which materializes them.
+            if (ResidentStepActive && IsWholeStorage(input) && IsWholeStorage(gradOutput))
+            {
+                var xR = ResolveResidentBufferNoUpload(backend, input, n);
+                var gR = ResolveResidentBufferNoUpload(backend, gradOutput, n);
+                if (xR is not null && gR is not null)
+                {
+                    var outTensor = CreateResidentOutput<T>(backend, input._shape.ToArray());
+                    var outBuf = GetOrCreateResidentBuffer(backend, outTensor, n, fullyWritten: true);
+                    if (outBuf.Handle != IntPtr.Zero)
+                    {
+                        using var reclamped = AllocateTransientScratch(backend, n, fullyWritten: true);
+                        using var mask = AllocateTransientScratch(backend, n, fullyWritten: true);
+                        backend.Clamp(xR, reclamped.Buffer, minBound, maxBound, n);
+                        backend.Equal(reclamped.Buffer, xR, mask.Buffer, n);
+                        backend.Multiply(gR, mask.Buffer, outBuf, n);
+                        ResidentSyncCheck("ClampBackwardResident");
+                        BindResidentBuffer(outTensor, outBuf, backend);
+                        return outTensor;
+                    }
+                }
+            }
+            var source = input.IsContiguous ? input : input.Contiguous();
+            var upstream = gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous();
+            OwnedBuffer bufX = default, bufG = default;
+            try
+            {
+                bufX = GetOrAllocateBuffer(backend, source);
+                bufG = GetOrAllocateBuffer(backend, upstream);
+                return DispatchDeferredGpuOp<T>(backend, n, input._shape.ToArray(), dst =>
+                {
+                    using var reclamped = AllocateStreamOrderedScratch(backend, n);
+                    using var mask = AllocateStreamOrderedScratch(backend, n);
+                    backend.Clamp(bufX.Buffer, reclamped, minBound, maxBound, n);
+                    backend.Equal(reclamped, bufX.Buffer, mask, n);
+                    backend.Multiply(bufG.Buffer, mask, dst, n);
+                }, fullyWritten: true);
+            }
+            finally
+            {
+                bufG.DisposeAfterQueuedUse(backend);
+                bufX.DisposeAfterQueuedUse(backend);
+            }
+        }
+        catch (Exception ex)
+        {
+            GpuLaunchProbe.OnFallback("ClampBackward", ex);
+            if (ThrowOnGpuKernelFallback) throw;
+            return null;
+        }
+    }
+
+    /// <summary>A dense tensor spanning its whole storage from element 0: its resident buffer is its own layout.</summary>
+    private static bool IsWholeStorage<T>(Tensor<T> t) => t.IsContiguous && t._storageOffset == 0 && !t.IsPrefixView;
 
     /// <summary>
     /// The adjoint of <c>TensorDiagonal</c> on the device: a zero [rows, cols] matrix with

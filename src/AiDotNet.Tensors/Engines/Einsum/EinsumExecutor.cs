@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Interfaces;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -43,6 +45,18 @@ public static class EinsumExecutor
         if (operands.Length != binding.Equation.Operands.Count)
             throw new ArgumentException(
                 $"Expected {binding.Equation.Operands.Count} tensor(s), got {operands.Length}");
+        for (int i = 0; i < operands.Length; i++)
+        {
+            var operand = operands[i] ?? throw new ArgumentNullException(nameof(operands), $"Operand {i} is null.");
+            int[] bound = binding.OperandShapes[i];
+            int[] actual = operand._shape;
+            bool matches = bound.Length == actual.Length;
+            for (int d = 0; matches && d < actual.Length; d++) matches = bound[d] == actual[d];
+            if (!matches)
+                throw new ArgumentException(
+                    $"Operand {i} has shape [{string.Join(", ", actual)}] but the binding was computed for " +
+                    $"[{string.Join(", ", bound)}].", nameof(operands));
+        }
 
         // Half/BFloat16: contract in float32 and round each output once. The generic kernels below accumulate in T,
         // where a Half running sum stops growing at 2048 (PyTorch's einsum contracts half operands in float32 too).
@@ -81,7 +95,11 @@ public static class EinsumExecutor
         // 2. Single-operand case: normalise to the output directly.
         if (liveTensors.Count == 1)
         {
-            return NormalizeSingle(liveTensors[0], liveLabels[0], outputLabels, binding.LabelSizes, binding.BatchDims);
+            var single = NormalizeSingle(liveTensors[0], liveLabels[0], outputLabels, binding.LabelSizes, binding.BatchDims);
+            // NormalizeSingle returns its source unchanged for an identity mapping. That source is either the caller's
+            // operand or (for an ellipsis operand) a storage-sharing view ExpandOperand made of it, so compare with the
+            // expanded tensor: either way the result would alias the input and a write to it would change the input.
+            return ReferenceEquals(single, liveTensors[0]) ? single.Clone() : single;
         }
 
         // 3. Multi-operand: walk path steps.
@@ -257,6 +275,37 @@ public static class EinsumExecutor
         IReadOnlyDictionary<char, int> labelSizes,
         int[] batchDims)
     {
+        // Fast identity short-circuit: when labels already match in order with no duplicates and no broadcast needed,
+        // return source directly without allocating or copying.
+        // Identity shortcut is dense-only: a sparse source cannot be cloned or made contiguous downstream, so it must
+        // be materialized through the generic indexer loop below.
+        if (sourceLabels.Length == targetLabels.Length && !source.IsSparse)
+        {
+            bool identical = true;
+            for (int i = 0; i < sourceLabels.Length; i++)
+            {
+                if (sourceLabels[i] != targetLabels[i]) { identical = false; break; }
+            }
+            if (identical)
+            {
+                bool hasDup = false;
+                for (int i = 0; i < sourceLabels.Length && !hasDup; i++)
+                    for (int j = i + 1; j < sourceLabels.Length; j++)
+                        if (sourceLabels[i] == sourceLabels[j]) { hasDup = true; break; }
+                if (!hasDup)
+                {
+                    bool sameShape = true;
+                    for (int i = 0; i < targetLabels.Length; i++)
+                    {
+                        char c = targetLabels[i];
+                        int expected = c >= '0' && c <= '9' ? batchDims[c - '0'] : labelSizes[c];
+                        if (source._shape[i] != expected) { sameShape = false; break; }
+                    }
+                    if (sameShape) return source;
+                }
+            }
+        }
+
         var numOps = MathHelper.GetNumericOperations<T>();
 
         // Size per label (for batch synth labels, look up batchDims).
@@ -264,86 +313,118 @@ public static class EinsumExecutor
             ? batchDims[c - '0']
             : labelSizes[c];
 
-        // Source label → list of source-dim positions (multiple if diagonal).
-        var srcPositions = new Dictionary<char, List<int>>();
-        for (int i = 0; i < sourceLabels.Length; i++)
-        {
-            var c = sourceLabels[i];
-            if (!srcPositions.TryGetValue(c, out var list))
-            {
-                list = new List<int>();
-                srcPositions[c] = list;
-            }
-            list.Add(i);
-        }
-
-        // Target shape and label→position lookup.
+        // Target shape.
         var targetShape = new int[targetLabels.Length];
-        var targetLabelPos = new Dictionary<char, int>();
         for (int i = 0; i < targetLabels.Length; i++)
-        {
             targetShape[i] = SizeOf(targetLabels[i]);
-            targetLabelPos[targetLabels[i]] = i;
-        }
 
         var result = new Tensor<T>(targetShape);
-        // Fill with zero (Tensor<T> default-initialises; no-op for numeric
-        // default-zero T, but we still want an explicit zero for unmanaged
-        // types via the numeric ops to avoid relying on default(T)).
-        FillZero(result, numOps);
 
         // Distinct source labels, in sourceLabels order.
-        var distinctSourceLabels = new List<char>();
-        var distinctSeen = new HashSet<char>();
-        foreach (var c in sourceLabels)
-            if (distinctSeen.Add(c)) distinctSourceLabels.Add(c);
+        var distinctSourceLabels = new List<char>(sourceLabels.Length);
+        for (int i = 0; i < sourceLabels.Length; i++)
+            if (!distinctSourceLabels.Contains(sourceLabels[i])) distinctSourceLabels.Add(sourceLabels[i]);
 
-        // Distinct label sizes (for outer iteration).
-        var distinctSizes = distinctSourceLabels.Select(SizeOf).ToArray();
+        var distinctSizes = new int[distinctSourceLabels.Count];
+        for (int i = 0; i < distinctSizes.Length; i++)
+        {
+            distinctSizes[i] = SizeOf(distinctSourceLabels[i]);
+            if (distinctSizes[i] == 0) return result;
+        }
 
-        // Source shape (for bounds).
         var sourceShape = source.Shape;
 
-        // Iterate over all distinct source labels' index tuples.
+        // Precompute label index maps once instead of calling IndexOf inside the inner loop.
+        var srcLabelMap = new int[sourceLabels.Length];
+        for (int i = 0; i < sourceLabels.Length; i++)
+            srcLabelMap[i] = distinctSourceLabels.IndexOf(sourceLabels[i]);
+
+        var tgtLabelMap = new int[targetLabels.Length];
+        bool missingTarget = false;
+        for (int i = 0; i < targetLabels.Length; i++)
+        {
+            int pos = distinctSourceLabels.IndexOf(targetLabels[i]);
+            if (pos < 0) { missingTarget = true; break; }
+            tgtLabelMap[i] = pos;
+        }
+        if (missingTarget) return result;
+
+        // Fast span path for dense float/double (no per-element indexer or numOps dispatch). A sparse source has no
+        // dense storage to lease (Contiguous() throws on it), so it stays on the generic indexer loop below.
+        if ((typeof(T) == typeof(float) || typeof(T) == typeof(double)) && !source.IsSparse)
+        {
+            var srcContig = source.IsContiguous ? source : source.Contiguous();
+            using var sLease = srcContig.Lease();
+            using var rLease = result.LeaseWritable();
+            var srcStrides = new int[sourceLabels.Length];
+            for (int i = 0; i < sourceLabels.Length; i++)
+            {
+                if (sourceShape[i] != 1 && sourceShape[i] != distinctSizes[srcLabelMap[i]])
+                    throw new ArgumentException(
+                        $"Einsum operand axis {i} has extent {sourceShape[i]} but label '{sourceLabels[i]}' is bound to {distinctSizes[srcLabelMap[i]]}.");
+                srcStrides[i] = sourceShape[i] == 1 ? 0 : srcContig._strides[i];
+            }
+            int sLen = sLease.Span.Length;
+            int rLen = rLease.Span.Length;
+            var tgtStrides = result._strides;
+            var iterFast = new int[distinctSizes.Length];
+
+            if (typeof(T) == typeof(float))
+            {
+                ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(sLease.Span));
+                ref float rRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(rLease.Span));
+                while (true)
+                {
+                    int sFlat = 0;
+                    for (int i = 0; i < srcLabelMap.Length; i++) sFlat += iterFast[srcLabelMap[i]] * srcStrides[i];
+                    int tFlat = 0;
+                    for (int i = 0; i < tgtLabelMap.Length; i++) tFlat += iterFast[tgtLabelMap[i]] * tgtStrides[i];
+                    if ((uint)sFlat >= (uint)sLen || (uint)tFlat >= (uint)rLen)
+                        throw new IndexOutOfRangeException("Einsum index outside the operand or result storage.");
+                    Unsafe.Add(ref rRef, tFlat) += Unsafe.Add(ref sRef, sFlat);
+                    if (!AdvanceIndex(iterFast, distinctSizes)) break;
+                }
+            }
+            else
+            {
+                ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(sLease.Span));
+                ref double rRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(rLease.Span));
+                while (true)
+                {
+                    int sFlat = 0;
+                    for (int i = 0; i < srcLabelMap.Length; i++) sFlat += iterFast[srcLabelMap[i]] * srcStrides[i];
+                    int tFlat = 0;
+                    for (int i = 0; i < tgtLabelMap.Length; i++) tFlat += iterFast[tgtLabelMap[i]] * tgtStrides[i];
+                    if ((uint)sFlat >= (uint)sLen || (uint)tFlat >= (uint)rLen)
+                        throw new IndexOutOfRangeException("Einsum index outside the operand or result storage.");
+                    Unsafe.Add(ref rRef, tFlat) += Unsafe.Add(ref sRef, sFlat);
+                    if (!AdvanceIndex(iterFast, distinctSizes)) break;
+                }
+            }
+            return result;
+        }
+
+        FillZero(result, numOps);
+
+        // Generic fallback for non-float/double types.
         var iter = new int[distinctSizes.Length];
         var srcIdx = new int[sourceLabels.Length];
         var tgtIdx = new int[targetLabels.Length];
         while (true)
         {
-            // Build srcIdx from iter: for each source position, look up the
-            // iter value for its label.
             for (int i = 0; i < sourceLabels.Length; i++)
             {
-                int labelPos = distinctSourceLabels.IndexOf(sourceLabels[i]);
-                int idx = iter[labelPos];
-                // Broadcast: if the actual source dim is 1, force index 0.
+                int idx = iter[srcLabelMap[i]];
                 if (sourceShape[i] == 1) idx = 0;
                 srcIdx[i] = idx;
             }
-
-            // Build tgtIdx from iter via targetLabelPos.
-            bool skip = false;
             for (int i = 0; i < targetLabels.Length; i++)
-            {
-                int labelPos = distinctSourceLabels.IndexOf(targetLabels[i]);
-                if (labelPos < 0)
-                {
-                    // Target label absent from source: can't happen if target
-                    // is a subset of distinct source labels. Skip defensively.
-                    skip = true;
-                    break;
-                }
-                tgtIdx[i] = iter[labelPos];
-            }
+                tgtIdx[i] = iter[tgtLabelMap[i]];
 
-            if (!skip)
-            {
-                var v = source[srcIdx];
-                var cur = result[tgtIdx];
-                result[tgtIdx] = numOps.Add(cur, v);
-            }
+            var v = source[srcIdx];
+            var cur = result[tgtIdx];
+            result[tgtIdx] = numOps.Add(cur, v);
 
-            // Increment iter (lexicographic over distinctSizes).
             if (!AdvanceIndex(iter, distinctSizes)) break;
         }
 
@@ -366,30 +447,28 @@ public static class EinsumExecutor
             : labelSizes[c];
 
         // Union of all labels involved in this pairwise contraction.
-        var allLabels = new List<char>();
-        var allLabelsSeen = new HashSet<char>();
-        foreach (var c in la) if (allLabelsSeen.Add(c)) allLabels.Add(c);
-        foreach (var c in lb) if (allLabelsSeen.Add(c)) allLabels.Add(c);
-        foreach (var c in targetLabels) if (allLabelsSeen.Add(c)) allLabels.Add(c);
+        var allLabels = new List<char>(la.Length + lb.Length + targetLabels.Length);
+        for (int i = 0; i < la.Length; i++) if (!allLabels.Contains(la[i])) allLabels.Add(la[i]);
+        for (int i = 0; i < lb.Length; i++) if (!allLabels.Contains(lb[i])) allLabels.Add(lb[i]);
+        for (int i = 0; i < targetLabels.Length; i++) if (!allLabels.Contains(targetLabels[i])) allLabels.Add(targetLabels[i]);
 
-        var allSizes = allLabels.Select(SizeOf).ToArray();
-
-        // Per-operand label → source dim position.
-        var aPos = BuildPositions(la);
-        var bPos = BuildPositions(lb);
-
-        // Target shape and dim-position lookup.
-        var targetShape = new int[targetLabels.Length];
-        var targetPos = new Dictionary<char, int>();
-        for (int i = 0; i < targetLabels.Length; i++)
+        var allSizes = new int[allLabels.Count];
+        bool hasZero = false;
+        for (int i = 0; i < allSizes.Length; i++)
         {
-            targetShape[i] = SizeOf(targetLabels[i]);
-            targetPos[targetLabels[i]] = i;
+            allSizes[i] = SizeOf(allLabels[i]);
+            if (allSizes[i] == 0) hasZero = true;
         }
+
+        var targetShape = new int[targetLabels.Length];
+        for (int i = 0; i < targetLabels.Length; i++)
+            targetShape[i] = SizeOf(targetLabels[i]);
         var result = new Tensor<T>(targetShape);
-        FillZero(result, numOps);
-        if (Array.IndexOf(allSizes, 0) >= 0)
+        if (hasZero)
+        {
+            if (typeof(T) != typeof(float) && typeof(T) != typeof(double)) FillZero(result, numOps);
             return result;
+        }
 
         var aContig = A.IsContiguous ? A : A.Contiguous();
         var bContig = B.IsContiguous ? B : B.Contiguous();
@@ -402,12 +481,6 @@ public static class EinsumExecutor
         var aSpan = aLease.Span;
         var bSpan = bLease.Span;
         var rSpan = rLease.Span;
-
-        // A label-less operand is a scalar factor of every term: its VALUE multiplies in, not 1. (Reading it as 1 made
-        // einsum ",i->i" ignore the scalar - the backward of a full contraction such as TensorInner/TensorDot, which
-        // feeds the scalar upstream gradient as that operand, then dropped the upstream gradient entirely.)
-        var aScalar = la.Length == 0 ? aSpan[0] : numOps.One;
-        var bScalar = lb.Length == 0 ? bSpan[0] : numOps.One;
 
         var aMap = new int[la.Length];
         var aStrides = new int[la.Length];
@@ -431,6 +504,56 @@ public static class EinsumExecutor
             tMap[i] = allLabels.IndexOf(targetLabels[i]);
 
         var iter = new int[allLabels.Count];
+
+        if (typeof(T) == typeof(float))
+        {
+            ref float aRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(aSpan));
+            ref float bRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(bSpan));
+            ref float rRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(rSpan));
+            float aSc = la.Length == 0 ? aRef : 1f;
+            float bSc = lb.Length == 0 ? bRef : 1f;
+            while (true)
+            {
+                int aFlat = 0;
+                for (int i = 0; i < aMap.Length; i++) aFlat += iter[aMap[i]] * aStrides[i];
+                int bFlat = 0;
+                for (int i = 0; i < bMap.Length; i++) bFlat += iter[bMap[i]] * bStrides[i];
+                int tFlat = 0;
+                for (int i = 0; i < tMap.Length; i++) tFlat += iter[tMap[i]] * tStrides[i];
+                float av = aMap.Length == 0 ? aSc : Unsafe.Add(ref aRef, aFlat);
+                float bv = bMap.Length == 0 ? bSc : Unsafe.Add(ref bRef, bFlat);
+                Unsafe.Add(ref rRef, tFlat) += av * bv;
+                if (!AdvanceIndex(iter, allSizes)) break;
+            }
+            return result;
+        }
+
+        if (typeof(T) == typeof(double))
+        {
+            ref double aRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(aSpan));
+            ref double bRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(bSpan));
+            ref double rRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(rSpan));
+            double aSc = la.Length == 0 ? aRef : 1.0;
+            double bSc = lb.Length == 0 ? bRef : 1.0;
+            while (true)
+            {
+                int aFlat = 0;
+                for (int i = 0; i < aMap.Length; i++) aFlat += iter[aMap[i]] * aStrides[i];
+                int bFlat = 0;
+                for (int i = 0; i < bMap.Length; i++) bFlat += iter[bMap[i]] * bStrides[i];
+                int tFlat = 0;
+                for (int i = 0; i < tMap.Length; i++) tFlat += iter[tMap[i]] * tStrides[i];
+                double av = aMap.Length == 0 ? aSc : Unsafe.Add(ref aRef, aFlat);
+                double bv = bMap.Length == 0 ? bSc : Unsafe.Add(ref bRef, bFlat);
+                Unsafe.Add(ref rRef, tFlat) += av * bv;
+                if (!AdvanceIndex(iter, allSizes)) break;
+            }
+            return result;
+        }
+
+        FillZero(result, numOps);
+        var aScalar = la.Length == 0 ? aSpan[0] : numOps.One;
+        var bScalar = lb.Length == 0 ? bSpan[0] : numOps.One;
 
         while (true)
         {

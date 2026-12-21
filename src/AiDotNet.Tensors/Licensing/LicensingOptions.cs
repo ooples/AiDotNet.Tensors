@@ -42,4 +42,17 @@ public static class LicensingOptions
     /// accepted). Replaces <c>AIDOTNET_LICENSE_SCOPE</c>.
     /// </summary>
     public static string? LicenseScope { get => LicenseScopeOption.Value; set => LicenseScopeOption.Set(value); }
+
+    internal static readonly LegacyEnvironmentOption<bool> OfflineOnlyOption = new(
+        LicensingOfflineMode.EnvVarName, "LicensingOptions.OfflineOnly", defaultValue: false,
+        parse: LicensingOfflineMode.IsEnabledValue, readEveryTime: true);
+
+    /// <summary>
+    /// Keeps every licensing and telemetry call on this machine: no license server, revocation download, token issue,
+    /// seat lease, telemetry or GPU-tuning exchange. A signed <c>aidn2.</c> token is still verified locally; a key that
+    /// can only be checked online is never reported valid (fails closed). Default: false. Replaces
+    /// <c>AIDOTNET_LICENSE_OFFLINE</c>, which the upstream AiDotNet SDK also reads; any value of it other than empty,
+    /// <c>0</c>, <c>false</c>, <c>no</c> or <c>off</c> turns this on.
+    /// </summary>
+    public static bool OfflineOnly { get => OfflineOnlyOption.Value; set => OfflineOnlyOption.Set(value); }
 }

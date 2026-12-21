@@ -101,6 +101,7 @@ public partial class DirectGpuTensorEngine
             (eng, output) =>
             {
                 var gpu = eng.Cast<DirectGpuTensorEngine>();
+                using var __gpuOp = gpu.EnterGpuOp();
                 var backend = gpu.GetBackend() ?? throw new InvalidOperationException("No GPU backend.");
                 // Resolved when the node runs, with the backend live; keyed by this recorded node (stable across
                 // steps), so two calls of one GRU in a step (a siamese encoder, a weight-tied decoder) keep separate
@@ -119,26 +120,26 @@ public partial class DirectGpuTensorEngine
     {
         var (x, h0, wIh, wHh, bIh, bHh) = UnpackGruSequenceInputs(inputs, present);
         var xc = x.IsContiguous ? x : x.Contiguous();
-        using var bufX = GetOrAllocateBuffer(backend, xc);
-        using var bufWih = GetWeightBufferPreferResident(backend, wIh, PersistentTensorRole.Weights);
-        using var bufWhh = GetWeightBufferPreferResident(backend, wHh, PersistentTensorRole.Weights);
-        using var bufBih = bIh is null ? default : GetWeightBufferPreferResident(backend, bIh, PersistentTensorRole.Biases);
-        using var bufBhh = bHh is null ? default : GetWeightBufferPreferResident(backend, bHh, PersistentTensorRole.Biases);
-        using var bufH0 = h0 is null ? default : GetOrAllocateBuffer(backend, h0);
+        using var bufX = new QueuedLease(backend, GetOrAllocateBuffer(backend, xc));
+        using var bufWih = new QueuedLease(backend, GetWeightBufferPreferResident(backend, wIh, PersistentTensorRole.Weights));
+        using var bufWhh = new QueuedLease(backend, GetWeightBufferPreferResident(backend, wHh, PersistentTensorRole.Weights));
+        using var bufBih = new QueuedLease(backend, bIh is null ? default : GetWeightBufferPreferResident(backend, bIh, PersistentTensorRole.Biases));
+        using var bufBhh = new QueuedLease(backend, bHh is null ? default : GetWeightBufferPreferResident(backend, bHh, PersistentTensorRole.Biases));
+        using var bufH0 = new QueuedLease(backend, h0 is null ? default : GetOrAllocateBuffer(backend, h0));
         int n = lastStepOnly ? c.B * c.H : c.B * c.T * c.H;
-        if (lastStepOnly) c.SequenceScratch ??= backend.AllocateBuffer(c.B * c.T * c.H);
+        IGpuBuffer? seqScratch = lastStepOnly ? (c.SequenceScratch ??= backend.AllocateBuffer(c.B * c.T * c.H)) : null;
         var output = AllocateFullyWrittenOutputBuffer(backend, n);
         try
         {
             ((IFusedGruSequence)backend).GruForwardSequence(bufX.Buffer, h0 is null ? c.H0 : bufH0.Buffer, bufWih.Buffer,
                 bufWhh.Buffer, bIh is null ? c.ZeroBias : bufBih.Buffer, bHh is null ? c.ZeroBias : bufBhh.Buffer,
-                lastStepOnly ? c.SequenceScratch! : output.Buffer, c.AllH, c.Gates, c.Ghn, c.T, c.B, c.In, c.H,
+                seqScratch ?? output.Buffer, c.AllH, c.Gates, c.Ghn, c.T, c.B, c.In, c.H,
                 lastStepOnly ? output.Buffer : null);
             var result = DeferTensorResult<T>(backend, output.Buffer, n, lastStepOnly ? new[] { c.B, c.H } : new[] { c.B, c.T, c.H });
             output.RelinquishOwnership();
             return result;
         }
-        catch { output.Dispose(); throw; }
+        finally { output.DisposeAfterQueuedUse(backend); }
     }
 
     private static void GruSequenceTrainBackward<T>(Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
@@ -151,40 +152,54 @@ public partial class DirectGpuTensorEngine
                 "The fused GPU GRU node ran its forward again before its backward, so its activation buffers hold the "
                 + "later call's state and these gradients would come from it.");
         var gpu = engine.Cast<DirectGpuTensorEngine>();
+        using var __gpuOp = gpu.EnterGpuOp();
         var backend = gpu.GetBackend() ?? throw new InvalidOperationException("No GPU backend.");
         var (x, h0, wIh, wHh, bIh, bHh) = UnpackGruSequenceInputs(inputs, node.Present);
 
         var gy = gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous();
-        using var bufGy = gpu.GetOrAllocateBuffer(backend, gy);
+        using var bufGy = new QueuedLease(backend, gpu.GetOrAllocateBuffer(backend, gy));
         var xc = x.IsContiguous ? x : x.Contiguous();
-        using var bufX = gpu.GetOrAllocateBuffer(backend, xc);
-        using var bufWih = gpu.GetWeightBufferPreferResident(backend, wIh, PersistentTensorRole.Weights);
-        using var bufWhh = gpu.GetWeightBufferPreferResident(backend, wHh, PersistentTensorRole.Weights);
+        using var bufX = new QueuedLease(backend, gpu.GetOrAllocateBuffer(backend, xc));
+        using var bufWih = new QueuedLease(backend, gpu.GetWeightBufferPreferResident(backend, wIh, PersistentTensorRole.Weights));
+        using var bufWhh = new QueuedLease(backend, gpu.GetWeightBufferPreferResident(backend, wHh, PersistentTensorRole.Weights));
 
         int g3 = 3 * c.H, nIn = c.B * c.T * c.In, nWih = g3 * c.In, nWhh = g3 * c.H, nState = c.B * c.H;
         // The backward writes every gradient output.
-        var gIn = AllocateFullyWrittenOutputBuffer(backend, nIn);
-        var gWih = AllocateFullyWrittenOutputBuffer(backend, nWih);
-        var gWhh = AllocateFullyWrittenOutputBuffer(backend, nWhh);
-        var gBih = bIh is null ? default : AllocateFullyWrittenOutputBuffer(backend, g3);
-        var gBhh = bHh is null ? default : AllocateFullyWrittenOutputBuffer(backend, g3);
-        var gH0 = h0 is null ? default : AllocateFullyWrittenOutputBuffer(backend, nState);
-        ((IFusedGruSequence)backend).GruBackwardSequence(bufGy.Buffer, c.AllH, c.Gates, c.Ghn, bufWih.Buffer, bufWhh.Buffer,
-            bufX.Buffer, gIn.Buffer, h0 is null ? c.GradH0 : gH0.Buffer, gWih.Buffer, gWhh.Buffer,
-            bIh is null ? c.GradBiasIh : gBih.Buffer, bHh is null ? c.GradBiasHh : gBhh.Buffer, c.T, c.B, c.In, c.H,
-            node.LastStepOnly);
-
-        Tensor<T> Result(OwnedBuffer buffer, int length, int[] shape)
+        OwnedBuffer gIn = default, gWih = default, gWhh = default, gBih = default, gBhh = default, gH0 = default;
+        try
         {
-            var tensor = gpu.DeferTensorResult<T>(backend, buffer.Buffer, length, shape);
-            buffer.RelinquishOwnership();
-            return tensor;
+            gIn = AllocateFullyWrittenOutputBuffer(backend, nIn);
+            gWih = AllocateFullyWrittenOutputBuffer(backend, nWih);
+            gWhh = AllocateFullyWrittenOutputBuffer(backend, nWhh);
+            if (bIh is not null) gBih = AllocateFullyWrittenOutputBuffer(backend, g3);
+            if (bHh is not null) gBhh = AllocateFullyWrittenOutputBuffer(backend, g3);
+            if (h0 is not null) gH0 = AllocateFullyWrittenOutputBuffer(backend, nState);
+            ((IFusedGruSequence)backend).GruBackwardSequence(bufGy.Buffer, c.AllH, c.Gates, c.Ghn, bufWih.Buffer, bufWhh.Buffer,
+                bufX.Buffer, gIn.Buffer, h0 is null ? c.GradH0 : gH0.Buffer, gWih.Buffer, gWhh.Buffer,
+                bIh is null ? c.GradBiasIh : gBih.Buffer, bHh is null ? c.GradBiasHh : gBhh.Buffer, c.T, c.B, c.In, c.H,
+                node.LastStepOnly);
+
+            Tensor<T> Result(OwnedBuffer buffer, int length, int[] shape)
+            {
+                var tensor = gpu.DeferTensorResult<T>(backend, buffer.Buffer, length, shape);
+                buffer.RelinquishOwnership();
+                return tensor;
+            }
+            Autodiff.DifferentiableOps.AccumulateGrad(grads, x, Result(gIn, nIn, new[] { c.B, c.T, c.In }), engine);
+            Autodiff.DifferentiableOps.AccumulateGrad(grads, wIh, Result(gWih, nWih, new[] { g3, c.In }), engine);
+            Autodiff.DifferentiableOps.AccumulateGrad(grads, wHh, Result(gWhh, nWhh, new[] { g3, c.H }), engine);
+            if (bIh is not null) Autodiff.DifferentiableOps.AccumulateGrad(grads, bIh, Result(gBih, g3, new[] { g3 }), engine);
+            if (bHh is not null) Autodiff.DifferentiableOps.AccumulateGrad(grads, bHh, Result(gBhh, g3, new[] { g3 }), engine);
+            if (h0 is not null) Autodiff.DifferentiableOps.AccumulateGrad(grads, h0, Result(gH0, nState, new[] { c.B, c.H }), engine);
         }
-        Autodiff.DifferentiableOps.AccumulateGrad(grads, x, Result(gIn, nIn, new[] { c.B, c.T, c.In }), engine);
-        Autodiff.DifferentiableOps.AccumulateGrad(grads, wIh, Result(gWih, nWih, new[] { g3, c.In }), engine);
-        Autodiff.DifferentiableOps.AccumulateGrad(grads, wHh, Result(gWhh, nWhh, new[] { g3, c.H }), engine);
-        if (bIh is not null) Autodiff.DifferentiableOps.AccumulateGrad(grads, bIh, Result(gBih, g3, new[] { g3 }), engine);
-        if (bHh is not null) Autodiff.DifferentiableOps.AccumulateGrad(grads, bHh, Result(gBhh, g3, new[] { g3 }), engine);
-        if (h0 is not null) Autodiff.DifferentiableOps.AccumulateGrad(grads, h0, Result(gH0, nState, new[] { c.B, c.H }), engine);
+        finally
+        {
+            gH0.DisposeAfterQueuedUse(backend);
+            gBhh.DisposeAfterQueuedUse(backend);
+            gBih.DisposeAfterQueuedUse(backend);
+            gWhh.DisposeAfterQueuedUse(backend);
+            gWih.DisposeAfterQueuedUse(backend);
+            gIn.DisposeAfterQueuedUse(backend);
+        }
     }
 }

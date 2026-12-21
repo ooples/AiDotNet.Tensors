@@ -2376,12 +2376,70 @@ namespace AiDotNet.Tensors.Engines.Simd
 #endif
         }
 
-        /// <summary>Divides each element by a scalar: result[i] = a[i] / scalar.</summary>
+        /// <summary>Divides each element by a scalar: result[i] = a[i] / scalar, correctly rounded.</summary>
+        /// <remarks>
+        /// True IEEE division on every path (as PyTorch's <c>div</c>). Multiplying by the rounded reciprocal
+        /// <c>1 / scalar</c> is up to 1 ulp off: 0.3f * (1 / 3f) is not 0.3f / 3f.
+        /// </remarks>
         [MethodImpl(HotInline)]
         public static void DivideScalar(ReadOnlySpan<float> a, float scalar, Span<float> result)
         {
-            // Multiply by reciprocal for better performance
-            MultiplyScalar(a, 1.0f / scalar, result);
+            if (a.Length != result.Length)
+            {
+                throw new ArgumentException("Input and output spans must have the same length.");
+            }
+
+#if NET5_0_OR_GREATER
+            int length = result.Length;
+            int i = 0;
+
+            if (Avx.IsSupported && length >= 32)
+            {
+                var vs = Vector256.Create(scalar);
+                int simdLength = length & ~31;
+                for (; i < simdLength; i += 32)
+                {
+                    WriteVector256(result, i, Avx.Divide(ReadVector256(a, i), vs));
+                    WriteVector256(result, i + 8, Avx.Divide(ReadVector256(a, i + 8), vs));
+                    WriteVector256(result, i + 16, Avx.Divide(ReadVector256(a, i + 16), vs));
+                    WriteVector256(result, i + 24, Avx.Divide(ReadVector256(a, i + 24), vs));
+                }
+            }
+            if (Avx.IsSupported && length - i >= 8)
+            {
+                var vs = Vector256.Create(scalar);
+                int simdLength = i + ((length - i) & ~7);
+                for (; i < simdLength; i += 8)
+                {
+                    WriteVector256(result, i, Avx.Divide(ReadVector256(a, i), vs));
+                }
+            }
+            else if (Sse.IsSupported && length - i >= 4)
+            {
+                var vs = Vector128.Create(scalar);
+                int simdLength = i + ((length - i) & ~3);
+                for (; i < simdLength; i += 4)
+                {
+                    WriteVector128(result, i, Sse.Divide(ReadVector128(a, i), vs));
+                }
+            }
+            else if (AdvSimd.Arm64.IsSupported && length - i >= 4)
+            {
+                var vs = Vector128.Create(scalar);
+                int simdLength = i + ((length - i) & ~3);
+                for (; i < simdLength; i += 4)
+                {
+                    WriteVector128(result, i, AdvSimd.Arm64.Divide(ReadVector128(a, i), vs));
+                }
+            }
+
+            for (; i < length; i++)
+            {
+                result[i] = a[i] / scalar;
+            }
+#else
+            SystemNumericsVectorBridge.DivideScalar(a, scalar, result);
+#endif
         }
 
         /// <summary>Subtracts a scalar from each element: result[i] = a[i] - scalar.</summary>
@@ -3031,16 +3089,18 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// Range reduction: x = n*ln2 + r, then exp(x) = 2^n * exp(r).
 #if NET8_0_OR_GREATER
         /// <summary>
-        /// AVX-512 16-wide exp for softmax: same 4-term Horner polynomial
-        /// as <see cref="FastExp256ForSoftmax"/>, but operates on 16 float
-        /// lanes per op instead of 8. On Zen 5 / Intel Ice Lake+ / Sapphire
-        /// Rapids this doubles throughput over the AVX2 path at the same
-        /// precision (~1e-4 relative error, sufficient for softmax).
+        /// AVX-512 16-wide exp for softmax: the same range reduction and degree-6 Estrin polynomial as
+        /// <see cref="FastExp256"/> (relative error about 1e-7, within a few ulp of MathF.Exp, for x from -87.3 up to
+        /// 88.72; from -104 to -87.3 the result is the subnormal, within one subnormal step; below -104 it is 0), on 16 lanes.
+        /// It used a 4-term Taylor polynomial whose relative error reaches r^4/24, about 6e-4 at |r| = ln2/2.
+        /// Normalisation does not cancel that error, because it differs from element to element, so softmax
+        /// and softmin drifted thousands of ulp from the reference.
         /// </summary>
         [MethodImpl(HotInline)]
         internal static Vector512<float> FastExp512ForSoftmax(Vector512<float> x)
         {
-            var clampMin = Vector512.Create(-87.3365f);
+            // As FastExp256: below -104 exp rounds to zero; from -104 to -87.3 the split 2^n yields the subnormal.
+            var clampMin = Vector512.Create(-104.0f);
             var clampMax = Vector512.Create(88.7228f);
             x = Avx512F.Max(clampMin, Avx512F.Min(clampMax, x));
 
@@ -3053,77 +3113,48 @@ namespace AiDotNet.Tensors.Engines.Simd
             var r = Avx512F.FusedMultiplyAddNegated(n, ln2hi, x);
             r = Avx512F.FusedMultiplyAddNegated(n, ln2lo, r);
 
-            // 4-term Horner: exp(r) ≈ 1 + r·(1 + r·(0.5 + r·(1/6)))
-            var c3 = Vector512.Create(0.166666666666f);
-            var c2 = Vector512.Create(0.5f);
+            // Degree-6 Estrin, as FastExp256: (1 + r) + (1/2 + r/6)·r² + ((1/24 + r/120) + r²/720)·r⁴
             var one = Vector512.Create(1.0f);
-            var poly = Avx512F.FusedMultiplyAdd(c3, r, c2);   // 1/6·r + 1/2
-            poly = Avx512F.FusedMultiplyAdd(poly, r, one);    // (1/6·r + 1/2)·r + 1
-            poly = Avx512F.FusedMultiplyAdd(poly, r, one);    // ((..)·r + 1)·r + 1
+            var r2 = Avx512F.Multiply(r, r);
+            var r4 = Avx512F.Multiply(r2, r2);
+            var p01 = Avx512F.FusedMultiplyAdd(one, r, one);
+            var p23 = Avx512F.FusedMultiplyAdd(Vector512.Create(0.166666666666f), r, Vector512.Create(0.5f));
+            var p45 = Avx512F.FusedMultiplyAdd(Vector512.Create(0.008333333333f), r, Vector512.Create(0.041666666666f));
+            var lo = Avx512F.FusedMultiplyAdd(p23, r2, p01);
+            var hi = Avx512F.FusedMultiplyAdd(Vector512.Create(0.001388888888f), r2, p45);
+            var poly = Avx512F.FusedMultiplyAdd(hi, r4, lo);
 
-            // 2^n via IEEE 754 exponent bits.
+            // 2^n = 2^h * 2^(n-h), h = n >> 1, as FastExp256, so the lanes match it bit for bit.
             var nInt = Avx512F.ConvertToVector512Int32(n);
-            var pow2n = Avx512F.Add(nInt, Vector512.Create(127));
-            pow2n = Avx512F.ShiftLeftLogical(pow2n, 23);
-            return Avx512F.Multiply(poly, pow2n.AsSingle());
+            var bias = Vector512.Create(127);
+            var nHalf = Avx512F.ShiftRightArithmetic(nInt, 1);
+            var scaleA = Avx512F.ShiftLeftLogical(Avx512F.Add(nHalf, bias), 23).AsSingle();
+            var scaleB = Avx512F.ShiftLeftLogical(Avx512F.Add(Avx512F.Subtract(nInt, nHalf), bias), 23).AsSingle();
+            return Avx512F.Multiply(Avx512F.Multiply(poly, scaleA), scaleB);
         }
 #endif
 
-        /// Lower-precision exp for softmax: 4-term Taylor polynomial after
-        /// range reduction. ~1e-4 relative error vs FastExp256's ~1e-6.
-        /// Critical-path FMA chain drops from 4 (Estrin pairs) to 3 (linear
-        /// Horner), and the inner loop has 3 fewer load operations for the
-        /// dropped coefficients — measured ~30% faster per call on AMD Zen 2.
-        ///
-        /// <para>Softmax output is normalised to sum=1, so per-element exp
-        /// error of 1e-4 contributes &lt;&lt;1 ULP to the normalised result.
-        /// Verified equivalent to FastExp256 within 1e-3 absolute on the
-        /// final softmax output for typical attention-score distributions
-        /// (mean 0, std ~5).</para>
+        /// <summary>
+        /// Exp for the softmax kernels: <see cref="FastExp256"/> (degree-6 polynomial, relative error about
+        /// 1e-7 for x from -87.3 up to 88.72; from -104 to -87.3 the subnormal within one subnormal step; 0 below -104). It used a 4-term Taylor polynomial whose relative error reaches r^4/24, about 6e-4 at
+        /// |r| = ln2/2. Normalisation does not cancel that error, because it differs from element to element,
+        /// so softmax and softmin drifted thousands of ulp from the reference (#1967 sent 16-wide rows here).
         /// </summary>
         [MethodImpl(HotInline)]
-        internal static Vector256<float> FastExp256ForSoftmax(Vector256<float> x)
-        {
-            var clampMin = Vector256.Create(-87.3365f);
-            var clampMax = Vector256.Create(88.7228f);
-            x = Avx.Max(clampMin, Avx.Min(clampMax, x));
-
-            var log2e = Vector256.Create(1.44269504088896341f);
-            var ln2hi = Vector256.Create(0.693359375f);
-            var ln2lo = Vector256.Create(-2.12194440e-4f);
-
-            var n = Avx.RoundToNearestInteger(Avx.Multiply(x, log2e));
-            var r = Fma.MultiplyAddNegated(n, ln2hi, x);
-            r = Fma.MultiplyAddNegated(n, ln2lo, r);
-
-            // 4-term Horner: exp(r) ≈ 1 + r·(1 + r·(0.5 + r·(1/6)))
-            // Critical path is 3 FMAs (vs 4 Estrin levels in FastExp256).
-            var c3 = Vector256.Create(0.166666666666f);
-            var c2 = Vector256.Create(0.5f);
-            var one = Vector256.Create(1.0f);
-            var poly = Fma.MultiplyAdd(c3, r, c2);   // 1/6·r + 1/2
-            poly = Fma.MultiplyAdd(poly, r, one);    // (1/6·r + 1/2)·r + 1
-            poly = Fma.MultiplyAdd(poly, r, one);    // ((..)·r + 1)·r + 1
-
-            // 2^n via IEEE 754 exponent manipulation.
-            var nInt = Avx.ConvertToVector256Int32(n);
-            var pow2n = Avx2.Add(nInt, Vector256.Create(127));
-            pow2n = Avx2.ShiftLeftLogical(pow2n, 23);
-            return Avx.Multiply(poly, pow2n.AsSingle());
-        }
+        internal static Vector256<float> FastExp256ForSoftmax(Vector256<float> x) => FastExp256(x);
 
         /// <summary>
         /// Cephes-style fast exp for Vector256&lt;float&gt;: range reduction +
         /// 6-term Estrin polynomial. Relative error ~1e-6, suitable for any
-        /// general-purpose vectorised exp. For softmax specifically, use
-        /// <see cref="FastExp256ForSoftmax"/> which trades precision for
-        /// ~30% speedup on the critical path.
+        /// general-purpose vectorised exp, including softmax.
         /// </summary>
         [MethodImpl(HotInline)]
         internal static Vector256<float> FastExp256(Vector256<float> x)
         {
-            // Clamp to avoid inf/nan (exp(-87.3) ~ 1e-38, exp(88.7) ~ 3.4e38)
-            var clampMin = Vector256.Create(-87.3365f);
+            // Clamp to avoid inf/nan. Below -104 exp rounds to zero (it is under half the smallest subnormal, 2^-150);
+            // from -104 to -87.3 the result is subnormal, which the split 2^n below produces instead of clamping it to
+            // the smallest normal (exp(88.7) ~ 3.4e38 at the top).
+            var clampMin = Vector256.Create(-104.0f);
             var clampMax = Vector256.Create(88.7228f);
             x = Avx.Max(clampMin, Avx.Min(clampMax, x));
 
@@ -3164,14 +3195,16 @@ namespace AiDotNet.Tensors.Engines.Simd
             // Level 3: final
             var poly = Fma.MultiplyAdd(hi, r4, lo);    // hi*r⁴ + lo
 
-            // Reconstruct: exp(x) = 2^n * exp(r)
-            // 2^n via IEEE 754: add n to the exponent bits of 1.0f (bias = 127)
+            // Reconstruct: exp(x) = 2^n * exp(r), with 2^n = 2^h * 2^(n-h), h = n >> 1, so both factors are normal
+            // for n in [-150, 128]. Scaling by a power of two is exact for a normal result, so only a subnormal result
+            // rounds, once, in the second product.
             var nInt = Avx.ConvertToVector256Int32(n);
-            var pow2n = Avx2.Add(nInt, Vector256.Create(127));
-            pow2n = Avx2.ShiftLeftLogical(pow2n, 23); // shift to exponent position
-            var scale = pow2n.AsSingle();
+            var bias = Vector256.Create(127);
+            var nHalf = Avx2.ShiftRightArithmetic(nInt, 1);
+            var scaleA = Avx2.ShiftLeftLogical(Avx2.Add(nHalf, bias), 23).AsSingle();
+            var scaleB = Avx2.ShiftLeftLogical(Avx2.Add(Avx2.Subtract(nInt, nHalf), bias), 23).AsSingle();
 
-            return Avx.Multiply(poly, scale);
+            return Avx.Multiply(Avx.Multiply(poly, scaleA), scaleB);
         }
 
         /// <summary>
@@ -5893,11 +5926,64 @@ namespace AiDotNet.Tensors.Engines.Simd
             }
         }
 
-        /// <summary>Divides each double element by a scalar.</summary>
+        /// <summary>Divides each double element by a scalar, correctly rounded (true IEEE division on every path).</summary>
         [MethodImpl(HotInline)]
         public static void DivideScalar(ReadOnlySpan<double> a, double scalar, Span<double> result)
         {
-            MultiplyScalar(a, 1.0 / scalar, result);
+            if (a.Length != result.Length)
+                throw new ArgumentException("Input and output spans must have the same length.");
+
+#if NET5_0_OR_GREATER
+            int length = result.Length;
+            int i = 0;
+
+            if (Avx.IsSupported && length >= 16)
+            {
+                var vs = Vector256.Create(scalar);
+                int simdLength = length & ~15;
+                for (; i < simdLength; i += 16)
+                {
+                    WriteVector256Double(result, i, Avx.Divide(ReadVector256Double(a, i), vs));
+                    WriteVector256Double(result, i + 4, Avx.Divide(ReadVector256Double(a, i + 4), vs));
+                    WriteVector256Double(result, i + 8, Avx.Divide(ReadVector256Double(a, i + 8), vs));
+                    WriteVector256Double(result, i + 12, Avx.Divide(ReadVector256Double(a, i + 12), vs));
+                }
+            }
+            if (Avx.IsSupported && length - i >= 4)
+            {
+                var vs = Vector256.Create(scalar);
+                int simdLength = i + ((length - i) & ~3);
+                for (; i < simdLength; i += 4)
+                {
+                    WriteVector256Double(result, i, Avx.Divide(ReadVector256Double(a, i), vs));
+                }
+            }
+            else if (Sse2.IsSupported && length - i >= 2)
+            {
+                var vs = Vector128.Create(scalar);
+                int simdLength = i + ((length - i) & ~1);
+                for (; i < simdLength; i += 2)
+                {
+                    WriteVector128Double(result, i, Sse2.Divide(ReadVector128Double(a, i), vs));
+                }
+            }
+            else if (AdvSimd.Arm64.IsSupported && length - i >= 2)
+            {
+                var vs = Vector128.Create(scalar);
+                int simdLength = i + ((length - i) & ~1);
+                for (; i < simdLength; i += 2)
+                {
+                    WriteVector128Double(result, i, AdvSimd.Arm64.Divide(ReadVector128Double(a, i), vs));
+                }
+            }
+
+            for (; i < length; i++)
+            {
+                result[i] = a[i] / scalar;
+            }
+#else
+            SystemNumericsVectorBridge.DivideScalar(a, scalar, result);
+#endif
         }
 
         /// <summary>Subtracts a scalar from each double element.</summary>
@@ -6918,7 +7004,104 @@ namespace AiDotNet.Tensors.Engines.Simd
         internal static unsafe void SoftmaxRowUnsafe([ReadOnlyOperand] float* input, float* output, int length)
         {
             if (length <= 0) return;
-            SoftmaxRowVectorized(input, output, length);
+            if (length <= 2048)
+            {
+                SoftmaxRowVectorized(input, output, length);
+                return;
+            }
+            SoftmaxRowLargeVectorized(input, output, length);
+        }
+
+        /// <summary>
+        /// High-accuracy vectorized softmax for large (vocab-sized, &gt; 2048) rows.
+        /// Uses <see cref="FastExp256"/> (~1e-6 relative error)
+        /// with FP64 sum accumulation so normalized probabilities stay within ~1e-6 of exact MathF.Exp
+        /// across wide vocabularies while remaining AVX2+FMA vectorized.
+        /// </summary>
+        [MethodImpl(Hot)]
+        private static unsafe void SoftmaxRowLargeVectorized([ReadOnlyOperand] float* input, float* output, int length)
+        {
+            float maxVal = float.NegativeInfinity;
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (Avx.IsSupported && length >= 32)
+            {
+                var vmax0 = Vector256.Create(float.NegativeInfinity);
+                var vmax1 = vmax0; var vmax2 = vmax0; var vmax3 = vmax0;
+                int simdLen = length & ~31;
+                for (; i < simdLen; i += 32)
+                {
+                    vmax0 = Avx.Max(vmax0, Avx.LoadVector256(input + i));
+                    vmax1 = Avx.Max(vmax1, Avx.LoadVector256(input + i + 8));
+                    vmax2 = Avx.Max(vmax2, Avx.LoadVector256(input + i + 16));
+                    vmax3 = Avx.Max(vmax3, Avx.LoadVector256(input + i + 24));
+                }
+                vmax0 = Avx.Max(Avx.Max(vmax0, vmax1), Avx.Max(vmax2, vmax3));
+                int simd8 = length & ~7;
+                for (; i < simd8; i += 8)
+                    vmax0 = Avx.Max(vmax0, Avx.LoadVector256(input + i));
+                maxVal = HorizontalMax(vmax0);
+            }
+#endif
+            for (; i < length; i++)
+                if (input[i] > maxVal) maxVal = input[i];
+
+            double sumExp = 0.0;
+            i = 0;
+#if NET5_0_OR_GREATER
+            if (Avx2.IsSupported && Fma.IsSupported && length >= 8)
+            {
+                var vmaxBcast = Vector256.Create(maxVal);
+                var vNegInf = Vector256.Create(float.NegativeInfinity);
+                var vsum0 = Vector256<double>.Zero;
+                var vsum1 = Vector256<double>.Zero;
+                int simd8 = length & ~7;
+                for (; i < simd8; i += 8)
+                {
+                    var x = Avx.LoadVector256(input + i);
+                    var e = FastExp256(Avx.Subtract(x, vmaxBcast));
+                    e = Avx.AndNot(Avx.Compare(x, vNegInf, FloatComparisonMode.OrderedEqualNonSignaling), e);
+                    Avx.Store(output + i, e);
+                    vsum0 = Avx.Add(vsum0, Avx.ConvertToVector256Double(e.GetLower()));
+                    vsum1 = Avx.Add(vsum1, Avx.ConvertToVector256Double(e.GetUpper()));
+                }
+                var vsum = Avx.Add(vsum0, vsum1);
+                var pair = Sse2.Add(vsum.GetLower(), vsum.GetUpper());
+                sumExp = pair.GetElement(0) + pair.GetElement(1);
+            }
+#endif
+            for (; i < length; i++)
+            {
+                float xi = input[i];
+                float e = float.IsNegativeInfinity(xi) ? 0f : (float)Math.Exp((double)xi - maxVal);
+                output[i] = e;
+                sumExp += e;
+            }
+
+            // Every exp is >= 0, so the sum is positive, zero (an all -inf row) or NaN. Only zero skips normalization;
+            // a NaN sum must still reach every element.
+            if (sumExp <= 0.0) return;
+            float invSum = (float)(1.0 / sumExp);
+            i = 0;
+#if NET5_0_OR_GREATER
+            if (Avx.IsSupported && length >= 32)
+            {
+                var vInvSum = Vector256.Create(invSum);
+                int simdLen = length & ~31;
+                for (; i < simdLen; i += 32)
+                {
+                    Avx.Store(output + i, Avx.Multiply(Avx.LoadVector256(output + i), vInvSum));
+                    Avx.Store(output + i + 8, Avx.Multiply(Avx.LoadVector256(output + i + 8), vInvSum));
+                    Avx.Store(output + i + 16, Avx.Multiply(Avx.LoadVector256(output + i + 16), vInvSum));
+                    Avx.Store(output + i + 24, Avx.Multiply(Avx.LoadVector256(output + i + 24), vInvSum));
+                }
+                int simd8 = length & ~7;
+                for (; i < simd8; i += 8)
+                    Avx.Store(output + i, Avx.Multiply(Avx.LoadVector256(output + i), vInvSum));
+            }
+#endif
+            for (; i < length; i++)
+                output[i] *= invSum;
         }
 
         [MethodImpl(Hot)]
@@ -9662,6 +9845,381 @@ namespace AiDotNet.Tensors.Engines.Simd
         }
 
         /// <summary>
+        /// A float row's sum in one fixed summation tree, accumulated in double across blocks and rounded to float once, so
+        /// every path and every platform returns the same bits. The tree depends only on the length, not on thread count,
+        /// partitioning or instruction set. Float partials only ever add four values, and every float is exact in double,
+        /// so the result stays within about half an ulp of the exact sum on ordinary rows (and well inside PyTorch's
+        /// error on ill-conditioned ones), while most adds still run at float width.
+        /// <list type="number">
+        /// <item>Full 256-element groups: eight 8-lane float accumulators start at zero, F_u[l] += x[256g + 64b + 8u + l]
+        /// for b = 0..3. Each F_u is then widened to doubles, its lanes 0..3 (half h = 0) and 4..7 (h = 1), and added
+        /// to the 4-lane double accumulator D[(2u + h) mod 4], in increasing u then h. If any float partial of the group
+        /// is not finite (an overflow, or an infinity or NaN input), the group's partials are recomputed in double from
+        /// its inputs in the same order and added the same way, so finite rows that cancel stay finite.</item>
+        /// <item>After the groups, V = (D0 + D1) + (D2 + D3) lane by lane. The 4-element chunks left go into one 4-lane
+        /// double accumulator B, widened from floats.</item>
+        /// <item>Each 4-lane vector v folds as (v0 + v2) + (v1 + v3). The double result is 0 + fold(V) + fold(B),
+        /// followed by the remaining elements one by one.</item>
+        /// <item>A row longer than <see cref="FixedTreeSegment"/> is split into consecutive segments of that length; each
+        /// segment is summed as above, and the segment sums are added in order, in double. The total is rounded to float
+        /// once.</item>
+        /// </list>
+        /// On AVX these are Vector256 adds. Elsewhere (no AVX, ARM, net471) the scalar emulation adds in the same order.
+        /// Plain IEEE adds round the same everywhere, so the results match.
+        /// </summary>
+        [MethodImpl(HotInline)]
+        internal static unsafe float FixedTreeSum([ReadOnlyOperand] float* data, int length)
+        {
+            if (length <= FixedTreeSegment) return (float)FixedTreeBlock(data, length);
+            double sum = 0.0;
+            for (long s = 0; s < length; s += FixedTreeSegment)
+                sum += FixedTreeBlock(data + s, (int)Math.Min(FixedTreeSegment, length - s));
+            return (float)sum;
+        }
+
+        /// <summary>
+        /// Rows longer than this are summed as consecutive segments of this many elements, each in the block tree, and
+        /// the segments' double sums are added in order. The split depends only on the length, so a long row's segments
+        /// can be summed on several threads (<see cref="FixedTreeSumParallel"/>) with the same bits as one thread.
+        /// </summary>
+        internal const int FixedTreeSegment = 1 << 16;
+
+        [MethodImpl(HotInline)]
+        internal static unsafe double FixedTreeBlock([ReadOnlyOperand] float* data, int length)
+        {
+#if NET5_0_OR_GREATER
+            if (Avx.IsSupported) return FixedTreeBlockAvx(data, length);
+#endif
+            return FixedTreeBlockScalar(data, length);
+        }
+
+        /// <summary>The fixed tree of <see cref="FixedTreeSum(float*, int)"/> in scalar adds, in the same order.</summary>
+        internal static unsafe float FixedTreeSumScalar([ReadOnlyOperand] float* data, int length)
+        {
+            double sum = 0.0;
+            if (length <= FixedTreeSegment) return (float)FixedTreeBlockScalar(data, length);
+            for (long s = 0; s < length; s += FixedTreeSegment)
+                sum += FixedTreeBlockScalar(data + s, (int)Math.Min(FixedTreeSegment, length - s));
+            return (float)sum;
+        }
+
+        /// <summary>
+        /// <see cref="FixedTreeSum(float*, int)"/> with a long row's segments summed in parallel; the same bits at any
+        /// thread count, since each segment's sum and their in-order addition are fixed by the length.
+        /// </summary>
+        internal static unsafe float FixedTreeSumParallel([ReadOnlyOperand] float* data, int length)
+        {
+            int segments = (int)(((long)length + FixedTreeSegment - 1) / FixedTreeSegment);
+            // Read the degree once: a concurrent setter storing 0 would otherwise reach the explicit-cap overload as an
+            // invalid cap. The planner still checks the current global degree and runs serially if it dropped.
+            int dop = CpuParallelSettings.MaxDegreeOfParallelism;
+            if (segments <= 1 || dop <= 1) return FixedTreeSum(data, length);
+            var partial = new double[segments];
+            var basePtr = (IntPtr)data;
+            CpuParallelSettings.ParallelForOrSerial(0, segments, length, s =>
+            {
+                long start = (long)s * FixedTreeSegment;
+                partial[s] = FixedTreeBlock((float*)basePtr + start, (int)Math.Min(FixedTreeSegment, length - start));
+            }, dop, deterministicSafe: true);
+            double sum = 0.0;
+            for (int s = 0; s < segments; s++) sum += partial[s];
+            return (float)sum;
+        }
+
+        /// <summary>
+        /// The double counterpart of the float <see cref="FixedTreeSum(float*, int)"/>, with 4-lane vectors. Full
+        /// 16-element blocks go into four accumulators, combined as (A0 + A1) + (A2 + A3). The 4-element chunks
+        /// left over go into B. Each vector folds as (v0 + v2) + (v1 + v3). The result is 0 + fold(V) + fold(B),
+        /// followed by the remaining elements one by one.
+        /// </summary>
+        [MethodImpl(HotInline)]
+        internal static unsafe double FixedTreeSum([ReadOnlyOperand] double* data, int length)
+        {
+            double sum = FixedTreeDouble(data, length);
+            return double.IsNaN(sum) || double.IsInfinity(sum) ? OverflowSafeSum(data, length, sum) : sum;
+        }
+
+        [MethodImpl(HotInline)]
+        private static unsafe double FixedTreeDouble([ReadOnlyOperand] double* data, int length)
+        {
+#if NET5_0_OR_GREATER
+            if (Avx.IsSupported) return FixedTreeSumAvx(data, length);
+#endif
+            return FixedTreeSumScalar(data, length);
+        }
+
+        /// <summary>
+        /// The tree adds like-signed partial sums first, so finite double rows that cancel can overflow to opposite
+        /// infinities and give NaN; when every input is finite the row is summed again. (A float row needs none of
+        /// this: its double accumulation cannot overflow.) Wider precision is not available, so the row is summed in
+        /// index order in two parts that cannot overflow: the values of magnitude at least 2^(s - 1022), scaled exactly
+        /// by 2^-s with 2^s at least twice the length and added with compensation, and the smaller values unscaled. Their total is 2^s times the first plus the second, which overflows only if the true sum does.
+        /// </summary>
+        private static unsafe double OverflowSafeSum([ReadOnlyOperand] double* data, int length, double treeSum)
+        {
+            int s = 1;
+            while ((1L << s) < 2L * length && s < 62) s++;
+            double down = 1.0, up = 1.0;
+            for (int k = 0; k < s; k++) { down *= 0.5; up *= 2.0; }
+            double threshold = up * 2.2250738585072014E-308; // 2^(s - 1022): x * 2^-s stays normal, so exact
+            // The scaled values are added with Neumaier's compensation (TwoSum error terms carried in lo), so the low
+            // bits that decide the final rounding survive: [Max, 2^970, -2^969] rounds to Max, not +inf.
+            double hi = 0, lo = 0, small = 0;
+            bool posInf = false, negInf = false;
+            for (int i = 0; i < length; i++)
+            {
+                double v = data[i];
+                if (double.IsNaN(v)) return treeSum;
+                if (double.IsPositiveInfinity(v)) posInf = true;
+                else if (double.IsNegativeInfinity(v)) negInf = true;
+                else if (Math.Abs(v) >= threshold)
+                {
+                    double x = v * down, t = hi + x;
+                    lo += Math.Abs(hi) >= Math.Abs(x) ? (hi - t) + x : (x - t) + hi;
+                    hi = t;
+                }
+                else small += v;
+            }
+            if (posInf || negInf) return posInf && negInf ? double.NaN : posInf ? double.PositiveInfinity : double.NegativeInfinity;
+            return (hi + lo) * up + small;
+        }
+
+#if NET5_0_OR_GREATER
+        [MethodImpl(HotInline)]
+        private static unsafe double FixedTreeBlockAvx([ReadOnlyOperand] float* data, int length)
+        {
+            int i = 0;
+            double sum = 0.0;
+            if (length >= 256)
+            {
+                var d0 = Vector256<double>.Zero; var d1 = d0; var d2 = d0; var d3 = d0;
+                Vector256<double>* acc = stackalloc Vector256<double>[4]; // only for a group redone in double
+                int groups = length & ~255;
+                for (; i < groups; i += 256)
+                {
+                    float* g = data + i;
+                    var f0 = Avx.LoadVector256(g); var f1 = Avx.LoadVector256(g + 8);
+                    var f2 = Avx.LoadVector256(g + 16); var f3 = Avx.LoadVector256(g + 24);
+                    var f4 = Avx.LoadVector256(g + 32); var f5 = Avx.LoadVector256(g + 40);
+                    var f6 = Avx.LoadVector256(g + 48); var f7 = Avx.LoadVector256(g + 56);
+                    for (int b = 64; b < 256; b += 64)
+                    {
+                        f0 = Avx.Add(f0, Avx.LoadVector256(g + b)); f1 = Avx.Add(f1, Avx.LoadVector256(g + b + 8));
+                        f2 = Avx.Add(f2, Avx.LoadVector256(g + b + 16)); f3 = Avx.Add(f3, Avx.LoadVector256(g + b + 24));
+                        f4 = Avx.Add(f4, Avx.LoadVector256(g + b + 32)); f5 = Avx.Add(f5, Avx.LoadVector256(g + b + 40));
+                        f6 = Avx.Add(f6, Avx.LoadVector256(g + b + 48)); f7 = Avx.Add(f7, Avx.LoadVector256(g + b + 56));
+                    }
+                    // A float partial that overflowed (or met an infinity or NaN) is not widened: the group is redone in
+                    // double from its inputs, the same adds at double width, so finite inputs that cancel stay finite.
+                    var bad = Avx.Or(Avx.Or(Avx.Or(Avx.Subtract(f0, f0), Avx.Subtract(f1, f1)),
+                                            Avx.Or(Avx.Subtract(f2, f2), Avx.Subtract(f3, f3))),
+                                     Avx.Or(Avx.Or(Avx.Subtract(f4, f4), Avx.Subtract(f5, f5)),
+                                            Avx.Or(Avx.Subtract(f6, f6), Avx.Subtract(f7, f7))));
+                    if (Avx.MoveMask(Avx.Compare(bad, bad, FloatComparisonMode.UnorderedNonSignaling)) != 0)
+                    {
+                        acc[0] = d0; acc[1] = d1; acc[2] = d2; acc[3] = d3;
+                        AddGroupInDouble(g, acc);
+                        d0 = acc[0]; d1 = acc[1]; d2 = acc[2]; d3 = acc[3];
+                        continue;
+                    }
+                    // F_u starts at zero, so loading block 0 is the same as 0 + block 0. Widen: half h of F_u -> D[(2u+h)%4].
+                    d0 = Avx.Add(d0, Avx.ConvertToVector256Double(f0.GetLower()));
+                    d1 = Avx.Add(d1, Avx.ConvertToVector256Double(f0.GetUpper()));
+                    d2 = Avx.Add(d2, Avx.ConvertToVector256Double(f1.GetLower()));
+                    d3 = Avx.Add(d3, Avx.ConvertToVector256Double(f1.GetUpper()));
+                    d0 = Avx.Add(d0, Avx.ConvertToVector256Double(f2.GetLower()));
+                    d1 = Avx.Add(d1, Avx.ConvertToVector256Double(f2.GetUpper()));
+                    d2 = Avx.Add(d2, Avx.ConvertToVector256Double(f3.GetLower()));
+                    d3 = Avx.Add(d3, Avx.ConvertToVector256Double(f3.GetUpper()));
+                    d0 = Avx.Add(d0, Avx.ConvertToVector256Double(f4.GetLower()));
+                    d1 = Avx.Add(d1, Avx.ConvertToVector256Double(f4.GetUpper()));
+                    d2 = Avx.Add(d2, Avx.ConvertToVector256Double(f5.GetLower()));
+                    d3 = Avx.Add(d3, Avx.ConvertToVector256Double(f5.GetUpper()));
+                    d0 = Avx.Add(d0, Avx.ConvertToVector256Double(f6.GetLower()));
+                    d1 = Avx.Add(d1, Avx.ConvertToVector256Double(f6.GetUpper()));
+                    d2 = Avx.Add(d2, Avx.ConvertToVector256Double(f7.GetLower()));
+                    d3 = Avx.Add(d3, Avx.ConvertToVector256Double(f7.GetUpper()));
+                }
+                sum += FoldFixedTree(Avx.Add(Avx.Add(d0, d1), Avx.Add(d2, d3)));
+            }
+            if (length - i >= 4)
+            {
+                var b = Vector256<double>.Zero;
+                int chunks = i + ((length - i) & ~3);
+                for (; i < chunks; i += 4) b = Avx.Add(b, Avx.ConvertToVector256Double(Sse.LoadVector128(data + i)));
+                sum += FoldFixedTree(b);
+            }
+            for (; i < length; i++) sum += data[i];
+            return sum;
+        }
+
+        /// <summary>
+        /// A 256-element group whose float partials are not finite, redone in double: each partial's four values
+        /// widened and added in the same order (block 0, then 1, 2, 3), then added to D[(2u + h) mod 4] in increasing u
+        /// then h, as the float path does. Genuine infinities and NaNs still propagate.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static unsafe void AddGroupInDouble([ReadOnlyOperand] float* g, Vector256<double>* acc)
+        {
+            for (int u = 0; u < 8; u++)
+                for (int h = 0; h < 2; h++)
+                {
+                    int o = 8 * u + 4 * h;
+                    var w = Avx.ConvertToVector256Double(Sse.LoadVector128(g + o));
+                    for (int b = 64; b < 256; b += 64) w = Avx.Add(w, Avx.ConvertToVector256Double(Sse.LoadVector128(g + b + o)));
+                    int k = (2 * u + h) & 3;
+                    acc[k] = Avx.Add(acc[k], w);
+                }
+        }
+
+        [MethodImpl(HotInline)]
+        private static unsafe double FixedTreeSumAvx([ReadOnlyOperand] double* data, int length)
+        {
+            int i = 0;
+            double sum = 0.0;
+            if (length >= 16)
+            {
+                var a0 = Vector256<double>.Zero; var a1 = a0; var a2 = a0; var a3 = a0;
+                int blocks = length & ~15;
+                for (; i < blocks; i += 16)
+                {
+                    a0 = Avx.Add(a0, Avx.LoadVector256(data + i));
+                    a1 = Avx.Add(a1, Avx.LoadVector256(data + i + 4));
+                    a2 = Avx.Add(a2, Avx.LoadVector256(data + i + 8));
+                    a3 = Avx.Add(a3, Avx.LoadVector256(data + i + 12));
+                }
+                sum += FoldFixedTree(Avx.Add(Avx.Add(a0, a1), Avx.Add(a2, a3)));
+            }
+            if (length - i >= 4)
+            {
+                var b = Vector256<double>.Zero;
+                int chunks = i + ((length - i) & ~3);
+                for (; i < chunks; i += 4) b = Avx.Add(b, Avx.LoadVector256(data + i));
+                sum += FoldFixedTree(b);
+            }
+            for (; i < length; i++) sum += data[i];
+            return sum;
+        }
+
+        [MethodImpl(HotInline)]
+        private static double FoldFixedTree(Vector256<double> v)
+        {
+            var w = Sse2.Add(v.GetLower(), v.GetUpper()); // w_j = v_j + v_(j+2)
+            return w.GetElement(0) + w.GetElement(1);
+        }
+#endif
+
+        /// <summary>One segment of the float tree in scalar adds, in the same order as <see cref="FixedTreeBlockAvx"/>.</summary>
+        private static unsafe double FixedTreeBlockScalar([ReadOnlyOperand] float* data, int length)
+        {
+            int i = 0;
+            double sum = 0.0;
+            double* v = stackalloc double[4];
+            if (length >= 256)
+            {
+                float* f = stackalloc float[64];
+                double* d = stackalloc double[16]; // D[k] lane l at d[4k + l]
+                for (int k = 0; k < 16; k++) d[k] = 0.0;
+                int groups = length & ~255;
+                for (; i < groups; i += 256)
+                {
+                    for (int k = 0; k < 64; k++) f[k] = data[i + k];
+                    for (int b = 64; b < 256; b += 64)
+                        for (int k = 0; k < 64; k++) f[k] += data[i + b + k];
+                    AddGroupScalar(data + i, f, d);
+                }
+                for (int l = 0; l < 4; l++) v[l] = (d[l] + d[4 + l]) + (d[8 + l] + d[12 + l]);
+                sum += (v[0] + v[2]) + (v[1] + v[3]);
+            }
+            if (length - i >= 4)
+            {
+                for (int l = 0; l < 4; l++) v[l] = 0.0;
+                int chunks = i + ((length - i) & ~3);
+                for (; i < chunks; i += 4)
+                    for (int l = 0; l < 4; l++) v[l] += data[i + l];
+                sum += (v[0] + v[2]) + (v[1] + v[3]);
+            }
+            for (; i < length; i++) sum += data[i];
+            return sum;
+        }
+
+        /// <summary>
+        /// Adds one 256-element group's float partials <paramref name="f"/> to the double accumulators
+        /// <paramref name="d"/> (D[k] lane l at d[4k + l]) as the AVX path does: half h of F_u to D[(2u + h) mod 4]. If
+        /// any partial is not finite, the group is redone in double from its inputs <paramref name="g"/> in the same order.
+        /// </summary>
+        private static unsafe void AddGroupScalar([ReadOnlyOperand] float* g, float* f, double* d)
+        {
+            bool finite = true;
+            for (int k = 0; k < 64; k++) finite &= !float.IsNaN(f[k] - f[k]);
+            for (int u = 0; u < 8; u++)
+                for (int h = 0; h < 2; h++)
+                {
+                    int dk = ((2 * u + h) & 3) * 4;
+                    for (int l = 0; l < 4; l++)
+                        d[dk + l] += finite ? f[8 * u + 4 * h + l] : GroupLaneInDouble(g, 8 * u + 4 * h + l);
+                }
+        }
+
+        private static unsafe double GroupLaneInDouble([ReadOnlyOperand] float* g, int o)
+        {
+            double w = g[o];
+            for (int b = 64; b < 256; b += 64) w += g[b + o];
+            return w;
+        }
+
+        /// <summary>The fixed tree of <see cref="FixedTreeSum(double*, int)"/> in scalar adds, in the same order.</summary>
+        internal static unsafe double FixedTreeSumScalar([ReadOnlyOperand] double* data, int length)
+        {
+            int i = 0;
+            double sum = 0.0;
+            double* v = stackalloc double[4];
+            if (length >= 16)
+            {
+                double* a = stackalloc double[16];
+                for (int k = 0; k < 16; k++) a[k] = 0.0;
+                int blocks = length & ~15;
+                for (; i < blocks; i += 16)
+                    for (int k = 0; k < 16; k++) a[k] += data[i + k];
+                for (int l = 0; l < 4; l++)
+                    v[l] = (a[l] + a[4 + l]) + (a[8 + l] + a[12 + l]);
+                sum += (v[0] + v[2]) + (v[1] + v[3]);
+            }
+            if (length - i >= 4)
+            {
+                for (int l = 0; l < 4; l++) v[l] = 0.0;
+                int chunks = i + ((length - i) & ~3);
+                for (; i < chunks; i += 4)
+                    for (int l = 0; l < 4; l++) v[l] += data[i + l];
+                sum += (v[0] + v[2]) + (v[1] + v[3]);
+            }
+            for (; i < length; i++) sum += data[i];
+            return sum;
+        }
+
+        /// <summary>
+        /// The first NaN in a row, bit for bit. A SIMD scan only learns that the row holds a NaN; returning
+        /// float.NaN there replaced the input's sign and payload with the canonical NaN, whereas NumPy, PyTorch
+        /// and the device kernels return the first NaN itself. Called only once a NaN is known to be present.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static unsafe float FirstNaN([ReadOnlyOperand] float* src, int length)
+        {
+            for (int i = 0; i < length; i++)
+                if (float.IsNaN(src[i])) return src[i];
+            return float.NaN;
+        }
+
+        /// <summary>The first NaN in a row, bit for bit (see the float overload).</summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static unsafe double FirstNaN([ReadOnlyOperand] double* src, int length)
+        {
+            for (int i = 0; i < length; i++)
+                if (double.IsNaN(src[i])) return src[i];
+            return double.NaN;
+        }
+
+        /// <summary>
         /// NaN-propagating SIMD row maximum for float. Matches scalar ReduceMax semantics:
         /// returns -Infinity for empty/all -Infinity rows, and NaN if any element is NaN.
         /// </summary>
@@ -9698,7 +10256,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                     vnan = Avx.Or(vnan, Avx.Or(n01, n23));
                 }
                 if (Avx.MoveMask(vnan) != 0)
-                    return float.NaN;
+                    return FirstNaN(src, length);
                 vmax0 = Avx.Max(Avx.Max(vmax0, vmax1), Avx.Max(vmax2, vmax3));
                 maxVal = HorizontalMax(vmax0);
             }
@@ -9714,7 +10272,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                     vnan = Avx.Or(vnan, Avx.Compare(v, v, FloatComparisonMode.UnorderedNonSignaling));
                 }
                 if (Avx.MoveMask(vnan) != 0)
-                    return float.NaN;
+                    return FirstNaN(src, length);
                 maxVal = HorizontalMax(vmax);
             }
 #endif
@@ -9723,6 +10281,13 @@ namespace AiDotNet.Tensors.Engines.Simd
                 float v = src[i];
                 if (v > maxVal || (float.IsNaN(v) && !float.IsNaN(maxVal)))
                     maxVal = v;
+            }
+            // Max does not order -0 and +0, so the vector lanes may keep either. The scalar contract keeps the first of
+            // equal maxima, so a zero maximum takes the bits of the row's first zero. (|x| < float.Epsilon holds only for ±0.)
+            if (Math.Abs(maxVal) < float.Epsilon)
+            {
+                for (int z = 0; z < length; z++)
+                    if (Math.Abs(src[z]) < float.Epsilon) return src[z];
             }
             return maxVal;
         }
@@ -9743,7 +10308,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                     if (float.IsNaN(src[i]))
                     {
                         maxIdx = baseOffset + i;
-                        return float.NaN;
+                        return src[i];
                     }
                 }
                 maxIdx = -1;
@@ -9768,7 +10333,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                     if (mask != 0)
                     {
                         maxIdx = baseOffset + idx + System.Numerics.BitOperations.TrailingZeroCount((uint)mask);
-                        return maxVal;
+                        return src[maxIdx - baseOffset];
                     }
                 }
             }
@@ -9778,7 +10343,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                 if (src[idx] == maxVal)
                 {
                     maxIdx = baseOffset + idx;
-                    return maxVal;
+                    return src[idx];
                 }
             }
             maxIdx = -1;
@@ -9821,7 +10386,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                     vnan = Avx.Or(vnan, Avx.Or(n01, n23));
                 }
                 if (Avx.MoveMask(vnan) != 0)
-                    return double.NaN;
+                    return FirstNaN(src, length);
                 vmax0 = Avx.Max(Avx.Max(vmax0, vmax1), Avx.Max(vmax2, vmax3));
                 var pair = Sse2.Max(vmax0.GetLower(), vmax0.GetUpper());
                 maxVal = Math.Max(pair.GetElement(0), pair.GetElement(1));
@@ -9838,7 +10403,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                     vnan = Avx.Or(vnan, Avx.Compare(v, v, FloatComparisonMode.UnorderedNonSignaling));
                 }
                 if (Avx.MoveMask(vnan) != 0)
-                    return double.NaN;
+                    return FirstNaN(src, length);
                 var pair = Sse2.Max(vmax.GetLower(), vmax.GetUpper());
                 maxVal = Math.Max(pair.GetElement(0), pair.GetElement(1));
             }
@@ -9848,6 +10413,13 @@ namespace AiDotNet.Tensors.Engines.Simd
                 double v = src[i];
                 if (v > maxVal || (double.IsNaN(v) && !double.IsNaN(maxVal)))
                     maxVal = v;
+            }
+            // Max does not order -0 and +0, so the vector lanes may keep either. The scalar contract keeps the first of
+            // equal maxima, so a zero maximum takes the bits of the row's first zero. (|x| < double.Epsilon holds only for ±0.)
+            if (Math.Abs(maxVal) < double.Epsilon)
+            {
+                for (int z = 0; z < length; z++)
+                    if (Math.Abs(src[z]) < double.Epsilon) return src[z];
             }
             return maxVal;
         }
@@ -9866,7 +10438,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                     if (double.IsNaN(src[i]))
                     {
                         maxIdx = baseOffset + i;
-                        return double.NaN;
+                        return src[i];
                     }
                 }
                 maxIdx = -1;
@@ -9891,7 +10463,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                     if (mask != 0)
                     {
                         maxIdx = baseOffset + idx + System.Numerics.BitOperations.TrailingZeroCount((uint)mask);
-                        return maxVal;
+                        return src[maxIdx - baseOffset];
                     }
                 }
             }
@@ -9901,7 +10473,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                 if (src[idx] == maxVal)
                 {
                     maxIdx = baseOffset + idx;
-                    return maxVal;
+                    return src[idx];
                 }
             }
             maxIdx = -1;

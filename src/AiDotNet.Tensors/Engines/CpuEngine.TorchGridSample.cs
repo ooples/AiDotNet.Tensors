@@ -1,3 +1,6 @@
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Helpers;
@@ -11,7 +14,7 @@ public partial class CpuEngine
     public virtual Tensor<T> TensorGridSample3D<T>(Tensor<T> input, Tensor<T> grid, GridSampleMode mode = GridSampleMode.Bilinear,
         GridSamplePadding padding = GridSamplePadding.Zeros, bool alignCorners = false)
     {
-        if (TryRecordCompiledOp("TensorGridSample3D", new Tensor<T>?[] { input, grid }, e => e.TensorGridSample3D(input, grid, mode, padding, alignCorners), out var compiledNode))
+        if (GraphMode.IsActive && TryRecordCompiledOp("TensorGridSample3D", new Tensor<T>?[] { input, grid }, e => e.TensorGridSample3D(input, grid, mode, padding, alignCorners), out var compiledNode))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
         if (input == null) throw new ArgumentNullException(nameof(input));
@@ -20,35 +23,104 @@ public partial class CpuEngine
         if (input.Rank != 5 || grid.Rank != 5 || grid._shape[4] != 3 || grid._shape[0] != input._shape[0])
             throw new ArgumentException("input must be [N, C, D, H, W] and grid [N, D', H', W', 3] with the same N.");
         var ops = MathHelper.GetNumericOperations<T>();
-        var x = ToDoubles(input, ops);
-        var g = ToDoubles(grid, ops);
         int n = input._shape[0], c = input._shape[1];
-        var size = new[] { input._shape[4], input._shape[3], input._shape[2] };   // W, H, D: the grid's x, y, z order
         int points = grid._shape[1] * grid._shape[2] * grid._shape[3];
-        var result = new double[n * c * points];
-        var sample = new GridSampler3D(size, mode, padding, alignCorners);
-        for (int b = 0; b < n; b++)
-            for (int q = 0; q < points; q++)
-            {
-                int gi = (b * points + q) * 3;
-                sample.Locate(g[gi], g[gi + 1], g[gi + 2]);
-                for (int ch = 0; ch < c; ch++)
-                {
-                    int plane = (b * c + ch) * sample.Volume;
-                    double acc = 0;
-                    for (int t = 0; t < sample.TapCount; t++) acc += sample.Weight[t] * x[plane + sample.Offset[t]];
-                    result[(b * c + ch) * points + q] = acc;
-                }
-            }
+        int outLen = n * c * points;
         var outShape = new[] { n, c, grid._shape[1], grid._shape[2], grid._shape[3] };
-        var output = FromDoubles<T>(outShape, i => result[i]);
-        DifferentiableOps.RecordBinary("TensorGridSample3D", output, input, grid, GridSample3DBackward<T>,
-            new object[] { mode, padding, alignCorners });
+        double[] x = ToDoubles(input, ops);
+        double[] g = Array.Empty<double>();
+        double[] result = Array.Empty<double>();
+        Tensor<T> output;
+        try
+        {
+            g = ToDoubles(grid, ops);
+            result = outLen == 0 ? Array.Empty<double>() : ArrayPool<double>.Shared.Rent(outLen);
+            var size = new[] { input._shape[4], input._shape[3], input._shape[2] };   // W, H, D: the grid's x, y, z order
+            var sample = new GridSampler3D(size, mode, padding, alignCorners);
+            for (int b = 0; b < n; b++)
+                for (int q = 0; q < points; q++)
+                {
+                    int gi = (b * points + q) * 3;
+                    sample.Locate(g[gi], g[gi + 1], g[gi + 2]);
+                    for (int ch = 0; ch < c; ch++)
+                    {
+                        int plane = (b * c + ch) * sample.Volume;
+                        double acc = 0;
+                        for (int t = 0; t < sample.TapCount; t++) acc += sample.Weight[t] * x[plane + sample.Offset[t]];
+                        result[(b * c + ch) * points + q] = acc;
+                    }
+                }
+            output = CreateTensorFromGridDoubles(outShape, result, outLen, ops);
+        }
+        finally
+        {
+            if (result.Length > 0) ArrayPool<double>.Shared.Return(result);
+            if (g.Length > 0) ArrayPool<double>.Shared.Return(g);
+            if (x.Length > 0) ArrayPool<double>.Shared.Return(x);
+        }
+        if (DifferentiableOps.IsRecording<T>())
+            DifferentiableOps.RecordBinary("TensorGridSample3D", output, input, grid, GridSample3DBackward<T>,
+                new object[] { mode, padding, alignCorners });
         return output;
     }
 
     private static double[] ToDoubles<T>(Tensor<T> t, Interfaces.INumericOperations<T> ops)
-        => (t.IsContiguous ? t : t.Contiguous()).AsSpan().ToArray().Select(v => ops.ToDouble(v)).ToArray();
+    {
+        int length = t.Length;
+        if (length == 0) return Array.Empty<double>();
+        double[] buffer = ArrayPool<double>.Shared.Rent(length);
+        var src = t.IsContiguous ? t : t.Contiguous();
+        ReadOnlySpan<T> span = src.AsSpan();
+        if (typeof(T) == typeof(double))
+        {
+            ref double srcRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(span));
+            ref double dstRef = ref MemoryMarshal.GetReference(buffer.AsSpan(0, length));
+            for (int i = 0; i < length; i++)
+                Unsafe.Add(ref dstRef, i) = Unsafe.Add(ref srcRef, i);
+        }
+        else if (typeof(T) == typeof(float))
+        {
+            ref float srcRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(span));
+            ref double dstRef = ref MemoryMarshal.GetReference(buffer.AsSpan(0, length));
+            for (int i = 0; i < length; i++)
+                Unsafe.Add(ref dstRef, i) = Unsafe.Add(ref srcRef, i);
+        }
+        else
+        {
+            for (int i = 0; i < length; i++)
+                buffer[i] = ops.ToDouble(span[i]);
+        }
+        return buffer;
+    }
+
+    [ScalarKernel("Generic element fallback after float and double span fast paths.")]
+    private static Tensor<T> CreateTensorFromGridDoubles<T>(int[] shape, double[] values, int length, Interfaces.INumericOperations<T> ops)
+    {
+        var tensor = new Tensor<T>(shape);
+        if (length == 0) return tensor;
+        using var write = tensor.LeaseWritable();
+        Span<T> dst = write.Span;
+        if (typeof(T) == typeof(double))
+        {
+            ref double srcRef = ref MemoryMarshal.GetReference(values.AsSpan(0, length));
+            ref double dstRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst));
+            for (int i = 0; i < length; i++)
+                Unsafe.Add(ref dstRef, i) = Unsafe.Add(ref srcRef, i);
+        }
+        else if (typeof(T) == typeof(float))
+        {
+            ref double srcRef = ref MemoryMarshal.GetReference(values.AsSpan(0, length));
+            ref float dstRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst));
+            for (int i = 0; i < length; i++)
+                Unsafe.Add(ref dstRef, i) = (float)Unsafe.Add(ref srcRef, i);
+        }
+        else
+        {
+            for (int i = 0; i < length; i++)
+                dst[i] = ops.FromDouble(values[i]);
+        }
+        return tensor;
+    }
 
     private protected static void GridSample3DBackward<T>(Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
@@ -58,34 +130,53 @@ public partial class CpuEngine
         // Under create-graph: differentiate the trilinear (or nearest) sample as recorded ops.
         if (BackwardFunctions<T>.CreatesGraph && GridSample3DBackwardCreateGraph<T>(gradOutput, inputs, engine, grads, input, grid, savedState))
             return;
-        var x = ToDoubles(input, ops);
-        var g = ToDoubles(grid, ops);
-        var go = ToDoubles(gradOutput, ops);
-        int n = input._shape[0], c = input._shape[1];
-        var size = new[] { input._shape[4], input._shape[3], input._shape[2] };
-        int points = grid._shape[1] * grid._shape[2] * grid._shape[3];
-        var dx = new double[x.Length];
-        var dg = new double[g.Length];
-        var sample = new GridSampler3D(size, (GridSampleMode)savedState[0], (GridSamplePadding)savedState[1], (bool)savedState[2]);
-        for (int b = 0; b < n; b++)
-            for (int q = 0; q < points; q++)
-            {
-                int gi = (b * points + q) * 3;
-                sample.Locate(g[gi], g[gi + 1], g[gi + 2]);
-                for (int ch = 0; ch < c; ch++)
+        int xLen = input.Length;
+        int gLen = grid.Length;
+        double[] x = ToDoubles(input, ops);
+        double[] g = Array.Empty<double>();
+        double[] go = Array.Empty<double>();
+        double[] dx = Array.Empty<double>();
+        double[] dg = Array.Empty<double>();
+        try
+        {
+            g = ToDoubles(grid, ops);
+            go = ToDoubles(gradOutput, ops);
+            int n = input._shape[0], c = input._shape[1];
+            var size = new[] { input._shape[4], input._shape[3], input._shape[2] };
+            int points = grid._shape[1] * grid._shape[2] * grid._shape[3];
+            dx = xLen == 0 ? Array.Empty<double>() : ArrayPool<double>.Shared.Rent(xLen);
+            dg = gLen == 0 ? Array.Empty<double>() : ArrayPool<double>.Shared.Rent(gLen);
+            if (xLen > 0) Array.Clear(dx, 0, xLen);
+            if (gLen > 0) Array.Clear(dg, 0, gLen);
+            var sample = new GridSampler3D(size, (GridSampleMode)savedState[0], (GridSamplePadding)savedState[1], (bool)savedState[2]);
+            for (int b = 0; b < n; b++)
+                for (int q = 0; q < points; q++)
                 {
-                    int plane = (b * c + ch) * sample.Volume;
-                    double up = go[(b * c + ch) * points + q];
-                    for (int t = 0; t < sample.TapCount; t++)
+                    int gi = (b * points + q) * 3;
+                    sample.Locate(g[gi], g[gi + 1], g[gi + 2]);
+                    for (int ch = 0; ch < c; ch++)
                     {
-                        dx[plane + sample.Offset[t]] += sample.Weight[t] * up;
-                        double v = x[plane + sample.Offset[t]] * up;
-                        for (int a = 0; a < 3; a++) dg[gi + a] += v * sample.WeightGrad[t, a];
+                        int plane = (b * c + ch) * sample.Volume;
+                        double up = go[(b * c + ch) * points + q];
+                        for (int t = 0; t < sample.TapCount; t++)
+                        {
+                            dx[plane + sample.Offset[t]] += sample.Weight[t] * up;
+                            double v = x[plane + sample.Offset[t]] * up;
+                            for (int a = 0; a < 3; a++) dg[gi + a] += v * sample.WeightGrad[t, a];
+                        }
                     }
                 }
-            }
-        if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, FromDoubles<T>((int[])input._shape.Clone(), i => dx[i]), engine);
-        if (DifferentiableOps.IsGradientRequired(grid)) DifferentiableOps.AccumulateGrad(grads, grid, FromDoubles<T>((int[])grid._shape.Clone(), i => dg[i]), engine);
+            if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, CreateTensorFromGridDoubles((int[])input._shape.Clone(), dx, xLen, ops), engine);
+            if (DifferentiableOps.IsGradientRequired(grid)) DifferentiableOps.AccumulateGrad(grads, grid, CreateTensorFromGridDoubles((int[])grid._shape.Clone(), dg, gLen, ops), engine);
+        }
+        finally
+        {
+            if (dg.Length > 0) ArrayPool<double>.Shared.Return(dg);
+            if (dx.Length > 0) ArrayPool<double>.Shared.Return(dx);
+            if (go.Length > 0) ArrayPool<double>.Shared.Return(go);
+            if (g.Length > 0) ArrayPool<double>.Shared.Return(g);
+            if (x.Length > 0) ArrayPool<double>.Shared.Return(x);
+        }
     }
 
     // The create-graph path of GridSample3DBackward, kept out of it so its first-order path allocates no closure.

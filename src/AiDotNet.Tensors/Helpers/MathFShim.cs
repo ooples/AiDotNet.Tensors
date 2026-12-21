@@ -33,8 +33,9 @@ namespace System
         public static float Round(float x) => (float)Math.Round(x);
         public static float Round(float x, int digits) => (float)Math.Round(x, digits);
         public static float Truncate(float x) => (float)Math.Truncate(x);
-        public static float Max(float x, float y) => Math.Max(x, y);
-        public static float Min(float x, float y) => Math.Min(x, y);
+        // IEEE 754-2019 like System.MathF: Math.Max/Min on .NET Framework ignore the sign of zero.
+        public static float Max(float x, float y) => AiDotNet.Tensors.Helpers.IeeeMinMax.Max(x, y);
+        public static float Min(float x, float y) => AiDotNet.Tensors.Helpers.IeeeMinMax.Min(x, y);
         public static int Sign(float x) => Math.Sign(x);
         public static float Cbrt(float x) => (float)Math.Pow(x, 1.0 / 3.0);
 
