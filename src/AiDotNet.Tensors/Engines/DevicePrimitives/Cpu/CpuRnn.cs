@@ -1868,7 +1868,7 @@ public sealed class CpuRnn : IDeviceRnn
                     double accN_hh = Unsafe.Add(ref bHhRef, 2 * H + j);
                     int hhRowN = (2 * H + j) * H;
                     for (int i = 0; i < H; i++)
-                        accN_hh += Unsafe.Add(ref wHhRef, hhRowN + i) * allH[hpBase + i];
+                        accN_hh += (double)Unsafe.Add(ref wHhRef, hhRowN + i) * allH[hpBase + i]; // widen first: float*float can overflow
 
                     double dr = (dnPre * accN_hh) * r * (1.0 - r);
                     double dz_pre = dz * z * (1.0 - z);

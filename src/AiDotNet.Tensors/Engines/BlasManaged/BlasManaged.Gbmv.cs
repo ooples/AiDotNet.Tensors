@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Interfaces;
@@ -120,17 +121,23 @@ public static partial class BlasManaged
         if (!transA)
         {
             // Column-major band layout: column j is contiguous in memory, so iterate by column j for cache locality!
-            for (int j = 0; j < n; j++)
+            // Accumulate A·x column by column, then apply alpha once: pre-scaling x by alpha can underflow
+            // a product that alpha·(A·x) represents. With alpha == 1 and unit stride, accumulate straight into y.
+            float[]? rented = alpha == 1f && incy == 1 ? null : ArrayPool<float>.Shared.Rent(m);
+            Span<float> acc = rented is null ? y.Slice(0, m) : rented.AsSpan(0, m);
+            if (rented is not null) acc.Clear();
+            try
             {
-                float xj = alpha * x[j * incx];
-                if (xj == 0f) continue;
-                int ilo = Math.Max(0, j - ku), ihi = Math.Min(m - 1, j + kl);
-                int colOff = j * lda + (ku - j);
-                if (incy == 1)
+                for (int j = 0; j < n; j++)
                 {
+                    float xj = x[j * incx];
+                    if (xj == 0f) continue;
+                    int ilo = Math.Max(0, j - ku), ihi = Math.Min(m - 1, j + kl);
+                    if (ihi < ilo) continue; // band column lies outside the m rows
+                    int colOff = j * lda + (ku - j);
                     int len = ihi - ilo + 1;
                     var aCol = a.Slice(colOff + ilo, len);
-                    var ySlice = y.Slice(ilo, len);
+                    var ySlice = acc.Slice(ilo, len);
                     int idx = 0;
 #if NET5_0_OR_GREATER
                     if (System.Numerics.Vector.IsHardwareAccelerated && len >= System.Numerics.Vector<float>.Count)
@@ -143,10 +150,14 @@ public static partial class BlasManaged
 #endif
                     for (; idx < len; idx++) ySlice[idx] += xj * aCol[idx];
                 }
-                else
+                if (rented is not null)
                 {
-                    for (int i = ilo; i <= ihi; i++) y[i * incy] += xj * a[colOff + i];
+                    for (int i = 0; i < m; i++) y[i * incy] += alpha * acc[i];
                 }
+            }
+            finally
+            {
+                if (rented is not null) ArrayPool<float>.Shared.Return(rented);
             }
         }
         else
@@ -156,7 +167,7 @@ public static partial class BlasManaged
                 int ilo = Math.Max(0, j - ku), ihi = Math.Min(m - 1, j + kl);
                 int colOff = j * lda + (ku - j);
                 float acc = 0f;
-                if (incx == 1)
+                if (incx == 1 && ihi >= ilo)
                 {
                     int len = ihi - ilo + 1;
                     var aCol = a.Slice(colOff + ilo, len);
@@ -200,17 +211,23 @@ public static partial class BlasManaged
         }
         if (!transA)
         {
-            for (int j = 0; j < n; j++)
+            // Accumulate A·x column by column, then apply alpha once: pre-scaling x by alpha can underflow
+            // a product that alpha·(A·x) represents. With alpha == 1 and unit stride, accumulate straight into y.
+            double[]? rented = alpha == 1.0 && incy == 1 ? null : ArrayPool<double>.Shared.Rent(m);
+            Span<double> acc = rented is null ? y.Slice(0, m) : rented.AsSpan(0, m);
+            if (rented is not null) acc.Clear();
+            try
             {
-                double xj = alpha * x[j * incx];
-                if (xj == 0.0) continue;
-                int ilo = Math.Max(0, j - ku), ihi = Math.Min(m - 1, j + kl);
-                int colOff = j * lda + (ku - j);
-                if (incy == 1)
+                for (int j = 0; j < n; j++)
                 {
+                    double xj = x[j * incx];
+                    if (xj == 0.0) continue;
+                    int ilo = Math.Max(0, j - ku), ihi = Math.Min(m - 1, j + kl);
+                    if (ihi < ilo) continue; // band column lies outside the m rows
+                    int colOff = j * lda + (ku - j);
                     int len = ihi - ilo + 1;
                     var aCol = a.Slice(colOff + ilo, len);
-                    var ySlice = y.Slice(ilo, len);
+                    var ySlice = acc.Slice(ilo, len);
                     int idx = 0;
 #if NET5_0_OR_GREATER
                     if (System.Numerics.Vector.IsHardwareAccelerated && len >= System.Numerics.Vector<double>.Count)
@@ -223,10 +240,14 @@ public static partial class BlasManaged
 #endif
                     for (; idx < len; idx++) ySlice[idx] += xj * aCol[idx];
                 }
-                else
+                if (rented is not null)
                 {
-                    for (int i = ilo; i <= ihi; i++) y[i * incy] += xj * a[colOff + i];
+                    for (int i = 0; i < m; i++) y[i * incy] += alpha * acc[i];
                 }
+            }
+            finally
+            {
+                if (rented is not null) ArrayPool<double>.Shared.Return(rented);
             }
         }
         else
@@ -236,7 +257,7 @@ public static partial class BlasManaged
                 int ilo = Math.Max(0, j - ku), ihi = Math.Min(m - 1, j + kl);
                 int colOff = j * lda + (ku - j);
                 double acc = 0.0;
-                if (incx == 1)
+                if (incx == 1 && ihi >= ilo)
                 {
                     int len = ihi - ilo + 1;
                     var aCol = a.Slice(colOff + ilo, len);

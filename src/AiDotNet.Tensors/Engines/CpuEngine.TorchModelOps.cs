@@ -320,12 +320,14 @@ public partial class CpuEngine
         if (TryCaptureModelOpInference("TensorCrfForward", new Tensor<T>?[] { emissions, transitions, startScores, endScores }, e => e.TensorCrfForward(emissions, transitions, startScores, endScores), out var captured)) return captured;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
 
-        if (!DifferentiableOps.IsRecording<T>())
+        if (!DifferentiableOps.IsRecording<T>() && (typeof(T) == typeof(float) || typeof(T) == typeof(double)))
         {
-            if (typeof(T) == typeof(float))
-                return TensorCrfForwardInferenceFloat(emissions, transitions, startScores, endScores, batch, seqLen, numTags, batched);
-            if (typeof(T) == typeof(double))
-                return TensorCrfForwardInferenceDouble(emissions, transitions, startScores, endScores, batch, seqLen, numTags, batched);
+            // The typed helpers read start/end scores as flat spans; a strided view must be materialized first.
+            var startFlat = startScores is { IsContiguous: false } ? startScores.Contiguous() : startScores;
+            var endFlat = endScores is { IsContiguous: false } ? endScores.Contiguous() : endScores;
+            return typeof(T) == typeof(float)
+                ? TensorCrfForwardInferenceFloat(emissions, transitions, startFlat, endFlat, batch, seqLen, numTags, batched)
+                : TensorCrfForwardInferenceDouble(emissions, transitions, startFlat, endFlat, batch, seqLen, numTags, batched);
         }
 
         var state = new BackwardFunctions<T>.CrfForwardState
@@ -693,6 +695,39 @@ public partial class CpuEngine
         return result;
     }
 
+    private const int TopKInsertionMaxK = 32;
+
+    // Same order as the generic path: larger first by double.CompareTo (NaN ranks below every number),
+    // equal scores keep the lower index first.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TopKOutranks(double v, int i, double other, int otherIndex)
+    {
+        int c = v.CompareTo(other);
+        return c > 0 || (c == 0 && i < otherIndex);
+    }
+
+    private static void TopKBySort(double[] keys, int[] order, int width, int k, double[] topVal, int[] topIdx, TopKRowOrder comparer)
+    {
+        for (int i = 0; i < width; i++) order[i] = i;
+        Array.Sort(order, 0, width, comparer);
+        for (int i = 0; i < k; i++)
+        {
+            topIdx[i] = order[i];
+            topVal[i] = keys[order[i]];
+        }
+    }
+
+    private sealed class TopKRowOrder : IComparer<int>
+    {
+        private readonly double[] _keys;
+        public TopKRowOrder(double[] keys) => _keys = keys;
+        public int Compare(int a, int b)
+        {
+            int byValue = _keys[b].CompareTo(_keys[a]);
+            return byValue != 0 ? byValue : a.CompareTo(b);
+        }
+    }
+
     private static Tensor<T> TensorTopKSoftmaxFloat<T>(Tensor<T> scores, int k, int width)
     {
         int total = scores.Length;
@@ -708,38 +743,51 @@ public partial class CpuEngine
         int[] topIdx = ArrayPool<int>.Shared.Rent(k);
         double[] topVal = ArrayPool<double>.Shared.Rent(k);
         double[] exps = ArrayPool<double>.Shared.Rent(k);
+        // Insertion selection is O(width * k); past a small k, sort the row once instead.
+        bool sortRows = k > TopKInsertionMaxK;
+        double[]? sortKeys = sortRows ? ArrayPool<double>.Shared.Rent(width) : null;
+        int[]? sortOrder = sortRows ? ArrayPool<int>.Shared.Rent(width) : null;
+        var sortComparer = sortRows ? new TopKRowOrder(sortKeys!) : null;
         try
         {
             for (int r = 0; r < rows; r++)
             {
                 int offset = r * width;
-                int count = 0;
-                for (int i = 0; i < width; i++)
+                if (sortRows)
                 {
-                    double v = Unsafe.Add(ref xRef, offset + i);
-                    if (count < k)
+                    for (int i = 0; i < width; i++) sortKeys![i] = Unsafe.Add(ref xRef, offset + i);
+                    TopKBySort(sortKeys!, sortOrder!, width, k, topVal, topIdx, sortComparer!);
+                }
+                else
+                {
+                    int count = 0;
+                    for (int i = 0; i < width; i++)
                     {
-                        int pos = count++;
-                        while (pos > 0 && (v > topVal[pos - 1] || (v == topVal[pos - 1] && i < topIdx[pos - 1])))
+                        double v = Unsafe.Add(ref xRef, offset + i);
+                        if (count < k)
                         {
-                            topVal[pos] = topVal[pos - 1];
-                            topIdx[pos] = topIdx[pos - 1];
-                            pos--;
+                            int pos = count++;
+                            while (pos > 0 && TopKOutranks(v, i, topVal[pos - 1], topIdx[pos - 1]))
+                            {
+                                topVal[pos] = topVal[pos - 1];
+                                topIdx[pos] = topIdx[pos - 1];
+                                pos--;
+                            }
+                            topVal[pos] = v;
+                            topIdx[pos] = i;
                         }
-                        topVal[pos] = v;
-                        topIdx[pos] = i;
-                    }
-                    else if (v > topVal[k - 1])
-                    {
-                        int pos = k - 1;
-                        while (pos > 0 && (v > topVal[pos - 1] || (v == topVal[pos - 1] && i < topIdx[pos - 1])))
+                        else if (TopKOutranks(v, i, topVal[k - 1], topIdx[k - 1]))
                         {
-                            topVal[pos] = topVal[pos - 1];
-                            topIdx[pos] = topIdx[pos - 1];
-                            pos--;
+                            int pos = k - 1;
+                            while (pos > 0 && TopKOutranks(v, i, topVal[pos - 1], topIdx[pos - 1]))
+                            {
+                                topVal[pos] = topVal[pos - 1];
+                                topIdx[pos] = topIdx[pos - 1];
+                                pos--;
+                            }
+                            topVal[pos] = v;
+                            topIdx[pos] = i;
                         }
-                        topVal[pos] = v;
-                        topIdx[pos] = i;
                     }
                 }
                 double max = topVal[0];
@@ -760,6 +808,8 @@ public partial class CpuEngine
             ArrayPool<int>.Shared.Return(topIdx);
             ArrayPool<double>.Shared.Return(topVal);
             ArrayPool<double>.Shared.Return(exps);
+            if (sortKeys != null) ArrayPool<double>.Shared.Return(sortKeys);
+            if (sortOrder != null) ArrayPool<int>.Shared.Return(sortOrder);
         }
         DifferentiableOps.RecordUnary("TensorTopKSoftmax", result, scores, BackwardFunctions<T>.TopKSoftmaxBackward);
         return result;
@@ -780,38 +830,51 @@ public partial class CpuEngine
         int[] topIdx = ArrayPool<int>.Shared.Rent(k);
         double[] topVal = ArrayPool<double>.Shared.Rent(k);
         double[] exps = ArrayPool<double>.Shared.Rent(k);
+        // Insertion selection is O(width * k); past a small k, sort the row once instead.
+        bool sortRows = k > TopKInsertionMaxK;
+        double[]? sortKeys = sortRows ? ArrayPool<double>.Shared.Rent(width) : null;
+        int[]? sortOrder = sortRows ? ArrayPool<int>.Shared.Rent(width) : null;
+        var sortComparer = sortRows ? new TopKRowOrder(sortKeys!) : null;
         try
         {
             for (int r = 0; r < rows; r++)
             {
                 int offset = r * width;
-                int count = 0;
-                for (int i = 0; i < width; i++)
+                if (sortRows)
                 {
-                    double v = Unsafe.Add(ref xRef, offset + i);
-                    if (count < k)
+                    for (int i = 0; i < width; i++) sortKeys![i] = Unsafe.Add(ref xRef, offset + i);
+                    TopKBySort(sortKeys!, sortOrder!, width, k, topVal, topIdx, sortComparer!);
+                }
+                else
+                {
+                    int count = 0;
+                    for (int i = 0; i < width; i++)
                     {
-                        int pos = count++;
-                        while (pos > 0 && (v > topVal[pos - 1] || (v == topVal[pos - 1] && i < topIdx[pos - 1])))
+                        double v = Unsafe.Add(ref xRef, offset + i);
+                        if (count < k)
                         {
-                            topVal[pos] = topVal[pos - 1];
-                            topIdx[pos] = topIdx[pos - 1];
-                            pos--;
+                            int pos = count++;
+                            while (pos > 0 && TopKOutranks(v, i, topVal[pos - 1], topIdx[pos - 1]))
+                            {
+                                topVal[pos] = topVal[pos - 1];
+                                topIdx[pos] = topIdx[pos - 1];
+                                pos--;
+                            }
+                            topVal[pos] = v;
+                            topIdx[pos] = i;
                         }
-                        topVal[pos] = v;
-                        topIdx[pos] = i;
-                    }
-                    else if (v > topVal[k - 1])
-                    {
-                        int pos = k - 1;
-                        while (pos > 0 && (v > topVal[pos - 1] || (v == topVal[pos - 1] && i < topIdx[pos - 1])))
+                        else if (TopKOutranks(v, i, topVal[k - 1], topIdx[k - 1]))
                         {
-                            topVal[pos] = topVal[pos - 1];
-                            topIdx[pos] = topIdx[pos - 1];
-                            pos--;
+                            int pos = k - 1;
+                            while (pos > 0 && TopKOutranks(v, i, topVal[pos - 1], topIdx[pos - 1]))
+                            {
+                                topVal[pos] = topVal[pos - 1];
+                                topIdx[pos] = topIdx[pos - 1];
+                                pos--;
+                            }
+                            topVal[pos] = v;
+                            topIdx[pos] = i;
                         }
-                        topVal[pos] = v;
-                        topIdx[pos] = i;
                     }
                 }
                 double max = topVal[0];
@@ -832,6 +895,8 @@ public partial class CpuEngine
             ArrayPool<int>.Shared.Return(topIdx);
             ArrayPool<double>.Shared.Return(topVal);
             ArrayPool<double>.Shared.Return(exps);
+            if (sortKeys != null) ArrayPool<double>.Shared.Return(sortKeys);
+            if (sortOrder != null) ArrayPool<int>.Shared.Return(sortOrder);
         }
         DifferentiableOps.RecordUnary("TensorTopKSoftmax", result, scores, BackwardFunctions<T>.TopKSoftmaxBackward);
         return result;

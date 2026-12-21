@@ -840,16 +840,20 @@ internal static class FusedActivationBackwardMath
         for (int row = 0; row < rows; row++)
         {
             int off = row * m;
-            double s = 0.0, gt = 0.0;
+            double s = 0.0;
             for (int j = 0; j < m; j++)
             {
                 double x = Unsafe.Add(ref xi, off + j);
-                double t = 1.0 + x + 0.5 * x * x;
-                s += t;
-                gt += Unsafe.Add(ref gi, off + j) * t;
+                s += 1.0 + x + 0.5 * x * x;
             }
             double invS = 1.0 / s;
-            double gy = gt * invS;
+            // Normalize t before weighting by g, as the generic path does: g * t alone can overflow.
+            double gy = 0.0;
+            for (int j = 0; j < m; j++)
+            {
+                double x = Unsafe.Add(ref xi, off + j);
+                gy += Unsafe.Add(ref gi, off + j) * ((1.0 + x + 0.5 * x * x) / s);
+            }
             for (int j = 0; j < m; j++)
             {
                 double x = Unsafe.Add(ref xi, off + j);
@@ -871,16 +875,20 @@ internal static class FusedActivationBackwardMath
         for (int row = 0; row < rows; row++)
         {
             int off = row * m;
-            double s = 0.0, gt = 0.0;
+            double s = 0.0;
             for (int j = 0; j < m; j++)
             {
                 double x = Unsafe.Add(ref xi, off + j);
-                double t = 1.0 + x + 0.5 * x * x;
-                s += t;
-                gt += Unsafe.Add(ref gi, off + j) * t;
+                s += 1.0 + x + 0.5 * x * x;
             }
             double invS = 1.0 / s;
-            double gy = gt * invS;
+            // Normalize t before weighting by g, as the generic path does: g * t alone can overflow.
+            double gy = 0.0;
+            for (int j = 0; j < m; j++)
+            {
+                double x = Unsafe.Add(ref xi, off + j);
+                gy += Unsafe.Add(ref gi, off + j) * ((1.0 + x + 0.5 * x * x) / s);
+            }
             for (int j = 0; j < m; j++)
             {
                 double x = Unsafe.Add(ref xi, off + j);
@@ -1086,9 +1094,9 @@ internal static class FusedActivationBackwardMath
                 }
                 if (norm > 0.0)
                 {
-                    double invR2Norm = gudotx / (r2 * norm);
+                    // Same operation order as the generic path: x * gudotx first, then divide (hoisting the quotient overflows sooner).
                     for (int j = 0; j < m; j++)
-                        Unsafe.Add(ref ro, off + j) = (float)(gu[j] * invNorm - Unsafe.Add(ref xi, off + j) * invR2Norm);
+                        Unsafe.Add(ref ro, off + j) = (float)(gu[j] / norm - Unsafe.Add(ref xi, off + j) * gudotx / (r2 * norm));
                 }
                 else
                 {
@@ -1146,9 +1154,9 @@ internal static class FusedActivationBackwardMath
                 }
                 if (norm > 0.0)
                 {
-                    double invR2Norm = gudotx / (r2 * norm);
+                    // Same operation order as the generic path: x * gudotx first, then divide (hoisting the quotient overflows sooner).
                     for (int j = 0; j < m; j++)
-                        Unsafe.Add(ref ro, off + j) = gu[j] * invNorm - Unsafe.Add(ref xi, off + j) * invR2Norm;
+                        Unsafe.Add(ref ro, off + j) = gu[j] / norm - Unsafe.Add(ref xi, off + j) * gudotx / (r2 * norm);
                 }
                 else
                 {
@@ -1276,9 +1284,10 @@ internal static class FusedActivationBackwardMath
             for (int j = 0; j < m; j++) { double x = Unsafe.Add(ref xi, off + j); r2 += x * x; gdotx += Unsafe.Add(ref gi, off + j) * x; }
             double norm = Math.Sqrt(r2);
             double a = norm > 0.0 ? norm / (1.0 + r2) : 0.0;
-            double xCoef = norm > 0.0 ? gdotx * (1.0 - r2) / ((1.0 + r2) * (1.0 + r2) * norm) : 0.0;
+            // Coefficient first, as the generic path does: gdotx * (1 - r2) alone can overflow.
+            double coef = norm > 0.0 ? (1.0 - r2) / ((1.0 + r2) * (1.0 + r2) * norm) : 0.0;
             for (int j = 0; j < m; j++)
-                Unsafe.Add(ref ro, off + j) = (float)(a * Unsafe.Add(ref gi, off + j) + Unsafe.Add(ref xi, off + j) * xCoef);
+                Unsafe.Add(ref ro, off + j) = (float)(a * Unsafe.Add(ref gi, off + j) + Unsafe.Add(ref xi, off + j) * gdotx * coef);
         }
         return r;
     }
@@ -1299,9 +1308,10 @@ internal static class FusedActivationBackwardMath
             for (int j = 0; j < m; j++) { double x = Unsafe.Add(ref xi, off + j); r2 += x * x; gdotx += Unsafe.Add(ref gi, off + j) * x; }
             double norm = Math.Sqrt(r2);
             double a = norm > 0.0 ? norm / (1.0 + r2) : 0.0;
-            double xCoef = norm > 0.0 ? gdotx * (1.0 - r2) / ((1.0 + r2) * (1.0 + r2) * norm) : 0.0;
+            // Coefficient first, as the generic path does: gdotx * (1 - r2) alone can overflow.
+            double coef = norm > 0.0 ? (1.0 - r2) / ((1.0 + r2) * (1.0 + r2) * norm) : 0.0;
             for (int j = 0; j < m; j++)
-                Unsafe.Add(ref ro, off + j) = a * Unsafe.Add(ref gi, off + j) + Unsafe.Add(ref xi, off + j) * xCoef;
+                Unsafe.Add(ref ro, off + j) = a * Unsafe.Add(ref gi, off + j) + Unsafe.Add(ref xi, off + j) * gdotx * coef;
         }
         return r;
     }

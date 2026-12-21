@@ -61,7 +61,7 @@ internal static class ActivationEpilogue
                             for (; j <= n - w; j += w)
                             {
                                 var v = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
-                                Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), System.Numerics.Vector.Max(v, vZero));
+                                Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), ClampBelow(v, vZero));
                             }
                         }
 #endif
@@ -234,7 +234,7 @@ internal static class ActivationEpilogue
                             for (; j <= n - w; j += w)
                             {
                                 var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
-                                var vt = System.Numerics.Vector.Min(System.Numerics.Vector.Max((vx + vThree) * vInvSix, vZero), vOne);
+                                var vt = ClampAbove(ClampBelow((vx + vThree) * vInvSix, vZero), vOne);
                                 Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), vx * vt);
                             }
                         }
@@ -269,7 +269,7 @@ internal static class ActivationEpilogue
                             for (; j <= n - w; j += w)
                             {
                                 var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
-                                var vt = System.Numerics.Vector.Min(System.Numerics.Vector.Max((vx + vThree) * vInvSix, vZero), vOne);
+                                var vt = ClampAbove(ClampBelow((vx + vThree) * vInvSix, vZero), vOne);
                                 Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), vt);
                             }
                         }
@@ -300,7 +300,7 @@ internal static class ActivationEpilogue
                             for (; j <= n - w; j += w)
                             {
                                 var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
-                                Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), System.Numerics.Vector.Min(System.Numerics.Vector.Max(vx, vLo), vHi));
+                                Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), ClampAbove(ClampBelow(vx, vLo), vHi));
                             }
                         }
 #endif
@@ -330,7 +330,7 @@ internal static class ActivationEpilogue
                             for (; j <= n - w; j += w)
                             {
                                 var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
-                                Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), System.Numerics.Vector.Min(System.Numerics.Vector.Max(vx, vLo), vHi));
+                                Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), ClampAbove(ClampBelow(vx, vLo), vHi));
                             }
                         }
 #endif
@@ -410,7 +410,7 @@ internal static class ActivationEpilogue
                             for (; j <= n - w; j += w)
                             {
                                 var v = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
-                                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), System.Numerics.Vector.Max(v, vZero));
+                                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), ClampBelow(v, vZero));
                             }
                         }
 #endif
@@ -576,7 +576,7 @@ internal static class ActivationEpilogue
                             for (; j <= n - w; j += w)
                             {
                                 var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
-                                var vt = System.Numerics.Vector.Min(System.Numerics.Vector.Max((vx + vThree) * vInvSix, vZero), vOne);
+                                var vt = ClampAbove(ClampBelow((vx + vThree) * vInvSix, vZero), vOne);
                                 Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), vx * vt);
                             }
                         }
@@ -611,7 +611,7 @@ internal static class ActivationEpilogue
                             for (; j <= n - w; j += w)
                             {
                                 var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
-                                var vt = System.Numerics.Vector.Min(System.Numerics.Vector.Max((vx + vThree) * vInvSix, vZero), vOne);
+                                var vt = ClampAbove(ClampBelow((vx + vThree) * vInvSix, vZero), vOne);
                                 Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), vt);
                             }
                         }
@@ -642,7 +642,7 @@ internal static class ActivationEpilogue
                             for (; j <= n - w; j += w)
                             {
                                 var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
-                                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), System.Numerics.Vector.Min(System.Numerics.Vector.Max(vx, vLo), vHi));
+                                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), ClampAbove(ClampBelow(vx, vLo), vHi));
                             }
                         }
 #endif
@@ -672,7 +672,7 @@ internal static class ActivationEpilogue
                             for (; j <= n - w; j += w)
                             {
                                 var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
-                                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), System.Numerics.Vector.Min(System.Numerics.Vector.Max(vx, vLo), vHi));
+                                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), ClampAbove(ClampBelow(vx, vLo), vHi));
                             }
                         }
 #endif
@@ -727,4 +727,16 @@ internal static class ActivationEpilogue
             }
         }
     }
+
+#if NET5_0_OR_GREATER
+    // Lane-wise x < lo ? lo : x and x > hi ? hi : x, matching the scalar tails: a NaN lane stays NaN and -0 stays -0.
+    // Vector.Max/Min differ across runtimes (net8 returns the bound for NaN), so they cannot be used here.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static System.Numerics.Vector<T> ClampBelow<T>(System.Numerics.Vector<T> x, System.Numerics.Vector<T> lo) where T : struct
+        => System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.LessThan<T>(x, lo), lo, x);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static System.Numerics.Vector<T> ClampAbove<T>(System.Numerics.Vector<T> x, System.Numerics.Vector<T> hi) where T : struct
+        => System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.GreaterThan<T>(x, hi), hi, x);
+#endif
 }

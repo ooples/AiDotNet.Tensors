@@ -34,8 +34,9 @@ internal static class DropoutEpilogue
                 uint rowHash = seed ^ ((uint)i * 0x9E3779B1u);
                 for (int j = 0; j < n; j++)
                 {
-                    uint keep = HashKeepBit(rowHash, (uint)j);
-                    Unsafe.Add(ref cRef, rowOff + j) *= (keep << 1);
+                    // Dropped cells are assigned zero (not multiplied by it), so Inf/NaN cells drop to 0 too.
+                    ref var cell = ref Unsafe.Add(ref cRef, rowOff + j);
+                    cell = HashKeepBit(rowHash, (uint)j) != 0 ? cell * 2 : 0;
                 }
             }
             return;
@@ -81,8 +82,9 @@ internal static class DropoutEpilogue
                 }
                 for (; j < n; j++)
                 {
-                    uint keep = HashKeepBit(rowHash, (uint)j);
-                    Unsafe.Add(ref cRef, rowOff + j) *= (keep << 1);
+                    // Dropped cells are assigned zero (not multiplied by it), so Inf/NaN cells drop to 0 too.
+                    ref var cell = ref Unsafe.Add(ref cRef, rowOff + j);
+                    cell = HashKeepBit(rowHash, (uint)j) != 0 ? cell * 2 : 0;
                 }
             }
 #else
@@ -92,8 +94,9 @@ internal static class DropoutEpilogue
                 uint rowHash = seed ^ ((uint)i * 0x9E3779B1u);
                 for (int j = 0; j < n; j++)
                 {
-                    uint keep = HashKeepBit(rowHash, (uint)j);
-                    Unsafe.Add(ref cRef, rowOff + j) *= (keep << 1);
+                    // Dropped cells are assigned zero (not multiplied by it), so Inf/NaN cells drop to 0 too.
+                    ref var cell = ref Unsafe.Add(ref cRef, rowOff + j);
+                    cell = HashKeepBit(rowHash, (uint)j) != 0 ? cell * 2 : 0;
                 }
             }
 #endif

@@ -93,6 +93,17 @@ public sealed class CpuDevicePrimitives : IDevicePrimitives
         using var outSpanLease = output.LeaseWritable();
         var outSpan = outSpanLease.Span;
 
+        // An empty reduction axis: Sum and Product yield their identities, Min and Max are rejected (as for a whole
+        // empty tensor). The output storage is not guaranteed to be zeroed, so it is always written here.
+        if (axisLen == 0)
+        {
+            if (kind != ReductionKind.Sum && kind != ReductionKind.Product)
+                throw new ArgumentException(
+                    $"Cannot reduce an empty axis with kind={kind} — Min/Max have no defined identity.", nameof(input));
+            outSpan.Fill(kind == ReductionKind.Sum ? ops.Zero : ops.One);
+            return output;
+        }
+
         if (typeof(T) == typeof(float))
         {
             if (outer > 0 && inner > 0 && axisLen > 0)
@@ -281,6 +292,7 @@ public sealed class CpuDevicePrimitives : IDevicePrimitives
         var output = new Tensor<int>(new[] { bins });
         using var countsLease = output.LeaseWritable();
         var counts = countsLease.Span;
+        counts.Clear(); // counts are incremented below; tensor storage is not guaranteed to start zeroed
         using var srcLease = input.Lease();
         var src = srcLease.Span;
         if (typeof(T) == typeof(float))
@@ -289,12 +301,11 @@ public sealed class CpuDevicePrimitives : IDevicePrimitives
             {
                 ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src));
                 float loF = (float)loD, hiF = (float)hiD;
-                double invWidth = 1.0 / widthD;
                 for (int i = 0; i < src.Length; i++)
                 {
                     float v = Unsafe.Add(ref sRef, i);
                     if (v < loF || !(v < hiF)) continue;
-                    int bin = (int)((v - loD) * invWidth);
+                    int bin = (int)((v - loD) / widthD); // divide: 1/width overflows for subnormal widths
                     if (bin == bins) bin = bins - 1;
                     counts[bin]++;
                 }
@@ -305,12 +316,11 @@ public sealed class CpuDevicePrimitives : IDevicePrimitives
             if (src.Length > 0)
             {
                 ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src));
-                double invWidth = 1.0 / widthD;
                 for (int i = 0; i < src.Length; i++)
                 {
                     double v = Unsafe.Add(ref sRef, i);
                     if (v < loD || !(v < hiD)) continue;
-                    int bin = (int)((v - loD) * invWidth);
+                    int bin = (int)((v - loD) / widthD); // divide: 1/width overflows for subnormal widths
                     if (bin == bins) bin = bins - 1;
                     counts[bin]++;
                 }

@@ -28,12 +28,19 @@ public partial class CpuEngine
                 new[] { state, query, key, value, alpha, beta }, new[] { rows, dv }, state,
                 (eng, output) => DirectGpuTensorEngine.CopyResultInto(eng, eng.GatedDeltaNetStep(cs, cq, ck, cv, ca, cb, cr), output));
         }
-        if (this is not DirectGpuTensorEngine && !DifferentiableOps.IsRecording<T>())
+        // The typed kernels write the state while still reading the other operands, so an operand that shares the
+        // state's storage would see half-updated values: those calls take the host path, which commits state last.
+        if (this is not DirectGpuTensorEngine && !DifferentiableOps.IsRecording<T>()
+            && (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            && !state.SharesStorageWith(query) && !state.SharesStorageWith(key) && !state.SharesStorageWith(value)
+            && !state.SharesStorageWith(alpha) && !state.SharesStorageWith(beta))
         {
-            if (typeof(T) == typeof(float))
-                return GatedDeltaNetStepFastFloat(state, query, key, value, alpha, beta, rule, rows, dv, dk);
-            if (typeof(T) == typeof(double))
-                return GatedDeltaNetStepFastDouble(state, query, key, value, alpha, beta, rule, rows, dv, dk);
+            var output = typeof(T) == typeof(float)
+                ? GatedDeltaNetStepFastFloat(state, query, key, value, alpha, beta, rule, rows, dv, dk)
+                : GatedDeltaNetStepFastDouble(state, query, key, value, alpha, beta, rule, rows, dv, dk);
+            // AsWritableSpan does not bump the version; a tape that captured the state must see this in-place write.
+            state.IncrementVersion();
+            return output;
         }
         return GatedDeltaNetStepHost(state, query, key, value, alpha, beta, rule, rows, dv, dk);
     }

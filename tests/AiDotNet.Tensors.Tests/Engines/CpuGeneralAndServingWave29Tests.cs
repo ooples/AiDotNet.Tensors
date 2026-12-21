@@ -218,4 +218,66 @@ public sealed class CpuGeneralAndServingWave29Tests
             for (int j = 0; j < 6; j++)
                 Assert.True(Math.Abs(adjD[i, j] - adjF[i, j]) < 1e-5);
     }
+
+    // Reference: sort each row by double.CompareTo (NaN last), lower index first on ties, softmax over the top k.
+    private static double[] TopKSoftmaxReference(double[] x, int width, int k)
+    {
+        var y = new double[x.Length];
+        for (int r = 0; r < x.Length / width; r++)
+        {
+            int off = r * width;
+            var order = new int[width];
+            for (int i = 0; i < width; i++) order[i] = i;
+            Array.Sort(order, (a, b) => { int c = x[off + b].CompareTo(x[off + a]); return c != 0 ? c : a.CompareTo(b); });
+            double max = x[off + order[0]], sum = 0;
+            for (int i = 0; i < k; i++) sum += Math.Exp(x[off + order[i]] - max);
+            for (int i = 0; i < k; i++) y[off + order[i]] = Math.Exp(x[off + order[i]] - max) / sum;
+        }
+        return y;
+    }
+
+    [Theory]
+    [InlineData(3, 1)]
+    [InlineData(3, 2)]
+    [InlineData(7, 7)]
+    [InlineData(33, 33)]
+    [InlineData(100, 40)]
+    [InlineData(257, 257)]
+    public void TopKSoftmax_TypedPaths_MatchReference_WithNaNTiesAndLargeK(int width, int k)
+    {
+        PoisonPools();
+        var rng = new Random(width * 31 + k);
+        int rows = 3;
+        var d = new double[rows * width];
+        for (int i = 0; i < d.Length; i++) d[i] = Math.Round(rng.NextDouble() * 8 - 4, 1); // many ties
+        d[0] = double.NaN;                     // NaN must rank below every number
+        if (width > 2) d[width + 1] = double.NaN;
+        for (int i = 0; i < width; i++) d[2 * width + i] = i;  // ascending row (worst case for insertion)
+        var f = new float[d.Length];
+        for (int i = 0; i < d.Length; i++) f[i] = (float)d[i];
+        var fd = new double[f.Length];
+        for (int i = 0; i < f.Length; i++) fd[i] = f[i];
+
+        var eng = new CpuEngine();
+        var outD = eng.TensorTopKSoftmax(new Tensor<double>(d, new[] { rows, width }), k).ToArray();
+        var outF = eng.TensorTopKSoftmax(new Tensor<float>(f, new[] { rows, width }), k).ToArray();
+        var refD = TopKSoftmaxReference(d, width, k);
+        var refF = TopKSoftmaxReference(fd, width, k);
+        for (int i = 0; i < d.Length; i++)
+        {
+            Assert.True(refD[i].Equals(outD[i]) || Math.Abs(refD[i] - outD[i]) < 1e-12, $"double [{i}]: ref {refD[i]} got {outD[i]}");
+            Assert.True(((float)refF[i]).Equals(outF[i]) || Math.Abs(refF[i] - outF[i]) < 1e-6, $"float [{i}]: ref {refF[i]} got {outF[i]}");
+        }
+    }
+
+    [Fact]
+    public void FakeQuantize_TypedPaths_RoundXOverScale_NotXTimesReciprocal()
+    {
+        var eng = new CpuEngine();
+        // 0.35 / 0.1 is just below 3.5 (rounds to 3); 0.35 * (1 / 0.1) is exactly 3.5 (would round to 4).
+        var outD = eng.TensorFakeQuantize(new Tensor<double>(new[] { 0.35 }, new[] { 1 }), numBits: 8, scale: 0.1, zeroPoint: 0).ToArray();
+        Assert.Equal(Math.Round(0.35 / 0.1) * 0.1, outD[0]);
+        var outF = eng.TensorFakeQuantize(new Tensor<float>(new[] { 0.35f }, new[] { 1 }), numBits: 8, scale: 0.1, zeroPoint: 0).ToArray();
+        Assert.Equal((float)(Math.Round((double)0.35f / 0.1) * 0.1), outF[0]);
+    }
 }

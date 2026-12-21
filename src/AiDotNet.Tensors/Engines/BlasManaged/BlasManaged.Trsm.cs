@@ -311,18 +311,19 @@ public static partial class BlasManaged
                 }
                 if (diag != Diag.Unit)
                 {
-                    float invD = 1f / a[i * lda + i];
+                    // Divide, not multiply by 1/d: the reciprocal of a subnormal diagonal overflows to infinity.
+                    float d = a[i * lda + i];
                     int j = 0;
 #if NET5_0_OR_GREATER
                     if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
                     {
                         int w = System.Numerics.Vector<float>.Count;
-                        var vd = new System.Numerics.Vector<float>(invD);
+                        var vd = new System.Numerics.Vector<float>(d);
                         for (; j <= n - w; j += w)
-                            (new System.Numerics.Vector<float>(bi.Slice(j)) * vd).CopyTo(bi.Slice(j));
+                            (new System.Numerics.Vector<float>(bi.Slice(j)) / vd).CopyTo(bi.Slice(j));
                     }
 #endif
-                    for (; j < n; j++) bi[j] *= invD;
+                    for (; j < n; j++) bi[j] /= d;
                 }
             }
         }
@@ -338,18 +339,19 @@ public static partial class BlasManaged
                 }
                 if (diag != Diag.Unit)
                 {
-                    float invD = 1f / a[i * lda + i];
+                    // Divide, not multiply by 1/d: the reciprocal of a subnormal diagonal overflows to infinity.
+                    float d = a[i * lda + i];
                     int j = 0;
 #if NET5_0_OR_GREATER
                     if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
                     {
                         int w = System.Numerics.Vector<float>.Count;
-                        var vd = new System.Numerics.Vector<float>(invD);
+                        var vd = new System.Numerics.Vector<float>(d);
                         for (; j <= n - w; j += w)
-                            (new System.Numerics.Vector<float>(bi.Slice(j)) * vd).CopyTo(bi.Slice(j));
+                            (new System.Numerics.Vector<float>(bi.Slice(j)) / vd).CopyTo(bi.Slice(j));
                     }
 #endif
-                    for (; j < n; j++) bi[j] *= invD;
+                    for (; j < n; j++) bi[j] /= d;
                 }
             }
         }
@@ -373,18 +375,19 @@ public static partial class BlasManaged
                 }
                 if (diag != Diag.Unit)
                 {
-                    double invD = 1.0 / a[i * lda + i];
+                    // Divide, not multiply by 1/d: the reciprocal of a subnormal diagonal overflows to infinity.
+                    double d = a[i * lda + i];
                     int j = 0;
 #if NET5_0_OR_GREATER
                     if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<double>.Count)
                     {
                         int w = System.Numerics.Vector<double>.Count;
-                        var vd = new System.Numerics.Vector<double>(invD);
+                        var vd = new System.Numerics.Vector<double>(d);
                         for (; j <= n - w; j += w)
-                            (new System.Numerics.Vector<double>(bi.Slice(j)) * vd).CopyTo(bi.Slice(j));
+                            (new System.Numerics.Vector<double>(bi.Slice(j)) / vd).CopyTo(bi.Slice(j));
                     }
 #endif
-                    for (; j < n; j++) bi[j] *= invD;
+                    for (; j < n; j++) bi[j] /= d;
                 }
             }
         }
@@ -400,18 +403,19 @@ public static partial class BlasManaged
                 }
                 if (diag != Diag.Unit)
                 {
-                    double invD = 1.0 / a[i * lda + i];
+                    // Divide, not multiply by 1/d: the reciprocal of a subnormal diagonal overflows to infinity.
+                    double d = a[i * lda + i];
                     int j = 0;
 #if NET5_0_OR_GREATER
                     if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<double>.Count)
                     {
                         int w = System.Numerics.Vector<double>.Count;
-                        var vd = new System.Numerics.Vector<double>(invD);
+                        var vd = new System.Numerics.Vector<double>(d);
                         for (; j <= n - w; j += w)
-                            (new System.Numerics.Vector<double>(bi.Slice(j)) * vd).CopyTo(bi.Slice(j));
+                            (new System.Numerics.Vector<double>(bi.Slice(j)) / vd).CopyTo(bi.Slice(j));
                     }
 #endif
-                    for (; j < n; j++) bi[j] *= invD;
+                    for (; j < n; j++) bi[j] /= d;
                 }
             }
         }
