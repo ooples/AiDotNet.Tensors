@@ -130,46 +130,153 @@ public partial class CpuEngine
         return BackwardFunctions<T>.TryCompositeBackward(gradOutput, inputs, engine, grads, e => TailLogSumExpComposed(e, lsm, idx));
     }
 
-    // Each row's K ids, sorted, so one walk over the row skips them.
-    private static int[] SortedRowIds(int[] ids, int idOff, int r, int k, int[] scratch)
+    // Each row's K ids, sorted, so contiguous unmasked segments can be scanned without per-element masking branches.
+    private static void SortRowIds(int[] ids, int idOff, int r, int k, Span<int> dst)
     {
-        Array.Copy(ids, idOff + r * k, scratch, 0, k);
-        Array.Sort(scratch, 0, k);
-        return scratch;
+        ids.AsSpan(idOff + r * k, k).CopyTo(dst);
+        // Insertion sort for small K (typical top-K <= 32), else Array.Sort via slice
+        if (k <= 32)
+        {
+            for (int i = 1; i < k; i++)
+            {
+                int key = dst[i];
+                int j = i - 1;
+                while (j >= 0 && dst[j] > key)
+                {
+                    dst[j + 1] = dst[j];
+                    j--;
+                }
+                dst[j + 1] = key;
+            }
+        }
+        else
+        {
+#if NET5_0_OR_GREATER
+            dst.Sort();
+#else
+            int[] tmp = ArrayPool<int>.Shared.Rent(k);
+            try
+            {
+                dst.CopyTo(tmp);
+                Array.Sort(tmp, 0, k);
+                tmp.AsSpan(0, k).CopyTo(dst);
+            }
+            finally
+            {
+                ArrayPool<int>.Shared.Return(tmp);
+            }
+#endif
+        }
+    }
+
+    private static float SegmentMaxFloat(float[] x, int start, int end, ref bool nan)
+    {
+        float max = float.NegativeInfinity;
+        int j = start;
+        int simdWidth = System.Numerics.Vector<float>.Count;
+        if (System.Numerics.Vector.IsHardwareAccelerated && end - j >= simdWidth)
+        {
+            var vmax = new System.Numerics.Vector<float>(float.NegativeInfinity);
+            int limit = end - simdWidth;
+            for (; j <= limit; j += simdWidth)
+            {
+                var v = new System.Numerics.Vector<float>(x, j);
+                if (!System.Numerics.Vector.EqualsAll(v, v))
+                {
+                    nan = true;
+                    return float.NaN;
+                }
+                vmax = System.Numerics.Vector.Max(vmax, v);
+            }
+            for (int lane = 0; lane < simdWidth; lane++)
+            {
+                float lv = vmax[lane];
+                if (lv > max) max = lv;
+            }
+        }
+        for (; j < end; j++)
+        {
+            float v = x[j];
+            if (float.IsNaN(v)) { nan = true; return float.NaN; }
+            if (v > max) max = v;
+        }
+        return max;
+    }
+
+    private static double SegmentMaxDouble(double[] x, int start, int end, ref bool nan)
+    {
+        double max = double.NegativeInfinity;
+        int j = start;
+        int simdWidth = System.Numerics.Vector<double>.Count;
+        if (System.Numerics.Vector.IsHardwareAccelerated && end - j >= simdWidth)
+        {
+            var vmax = new System.Numerics.Vector<double>(double.NegativeInfinity);
+            int limit = end - simdWidth;
+            for (; j <= limit; j += simdWidth)
+            {
+                var v = new System.Numerics.Vector<double>(x, j);
+                if (!System.Numerics.Vector.EqualsAll(v, v))
+                {
+                    nan = true;
+                    return double.NaN;
+                }
+                vmax = System.Numerics.Vector.Max(vmax, v);
+            }
+            for (int lane = 0; lane < simdWidth; lane++)
+            {
+                double lv = vmax[lane];
+                if (lv > max) max = lv;
+            }
+        }
+        for (; j < end; j++)
+        {
+            double v = x[j];
+            if (double.IsNaN(v)) { nan = true; return double.NaN; }
+            if (v > max) max = v;
+        }
+        return max;
     }
 
     private static void TailLogSumExpRowsFloat(float[] x, int xOff, int[] ids, int idOff, float[] output, int rows, int cols, int k)
     {
         CpuParallelSettings.ParallelForOrSerial(0, rows, 2L * rows * cols, r =>
         {
-            var sorted = ArrayPool<int>.Shared.Rent(k);
+            int[]? rented = k > 128 ? ArrayPool<int>.Shared.Rent(k) : null;
+            Span<int> sorted = rented is not null ? rented.AsSpan(0, k) : stackalloc int[k];
             try
             {
-                SortedRowIds(ids, idOff, r, k, sorted);
+                SortRowIds(ids, idOff, r, k, sorted);
                 int rowBase = xOff + r * cols;
                 float max = float.NegativeInfinity;
                 bool nan = false;
-                for (int j = 0, p = 0; j < cols; j++)
+                int segStart = 0;
+                for (int p = 0; p <= k; p++)
                 {
-                    if (p < k && sorted[p] == j) { p++; continue; }
-                    float v = x[rowBase + j];
-                    if (float.IsNaN(v)) nan = true;
-                    else if (v > max) max = v;
+                    int segEnd = p < k ? sorted[p] : cols;
+                    if (segEnd > segStart)
+                    {
+                        float sm = SegmentMaxFloat(x, rowBase + segStart, rowBase + segEnd, ref nan);
+                        if (nan) { output[r] = float.NaN; return; }
+                        if (sm > max) max = sm;
+                    }
+                    segStart = segEnd + 1;
                 }
-                if (nan) { output[r] = float.NaN; return; }
                 if (float.IsNegativeInfinity(max)) { output[r] = float.NegativeInfinity; return; }
                 if (float.IsPositiveInfinity(max)) { output[r] = float.PositiveInfinity; return; }
                 double sum = 0.0;
-                for (int j = 0, p = 0; j < cols; j++)
+                segStart = 0;
+                for (int p = 0; p <= k; p++)
                 {
-                    if (p < k && sorted[p] == j) { p++; continue; }
-                    sum += Math.Exp(x[rowBase + j] - max);
+                    int segEnd = p < k ? sorted[p] : cols;
+                    for (int j = segStart; j < segEnd; j++)
+                        sum += Math.Exp(x[rowBase + j] - max);
+                    segStart = segEnd + 1;
                 }
                 output[r] = (float)(max + Math.Log(sum));
             }
             finally
             {
-                ArrayPool<int>.Shared.Return(sorted);
+                if (rented is not null) ArrayPool<int>.Shared.Return(rented);
             }
         }, deterministicSafe: true);
     }
@@ -178,85 +285,43 @@ public partial class CpuEngine
     {
         CpuParallelSettings.ParallelForOrSerial(0, rows, 2L * rows * cols, r =>
         {
-            var sorted = ArrayPool<int>.Shared.Rent(k);
+            int[]? rented = k > 128 ? ArrayPool<int>.Shared.Rent(k) : null;
+            Span<int> sorted = rented is not null ? rented.AsSpan(0, k) : stackalloc int[k];
             try
             {
-                SortedRowIds(ids, idOff, r, k, sorted);
+                SortRowIds(ids, idOff, r, k, sorted);
                 int rowBase = xOff + r * cols;
                 double max = double.NegativeInfinity;
                 bool nan = false;
-                for (int j = 0, p = 0; j < cols; j++)
+                int segStart = 0;
+                for (int p = 0; p <= k; p++)
                 {
-                    if (p < k && sorted[p] == j) { p++; continue; }
-                    double v = x[rowBase + j];
-                    if (double.IsNaN(v)) nan = true;
-                    else if (v > max) max = v;
+                    int segEnd = p < k ? sorted[p] : cols;
+                    if (segEnd > segStart)
+                    {
+                        double sm = SegmentMaxDouble(x, rowBase + segStart, rowBase + segEnd, ref nan);
+                        if (nan) { output[r] = double.NaN; return; }
+                        if (sm > max) max = sm;
+                    }
+                    segStart = segEnd + 1;
                 }
-                if (nan) { output[r] = double.NaN; return; }
                 if (double.IsNegativeInfinity(max) || double.IsPositiveInfinity(max)) { output[r] = max; return; }
                 double sum = 0.0;
-                for (int j = 0, p = 0; j < cols; j++)
+                segStart = 0;
+                for (int p = 0; p <= k; p++)
                 {
-                    if (p < k && sorted[p] == j) { p++; continue; }
-                    sum += Math.Exp(x[rowBase + j] - max);
+                    int segEnd = p < k ? sorted[p] : cols;
+                    for (int j = segStart; j < segEnd; j++)
+                        sum += Math.Exp(x[rowBase + j] - max);
+                    segStart = segEnd + 1;
                 }
                 output[r] = max + Math.Log(sum);
             }
             finally
             {
-                ArrayPool<int>.Shared.Return(sorted);
+                if (rented is not null) ArrayPool<int>.Shared.Return(rented);
             }
         }, deterministicSafe: true);
-    }
-
-    // The unselected entries' max (NaN if any is NaN), and their sum of exp(x - max) for a finite max: the forward's two
-    // passes, so the backward weights are exactly the forward's.
-    private static float TailMax(float[] x, int rowBase, int[] sorted, int k, int cols)
-    {
-        float max = float.NegativeInfinity;
-        for (int j = 0, p = 0; j < cols; j++)
-        {
-            if (p < k && sorted[p] == j) { p++; continue; }
-            float v = x[rowBase + j];
-            if (float.IsNaN(v)) return float.NaN;
-            if (v > max) max = v;
-        }
-        return max;
-    }
-
-    private static double TailShiftedSum(float[] x, int rowBase, int[] sorted, int k, int cols, float max)
-    {
-        double sum = 0.0;
-        for (int j = 0, p = 0; j < cols; j++)
-        {
-            if (p < k && sorted[p] == j) { p++; continue; }
-            sum += Math.Exp(x[rowBase + j] - max);
-        }
-        return sum;
-    }
-
-    private static double TailMax(double[] x, int rowBase, int[] sorted, int k, int cols)
-    {
-        double max = double.NegativeInfinity;
-        for (int j = 0, p = 0; j < cols; j++)
-        {
-            if (p < k && sorted[p] == j) { p++; continue; }
-            double v = x[rowBase + j];
-            if (double.IsNaN(v)) return double.NaN;
-            if (v > max) max = v;
-        }
-        return max;
-    }
-
-    private static double TailShiftedSum(double[] x, int rowBase, int[] sorted, int k, int cols, double max)
-    {
-        double sum = 0.0;
-        for (int j = 0, p = 0; j < cols; j++)
-        {
-            if (p < k && sorted[p] == j) { p++; continue; }
-            sum += Math.Exp(x[rowBase + j] - max);
-        }
-        return sum;
     }
 
     private static void TailLogSumExpGradRowsFloat(
@@ -265,33 +330,93 @@ public partial class CpuEngine
     {
         CpuParallelSettings.ParallelForOrSerial(0, rows, 2L * rows * cols, r =>
         {
-            var sorted = ArrayPool<int>.Shared.Rent(k);
+            int[]? rented = k > 128 ? ArrayPool<int>.Shared.Rent(k) : null;
+            Span<int> sorted = rented is not null ? rented.AsSpan(0, k) : stackalloc int[k];
             try
             {
-                SortedRowIds(ids, idOff, r, k, sorted);
+                SortRowIds(ids, idOff, r, k, sorted);
                 int rowBase = xOff + r * cols;
                 int outBase = r * cols;
                 float t = tail[tOff + r];
                 float g = gradTail[gOff + r];
                 // An empty or -inf tail has no mass to move: its gradient is 0 (exp(x - (-inf)) would be infinite).
-                bool none = float.IsNegativeInfinity(t);
-                // The weights come from the row's own max and shifted sum, not the rounded tail: where |max| dwarfs
-                // log(sum) (the tail of [0, -1e8, -1e8] past class 0), max + log(sum) rounds to max and exp(x - tail)
-                // would give every class the whole mass.
-                float max = TailMax(x, rowBase, sorted, k, cols);
-                bool finite = !float.IsNaN(max) && !float.IsInfinity(max);
-                double sum = finite ? TailShiftedSum(x, rowBase, sorted, k, cols, max) : 0.0;
-                for (int j = 0, p = 0; j < cols; j++)
+                if (float.IsNegativeInfinity(t))
                 {
-                    if (p < k && sorted[p] == j) { p++; output[outBase + j] = 0f; continue; }
-                    output[outBase + j] = none ? 0f
-                        : finite ? g * (float)(Math.Exp(x[rowBase + j] - max) / sum)
-                        : g * (float)Math.Exp(x[rowBase + j] - t);
+                    Array.Clear(output, outBase, cols);
+                    return;
+                }
+                float max = float.NegativeInfinity;
+                bool nan = false;
+                int segStart = 0;
+                for (int p = 0; p <= k; p++)
+                {
+                    int segEnd = p < k ? sorted[p] : cols;
+                    if (segEnd > segStart)
+                    {
+                        float sm = SegmentMaxFloat(x, rowBase + segStart, rowBase + segEnd, ref nan);
+                        if (nan) { max = float.NaN; break; }
+                        if (sm > max) max = sm;
+                    }
+                    segStart = segEnd + 1;
+                }
+
+                bool finite = !float.IsNaN(max) && !float.IsInfinity(max);
+                if (finite)
+                {
+                    // Single Math.Exp pass: write exp(x - max) into output while accumulating sum,
+                    // then scale unmasked entries by (g / sum) in SIMD — cuts Math.Exp calls in half.
+                    double sum = 0.0;
+                    segStart = 0;
+                    for (int p = 0; p <= k; p++)
+                    {
+                        int segEnd = p < k ? sorted[p] : cols;
+                        for (int j = segStart; j < segEnd; j++)
+                        {
+                            double e = Math.Exp(x[rowBase + j] - max);
+                            sum += e;
+                            output[outBase + j] = (float)e;
+                        }
+                        if (p < k) output[outBase + segEnd] = 0f;
+                        segStart = segEnd + 1;
+                    }
+                    float invSumG = (float)(g / sum);
+                    int j0 = 0;
+                    int simdWidth = System.Numerics.Vector<float>.Count;
+                    if (System.Numerics.Vector.IsHardwareAccelerated && cols >= simdWidth)
+                    {
+                        var vscale = new System.Numerics.Vector<float>(invSumG);
+                        int limit = cols - simdWidth;
+                        for (; j0 <= limit; j0 += simdWidth)
+                        {
+                            var vo = new System.Numerics.Vector<float>(output, outBase + j0);
+                            (vo * vscale).CopyTo(output, outBase + j0);
+                        }
+                    }
+                    for (; j0 < cols; j0++)
+                        output[outBase + j0] *= invSumG;
+                    // Re-zero masked slots in case g is NaN/Inf (0 * NaN = NaN)
+                    if (float.IsNaN(invSumG) || float.IsInfinity(invSumG))
+                    {
+                        for (int p = 0; p < k; p++)
+                            output[outBase + sorted[p]] = 0f;
+                    }
+                }
+                else
+                {
+                    segStart = 0;
+                    for (int p = 0; p <= k; p++)
+                    {
+                        int segEnd = p < k ? sorted[p] : cols;
+                        for (int j = segStart; j < segEnd; j++)
+                            output[outBase + j] = g * (float)Math.Exp(x[rowBase + j] - t);
+                        if (p < k) output[outBase + segEnd] = 0f;
+                        segStart = segEnd + 1;
+                    }
                 }
             }
             finally
             {
-                ArrayPool<int>.Shared.Return(sorted);
+                if (rented is not null) ArrayPool<int>.Shared.Return(rented);
             }
         }, deterministicSafe: true);
     }
@@ -302,30 +427,88 @@ public partial class CpuEngine
     {
         CpuParallelSettings.ParallelForOrSerial(0, rows, 2L * rows * cols, r =>
         {
-            var sorted = ArrayPool<int>.Shared.Rent(k);
+            int[]? rented = k > 128 ? ArrayPool<int>.Shared.Rent(k) : null;
+            Span<int> sorted = rented is not null ? rented.AsSpan(0, k) : stackalloc int[k];
             try
             {
-                SortedRowIds(ids, idOff, r, k, sorted);
+                SortRowIds(ids, idOff, r, k, sorted);
                 int rowBase = xOff + r * cols;
                 int outBase = r * cols;
                 double t = tail[tOff + r];
                 double g = gradTail[gOff + r];
-                bool none = double.IsNegativeInfinity(t);
-                // The row's own max and shifted sum, as in the float kernel.
-                double max = TailMax(x, rowBase, sorted, k, cols);
-                bool finite = !double.IsNaN(max) && !double.IsInfinity(max);
-                double sum = finite ? TailShiftedSum(x, rowBase, sorted, k, cols, max) : 0.0;
-                for (int j = 0, p = 0; j < cols; j++)
+                if (double.IsNegativeInfinity(t))
                 {
-                    if (p < k && sorted[p] == j) { p++; output[outBase + j] = 0.0; continue; }
-                    output[outBase + j] = none ? 0.0
-                        : finite ? g * (Math.Exp(x[rowBase + j] - max) / sum)
-                        : g * Math.Exp(x[rowBase + j] - t);
+                    Array.Clear(output, outBase, cols);
+                    return;
+                }
+                double max = double.NegativeInfinity;
+                bool nan = false;
+                int segStart = 0;
+                for (int p = 0; p <= k; p++)
+                {
+                    int segEnd = p < k ? sorted[p] : cols;
+                    if (segEnd > segStart)
+                    {
+                        double sm = SegmentMaxDouble(x, rowBase + segStart, rowBase + segEnd, ref nan);
+                        if (nan) { max = double.NaN; break; }
+                        if (sm > max) max = sm;
+                    }
+                    segStart = segEnd + 1;
+                }
+                bool finite = !double.IsNaN(max) && !double.IsInfinity(max);
+                if (finite)
+                {
+                    double sum = 0.0;
+                    segStart = 0;
+                    for (int p = 0; p <= k; p++)
+                    {
+                        int segEnd = p < k ? sorted[p] : cols;
+                        for (int j = segStart; j < segEnd; j++)
+                        {
+                            double e = Math.Exp(x[rowBase + j] - max);
+                            sum += e;
+                            output[outBase + j] = e;
+                        }
+                        if (p < k) output[outBase + segEnd] = 0.0;
+                        segStart = segEnd + 1;
+                    }
+                    double invSumG = g / sum;
+                    int j0 = 0;
+                    int simdWidth = System.Numerics.Vector<double>.Count;
+                    if (System.Numerics.Vector.IsHardwareAccelerated && cols >= simdWidth)
+                    {
+                        var vscale = new System.Numerics.Vector<double>(invSumG);
+                        int limit = cols - simdWidth;
+                        for (; j0 <= limit; j0 += simdWidth)
+                        {
+                            var vo = new System.Numerics.Vector<double>(output, outBase + j0);
+                            (vo * vscale).CopyTo(output, outBase + j0);
+                        }
+                    }
+                    for (; j0 < cols; j0++)
+                        output[outBase + j0] *= invSumG;
+                    if (double.IsNaN(invSumG) || double.IsInfinity(invSumG))
+                    {
+                        for (int p = 0; p < k; p++)
+                            output[outBase + sorted[p]] = 0.0;
+                    }
+                }
+                else
+                {
+                    segStart = 0;
+                    for (int p = 0; p <= k; p++)
+                    {
+                        int segEnd = p < k ? sorted[p] : cols;
+                        for (int j = segStart; j < segEnd; j++)
+                            output[outBase + j] = g * Math.Exp(x[rowBase + j] - t);
+                        if (p < k) output[outBase + segEnd] = 0.0;
+                        segStart = segEnd + 1;
+                    }
                 }
             }
             finally
             {
-                ArrayPool<int>.Shared.Return(sorted);
+                if (rented is not null) ArrayPool<int>.Shared.Return(rented);
             }
         }, deterministicSafe: true);
     }

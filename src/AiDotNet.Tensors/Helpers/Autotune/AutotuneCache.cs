@@ -73,6 +73,16 @@ public static class AutotuneCache
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime WriteUtc, KernelChoice? Choice)> _memo
         = new(System.StringComparer.Ordinal);
 
+    private static readonly string _defaultHomeCachePath = ComputeDefaultHomeCachePath();
+
+    private static string ComputeDefaultHomeCachePath()
+    {
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (string.IsNullOrWhiteSpace(home))
+            home = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        return Path.Combine(home, ".aidotnet", "autotune");
+    }
+
     /// <summary>
     /// Default cache root. Resolves to <c>~/.aidotnet/autotune/</c> unless <see cref="CachePath"/> (or the deprecated
     /// <c>AIDOTNET_AUTOTUNE_CACHE_PATH</c>) is set, in which case that value is used verbatim as the root.
@@ -82,12 +92,8 @@ public static class AutotuneCache
         get
         {
             string? overridePath = CachePathOption.Value;
-            if (!string.IsNullOrWhiteSpace(overridePath)) return overridePath!;
-
-            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            if (string.IsNullOrWhiteSpace(home))
-                home = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            return Path.Combine(home, ".aidotnet", "autotune");
+            if (overridePath is not null && !string.IsNullOrWhiteSpace(overridePath)) return overridePath;
+            return _defaultHomeCachePath;
         }
     }
 
@@ -138,10 +144,12 @@ public static class AutotuneCache
         {
             if (!File.Exists(path)) return null;
 
-            string json = File.ReadAllText(path);
-            if (string.IsNullOrWhiteSpace(json)) return null;
-
-            var choice = JsonSerializer.Deserialize<KernelChoice>(json, _jsonOptions);
+            KernelChoice? choice;
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                if (fs.Length == 0) return null;
+                choice = JsonSerializer.Deserialize<KernelChoice>(fs, _jsonOptions);
+            }
             if (choice is null) return null;
 
             // Schema-version gate: reject files newer than we know how to read

@@ -155,6 +155,7 @@ internal sealed class MultiStepLr : CompletedStepLr
 {
     private readonly double _lr0, _gamma, _min;
     private readonly int[] _milestones;
+    private readonly double[] _rates;
 
     public MultiStepLr(double lr0, System.Collections.Generic.IReadOnlyList<int> milestones, double gamma, double minLr)
     {
@@ -165,7 +166,13 @@ internal sealed class MultiStepLr : CompletedStepLr
         for (int k = 1; k < milestones.Count; k++)
             Require(milestones[k] > milestones[k - 1], nameof(milestones), "Milestones must be strictly increasing.");
         Require(gamma > 0 && gamma <= 1, nameof(gamma), "Gamma must be in (0, 1].");
-        _lr0 = lr0; _milestones = milestones.ToArray(); _gamma = gamma; _min = minLr;
+        _lr0 = lr0; _gamma = gamma; _min = minLr;
+        int n = milestones.Count;
+        _milestones = new int[n];
+        for (int k = 0; k < n; k++) _milestones[k] = milestones[k];
+        // Precompute exact lr0 * Math.Pow(gamma, k) for each milestone count k in [0..n]
+        _rates = new double[n + 1];
+        for (int k = 0; k <= n; k++) _rates[k] = lr0 * System.Math.Pow(gamma, k);
     }
 
     protected override double Initial => _lr0;
@@ -173,13 +180,33 @@ internal sealed class MultiStepLr : CompletedStepLr
 
     internal override double RateAfter(int t)
     {
-        int decayCount = 0;
-        foreach (int m in _milestones) if (t >= m) decayCount++;
-        return _lr0 * System.Math.Pow(_gamma, decayCount);
+        int n = _milestones.Length;
+        int decayCount;
+        if (n <= 8)
+        {
+            decayCount = 0;
+            for (int k = 0; k < n; k++)
+            {
+                if (t < _milestones[k]) break;
+                decayCount++;
+            }
+        }
+        else
+        {
+            // Upper-bound binary search: count of milestones <= t
+            int lo = 0, hi = n;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) >> 1;
+                if (_milestones[mid] <= t) lo = mid + 1; else hi = mid;
+            }
+            decayCount = lo;
+        }
+        return _rates[decayCount];
     }
 
     internal override FusedLrScheduleCheckpoint Checkpoint()
-        => new(FusedLrScheduleKind.MultiStep, new[] { _lr0, _gamma, _min }, _milestones.ToArray());
+        => new(FusedLrScheduleKind.MultiStep, new[] { _lr0, _gamma, _min }, (int[])_milestones.Clone());
 }
 
 internal sealed class TriStageLr : CompletedStepLr
@@ -480,14 +507,25 @@ internal sealed class SequentialLr : LrSchedule
     public SequentialLr(System.Collections.Generic.IReadOnlyList<LrSchedule> schedules, System.Collections.Generic.IReadOnlyList<int> milestones)
     {
         if (schedules is null || schedules.Count == 0) throw new ArgumentOutOfRangeException(nameof(schedules), "Schedules cannot be empty.");
-        if (schedules.Any(s => s is null)) throw new ArgumentOutOfRangeException(nameof(schedules), "Schedules cannot contain null.");
-        if (milestones is null || milestones.Count != schedules.Count - 1)
+        int sc = schedules.Count;
+        var schedArr = new LrSchedule[sc];
+        for (int k = 0; k < sc; k++)
+        {
+            var s = schedules[k];
+            if (s is null) throw new ArgumentOutOfRangeException(nameof(schedules), "Schedules cannot contain null.");
+            schedArr[k] = s;
+        }
+        if (milestones is null || milestones.Count != sc - 1)
             throw new ArgumentOutOfRangeException(nameof(milestones), "Milestones must number one fewer than the schedules.");
-        for (int k = 1; k < milestones.Count; k++)
-            if (milestones[k] <= milestones[k - 1])
+        var msArr = new int[sc - 1];
+        for (int k = 0; k < msArr.Length; k++)
+        {
+            msArr[k] = milestones[k];
+            if (k > 0 && msArr[k] <= msArr[k - 1])
                 throw new ArgumentOutOfRangeException(nameof(milestones), "Milestones must be strictly increasing.");
-        _schedules = schedules.ToArray();
-        _milestones = milestones.ToArray();
+        }
+        _schedules = schedArr;
+        _milestones = msArr;
     }
 
     public override double GetLr(int step)
@@ -528,7 +566,8 @@ internal sealed class SequentialLr : LrSchedule
             throw new ArgumentOutOfRangeException(nameof(depth), $"Sequential schedules nest deeper than {MaxCheckpointNestingDepth} levels.");
         int count = i[0];
         if (count <= 0 || count > i.Length) throw new ArgumentOutOfRangeException(nameof(i), "Bad sequential schedule count.");
-        var milestones = i.Skip(1).Take(count - 1).ToArray();
+        var milestones = new int[count - 1];
+        if (count > 1) Array.Copy(i, 1, milestones, 0, count - 1);
         int ip = count, dp = 0;
         var children = new LrSchedule[count];
         for (int k = 0; k < count; k++)
@@ -538,7 +577,11 @@ internal sealed class SequentialLr : LrSchedule
             ip += 3;
             if (nd < 0 || ni < 0 || ip + ni > i.Length || dp + nd > d.Length)
                 throw new ArgumentOutOfRangeException(nameof(i), "Sequential child payload overruns the checkpoint.");
-            children[k] = new FusedLrScheduleCheckpoint(kind, d.Skip(dp).Take(nd).ToArray(), i.Skip(ip).Take(ni).ToArray()).ToSchedule(depth + 1);
+            var cd = nd == 0 ? Array.Empty<double>() : new double[nd];
+            if (nd > 0) Array.Copy(d, dp, cd, 0, nd);
+            var ci = ni == 0 ? Array.Empty<int>() : new int[ni];
+            if (ni > 0) Array.Copy(i, ip, ci, 0, ni);
+            children[k] = new FusedLrScheduleCheckpoint(kind, cd, ci).ToSchedule(depth + 1);
             ip += ni; dp += nd;
         }
         if (ip != i.Length || dp != d.Length) throw new ArgumentOutOfRangeException(nameof(i), "Sequential checkpoint has trailing data.");
