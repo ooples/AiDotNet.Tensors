@@ -1218,7 +1218,7 @@ public class Matrix<T> : MatrixBase<T>, IEnumerable<T>
 
         var dst = bytes.AsSpan(2 * sizeof(int));
 #if NET5_0_OR_GREATER
-        var span = _memory.Span;
+        var span = AsSpanUnmarked();
         if (typeof(T) == typeof(double) && BitConverter.IsLittleEndian)
         {
             var dSpan = System.Runtime.InteropServices.MemoryMarshal.CreateReadOnlySpan(
@@ -1336,7 +1336,7 @@ public class Matrix<T> : MatrixBase<T>, IEnumerable<T>
 
         using var keepThis = new KeepAliveScope(this);
         Matrix<T> result = MA.RentUninitialized<T>(rowCount, Columns);
-        _memory.Span.Slice(startRow * Columns, rowCount * Columns).CopyTo(result.AsWritableSpanUnmarked());
+        AsSpanUnmarked().Slice(startRow * Columns, rowCount * Columns).CopyTo(result.AsWritableSpanUnmarked());
 
         return result;
     }
@@ -1396,7 +1396,7 @@ public class Matrix<T> : MatrixBase<T>, IEnumerable<T>
 
         using var keepThis = new KeepAliveScope(this);
         var newMatrix = MA.RentUninitialized<T>(Rows - 1, Columns);
-        var src = _memory.Span;
+        var src = AsSpanUnmarked();
         var dst = newMatrix.AsWritableSpanUnmarked();
         int before = rowIndex * Columns;
         if (before > 0)
@@ -1430,7 +1430,7 @@ public class Matrix<T> : MatrixBase<T>, IEnumerable<T>
         {
             int newCols = Columns - 1;
             var fastMatrix = MA.RentUninitialized<T>(Rows, newCols);
-            var src = _memory.Span;
+            var src = AsSpanUnmarked();
             var dst = fastMatrix.AsWritableSpanUnmarked();
             int rightCount = newCols - columnIndex;
 
@@ -1483,7 +1483,7 @@ public class Matrix<T> : MatrixBase<T>, IEnumerable<T>
 
         using var keepThis = new KeepAliveScope(this);
         int cols = Columns;
-        var src = _memory.Span;
+        var src = AsSpanUnmarked();
 
         if (indices is IList<int> list)
         {

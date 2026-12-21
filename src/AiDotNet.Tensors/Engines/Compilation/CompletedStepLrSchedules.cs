@@ -572,10 +572,14 @@ internal sealed class SequentialLr : LrSchedule
         var children = new LrSchedule[count];
         for (int k = 0; k < count; k++)
         {
+            if (ip > i.Length - 3)
+                throw new ArgumentOutOfRangeException(nameof(i), "Sequential child header overruns the checkpoint.");
             var kind = (FusedLrScheduleKind)i[ip];
             int nd = i[ip + 1], ni = i[ip + 2];
             ip += 3;
-            if (nd < 0 || ni < 0 || ip + ni > i.Length || dp + nd > d.Length)
+            // Compare against the remaining room (no ip + ni sum, which a crafted length could overflow)
+            // before either array is allocated.
+            if (nd < 0 || ni < 0 || ni > i.Length - ip || nd > d.Length - dp)
                 throw new ArgumentOutOfRangeException(nameof(i), "Sequential child payload overruns the checkpoint.");
             var cd = nd == 0 ? Array.Empty<double>() : new double[nd];
             if (nd > 0) Array.Copy(d, dp, cd, 0, nd);

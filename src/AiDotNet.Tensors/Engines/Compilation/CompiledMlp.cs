@@ -206,7 +206,10 @@ internal sealed class CompiledMlp
             {
                 int n = _outFeat[i];
                 float[] dst;
-                if (i == lastLayer && !ReferenceEquals(output, src))
+                // Write the final layer straight into output unless output aliases something the layer still reads:
+                // its input, or its own weight or bias (GEMM would overwrite them before they are consumed).
+                if (i == lastLayer && !ReferenceEquals(output, src)
+                    && !ReferenceEquals(output, _weights[i]) && !ReferenceEquals(output, _biases[i]))
                 {
                     dst = output;
                     wroteDirectToOutput = true;

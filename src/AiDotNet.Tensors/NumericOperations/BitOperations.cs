@@ -179,6 +179,9 @@ public class BitOperations : INumericOperations<Bit>
     /// <summary>Element-wise OR into destination.</summary>
     public void Add(ReadOnlySpan<Bit> x, ReadOnlySpan<Bit> y, Span<Bit> destination)
     {
+        // The vector loops below write through unchecked refs, so lengths are validated first.
+        if (y.Length < x.Length || destination.Length < x.Length)
+            throw new ArgumentException("y and destination must be at least as long as x.");
         var xb = MemoryMarshal.AsBytes(x);
         var yb = MemoryMarshal.AsBytes(y);
         var db = MemoryMarshal.AsBytes(destination);
@@ -205,6 +208,9 @@ public class BitOperations : INumericOperations<Bit>
     /// <summary>Element-wise XOR into destination.</summary>
     public void Subtract(ReadOnlySpan<Bit> x, ReadOnlySpan<Bit> y, Span<Bit> destination)
     {
+        // The vector loops below write through unchecked refs, so lengths are validated first.
+        if (y.Length < x.Length || destination.Length < x.Length)
+            throw new ArgumentException("y and destination must be at least as long as x.");
         var xb = MemoryMarshal.AsBytes(x);
         var yb = MemoryMarshal.AsBytes(y);
         var db = MemoryMarshal.AsBytes(destination);
@@ -231,6 +237,9 @@ public class BitOperations : INumericOperations<Bit>
     /// <summary>Element-wise AND into destination.</summary>
     public void Multiply(ReadOnlySpan<Bit> x, ReadOnlySpan<Bit> y, Span<Bit> destination)
     {
+        // The vector loops below write through unchecked refs, so lengths are validated first.
+        if (y.Length < x.Length || destination.Length < x.Length)
+            throw new ArgumentException("y and destination must be at least as long as x.");
         var xb = MemoryMarshal.AsBytes(x);
         var yb = MemoryMarshal.AsBytes(y);
         var db = MemoryMarshal.AsBytes(destination);
@@ -264,6 +273,7 @@ public class BitOperations : INumericOperations<Bit>
     /// <summary>Dot product = count of positions where both are True.</summary>
     public Bit Dot(ReadOnlySpan<Bit> x, ReadOnlySpan<Bit> y)
     {
+        if (y.Length < x.Length) throw new ArgumentException("y must be at least as long as x.", nameof(y));
         var xb = MemoryMarshal.AsBytes(x);
         var yb = MemoryMarshal.AsBytes(y);
         int len = xb.Length;
@@ -367,6 +377,7 @@ public class BitOperations : INumericOperations<Bit>
     /// <summary>Negate span — logical NOT of each element.</summary>
     public void Negate(ReadOnlySpan<Bit> x, Span<Bit> destination)
     {
+        if (destination.Length < x.Length) throw new ArgumentException("destination must be at least as long as x.", nameof(destination));
         var xb = MemoryMarshal.AsBytes(x);
         var db = MemoryMarshal.AsBytes(destination);
         int len = xb.Length;
@@ -417,7 +428,7 @@ public class BitOperations : INumericOperations<Bit>
     /// <summary>Multiply-add span.</summary>
     public void MultiplyAdd(ReadOnlySpan<Bit> x, ReadOnlySpan<Bit> y, Bit scalar, Span<Bit> destination)
     {
-        if (!(bool)scalar) y.CopyTo(destination);
+        if (!(bool)scalar) x.CopyTo(destination);   // x + y * false = x
         else Add(x, y, destination);
     }
 

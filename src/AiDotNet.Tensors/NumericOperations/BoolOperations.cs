@@ -87,6 +87,9 @@ public class BoolOperations : INumericOperations<bool>
     // ---- IVectorizedOperations<bool> overloads ----
     public void Add(ReadOnlySpan<bool> x, ReadOnlySpan<bool> y, Span<bool> destination)
     {
+        // The vector loops below write through unchecked refs, so lengths are validated first.
+        if (y.Length < x.Length || destination.Length < x.Length)
+            throw new ArgumentException("y and destination must be at least as long as x.");
         var xb = MemoryMarshal.AsBytes(x);
         var yb = MemoryMarshal.AsBytes(y);
         var db = MemoryMarshal.AsBytes(destination);
@@ -110,6 +113,9 @@ public class BoolOperations : INumericOperations<bool>
     }
     public void Subtract(ReadOnlySpan<bool> x, ReadOnlySpan<bool> y, Span<bool> destination)
     {
+        // The vector loops below write through unchecked refs, so lengths are validated first.
+        if (y.Length < x.Length || destination.Length < x.Length)
+            throw new ArgumentException("y and destination must be at least as long as x.");
         var xb = MemoryMarshal.AsBytes(x);
         var yb = MemoryMarshal.AsBytes(y);
         var db = MemoryMarshal.AsBytes(destination);
@@ -133,6 +139,9 @@ public class BoolOperations : INumericOperations<bool>
     }
     public void Multiply(ReadOnlySpan<bool> x, ReadOnlySpan<bool> y, Span<bool> destination)
     {
+        // The vector loops below write through unchecked refs, so lengths are validated first.
+        if (y.Length < x.Length || destination.Length < x.Length)
+            throw new ArgumentException("y and destination must be at least as long as x.");
         var xb = MemoryMarshal.AsBytes(x);
         var yb = MemoryMarshal.AsBytes(y);
         var db = MemoryMarshal.AsBytes(destination);
@@ -160,6 +169,7 @@ public class BoolOperations : INumericOperations<bool>
     }
     public bool Dot(ReadOnlySpan<bool> x, ReadOnlySpan<bool> y)
     {
+        if (y.Length < x.Length) throw new ArgumentException("y must be at least as long as x.", nameof(y));
         var xb = MemoryMarshal.AsBytes(x);
         var yb = MemoryMarshal.AsBytes(y);
         int len = xb.Length;
@@ -225,6 +235,7 @@ public class BoolOperations : INumericOperations<bool>
     public void Abs(ReadOnlySpan<bool> x, Span<bool> destination) => x.CopyTo(destination);
     public void Negate(ReadOnlySpan<bool> x, Span<bool> destination)
     {
+        if (destination.Length < x.Length) throw new ArgumentException("destination must be at least as long as x.", nameof(destination));
         var xb = MemoryMarshal.AsBytes(x);
         var db = MemoryMarshal.AsBytes(destination);
         int len = xb.Length;
@@ -254,7 +265,7 @@ public class BoolOperations : INumericOperations<bool>
     public void Cos(ReadOnlySpan<bool> x, Span<bool> destination) => destination.Fill(false);
     public void MultiplyAdd(ReadOnlySpan<bool> x, ReadOnlySpan<bool> y, bool scalar, Span<bool> destination)
     {
-        if (!scalar) y.CopyTo(destination);
+        if (!scalar) x.CopyTo(destination);   // x + y * false = x
         else Add(x, y, destination);
     }
     public void ToFloatSpan(ReadOnlySpan<bool> source, Span<float> destination)

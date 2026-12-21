@@ -642,7 +642,9 @@ public static class CpuVsaOperations
 
         // Fast path for power-of-2 lengths on CPU: batch-vectorized radix-2 float FFT
         // directly on pooled buffers — zero per-row Tensor<float> / int[] allocations.
-        if (FftBatchFloat.IsPowerOfTwo(N) && AiDotNetEngine.Current.Is<CpuEngine>())
+        // DirectGpuTensorEngine derives from CpuEngine; it keeps the per-row path, whose Fft1/IFft1 dispatch to the GPU.
+        var currentEngine = AiDotNetEngine.Current;
+        if (FftBatchFloat.IsPowerOfTwo(N) && currentEngine.Is<CpuEngine>() && !currentEngine.Is<DirectGpuTensorEngine>())
         {
             int complexStride = 2 * N;
             int chunkB = Math.Min(B, Math.Max(1, (256 * 1024) / complexStride));
