@@ -1,7 +1,6 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System;
-using System.Buffers;
 using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -55,6 +54,10 @@ namespace AiDotNet.Tensors.Engines.Autodiff;
 /// </summary>
 public static class FlashAttention<T> where T : unmanaged
 {
+    // Scratch tiles are fresh (zeroed) arrays rather than ArrayPool rentals: the kernels pin them and index with raw
+    // pointers, and a pool's Rent is a virtual call whose returned length that pointer arithmetic cannot rely on.
+    private static TS[] AllocateScratch<TS>(int length) where TS : unmanaged => new TS[length];
+
     /// <summary>
     /// Tiled forward producing <c>(Output, LogSumExp)</c>. See class
     /// remarks for the rank-N input contract and broadcast rules.
@@ -578,19 +581,18 @@ public static class FlashAttention<T> where T : unmanaged
         int Br = Math.Min(blockSizeQ, Sq);
         int Bc = Math.Min(blockSizeKV, Sk);
         int scoreLen = checked(Br * Bc);
-        var scoreScratch = ArrayPool<float>.Shared.Rent(scoreLen);
+        var scoreScratch = AllocateScratch<float>(scoreLen);
         // A strided bias is gathered one tile at a time so the SIMD path retains the same arithmetic.
-        var biasTile = bias is { IsContiguous: false } ? ArrayPool<float>.Shared.Rent(scoreLen) : null;
-        var mRow = ArrayPool<float>.Shared.Rent(Br);
-        var lRow = ArrayPool<float>.Shared.Rent(Br);
+        var biasTile = bias is { IsContiguous: false } ? AllocateScratch<float>(scoreLen) : null;
+        var mRow = AllocateScratch<float>(Br);
+        var lRow = AllocateScratch<float>(Br);
         // oBlock and sBlockPacked are sized Br × Dv and Br × Bc respectively.
         // sBlockPacked is the score buffer with row stride kLen at the
         // largest tile (Bc); when kLen < Bc we use a fresh per-call
         // packing — see the K-loop body. oBlock is Br × Dv contiguous;
         // when qLen < Br we use the prefix.
-        var oBlock = ArrayPool<float>.Shared.Rent(checked(Br * Dv));
+        var oBlock = AllocateScratch<float>(checked(Br * Dv));
 
-        try
         {
             fixed (float* pQ = q)
             fixed (float* pK = k)
@@ -770,14 +772,6 @@ public static class FlashAttention<T> where T : unmanaged
             }
             }
         }
-        finally
-        {
-            ArrayPool<float>.Shared.Return(scoreScratch);
-            if (biasTile is not null) ArrayPool<float>.Shared.Return(biasTile);
-            ArrayPool<float>.Shared.Return(mRow);
-            ArrayPool<float>.Shared.Return(lRow);
-            ArrayPool<float>.Shared.Return(oBlock);
-        }
     }
 
     /// <summary>
@@ -865,11 +859,10 @@ public static class FlashAttention<T> where T : unmanaged
         // is a SIMD dot product (same primitive as the forward Q·K^T).
         int Br = Math.Min(blockSizeQ, Sq);
         int Bc = Math.Min(blockSizeKV, Sk);
-        var D = ArrayPool<float>.Shared.Rent(checked(batchProduct * Sq));
-        var sBlock = ArrayPool<float>.Shared.Rent(checked(Br * Bc));
-        var pBlock = ArrayPool<float>.Shared.Rent(checked(Br * Bc));
+        var D = AllocateScratch<float>(checked(batchProduct * Sq));
+        var sBlock = AllocateScratch<float>(checked(Br * Bc));
+        var pBlock = AllocateScratch<float>(checked(Br * Bc));
 
-        try
         {
             fixed (float* pdO_pre = dO)
             fixed (float* pO_pre = o)
@@ -1048,12 +1041,6 @@ public static class FlashAttention<T> where T : unmanaged
             }
             }
         }
-        finally
-        {
-            ArrayPool<float>.Shared.Return(D);
-            ArrayPool<float>.Shared.Return(sBlock);
-            ArrayPool<float>.Shared.Return(pBlock);
-        }
     }
 
     /// <summary>
@@ -1116,11 +1103,10 @@ public static class FlashAttention<T> where T : unmanaged
         // as the original CPU double kernel parallelized over these heads too.
         CpuParallelSettings.ParallelForOrSerial(0, batchProduct, (long)batchProduct * Sq * Sk * headDim, b =>
         {
-            var mRow = ArrayPool<double>.Shared.Rent(Br);
-            var lRow = ArrayPool<double>.Shared.Rent(Br);
-            var oBlock = ArrayPool<double>.Shared.Rent(checked(Br * Dv));
-            var sBlock = ArrayPool<double>.Shared.Rent(checked(Br * Bc));
-            try
+            var mRow = AllocateScratch<double>(Br);
+            var lRow = AllocateScratch<double>(Br);
+            var oBlock = AllocateScratch<double>(checked(Br * Dv));
+            var sBlock = AllocateScratch<double>(checked(Br * Bc));
             {
             int qBase = b * Sq * headDim;
             int kBase = b * Sk * headDim;
@@ -1232,13 +1218,6 @@ public static class FlashAttention<T> where T : unmanaged
                     lse[lseBase + qStart + ii] = mRow[ii] + Math.Log(lRow[ii] == 0.0 ? 1e-300 : lRow[ii]);
                 }
             }
-            }
-            finally
-            {
-                ArrayPool<double>.Shared.Return(mRow);
-                ArrayPool<double>.Shared.Return(lRow);
-                ArrayPool<double>.Shared.Return(oBlock);
-                ArrayPool<double>.Shared.Return(sBlock);
             }
         });
     }
@@ -1464,10 +1443,9 @@ public static class FlashAttention<T> where T : unmanaged
     {
         int Br = Math.Min(blockSizeQ, Sq);
         int Bc = Math.Min(blockSizeKV, Sk);
-        var D = ArrayPool<double>.Shared.Rent(checked(batchProduct * Sq));
-        var sBlock = ArrayPool<double>.Shared.Rent(checked(Br * Bc));
-        var pBlock = ArrayPool<double>.Shared.Rent(checked(Br * Bc));
-        try
+        var D = AllocateScratch<double>(checked(batchProduct * Sq));
+        var sBlock = AllocateScratch<double>(checked(Br * Bc));
+        var pBlock = AllocateScratch<double>(checked(Br * Bc));
         {
         for (int b = 0; b < batchProduct; b++)
         {
@@ -1575,12 +1553,6 @@ public static class FlashAttention<T> where T : unmanaged
                 }
             }
         }
-        }
-        finally
-        {
-            ArrayPool<double>.Shared.Return(D);
-            ArrayPool<double>.Shared.Return(sBlock);
-            ArrayPool<double>.Shared.Return(pBlock);
         }
     }
 

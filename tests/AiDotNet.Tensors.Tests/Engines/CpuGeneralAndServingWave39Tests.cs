@@ -32,6 +32,7 @@ public sealed class CpuGeneralAndServingWave39Tests
         grp.AddParameter(p, g);
 
         float[] pInit = (float[])p.Clone();
+        var expected = BF16AdamReference(pInit, g, steps: 2, lr: 0.01f, wd: 0.01f);
         opt.Step();
         opt.Step();
 
@@ -41,7 +42,44 @@ public sealed class CpuGeneralAndServingWave39Tests
             Assert.False(float.IsInfinity(p[i]));
             if (g[i] != 0f || pInit[i] != 0f)
                 Assert.NotEqual(pInit[i], p[i]);
+            // A lane-packing mistake (wrong half of a BF16 cell) moves a parameter by ~lr, far outside this bound.
+            Assert.True(Math.Abs(expected[i] - p[i]) <= 1e-5f * Math.Max(1f, Math.Abs(expected[i])),
+                $"param {i}: expected {expected[i]}, got {p[i]}");
         }
+    }
+
+    // Scalar BF16 Adam: FP32 master weights, moments stored as BF16 (round to nearest even) between steps.
+    private static float[] BF16AdamReference(float[] p0, float[] g, int steps, float lr, float wd)
+    {
+        const float b1 = 0.9f, b2 = 0.999f, eps = 1e-8f;
+        int n = p0.Length;
+        var pm = (float[])p0.Clone();
+        var m = new float[n];
+        var v = new float[n];
+        for (int step = 1; step <= steps; step++)
+        {
+            float bc1 = 1f - (float)Math.Pow(b1, step);
+            float bc2 = 1f - (float)Math.Pow(b2, step);
+            float lrAdj = lr * (1f / bc1);
+            float invBc2 = 1f / bc2;
+            for (int i = 0; i < n; i++)
+            {
+                float gi = g[i] + wd * pm[i];
+                float mi = b1 * m[i] + (1f - b1) * gi;
+                float vi = b2 * v[i] + (1f - b2) * gi * gi;
+                pm[i] -= lrAdj * mi / ((float)Math.Sqrt(vi * invBc2) + eps);
+                m[i] = RoundToBF16(mi);
+                v[i] = RoundToBF16(vi);
+            }
+        }
+        return pm;
+    }
+
+    private static float RoundToBF16(float x)
+    {
+        uint bits = BitConverter.ToUInt32(BitConverter.GetBytes(x), 0);
+        bits = ((bits + ((bits >> 16) & 1u) + 0x7FFFu) >> 16) << 16;
+        return BitConverter.ToSingle(BitConverter.GetBytes(bits), 0);
     }
 
     [Theory]

@@ -363,19 +363,19 @@ public sealed class FP8LionOptimizer : OptimizerBase
                         storeScale = newMaxAbsD > 0 ? newMaxAbsD / (fp8Max * 0.5f) : 1f;
                         slot["m_scale"].FloatValue = storeScale;
                     }
-                    float invStoreScale = 1f / storeScale;
+                    // Divide, not multiply by 1/scale: a subnormal scale has an infinite reciprocal (0 * inf = NaN).
                     int j = 0;
                     // Pack 4 FP8 bytes per float cell with a single write per 4 elements.
                     for (; j < quadEnd; j += 4)
                     {
-                        uint b0 = FloatToE4M3(staged[j] * invStoreScale);
-                        uint b1v = FloatToE4M3(staged[j + 1] * invStoreScale);
-                        uint b2v = FloatToE4M3(staged[j + 2] * invStoreScale);
-                        uint b3v = FloatToE4M3(staged[j + 3] * invStoreScale);
+                        uint b0 = FloatToE4M3(staged[j] / storeScale);
+                        uint b1v = FloatToE4M3(staged[j + 1] / storeScale);
+                        uint b2v = FloatToE4M3(staged[j + 2] / storeScale);
+                        uint b3v = FloatToE4M3(staged[j + 3] / storeScale);
                         uint cellBits = b0 | (b1v << 8) | (b2v << 16) | (b3v << 24);
                         packed[j >> 2] = BitConverterCompat.Int32BitsToSingle((int)cellBits);
                     }
-                    for (; j < len; j++) WriteFp8(packed, j, FloatToE4M3(staged[j] * invStoreScale));
+                    for (; j < len; j++) WriteFp8(packed, j, FloatToE4M3(staged[j] / storeScale));
                 }
                 finally
                 {

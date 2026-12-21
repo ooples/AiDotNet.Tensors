@@ -86,14 +86,16 @@ public abstract class ShapedOptimizerBase : OptimizerBase
         if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
         {
             int w = System.Numerics.Vector<float>.Count;
-            var vSum = System.Numerics.Vector<float>.Zero;
+            // Widen to double before squaring: a float square overflows for |x| > ~1.8e19.
+            var vSum = System.Numerics.Vector<double>.Zero;
             ref float r = ref MemoryMarshal.GetArrayDataReference(v);
             for (; i <= n - w; i += w)
             {
                 var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref r, i)));
-                vSum += vx * vx;
+                System.Numerics.Vector.Widen(vx, out var lo, out var hi);
+                vSum += lo * lo + hi * hi;
             }
-            s = System.Numerics.Vector.Dot(vSum, System.Numerics.Vector<float>.One);
+            s = System.Numerics.Vector.Dot(vSum, System.Numerics.Vector<double>.One);
         }
 #endif
         for (; i < n; i++) s += (double)v[i] * v[i];

@@ -57,6 +57,8 @@ public static class MeshConvolutionOperations
         Tensor<T> weights,
         Tensor<T> biases)
     {
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            ValidateSpiralForward(vertexFeatures, spiralIndices, weights, biases);
         if (typeof(T) == typeof(float))
             return SpiralConvFloat(vertexFeatures, spiralIndices, weights, biases);
         if (typeof(T) == typeof(double))
@@ -178,6 +180,8 @@ public static class MeshConvolutionOperations
         Tensor<T> weights,
         int inputChannels)
     {
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            ValidateSpiralBackwardInput(outputGradient, spiralIndices, weights, inputChannels);
         if (typeof(T) == typeof(float))
             return SpiralConvBackwardInputFloat(outputGradient, spiralIndices, weights, inputChannels);
         if (typeof(T) == typeof(double))
@@ -289,6 +293,8 @@ public static class MeshConvolutionOperations
         Tensor<T> vertexFeatures,
         Tensor<int> spiralIndices)
     {
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            ValidateSpiralBackwardWeights(outputGradient, vertexFeatures, spiralIndices);
         if (typeof(T) == typeof(float))
             return SpiralConvBackwardWeightsFloat(outputGradient, vertexFeatures, spiralIndices);
         if (typeof(T) == typeof(double))
@@ -393,6 +399,8 @@ public static class MeshConvolutionOperations
     /// <returns>Gradient with respect to biases [outputChannels].</returns>
     public static Tensor<T> SpiralConvBackwardBias<T>(Tensor<T> outputGradient)
     {
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            RequireRank2(outputGradient, nameof(outputGradient), "[numVertices, outputChannels]");
         if (typeof(T) == typeof(float))
             return SpiralConvBackwardBiasFloat(outputGradient);
         if (typeof(T) == typeof(double))
@@ -1113,6 +1121,49 @@ public static class MeshConvolutionOperations
     #endregion
 
     #region Typed Fast Paths
+
+    // The typed spiral kernels read through unchecked refs, so every cross-tensor shape relation they rely on is
+    // checked here first (the generic path's indexers did this implicitly).
+    private static void RequireRank2<TT>(Tensor<TT> t, string name, string expected)
+    {
+        if (t is null) throw new ArgumentNullException(name);
+        if (t.Rank != 2) throw new ArgumentException($"{name} must have shape {expected}; got [{string.Join(", ", t._shape)}].", name);
+    }
+
+    private static void ValidateSpiralForward<T>(Tensor<T> vertexFeatures, Tensor<int> spiralIndices, Tensor<T> weights, Tensor<T> biases)
+    {
+        RequireRank2(vertexFeatures, nameof(vertexFeatures), "[numVertices, inputChannels]");
+        RequireRank2(spiralIndices, nameof(spiralIndices), "[numVertices, spiralLength]");
+        RequireRank2(weights, nameof(weights), "[outputChannels, inputChannels * spiralLength]");
+        if (biases is null) throw new ArgumentNullException(nameof(biases));
+        if (spiralIndices._shape[0] != vertexFeatures._shape[0])
+            throw new ArgumentException($"spiralIndices needs one row per vertex ({vertexFeatures._shape[0]}); got {spiralIndices._shape[0]}.", nameof(spiralIndices));
+        if ((long)weights._shape[1] != (long)vertexFeatures._shape[1] * spiralIndices._shape[1])
+            throw new ArgumentException($"weights must have inputChannels * spiralLength = {(long)vertexFeatures._shape[1] * spiralIndices._shape[1]} columns; got {weights._shape[1]}.", nameof(weights));
+        if (biases.Length != weights._shape[0])
+            throw new ArgumentException($"biases must have outputChannels = {weights._shape[0]} values; got {biases.Length}.", nameof(biases));
+    }
+
+    private static void ValidateSpiralBackwardInput<T>(Tensor<T> outputGradient, Tensor<int> spiralIndices, Tensor<T> weights, int inputChannels)
+    {
+        RequireRank2(outputGradient, nameof(outputGradient), "[numVertices, outputChannels]");
+        RequireRank2(spiralIndices, nameof(spiralIndices), "[numVertices, spiralLength]");
+        RequireRank2(weights, nameof(weights), "[outputChannels, inputChannels * spiralLength]");
+        if (inputChannels < 0) throw new ArgumentOutOfRangeException(nameof(inputChannels));
+        if (spiralIndices._shape[0] != outputGradient._shape[0])
+            throw new ArgumentException($"spiralIndices needs one row per vertex ({outputGradient._shape[0]}); got {spiralIndices._shape[0]}.", nameof(spiralIndices));
+        if (weights._shape[0] != outputGradient._shape[1] || (long)weights._shape[1] != (long)inputChannels * spiralIndices._shape[1])
+            throw new ArgumentException($"weights must have shape [{outputGradient._shape[1]}, {(long)inputChannels * spiralIndices._shape[1]}]; got [{string.Join(", ", weights._shape)}].", nameof(weights));
+    }
+
+    private static void ValidateSpiralBackwardWeights<T>(Tensor<T> outputGradient, Tensor<T> vertexFeatures, Tensor<int> spiralIndices)
+    {
+        RequireRank2(outputGradient, nameof(outputGradient), "[numVertices, outputChannels]");
+        RequireRank2(vertexFeatures, nameof(vertexFeatures), "[numVertices, inputChannels]");
+        RequireRank2(spiralIndices, nameof(spiralIndices), "[numVertices, spiralLength]");
+        if (spiralIndices._shape[0] != outputGradient._shape[0] || vertexFeatures._shape[0] != outputGradient._shape[0])
+            throw new ArgumentException($"outputGradient, vertexFeatures and spiralIndices must all have {outputGradient._shape[0]} rows; got {vertexFeatures._shape[0]} and {spiralIndices._shape[0]}.", nameof(spiralIndices));
+    }
 
     private static Tensor<T> SpiralConvFloat<T>(
         Tensor<T> vertexFeatures, Tensor<int> spiralIndices, Tensor<T> weights, Tensor<T> biases)

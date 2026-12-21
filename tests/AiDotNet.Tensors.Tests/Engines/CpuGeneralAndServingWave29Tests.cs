@@ -1,6 +1,8 @@
 using System;
 using System.Buffers;
 using AiDotNet.Tensors.Engines;
+using AiDotNet.Tensors.Engines.DevicePrimitives;
+using AiDotNet.Tensors.Engines.DevicePrimitives.Cpu;
 using AiDotNet.Tensors.Groups;
 using AiDotNet.Tensors.LinearAlgebra;
 using AiDotNet.Tensors.LinearAlgebra.Fft;
@@ -279,5 +281,65 @@ public sealed class CpuGeneralAndServingWave29Tests
         Assert.Equal(Math.Round(0.35 / 0.1) * 0.1, outD[0]);
         var outF = eng.TensorFakeQuantize(new Tensor<float>(new[] { 0.35f }, new[] { 1 }), numBits: 8, scale: 0.1, zeroPoint: 0).ToArray();
         Assert.Equal((float)(Math.Round((double)0.35f / 0.1) * 0.1), outF[0]);
+    }
+
+    [Fact]
+    public void Gbmv_EmptyBandColumn_AndTinyAlpha_MatchGeneralProduct()
+    {
+        // m=1, n=3, kl=ku=0: columns 1 and 2 have no rows in the band.
+        var y = new double[1];
+        AiDotNet.Tensors.Engines.BlasManaged.BlasManaged.Gbmv(false, 1, 3, 0, 0, 1.0,
+            new double[] { 2, 0, 0 }, 1, new double[] { 1, 1, 1 }, 1, 0.0, y, 1);
+        Assert.Equal(2.0, y[0]);
+        var yt = new double[] { 5, 5, 5 };
+        AiDotNet.Tensors.Engines.BlasManaged.BlasManaged.Gbmv(true, 1, 3, 0, 0, 1.0,
+            new double[] { 2, 0, 0 }, 1, new double[] { 1 }, 1, 2.0, yt, 1);
+        Assert.Equal(new double[] { 12, 10, 10 }, yt);
+        // alpha * (a * x) is representable even though alpha * x underflows.
+        var yf = new float[1];
+        AiDotNet.Tensors.Engines.BlasManaged.BlasManaged.Gbmv(false, 1, 1, 0, 0, 1e-30f,
+            new float[] { 1e20f }, 1, new float[] { 1e-20f }, 1, 0f, yf, 1);
+        Assert.Equal(1e-30f, yf[0], 1e-36f);
+    }
+
+    [Fact]
+    public void Trsm_SubnormalDiagonal_DividesInsteadOfOverflowingReciprocal()
+    {
+        var b = new double[] { 1e-310 };
+        AiDotNet.Tensors.Engines.BlasManaged.BlasManaged.Trsm(AiDotNet.Tensors.Engines.BlasManaged.Side.Left,
+            AiDotNet.Tensors.Engines.BlasManaged.Uplo.Lower, false, AiDotNet.Tensors.Engines.BlasManaged.Diag.NonUnit,
+            1, 1, 1.0, new double[] { 1e-310 }, 1, b, 1);
+        Assert.Equal(1.0, b[0]);
+    }
+
+    [Fact]
+    public void Reduce_EmptyAxis_ReturnsIdentityOrRejects()
+    {
+        var prim = new CpuDevicePrimitives();
+        var t = new Tensor<float>(new float[0], new[] { 2, 0, 3 });
+        var prod = prim.Reduce(t, axis: 1, ReductionKind.Product);
+        var sum = prim.Reduce(t, axis: 1, ReductionKind.Sum);
+        for (int i = 0; i < 6; i++) { Assert.Equal(1f, prod.GetFlat(i)); Assert.Equal(0f, sum.GetFlat(i)); }
+        Assert.Throws<ArgumentException>(() => prim.Reduce(t, axis: 1, ReductionKind.Max));
+    }
+
+    [Fact]
+    public void SphericalHarmonicsBackward_SaturatedChannel_PassesNoGradient()
+    {
+        // Degree 0, coefficient -1: forward clamps the color to 0, so the coefficient gradient must be 0.
+        var shF = new Tensor<float>(new[] { -1f, 0.5f }, new[] { 2, 1, 1 });
+        var dirF = new Tensor<float>(new[] { 0f, 0f, 1f }, new[] { 1, 3 });
+        var gF = GaussianSplattingOperations.EvaluateSphericalHarmonicsBackward(shF, dirF, 0, new Tensor<float>(new[] { 1f, 1f }, new[] { 2, 1 }));
+        Assert.Equal(0f, gF.GetFlat(0));
+        Assert.True(Math.Abs(gF.GetFlat(1) - 0.282095) < 1e-6, $"{gF.GetFlat(1)}"); // the kernels use the constant 0.282095
+        var shD = new Tensor<double>(new[] { -1.0, 0.5 }, new[] { 2, 1, 1 });
+        var dirD = new Tensor<double>(new[] { 0.0, 0.0, 1.0 }, new[] { 1, 3 });
+        var gD = GaussianSplattingOperations.EvaluateSphericalHarmonicsBackward(shD, dirD, 0, new Tensor<double>(new[] { 1.0, 1.0 }, new[] { 2, 1 }));
+        Assert.Equal(0.0, gD.GetFlat(0));
+        Assert.True(Math.Abs(gD.GetFlat(1) - 0.282095) < 1e-12, $"{gD.GetFlat(1)}");
+        // Covariance [1,1,1] for one Gaussian would be read past its end by the typed projection kernel.
+        Assert.Throws<ArgumentException>(() => GaussianSplattingOperations.ProjectGaussians3DTo2D(
+            new Tensor<double>(new[] { 0.0, 0.0, 1.0 }, new[] { 1, 3 }), new Tensor<double>(new[] { 1.0 }, new[] { 1, 1, 1 }),
+            new Matrix<double>(4, 4), new Matrix<double>(4, 4), 8, 8, out _, out _, out _, out _));
     }
 }

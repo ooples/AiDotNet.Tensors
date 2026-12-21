@@ -212,6 +212,7 @@ public class CpuGeneralAndServingWave35Tests
             Assert.True(Math.Abs(geluF.Values.AsSpan()[i] - geluD.Values.AsSpan()[i]) < 1e-5);
             Assert.True(Math.Abs(siluF.Values.AsSpan()[i] - siluD.Values.AsSpan()[i]) < 1e-5);
             double d = Math.Abs(lsmF.Values.AsSpan()[i] - lsmD.Values.AsSpan()[i]);
+            Assert.True(d < 1e-3, $"LogSoftmax diff {d} at i={i}"); // NaN fails here; the max below would skip it
             if (d > maxLsmDiff) { maxLsmDiff = d; worstI = i; }
         }
         // CpuEngine.Softmax<float> uses SIMD FastExp (~7e-4 max relative error in log-space) vs double SoftmaxRowDoubleUnsafe.

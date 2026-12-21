@@ -67,6 +67,8 @@ public static class GaussianSplattingOperations
                 nameof(means3D));
         }
 
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            ValidateProjectionInputs(means3D, covariances3D, numGaussians);
         if (typeof(T) == typeof(float))
         {
             ProjectGaussians3DTo2DFloat(means3D, covariances3D, viewMatrix, projMatrix, imageWidth, imageHeight,
@@ -251,6 +253,8 @@ public static class GaussianSplattingOperations
                 nameof(imageWidth));
         }
 
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            ValidateRasterInputs(means2D, covariances2D, colors, opacities, depths, numGaussians, imageWidth, imageHeight, null);
         if (typeof(T) == typeof(float))
             return RasterizeGaussiansFloat(means2D, covariances2D, colors, opacities, depths, imageWidth, imageHeight, tileSize);
         if (typeof(T) == typeof(double))
@@ -407,6 +411,8 @@ public static class GaussianSplattingOperations
                 nameof(means2D));
         }
 
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            ValidateRasterInputs(means2D, covariances2D, colors, opacities, depths, numGaussians, imageWidth, imageHeight, outputGradient);
         if (typeof(T) == typeof(float))
         {
             RasterizeGaussiansBackwardFloat(means2D, covariances2D, colors, opacities, depths, imageWidth, imageHeight,
@@ -598,6 +604,8 @@ public static class GaussianSplattingOperations
         if (degree < 0 || degree > 3)
             throw new ArgumentOutOfRangeException(nameof(degree), "Degree must be between 0 and 3.");
 
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            ValidateShInputs(shCoefficients, viewDirections, degree, null);
         if (typeof(T) == typeof(float))
             return EvaluateSphericalHarmonicsFloat(shCoefficients, viewDirections, degree);
         if (typeof(T) == typeof(double))
@@ -660,6 +668,8 @@ public static class GaussianSplattingOperations
         if (viewDirections == null) throw new ArgumentNullException(nameof(viewDirections));
         if (outputGradient == null) throw new ArgumentNullException(nameof(outputGradient));
 
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            ValidateShInputs(shCoefficients, viewDirections, degree, outputGradient);
         if (typeof(T) == typeof(float))
             return EvaluateSphericalHarmonicsBackwardFloat(shCoefficients, viewDirections, degree, outputGradient);
         if (typeof(T) == typeof(double))
@@ -1311,6 +1321,7 @@ public static class GaussianSplattingOperations
         {
             for (int i = 0; i < numGaussians; i++) { sortedIdx[i] = i; sortKeys[i] = Unsafe.Add(ref dRef, i); }
             Array.Sort(sortKeys, sortedIdx, 0, numGaussians);
+            OrderEqualDepthsByIndex(sortKeys, sortedIdx, numGaussians);
 
             for (int i = 0; i < numGaussians; i++)
             {
@@ -1403,6 +1414,7 @@ public static class GaussianSplattingOperations
         {
             for (int i = 0; i < numGaussians; i++) { sortedIdx[i] = i; sortKeys[i] = Unsafe.Add(ref dRef, i); }
             Array.Sort(sortKeys, sortedIdx, 0, numGaussians);
+            OrderEqualDepthsByIndex(sortKeys, sortedIdx, numGaussians);
 
             for (int i = 0; i < numGaussians; i++)
             {
@@ -1503,6 +1515,7 @@ public static class GaussianSplattingOperations
 
             for (int i = 0; i < numGaussians; i++) { sortedIdx[i] = i; sortKeys[i] = Unsafe.Add(ref dRef, i); }
             Array.Sort(sortKeys, sortedIdx, 0, numGaussians);
+            OrderEqualDepthsByIndex(sortKeys, sortedIdx, numGaussians);
 
             for (int i = 0; i < numGaussians; i++)
             {
@@ -1650,6 +1663,7 @@ public static class GaussianSplattingOperations
         {
             for (int i = 0; i < numGaussians; i++) { sortedIdx[i] = i; sortKeys[i] = Unsafe.Add(ref dRef, i); }
             Array.Sort(sortKeys, sortedIdx, 0, numGaussians);
+            OrderEqualDepthsByIndex(sortKeys, sortedIdx, numGaussians);
 
             for (int i = 0; i < numGaussians; i++)
             {
@@ -1819,9 +1833,11 @@ public static class GaussianSplattingOperations
         bool broadcastDir = viewDirections._shape[0] == 1;
         var shGrad = new Tensor<T>(new[] { numGaussians, basisCount, numChannels });
 
+        using var shLease = shCoefficients.Lease();
         using var vdLease = viewDirections.Lease();
         using var ogLease = outputGradient.Lease();
         using var sgLease = shGrad.LeaseWritable();
+        ref float shRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(shLease.Span));
         ref float vdRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(vdLease.Span));
         ref float ogRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(ogLease.Span));
         ref float sgRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(sgLease.Span));
@@ -1840,7 +1856,11 @@ public static class GaussianSplattingOperations
             int gBase = i * numChannels;
             for (int ch = 0; ch < numChannels; ch++)
             {
-                double g = Unsafe.Add(ref ogRef, gBase + ch);
+                // Forward clamps the color to [0, 1]; a saturated channel passes no gradient (as the generic path).
+                double preclamp = 0.0;
+                for (int b = 0; b < basisCount; b++)
+                    preclamp += Unsafe.Add(ref shRef, shBase + b * numChannels + ch) * basis[b];
+                double g = preclamp < 0.0 || preclamp > 1.0 ? 0.0 : Unsafe.Add(ref ogRef, gBase + ch);
                 for (int b = 0; b < basisCount; b++)
                     Unsafe.Add(ref sgRef, shBase + b * numChannels + ch) = (float)(g * basis[b]);
             }
@@ -1857,9 +1877,11 @@ public static class GaussianSplattingOperations
         bool broadcastDir = viewDirections._shape[0] == 1;
         var shGrad = new Tensor<T>(new[] { numGaussians, basisCount, numChannels });
 
+        using var shLease = shCoefficients.Lease();
         using var vdLease = viewDirections.Lease();
         using var ogLease = outputGradient.Lease();
         using var sgLease = shGrad.LeaseWritable();
+        ref double shRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(shLease.Span));
         ref double vdRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(vdLease.Span));
         ref double ogRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(ogLease.Span));
         ref double sgRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(sgLease.Span));
@@ -1878,12 +1900,91 @@ public static class GaussianSplattingOperations
             int gBase = i * numChannels;
             for (int ch = 0; ch < numChannels; ch++)
             {
-                double g = Unsafe.Add(ref ogRef, gBase + ch);
+                // Forward clamps the color to [0, 1]; a saturated channel passes no gradient (as the generic path).
+                double preclamp = 0.0;
+                for (int b = 0; b < basisCount; b++)
+                    preclamp += Unsafe.Add(ref shRef, shBase + b * numChannels + ch) * basis[b];
+                double g = preclamp < 0.0 || preclamp > 1.0 ? 0.0 : Unsafe.Add(ref ogRef, gBase + ch);
                 for (int b = 0; b < basisCount; b++)
                     Unsafe.Add(ref sgRef, shBase + b * numChannels + ch) = g * basis[b];
             }
         }
         return shGrad;
+    }
+
+    // Array.Sort is not stable; equal depths must keep input order (as OrderBy did), since alpha compositing and
+    // its early cutoff depend on blend order. Sorts each run of equal keys by original index.
+    private static void OrderEqualDepthsByIndex(double[] keys, int[] idx, int n)
+    {
+        int start = 0;
+        while (start < n)
+        {
+            int end = start + 1;
+            while (end < n && keys[end].CompareTo(keys[start]) == 0) end++;
+            if (end - start > 1) Array.Sort(idx, start, end - start);
+            start = end;
+        }
+    }
+
+    private static void RequireShape<TT>(Tensor<TT> t, string name, params int[] expected)
+    {
+        if (t is null) throw new ArgumentNullException(name);
+        bool ok = t.Rank == expected.Length;
+        for (int d = 0; ok && d < expected.Length; d++) ok = t._shape[d] == expected[d];
+        if (!ok)
+            throw new ArgumentException(
+                $"{name} must have shape [{string.Join(", ", expected)}]; got [{string.Join(", ", t._shape)}].", name);
+    }
+
+    private static void RequireLength<TT>(Tensor<TT> t, string name, long expected)
+    {
+        if (t is null) throw new ArgumentNullException(name);
+        if (t.Length != expected)
+            throw new ArgumentException($"{name} must hold {expected} values; got shape [{string.Join(", ", t._shape)}].", name);
+    }
+
+    // The typed kernels read through unchecked refs, so the shapes they index are checked before dispatch.
+    private static void ValidateProjectionInputs<T>(Tensor<T> means3D, Tensor<T> covariances3D, int numGaussians)
+    {
+        RequireShape(means3D, nameof(means3D), numGaussians, 3);
+        if (covariances3D.Rank == 2 && covariances3D._shape[1] == 6)
+            RequireShape(covariances3D, nameof(covariances3D), numGaussians, 6);
+        else
+            RequireShape(covariances3D, nameof(covariances3D), numGaussians, 3, 3);
+    }
+
+    private static void ValidateRasterInputs<T>(Tensor<T> means2D, Tensor<T> covariances2D, Tensor<T> colors,
+        Tensor<T> opacities, Tensor<T> depths, int numGaussians, int imageWidth, int imageHeight, Tensor<T>? outputGradient)
+    {
+        if (imageWidth < 0) throw new ArgumentOutOfRangeException(nameof(imageWidth));
+        if (imageHeight < 0) throw new ArgumentOutOfRangeException(nameof(imageHeight));
+        RequireShape(means2D, nameof(means2D), numGaussians, 2);
+        RequireShape(covariances2D, nameof(covariances2D), numGaussians, 3);
+        if (colors is null) throw new ArgumentNullException(nameof(colors));
+        if (colors.Rank != 2) RequireShape(colors, nameof(colors), numGaussians, 3);
+        RequireShape(colors, nameof(colors), numGaussians, colors._shape[1]);
+        RequireLength(opacities, nameof(opacities), numGaussians);
+        RequireLength(depths, nameof(depths), numGaussians);
+        if (outputGradient is not null)
+            RequireLength(outputGradient, nameof(outputGradient), (long)imageHeight * imageWidth * colors._shape[1]);
+    }
+
+    private static void ValidateShInputs<T>(Tensor<T> shCoefficients, Tensor<T> viewDirections, int degree, Tensor<T>? outputGradient)
+    {
+        if (degree < 0 || degree > 3)
+            throw new ArgumentOutOfRangeException(nameof(degree), "Degree must be between 0 and 3.");
+        if (shCoefficients.Rank != 3)
+            throw new ArgumentException($"shCoefficients must have shape [numGaussians, basisCount, channels]; got [{string.Join(", ", shCoefficients._shape)}].", nameof(shCoefficients));
+        int numGaussians = shCoefficients._shape[0];
+        int basisCount = (degree + 1) * (degree + 1);
+        int numChannels = shCoefficients._shape[2];
+        RequireShape(shCoefficients, nameof(shCoefficients), numGaussians, basisCount, numChannels);
+        if (viewDirections.Rank != 2 || viewDirections._shape[1] != 3
+            || (viewDirections._shape[0] != 1 && viewDirections._shape[0] != numGaussians))
+            throw new ArgumentException(
+                $"viewDirections must have shape [1, 3] or [{numGaussians}, 3]; got [{string.Join(", ", viewDirections._shape)}].", nameof(viewDirections));
+        if (outputGradient is not null)
+            RequireLength(outputGradient, nameof(outputGradient), (long)numGaussians * numChannels);
     }
 
     #endregion
