@@ -36,6 +36,7 @@ public sealed class SafetensorsWriter : IDisposable
     private readonly Stream _stream;
     private readonly bool _ownsStream;
     private readonly List<PlannedTensor> _tensors = new();
+    private readonly HashSet<string> _names = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _metadata = new(StringComparer.Ordinal);
     private bool _saved;
     private bool _disposed;
@@ -114,9 +115,8 @@ public sealed class SafetensorsWriter : IDisposable
                 "'__metadata__' is reserved for the metadata dict — use Metadata[\"...\"] = \"...\" instead.",
                 nameof(name));
         if (tensor is null) throw new ArgumentNullException(nameof(tensor));
-        for (int i = 0; i < _tensors.Count; i++)
-            if (_tensors[i].Name == name)
-                throw new ArgumentException($"Tensor name '{name}' already added.", nameof(name));
+        if (_names.Contains(name))
+            throw new ArgumentException($"Tensor name '{name}' already added.", nameof(name));
 
         var dtype = MapClrTypeToDtype(typeof(T));
         using var spanLease = tensor.Lease();
@@ -126,6 +126,7 @@ public sealed class SafetensorsWriter : IDisposable
         var shape = new long[tensor._shape.Length];
         for (int i = 0; i < shape.Length; i++) shape[i] = tensor._shape[i];
 
+        _names.Add(name);
         _tensors.Add(new PlannedTensor(name, dtype, shape, bytes));
     }
 
@@ -145,9 +146,8 @@ public sealed class SafetensorsWriter : IDisposable
                 "'__metadata__' is reserved for the metadata dict.", nameof(name));
         if (shape is null) throw new ArgumentNullException(nameof(shape));
         if (payload is null) throw new ArgumentNullException(nameof(payload));
-        for (int i = 0; i < _tensors.Count; i++)
-            if (_tensors[i].Name == name)
-                throw new ArgumentException($"Tensor name '{name}' already added.", nameof(name));
+        if (_names.Contains(name))
+            throw new ArgumentException($"Tensor name '{name}' already added.", nameof(name));
 
         // Validate shape entries and the payload length up front so a
         // malformed AddRaw produces a clear error AT THE CALL SITE
@@ -186,6 +186,7 @@ public sealed class SafetensorsWriter : IDisposable
                 $"element count {elemCount} × element size {dtype.ElementByteSize()} = {expectedBytes} " +
                 $"for tensor '{name}' dtype {dtype}.", nameof(payload));
 
+        _names.Add(name);
         _tensors.Add(new PlannedTensor(name, dtype, (long[])shape.Clone(), (byte[])payload.Clone()));
     }
 
@@ -234,7 +235,7 @@ public sealed class SafetensorsWriter : IDisposable
         // insertion order — the reader iterates JSON properties in
         // their textual order so this gives a deterministic round
         // trip.
-        using var ms = new MemoryStream();
+        using var ms = new MemoryStream(Math.Max(256, _tensors.Count * 96));
         using (var jw = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = false }))
         {
             jw.WriteStartObject();
@@ -261,33 +262,28 @@ public sealed class SafetensorsWriter : IDisposable
             }
             jw.WriteEndObject();
         }
-        var headerJson = ms.ToArray();
 
-        // Pad header up to 8-byte alignment so the data block starts
-        // on an aligned boundary — improves mmap / SIMD load perf.
-        int padTo8 = (int)(8 - (headerJson.Length % 8)) % 8;
-        if (padTo8 > 0)
-        {
-            // Append spaces inside the JSON's trailing whitespace —
-            // valid JSON since whitespace is allowed anywhere outside
-            // a string. We pad just before the closing `}` would have
-            // been; but since we already serialised, append spaces
-            // after the final `}` which is also legal (the parser
-            // stops at the last `}`).
-            // Simplest: store a longer buffer and copy, ending with N spaces.
-            var padded = new byte[headerJson.Length + padTo8];
-            Buffer.BlockCopy(headerJson, 0, padded, 0, headerJson.Length);
-            for (int i = 0; i < padTo8; i++) padded[headerJson.Length + i] = (byte)' ';
-            headerJson = padded;
-        }
+        // Pad header in-place up to 8-byte alignment so the data block starts
+        // on an aligned boundary — avoids ms.ToArray() and padded-copy allocations.
+        int rawHeaderLen = (int)ms.Length;
+        int padTo8 = (8 - (rawHeaderLen % 8)) % 8;
+        for (int i = 0; i < padTo8; i++)
+            ms.WriteByte((byte)' ');
+        int headerLen = rawHeaderLen + padTo8;
 
         // Header length prefix (8-byte LE u64).
+#if NET5_0_OR_GREATER
+        Span<byte> lenPrefix = stackalloc byte[8];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(lenPrefix, (ulong)headerLen);
+        _stream.Write(lenPrefix);
+#else
         var lenPrefix = new byte[8];
-        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(lenPrefix, (ulong)headerJson.Length);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(lenPrefix, (ulong)headerLen);
         _stream.Write(lenPrefix, 0, lenPrefix.Length);
+#endif
 
-        // Header.
-        _stream.Write(headerJson, 0, headerJson.Length);
+        // Header (write directly from MemoryStream's internal buffer).
+        _stream.Write(ms.GetBuffer(), 0, headerLen);
 
         // Data block in order.
         foreach (var t in _tensors)
