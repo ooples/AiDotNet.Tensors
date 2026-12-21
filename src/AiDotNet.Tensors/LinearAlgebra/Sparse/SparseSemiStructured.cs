@@ -337,13 +337,17 @@ public sealed class SparseSemiStructured<T>
                         var oVec = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref oBase, oRowOff + j)));
                         var b0Vec = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref bBase, bRow0 + j)));
                         var b1Vec = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref bBase, bRow1 + j)));
-                        oVec += va0 * b0Vec + va1 * b1Vec;
+                        oVec = oVec + va0 * b0Vec + va1 * b1Vec;
                         Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref oBase, oRowOff + j)), oVec);
                     }
                 }
 #endif
                 for (; j < n; j++)
-                    Unsafe.Add(ref oBase, oRowOff + j) += a0 * Unsafe.Add(ref bBase, bRow0 + j) + a1 * Unsafe.Add(ref bBase, bRow1 + j);
+                {
+                    // (o + a0*b0) + a1*b1: summing the two products first can overflow.
+                    ref var o = ref Unsafe.Add(ref oBase, oRowOff + j);
+                    o = o + a0 * Unsafe.Add(ref bBase, bRow0 + j) + a1 * Unsafe.Add(ref bBase, bRow1 + j);
+                }
             }
         }
         return output;
@@ -393,13 +397,17 @@ public sealed class SparseSemiStructured<T>
                         var oVec = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref oBase, oRowOff + j)));
                         var b0Vec = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref bBase, bRow0 + j)));
                         var b1Vec = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref bBase, bRow1 + j)));
-                        oVec += va0 * b0Vec + va1 * b1Vec;
+                        oVec = oVec + va0 * b0Vec + va1 * b1Vec;
                         Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref oBase, oRowOff + j)), oVec);
                     }
                 }
 #endif
                 for (; j < n; j++)
-                    Unsafe.Add(ref oBase, oRowOff + j) += a0 * Unsafe.Add(ref bBase, bRow0 + j) + a1 * Unsafe.Add(ref bBase, bRow1 + j);
+                {
+                    // (o + a0*b0) + a1*b1: summing the two products first can overflow.
+                    ref var o = ref Unsafe.Add(ref oBase, oRowOff + j);
+                    o = o + a0 * Unsafe.Add(ref bBase, bRow0 + j) + a1 * Unsafe.Add(ref bBase, bRow1 + j);
+                }
             }
         }
         return output;

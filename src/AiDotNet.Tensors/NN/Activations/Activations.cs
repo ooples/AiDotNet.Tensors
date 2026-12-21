@@ -17,6 +17,24 @@ namespace AiDotNet.Tensors.NN.Activations;
 /// </summary>
 public static class Activations
 {
+    /// <summary>
+    /// Largest float <c>f</c> with <c>(double)f &lt;= t</c>. For any float <c>x</c>,
+    /// <c>x &gt; f</c> exactly when <c>(double)x &gt; t</c>, so float kernels keep the public
+    /// double threshold semantics (a plain <c>(float)t</c> can round up past <c>x</c>).
+    /// </summary>
+    private static float FloatAtOrBelow(double t)
+    {
+        float f = (float)t;
+        if ((double)f > t)
+        {
+            if (f == 0f) return -float.Epsilon;
+            int bits = Unsafe.As<float, int>(ref f);
+            bits += f > 0f ? -1 : 1;
+            f = Unsafe.As<int, float>(ref bits);
+        }
+        return f;
+    }
+
     /// <summary>Hard shrinkage: <c>x</c> when <c>|x| &gt; lambda</c>, else 0.</summary>
     public static Tensor<T> Hardshrink<T>(Tensor<T> input, double lambda = 0.5)
     {
@@ -31,7 +49,7 @@ public static class Activations
         {
             if (src.Length > 0)
                 HardshrinkFloat(ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src)),
-                    ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst)), src.Length, (float)lambda);
+                    ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst)), src.Length, FloatAtOrBelow(lambda));
         }
         else if (typeof(T) == typeof(double))
         {
@@ -134,7 +152,7 @@ public static class Activations
         {
             if (src.Length > 0)
                 ThresholdFloat(ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src)),
-                    ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst)), src.Length, (float)threshold, (float)value);
+                    ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst)), src.Length, FloatAtOrBelow(threshold), (float)value);
         }
         else if (typeof(T) == typeof(double))
         {
@@ -330,14 +348,17 @@ public static class Activations
                     {
                         var va = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref sRef, aOff + j)));
                         var vb = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref sRef, bOff + j)));
-                        Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, dOff + j)), System.Numerics.Vector.Max(va, vZero) * vb);
+                        // Keep a where a > 0 or a is NaN (Vector.Max drops NaN on some hardware).
+                        var keep = System.Numerics.Vector.GreaterThan(va, vZero)
+                                 | System.Numerics.Vector.OnesComplement(System.Numerics.Vector.Equals(va, va));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, dOff + j)), System.Numerics.Vector.ConditionalSelect(keep, va, vZero) * vb);
                     }
                 }
 #endif
                 for (; j < half; j++)
                 {
                     float a = Unsafe.Add(ref sRef, aOff + j);
-                    Unsafe.Add(ref dRef, dOff + j) = (a > 0f ? a : 0f) * Unsafe.Add(ref sRef, bOff + j);
+                    Unsafe.Add(ref dRef, dOff + j) = (a > 0f || float.IsNaN(a) ? a : 0f) * Unsafe.Add(ref sRef, bOff + j);
                 }
             }
             return;
@@ -387,14 +408,17 @@ public static class Activations
                     {
                         var va = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref sRef, aOff + j)));
                         var vb = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref sRef, bOff + j)));
-                        Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, dOff + j)), System.Numerics.Vector.Max(va, vZero) * vb);
+                        // Keep a where a > 0 or a is NaN (Vector.Max drops NaN on some hardware).
+                        var keep = System.Numerics.Vector.GreaterThan(va, vZero)
+                                 | System.Numerics.Vector.OnesComplement(System.Numerics.Vector.Equals(va, va));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, dOff + j)), System.Numerics.Vector.ConditionalSelect(keep, va, vZero) * vb);
                     }
                 }
 #endif
                 for (; j < half; j++)
                 {
                     double a = Unsafe.Add(ref sRef, aOff + j);
-                    Unsafe.Add(ref dRef, dOff + j) = (a > 0.0 ? a : 0.0) * Unsafe.Add(ref sRef, bOff + j);
+                    Unsafe.Add(ref dRef, dOff + j) = (a > 0.0 || double.IsNaN(a) ? a : 0.0) * Unsafe.Add(ref sRef, bOff + j);
                 }
             }
             return;

@@ -355,6 +355,7 @@ public sealed class SpectralNorm<T> : IParametrization<T>
         ref float rawRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(rawLease.Span));
         double[] uBuf = ArrayPool<double>.Shared.Rent(outF);
         double[] vBuf = ArrayPool<double>.Shared.Rent(inF);
+        Array.Clear(vBuf, 0, inF); // read by the sigma step even when iters == 0
         try
         {
             using (var uRead = _u.Lease())
@@ -424,6 +425,7 @@ public sealed class SpectralNorm<T> : IParametrization<T>
         ref double rawRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(rawLease.Span));
         double[] uBuf = ArrayPool<double>.Shared.Rent(outF);
         double[] vBuf = ArrayPool<double>.Shared.Rent(inF);
+        Array.Clear(vBuf, 0, inF); // read by the sigma step even when iters == 0
         try
         {
             using (var uRead = _u.Lease())

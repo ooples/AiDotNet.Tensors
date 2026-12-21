@@ -229,13 +229,15 @@ public static class Pruning
 #if NET5_0_OR_GREATER
                     if (useSimd)
                     {
-                        var vSum = System.Numerics.Vector<float>.Zero;
+                        // Widen before squaring, as the scalar tail does: float squares under/overflow.
+                        var vSum = System.Numerics.Vector<double>.Zero;
                         for (; i <= inner - w; i += w)
                         {
                             var v = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref sRef, off + i)));
-                            vSum += v * v;
+                            System.Numerics.Vector.Widen(v, out var lo, out var hi);
+                            vSum += lo * lo + hi * hi;
                         }
-                        sumSq += System.Numerics.Vector.Dot(vSum, System.Numerics.Vector<float>.One);
+                        sumSq += System.Numerics.Vector.Dot(vSum, System.Numerics.Vector<double>.One);
                     }
 #endif
                     for (; i < inner; i++) { double v = Unsafe.Add(ref sRef, off + i); sumSq += v * v; }
@@ -256,13 +258,14 @@ public static class Pruning
 #if NET5_0_OR_GREATER
                     if (useSimd)
                     {
-                        var vSum = System.Numerics.Vector<float>.Zero;
+                        var vSum = System.Numerics.Vector<double>.Zero;
                         for (; i <= inner - w; i += w)
                         {
                             var v = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref sRef, off + i)));
-                            vSum += System.Numerics.Vector.Abs(v);
+                            System.Numerics.Vector.Widen(System.Numerics.Vector.Abs(v), out var lo, out var hi);
+                            vSum += lo + hi;
                         }
-                        sum += System.Numerics.Vector.Dot(vSum, System.Numerics.Vector<float>.One);
+                        sum += System.Numerics.Vector.Dot(vSum, System.Numerics.Vector<double>.One);
                     }
 #endif
                     for (; i < inner; i++) sum += Math.Abs(Unsafe.Add(ref sRef, off + i));

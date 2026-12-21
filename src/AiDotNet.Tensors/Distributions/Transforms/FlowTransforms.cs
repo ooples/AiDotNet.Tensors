@@ -29,9 +29,6 @@ public sealed class PlanarFlowTransform : ITransform
     /// <summary>Event dimension D.</summary>
     public int D => W.Length;
 
-    private readonly float[] _correctedU;
-    private readonly float _wTu;
-
     /// <summary>Build a planar flow.</summary>
     public PlanarFlowTransform(float[] u, float[] w, float b)
     {
@@ -45,17 +42,26 @@ public sealed class PlanarFlowTransform : ITransform
         if (!(w2 > 0f))
             throw new ArgumentException("w must have non-zero norm (the planar flow is undefined when w == 0).", nameof(w));
         U = (float[])u.Clone(); W = (float[])w.Clone(); B = b;
+    }
+
+    // Recomputed per call rather than cached: U and W are public mutable arrays, so a cache
+    // taken in the constructor would go stale when a caller updates them in place.
+    private float[] CorrectedU(out float wTu)
+    {
+        float w2 = 0f, rawWTu = 0f;
+        for (int i = 0; i < W.Length; i++) { w2 += W[i] * W[i]; rawWTu += W[i] * U[i]; }
         float m = -1f + (float)Math.Log(1.0 + Math.Exp(rawWTu)) - rawWTu;
-        float invW2 = m / w2;
-        _correctedU = new float[w.Length];
+        var cu = new float[W.Length];
         float cWTu = 0f;
-        for (int i = 0; i < w.Length; i++)
+        for (int i = 0; i < W.Length; i++)
         {
-            float ui = U[i] + invW2 * W[i];
-            _correctedU[i] = ui;
+            // m * W[i] / w2, in that order: m / w2 alone overflows for tiny ||w||.
+            float ui = U[i] + m * W[i] / w2;
+            cu[i] = ui;
             cWTu += W[i] * ui;
         }
-        _wTu = cWTu;
+        wTu = cWTu;
+        return cu;
     }
 
     /// <inheritdoc />
@@ -75,7 +81,7 @@ public sealed class PlanarFlowTransform : ITransform
             throw new ArgumentException(
                 $"x.Length ({x.Length}) must be a multiple of D ({D}).", nameof(x));
         int batch = x.Length / D;
-        var u = _correctedU;
+        var u = CorrectedU(out _);
         var y = new float[x.Length];
         int dim = D;
         int wv = System.Numerics.Vector<float>.Count;
@@ -138,7 +144,7 @@ public sealed class PlanarFlowTransform : ITransform
         var ldj = new float[x.Length];
         int dim = D;
         float invD = 1f / dim;
-        float wTu = _wTu;
+        CorrectedU(out float wTu);
         int wv = System.Numerics.Vector<float>.Count;
         bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && dim >= wv;
         for (int b = 0; b < batch; b++)
@@ -186,7 +192,7 @@ public sealed class PlanarFlowTransform : ITransform
         if (logProbBase.Length != batch)
             throw new ArgumentException($"logProbBase.Length ({logProbBase.Length}) must equal batch ({batch}).", nameof(logProbBase));
         int dim = D;
-        float wTu = _wTu;
+        CorrectedU(out float wTu);
         var lp = new float[batch];
         int wv = System.Numerics.Vector<float>.Count;
         bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && dim >= wv;

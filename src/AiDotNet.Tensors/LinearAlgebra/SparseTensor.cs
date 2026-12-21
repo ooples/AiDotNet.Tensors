@@ -802,8 +802,8 @@ public partial class SparseTensor<T> : Tensor<T>
     {
         var dense = new Tensor<T>(new[] { Rows, Columns });
         if (NonZeroCount == 0) return dense;
-        if (typeof(T) == typeof(float)) { ToDenseFloat(dense); return dense; }
-        if (typeof(T) == typeof(double)) { ToDenseDouble(dense); return dense; }
+        if (typeof(T) == typeof(float)) { ValidateDenseCoordinates(); ToDenseFloat(dense); return dense; }
+        if (typeof(T) == typeof(double)) { ValidateDenseCoordinates(); ToDenseDouble(dense); return dense; }
 
         var ops = MathHelper.GetNumericOperations<T>();
 
@@ -957,7 +957,7 @@ public partial class SparseTensor<T> : Tensor<T>
         for (int idx = 0; idx < total; idx++)
         {
             float v = Unsafe.Add(ref src, idx);
-            if (Math.Abs(v) > tolerance) nnz++;
+            if (!(Math.Abs(v) <= tolerance)) nnz++;
         }
         var rowIndices = new int[nnz];
         var colIndices = new int[nnz];
@@ -969,7 +969,7 @@ public partial class SparseTensor<T> : Tensor<T>
             for (int j = 0; j < cols; j++)
             {
                 float v = Unsafe.Add(ref src, rowBase + j);
-                if (Math.Abs(v) > tolerance)
+                if (!(Math.Abs(v) <= tolerance))
                 {
                     rowIndices[pos] = i;
                     colIndices[pos] = j;
@@ -991,7 +991,7 @@ public partial class SparseTensor<T> : Tensor<T>
         for (int idx = 0; idx < total; idx++)
         {
             double v = Unsafe.Add(ref src, idx);
-            if (Math.Abs(v) > tolerance) nnz++;
+            if (!(Math.Abs(v) <= tolerance)) nnz++;
         }
         var rowIndices = new int[nnz];
         var colIndices = new int[nnz];
@@ -1003,7 +1003,7 @@ public partial class SparseTensor<T> : Tensor<T>
             for (int j = 0; j < cols; j++)
             {
                 double v = Unsafe.Add(ref src, rowBase + j);
-                if (Math.Abs(v) > tolerance)
+                if (!(Math.Abs(v) <= tolerance))
                 {
                     rowIndices[pos] = i;
                     colIndices[pos] = j;
@@ -1163,6 +1163,72 @@ public partial class SparseTensor<T> : Tensor<T>
         {
             ArrayPool<long>.Shared.Return(keys);
             ArrayPool<int>.Shared.Return(perm);
+        }
+    }
+
+    /// <summary>
+    /// The typed materializers write through unchecked refs, so every pointer and coordinate is
+    /// checked against the shape first. Index arrays are public and mutable, so this runs on every
+    /// call rather than once at construction. A column (or row) index is checked against its own
+    /// axis, not only against the flattened size, so it cannot alias into a neighboring row.
+    /// </summary>
+    private void ValidateDenseCoordinates()
+    {
+        int nnzValues = DataVector.Length;
+        switch (Format)
+        {
+            case SparseStorageFormat.Coo:
+                if (RowIndices.Length < nnzValues || ColumnIndices.Length < nnzValues)
+                    throw new InvalidOperationException("COO index arrays are shorter than the value array.");
+                for (int i = 0; i < nnzValues; i++)
+                {
+                    CheckIndex(RowIndices[i], Rows, "row");
+                    CheckIndex(ColumnIndices[i], Columns, "column");
+                }
+                break;
+            case SparseStorageFormat.Csr:
+                CheckPointers(RowPointers, Rows, nnzValues, ColumnIndices.Length, 1);
+                for (int p = 0; p < RowPointers[Rows]; p++) CheckIndex(ColumnIndices[p], Columns, "column");
+                break;
+            case SparseStorageFormat.Csc:
+                CheckPointers(ColumnPointers, Columns, nnzValues, RowIndices.Length, 1);
+                for (int p = 0; p < ColumnPointers[Columns]; p++) CheckIndex(RowIndices[p], Rows, "row");
+                break;
+            case SparseStorageFormat.Bsr:
+            {
+                int blockRows = Rows / BlockRowSize, blockCols = Columns / BlockColSize;
+                CheckPointers(RowPointers, blockRows, nnzValues, ColumnIndices.Length, BlockRowSize * BlockColSize);
+                for (int p = 0; p < RowPointers[blockRows]; p++) CheckIndex(ColumnIndices[p], blockCols, "block column");
+                break;
+            }
+            case SparseStorageFormat.Bsc:
+            {
+                int blockRows = Rows / BlockRowSize, blockCols = Columns / BlockColSize;
+                CheckPointers(ColumnPointers, blockCols, nnzValues, RowIndices.Length, BlockRowSize * BlockColSize);
+                for (int p = 0; p < ColumnPointers[blockCols]; p++) CheckIndex(RowIndices[p], blockRows, "block row");
+                break;
+            }
+        }
+
+        static void CheckIndex(int idx, int bound, string what)
+        {
+            if ((uint)idx >= (uint)bound)
+                throw new InvalidOperationException($"Sparse {what} index {idx} is outside [0, {bound}).");
+        }
+
+        static void CheckPointers(int[] ptr, int outer, int nnzValues, int indexLength, int valuesPerEntry)
+        {
+            if (ptr.Length < outer + 1)
+                throw new InvalidOperationException($"Sparse pointer array has {ptr.Length} entries; expected {outer + 1}.");
+            if (ptr[0] < 0)
+                throw new InvalidOperationException("Sparse pointer array must start at a non-negative offset.");
+            for (int i = 0; i < outer; i++)
+                if (ptr[i + 1] < ptr[i])
+                    throw new InvalidOperationException("Sparse pointer array must be non-decreasing.");
+            long last = ptr[outer];
+            if (last > indexLength || last * valuesPerEntry > nnzValues)
+                throw new InvalidOperationException(
+                    $"Sparse pointer array ends at {last}, past the index ({indexLength}) or value ({nnzValues}) storage.");
         }
     }
 

@@ -317,8 +317,11 @@ public sealed class PoincareBallManifold<T>
         double invDenom = 1.0 / SafeDenomD(1.0 + cxy2 + c * c * b2 * p2);
         double sb = -(1.0 + cxy2 + c * p2) * invDenom;
         double sp = (1.0 - c * b2) * invDenom;
-        double diff2 = sb * sb * b2 + 2.0 * sb * sp * bp + sp * sp * p2;
-        double norm = Math.Sqrt(Math.Max(0.0, diff2));
+        // Norm of the Möbius difference taken componentwise: the expanded form
+        // sb²|b|² + 2·sb·sp·(b·p) + sp²|p|² cancels catastrophically for nearby points.
+        double diff2 = 0.0;
+        for (int i = 0; i < n; i++) { double di = sb * bs[i] + sp * ps[i]; diff2 += di * di; }
+        double norm = Math.Sqrt(diff2);
         var res = new float[n];
         if (norm == 0.0) return (Vector<T>)(object)new Vector<float>(res);
         double lambda = 2.0 / SafeDenomD(1.0 - c * b2);
@@ -342,8 +345,11 @@ public sealed class PoincareBallManifold<T>
         double invDenom = 1.0 / SafeDenomD(1.0 + cxy2 + c * c * b2 * p2);
         double sb = -(1.0 + cxy2 + c * p2) * invDenom;
         double sp = (1.0 - c * b2) * invDenom;
-        double diff2 = sb * sb * b2 + 2.0 * sb * sp * bp + sp * sp * p2;
-        double norm = Math.Sqrt(Math.Max(0.0, diff2));
+        // Norm of the Möbius difference taken componentwise: the expanded form
+        // sb²|b|² + 2·sb·sp·(b·p) + sp²|p|² cancels catastrophically for nearby points.
+        double diff2 = 0.0;
+        for (int i = 0; i < n; i++) { double di = sb * bs[i] + sp * ps[i]; diff2 += di * di; }
+        double norm = Math.Sqrt(diff2);
         var res = new double[n];
         if (norm == 0.0) return (Vector<T>)(object)new Vector<double>(res);
         double lambda = 2.0 / SafeDenomD(1.0 - c * b2);
@@ -367,7 +373,10 @@ public sealed class PoincareBallManifold<T>
         double invDenom = 1.0 / SafeDenomD(1.0 + cxy2 + c * c * x2 * y2);
         double sx = -(1.0 + cxy2 + c * y2) * invDenom;
         double sy = (1.0 - c * x2) * invDenom;
-        double norm = Math.Sqrt(Math.Max(0.0, sx * sx * x2 + 2.0 * sx * sy * xy + sy * sy * y2));
+        // Componentwise, not the expanded quadratic form, which cancels for nearby points.
+        double diff2 = 0.0;
+        for (int i = 0; i < n; i++) { double di = sx * xs[i] + sy * ys[i]; diff2 += di * di; }
+        double norm = Math.Sqrt(diff2);
         double maxArg = 1.0 - 1e-10;
         double arg = Math.Max(-maxArg, Math.Min(maxArg, sqrtC * norm));
         float dist = (float)(2.0 * MathHelper.Atanh(arg) / sqrtC);
@@ -386,7 +395,10 @@ public sealed class PoincareBallManifold<T>
         double invDenom = 1.0 / SafeDenomD(1.0 + cxy2 + c * c * x2 * y2);
         double sx = -(1.0 + cxy2 + c * y2) * invDenom;
         double sy = (1.0 - c * x2) * invDenom;
-        double norm = Math.Sqrt(Math.Max(0.0, sx * sx * x2 + 2.0 * sx * sy * xy + sy * sy * y2));
+        // Componentwise, not the expanded quadratic form, which cancels for nearby points.
+        double diff2 = 0.0;
+        for (int i = 0; i < n; i++) { double di = sx * xs[i] + sy * ys[i]; diff2 += di * di; }
+        double norm = Math.Sqrt(diff2);
         double maxArg = 1.0 - 1e-10;
         double arg = Math.Max(-maxArg, Math.Min(maxArg, sqrtC * norm));
         double dist = 2.0 * MathHelper.Atanh(arg) / sqrtC;

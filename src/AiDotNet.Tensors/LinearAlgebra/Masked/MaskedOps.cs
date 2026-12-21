@@ -319,7 +319,8 @@ public static class MaskedOps
             int baseIdx = b << 3;
             if (mb == 0xFF)
             {
-                acc += Unsafe.Add(ref sRef, baseIdx) + Unsafe.Add(ref sRef, baseIdx + 1)
+                // Left-to-right into acc, as the scalar loop does: a byte-local subtotal can overflow.
+                acc = acc + Unsafe.Add(ref sRef, baseIdx) + Unsafe.Add(ref sRef, baseIdx + 1)
                      + Unsafe.Add(ref sRef, baseIdx + 2) + Unsafe.Add(ref sRef, baseIdx + 3)
                      + Unsafe.Add(ref sRef, baseIdx + 4) + Unsafe.Add(ref sRef, baseIdx + 5)
                      + Unsafe.Add(ref sRef, baseIdx + 6) + Unsafe.Add(ref sRef, baseIdx + 7);
@@ -346,7 +347,8 @@ public static class MaskedOps
             int baseIdx = b << 3;
             if (mb == 0xFF)
             {
-                acc += Unsafe.Add(ref sRef, baseIdx) + Unsafe.Add(ref sRef, baseIdx + 1)
+                // Left-to-right into acc, as the scalar loop does: a byte-local subtotal can overflow.
+                acc = acc + Unsafe.Add(ref sRef, baseIdx) + Unsafe.Add(ref sRef, baseIdx + 1)
                      + Unsafe.Add(ref sRef, baseIdx + 2) + Unsafe.Add(ref sRef, baseIdx + 3)
                      + Unsafe.Add(ref sRef, baseIdx + 4) + Unsafe.Add(ref sRef, baseIdx + 5)
                      + Unsafe.Add(ref sRef, baseIdx + 6) + Unsafe.Add(ref sRef, baseIdx + 7);

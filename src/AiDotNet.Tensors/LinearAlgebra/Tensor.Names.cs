@@ -113,7 +113,8 @@ public partial class Tensor<T>
             }
         }
         int rank = Rank;
-        var current = _names;
+        // A rank-0 tensor has no dimensions to name, so its null name list counts as fully named.
+        var current = _names ?? (rank == 0 ? Array.Empty<string?>() : null);
         if (current is null)
             throw new InvalidOperationException("align_to needs every dimension of the tensor named.");
         for (int d = 0; d < rank; d++)
@@ -252,7 +253,7 @@ public partial class Tensor<T>
     public Tensor<T> AlignAs(Tensor<T> other)
     {
         if (other is null) throw new ArgumentNullException(nameof(other));
-        var otherNames = other._names;
+        var otherNames = other._names ?? (other.Rank == 0 ? Array.Empty<string?>() : null);
         if (otherNames is null)
             throw new InvalidOperationException("align_as needs every dimension of the other tensor named.");
         var order = new string[otherNames.Length];
@@ -276,7 +277,7 @@ public partial class Tensor<T>
         var widest = tensors[0];
         for (int i = 1; i < tensors.Length; i++)
             if (tensors[i].Rank > widest.Rank) widest = tensors[i];
-        var widestNames = widest._names;
+        var widestNames = widest._names ?? (widest.Rank == 0 ? Array.Empty<string?>() : null);
         if (widestNames is null)
             throw new InvalidOperationException("align_tensors needs every dimension named.");
         var order = new string[widestNames.Length];

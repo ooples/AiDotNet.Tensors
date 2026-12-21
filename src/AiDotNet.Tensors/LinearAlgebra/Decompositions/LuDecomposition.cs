@@ -153,8 +153,8 @@ internal static class LuDecomposition
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         // Managed Doolittle with partial pivoting over T ∈ {float, double}.
-        // Ops operate on generic T via a tiny numeric helper; the hot path runs
-        // through GetRef/SetRef which the JIT inlines for primitive types.
+        // float and double run the typed kernels FactorSingleFloat / FactorSingleDouble;
+        // every other T goes through GenericLinalg<T>.LuFactor.
         int k = Math.Min(m, n);
 
         // Try LAPACK native tier first (always false today, but the dispatch is
@@ -175,56 +175,11 @@ internal static class LuDecomposition
             return;
         }
 
-        // Managed reference.
+        // Managed kernels: T is float or double here (every other type returned above).
         if (a is float[] af)
-        {
             FactorSingleFloat(af, offA, piv, offPiv, m, n, k);
-            return;
-        }
-        if (a is double[] ad)
-        {
-            FactorSingleDouble(ad, offA, piv, offPiv, m, n, k);
-            return;
-        }
-        for (int j = 0; j < k; j++)
-        {
-            // Find pivot row in column j, starting at row j.
-            int pivRow = j;
-            double maxAbs = Math.Abs(ToDouble(a[offA + j * n + j]));
-            for (int i = j + 1; i < m; i++)
-            {
-                double v = Math.Abs(ToDouble(a[offA + i * n + j]));
-                if (v > maxAbs) { maxAbs = v; pivRow = i; }
-            }
-            piv[offPiv + j] = pivRow;
-
-            // Row swap if needed.
-            if (pivRow != j)
-            {
-                for (int c = 0; c < n; c++)
-                {
-                    (a[offA + pivRow * n + c], a[offA + j * n + c]) =
-                        (a[offA + j * n + c], a[offA + pivRow * n + c]);
-                }
-            }
-
-            // Skip update if pivot is zero (singular — caller detects via Solve).
-            double pivVal = ToDouble(a[offA + j * n + j]);
-            if (pivVal == 0.0) continue;
-
-            // Scale column below pivot.
-            for (int i = j + 1; i < m; i++)
-            {
-                double factor = ToDouble(a[offA + i * n + j]) / pivVal;
-                a[offA + i * n + j] = FromDouble<T>(factor);
-                // Trailing submatrix update.
-                for (int c = j + 1; c < n; c++)
-                {
-                    double updated = ToDouble(a[offA + i * n + c]) - factor * ToDouble(a[offA + j * n + c]);
-                    a[offA + i * n + c] = FromDouble<T>(updated);
-                }
-            }
-        }
+        else
+            FactorSingleDouble((double[])(object)a, offA, piv, offPiv, m, n, k);
     }
 
     private static void FactorSingleFloat(float[] a, int offA, int[] piv, int offPiv, int m, int n, int k)
@@ -287,11 +242,13 @@ internal static class LuDecomposition
             double pivVal = a[rowJ + j];
             if (pivVal == 0.0) continue;
             double invPiv = 1.0 / pivVal;
+            // A subnormal pivot has no finite reciprocal; divide directly then (0 * inf = NaN).
+            bool divide = double.IsInfinity(invPiv);
 
             for (int i = j + 1; i < m; i++)
             {
                 int rowI = offA + i * n;
-                double factor = a[rowI + j] * invPiv;
+                double factor = divide ? a[rowI + j] / pivVal : a[rowI + j] * invPiv;
                 a[rowI + j] = factor;
                 for (int c = j + 1; c < n; c++)
                     a[rowI + c] -= factor * a[rowJ + c];

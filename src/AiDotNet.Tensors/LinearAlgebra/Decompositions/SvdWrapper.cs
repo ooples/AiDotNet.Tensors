@@ -57,10 +57,12 @@ internal static class SvdWrapper
         int sStride = k;
         int vhStride = vRows * n;
 
-        if (batch == 0 || m == 0 || n == 0)
+        // With an empty factor dimension and fullMatrices, the non-empty U (m×m) or Vh (n×n) must
+        // still be orthonormal: let the generic path below complete it.
+        if (batch == 0 || (k == 0 && !fullMatrices))
             return (U, S, Vh);
 
-        if (inData is float[] srcF && uData is float[] uF && sData is float[] sF && vhData is float[] vhF)
+        if (k > 0 && inData is float[] srcF && uData is float[] uF && sData is float[] sF && vhData is float[] vhF)
         {
             var a = ArrayPool<double>.Shared.Rent(inStride);
             var uD = ArrayPool<double>.Shared.Rent(uStride);
