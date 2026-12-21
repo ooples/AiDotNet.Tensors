@@ -125,7 +125,7 @@ public class CpuGeneralAndServingWave46Tests
         byte[] fBytes = engine.TensorToBytes(fT, NumericStorageType.Float32, littleEndian: true);
         Assert.Equal(fArr.Length * 4, fBytes.Length);
         for (int i = 0; i < fArr.Length; i++)
-            Assert.Equal(BitConverter.ToInt32(BitConverter.GetBytes(fArr[i]), 0), BitConverter.ToInt32(fBytes, i * 4));
+            Assert.Equal(TestHelpers.MathCompat.SingleToInt32Bits(fArr[i]), BitConverter.ToInt32(fBytes, i * 4));
 
         var iArr = new int[] { int.MinValue, -1, 0, 42, int.MaxValue };
         var iT = new Tensor<int>(iArr, new[] { iArr.Length });

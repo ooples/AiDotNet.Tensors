@@ -160,7 +160,9 @@ public sealed class CpuGeneralAndServingWave53Tests
         }
         finally
         {
-            AutotuneCache.CachePath = prev;
+            // Restore without pinning: assigning prev back would make it an explicit setting that overrides the
+            // AIDOTNET_AUTOTUNE_CACHE_PATH redirect later tests rely on, sending them to the shared home cache.
+            AutotuneCache.CachePathOption.SetOrClear(prev);
             if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
         }
     }

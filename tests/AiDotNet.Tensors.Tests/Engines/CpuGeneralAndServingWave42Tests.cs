@@ -49,35 +49,54 @@ public sealed class CpuGeneralAndServingWave42Tests
     }
 
 #if NET7_0_OR_GREATER
-    [Theory]
-    [InlineData(16)]
-    [InlineData(256)]
-    [InlineData(1024)]
-    public void FftSimdKernels_Radix2Stage_RoundTripForwardInverse(int n)
+    [SkippableTheory]
+    [InlineData(16, false)]
+    [InlineData(256, false)]
+    [InlineData(1024, false)]
+    [InlineData(16, true)]
+    [InlineData(1024, true)]
+    public void FftSimdKernels_Radix2Stage_MatchesScalarButterfly(int n, bool inverse)
     {
+        // Every SIMD stage path needs at least SSE2; elsewhere TryRadix2Stage correctly declines.
+        Skip.IfNot(FftSimdKernels.Sse2Supported, "no x86 SIMD on this runtime");
+
         var rng = new Random(77);
         var buf = new double[2 * n];
-        var orig = new double[2 * n];
-        for (int i = 0; i < 2 * n; i++)
-        {
-            buf[i] = rng.NextDouble() * 2.0 - 1.0;
-            orig[i] = buf[i];
-        }
+        for (int i = 0; i < 2 * n; i++) buf[i] = rng.NextDouble() * 2.0 - 1.0;
+        var reference = (double[])buf.Clone();
 
-        // Run radix-2 forward + inverse stages directly via FftSimdKernels
-        unsafe
+        // Stage sizes 4, 8, ..., n (powers of 2 >= 4 hit Vector128/256/512), each checked against an
+        // independent scalar radix-2 butterfly with directly evaluated twiddles.
+        for (int stage = 4; stage <= n; stage <<= 1)
         {
-            fixed (double* p = buf)
+            unsafe
             {
-                // Stage sizes 4, 8, ..., n (powers of 2 >= 4 hit Vector128/256/512)
-                for (int stage = 4; stage <= n; stage <<= 1)
-                    Assert.True(FftSimdKernels.TryRadix2Stage(p, n, stage, inverse: false));
-                // Verify finite outputs
-                for (int i = 0; i < 2 * n; i++)
-                {
-                    Assert.False(double.IsNaN(buf[i]));
-                    Assert.False(double.IsInfinity(buf[i]));
-                }
+                fixed (double* p = buf)
+                    Assert.True(FftSimdKernels.TryRadix2Stage(p, n, stage, inverse));
+            }
+            ScalarRadix2Stage(reference, n, stage, inverse);
+            for (int i = 0; i < 2 * n; i++)
+                Assert.True(Math.Abs(buf[i] - reference[i]) <= 1e-9 * (1.0 + Math.Abs(reference[i])),
+                    $"stage {stage}, index {i}: SIMD {buf[i]} vs scalar {reference[i]}");
+        }
+    }
+
+    private static void ScalarRadix2Stage(double[] buf, int n, int stageSize, bool inverse)
+    {
+        int half = stageSize / 2;
+        double sign = inverse ? 1.0 : -1.0;
+        for (int start = 0; start < n; start += stageSize)
+        {
+            for (int k = 0; k < half; k++)
+            {
+                double angle = sign * 2.0 * Math.PI * k / stageSize;
+                double wRe = Math.Cos(angle), wIm = Math.Sin(angle);
+                int e = 2 * (start + k), o = 2 * (start + k + half);
+                double tRe = wRe * buf[o] - wIm * buf[o + 1];
+                double tIm = wRe * buf[o + 1] + wIm * buf[o];
+                double eRe = buf[e], eIm = buf[e + 1];
+                buf[e] = eRe + tRe; buf[e + 1] = eIm + tIm;
+                buf[o] = eRe - tRe; buf[o + 1] = eIm - tIm;
             }
         }
     }
@@ -134,12 +153,13 @@ public sealed class CpuGeneralAndServingWave42Tests
         var fd = new Float8E4M3[n];
         for (int i = 0; i < n; i++)
         {
-            fx[i] = fp8Ops.FromFloat((i % 9) * 0.25f);
+            fx[i] = fp8Ops.FromFloat(((i % 9) - 4) * 0.25f);   // -1 .. 1 in quarter steps, all exact in E4M3
             fy[i] = fp8Ops.FromFloat(0.5f);
         }
         fp8Ops.Add(fx, fy, fd);
+        for (int i = 0; i < n; i++) Assert.Equal(((i % 9) - 4) * 0.25f + 0.5f, fp8Ops.ToFloat(fd[i]));
         fp8Ops.Abs(fx, fd);
-        for (int i = 0; i < n; i++) Assert.True(fp8Ops.ToFloat(fd[i]) >= 0f);
+        for (int i = 0; i < n; i++) Assert.Equal(Math.Abs(((i % 9) - 4) * 0.25f), fp8Ops.ToFloat(fd[i]));
 
         var eye = Matrix<float>.CreateIdentityMatrix(32);
         for (int r = 0; r < 32; r++)
