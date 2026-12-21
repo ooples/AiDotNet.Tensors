@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Interfaces;
@@ -48,14 +49,14 @@ public static partial class BlasManaged
         // typed β-scale); the generic INumericOperations path is kept for other types.
         if (typeof(T) == typeof(float))
         {
-            GbmvFloat(transA, m, n, kl, ku, (float)(object)alpha, MemoryMarshal.Cast<T, float>(a), lda,
-                MemoryMarshal.Cast<T, float>(x), incx, (float)(object)beta, MemoryMarshal.Cast<T, float>(y), incy, lenY);
+            GbmvFloat(transA, m, n, kl, ku, Unsafe.As<T, float>(ref alpha), MemoryMarshal.Cast<T, float>(a), lda,
+                MemoryMarshal.Cast<T, float>(x), incx, Unsafe.As<T, float>(ref beta), MemoryMarshal.Cast<T, float>(y), incy, lenY);
             return;
         }
         if (typeof(T) == typeof(double))
         {
-            GbmvDouble(transA, m, n, kl, ku, (double)(object)alpha, MemoryMarshal.Cast<T, double>(a), lda,
-                MemoryMarshal.Cast<T, double>(x), incx, (double)(object)beta, MemoryMarshal.Cast<T, double>(y), incy, lenY);
+            GbmvDouble(transA, m, n, kl, ku, Unsafe.As<T, double>(ref alpha), MemoryMarshal.Cast<T, double>(a), lda,
+                MemoryMarshal.Cast<T, double>(x), incx, Unsafe.As<T, double>(ref beta), MemoryMarshal.Cast<T, double>(y), incy, lenY);
             return;
         }
 
@@ -108,26 +109,89 @@ public static partial class BlasManaged
         ReadOnlySpan<float> a, int lda, ReadOnlySpan<float> x, int incx, float beta,
         Span<float> y, int incy, int lenY)
     {
-        if (beta != 1f)
+        if (beta == 0f)
+        {
+            if (incy == 1) y.Slice(0, lenY).Clear();
+            else for (int o = 0; o < lenY; o++) y[o * incy] = 0f;
+        }
+        else if (beta != 1f)
+        {
             for (int o = 0; o < lenY; o++) y[o * incy] *= beta;
+        }
         if (!transA)
-            for (int i = 0; i < m; i++)
+        {
+            // Column-major band layout: column j is contiguous in memory, so iterate by column j for cache locality!
+            // Accumulate A·x column by column, then apply alpha once: pre-scaling x by alpha can underflow
+            // a product that alpha·(A·x) represents. With alpha == 1 and unit stride, accumulate straight into y.
+            float[]? rented = alpha == 1f && incy == 1 ? null : ArrayPool<float>.Shared.Rent(m);
+            Span<float> acc = rented is null ? y.Slice(0, m) : rented.AsSpan(0, m);
+            if (rented is not null) acc.Clear();
+            try
             {
-                int jlo = Math.Max(0, i - kl), jhi = Math.Min(n - 1, i + ku);
-                float acc = 0f;
-                for (int j = jlo; j <= jhi; j++)
-                    acc += a[j * lda + (ku - j + i)] * x[j * incx];
-                y[i * incy] += alpha * acc;
+                for (int j = 0; j < n; j++)
+                {
+                    float xj = x[j * incx];
+                    if (xj == 0f) continue;
+                    int ilo = Math.Max(0, j - ku), ihi = Math.Min(m - 1, j + kl);
+                    if (ihi < ilo) continue; // band column lies outside the m rows
+                    int colOff = j * lda + (ku - j);
+                    int len = ihi - ilo + 1;
+                    var aCol = a.Slice(colOff + ilo, len);
+                    var ySlice = acc.Slice(ilo, len);
+                    int idx = 0;
+#if NET5_0_OR_GREATER
+                    if (System.Numerics.Vector.IsHardwareAccelerated && len >= System.Numerics.Vector<float>.Count)
+                    {
+                        int w = System.Numerics.Vector<float>.Count;
+                        var vx = new System.Numerics.Vector<float>(xj);
+                        for (; idx <= len - w; idx += w)
+                            (new System.Numerics.Vector<float>(ySlice.Slice(idx)) + vx * new System.Numerics.Vector<float>(aCol.Slice(idx))).CopyTo(ySlice.Slice(idx));
+                    }
+#endif
+                    for (; idx < len; idx++) ySlice[idx] += xj * aCol[idx];
+                }
+                if (rented is not null)
+                {
+                    for (int i = 0; i < m; i++) y[i * incy] += alpha * acc[i];
+                }
             }
+            finally
+            {
+                if (rented is not null) ArrayPool<float>.Shared.Return(rented);
+            }
+        }
         else
+        {
             for (int j = 0; j < n; j++)
             {
                 int ilo = Math.Max(0, j - ku), ihi = Math.Min(m - 1, j + kl);
+                int colOff = j * lda + (ku - j);
                 float acc = 0f;
-                for (int i = ilo; i <= ihi; i++)
-                    acc += a[j * lda + (ku - j + i)] * x[i * incx];
+                if (incx == 1 && ihi >= ilo)
+                {
+                    int len = ihi - ilo + 1;
+                    var aCol = a.Slice(colOff + ilo, len);
+                    var xSlice = x.Slice(ilo, len);
+                    int idx = 0;
+#if NET5_0_OR_GREATER
+                    if (System.Numerics.Vector.IsHardwareAccelerated && len >= System.Numerics.Vector<float>.Count)
+                    {
+                        int w = System.Numerics.Vector<float>.Count;
+                        var vacc = System.Numerics.Vector<float>.Zero;
+                        for (; idx <= len - w; idx += w)
+                            vacc += new System.Numerics.Vector<float>(aCol.Slice(idx)) * new System.Numerics.Vector<float>(xSlice.Slice(idx));
+                        acc = System.Numerics.Vector.Dot(vacc, System.Numerics.Vector<float>.One);
+                    }
+#endif
+                    for (; idx < len; idx++) acc += aCol[idx] * xSlice[idx];
+                }
+                else
+                {
+                    for (int i = ilo; i <= ihi; i++) acc += a[colOff + i] * x[i * incx];
+                }
                 y[j * incy] += alpha * acc;
             }
+        }
     }
 
     [MethodImpl(Hot)]
@@ -136,25 +200,87 @@ public static partial class BlasManaged
         ReadOnlySpan<double> a, int lda, ReadOnlySpan<double> x, int incx, double beta,
         Span<double> y, int incy, int lenY)
     {
-        if (beta != 1.0)
+        if (beta == 0.0)
+        {
+            if (incy == 1) y.Slice(0, lenY).Clear();
+            else for (int o = 0; o < lenY; o++) y[o * incy] = 0.0;
+        }
+        else if (beta != 1.0)
+        {
             for (int o = 0; o < lenY; o++) y[o * incy] *= beta;
+        }
         if (!transA)
-            for (int i = 0; i < m; i++)
+        {
+            // Accumulate A·x column by column, then apply alpha once: pre-scaling x by alpha can underflow
+            // a product that alpha·(A·x) represents. With alpha == 1 and unit stride, accumulate straight into y.
+            double[]? rented = alpha == 1.0 && incy == 1 ? null : ArrayPool<double>.Shared.Rent(m);
+            Span<double> acc = rented is null ? y.Slice(0, m) : rented.AsSpan(0, m);
+            if (rented is not null) acc.Clear();
+            try
             {
-                int jlo = Math.Max(0, i - kl), jhi = Math.Min(n - 1, i + ku);
-                double acc = 0.0;
-                for (int j = jlo; j <= jhi; j++)
-                    acc += a[j * lda + (ku - j + i)] * x[j * incx];
-                y[i * incy] += alpha * acc;
+                for (int j = 0; j < n; j++)
+                {
+                    double xj = x[j * incx];
+                    if (xj == 0.0) continue;
+                    int ilo = Math.Max(0, j - ku), ihi = Math.Min(m - 1, j + kl);
+                    if (ihi < ilo) continue; // band column lies outside the m rows
+                    int colOff = j * lda + (ku - j);
+                    int len = ihi - ilo + 1;
+                    var aCol = a.Slice(colOff + ilo, len);
+                    var ySlice = acc.Slice(ilo, len);
+                    int idx = 0;
+#if NET5_0_OR_GREATER
+                    if (System.Numerics.Vector.IsHardwareAccelerated && len >= System.Numerics.Vector<double>.Count)
+                    {
+                        int w = System.Numerics.Vector<double>.Count;
+                        var vx = new System.Numerics.Vector<double>(xj);
+                        for (; idx <= len - w; idx += w)
+                            (new System.Numerics.Vector<double>(ySlice.Slice(idx)) + vx * new System.Numerics.Vector<double>(aCol.Slice(idx))).CopyTo(ySlice.Slice(idx));
+                    }
+#endif
+                    for (; idx < len; idx++) ySlice[idx] += xj * aCol[idx];
+                }
+                if (rented is not null)
+                {
+                    for (int i = 0; i < m; i++) y[i * incy] += alpha * acc[i];
+                }
             }
+            finally
+            {
+                if (rented is not null) ArrayPool<double>.Shared.Return(rented);
+            }
+        }
         else
+        {
             for (int j = 0; j < n; j++)
             {
                 int ilo = Math.Max(0, j - ku), ihi = Math.Min(m - 1, j + kl);
+                int colOff = j * lda + (ku - j);
                 double acc = 0.0;
-                for (int i = ilo; i <= ihi; i++)
-                    acc += a[j * lda + (ku - j + i)] * x[i * incx];
+                if (incx == 1 && ihi >= ilo)
+                {
+                    int len = ihi - ilo + 1;
+                    var aCol = a.Slice(colOff + ilo, len);
+                    var xSlice = x.Slice(ilo, len);
+                    int idx = 0;
+#if NET5_0_OR_GREATER
+                    if (System.Numerics.Vector.IsHardwareAccelerated && len >= System.Numerics.Vector<double>.Count)
+                    {
+                        int w = System.Numerics.Vector<double>.Count;
+                        var vacc = System.Numerics.Vector<double>.Zero;
+                        for (; idx <= len - w; idx += w)
+                            vacc += new System.Numerics.Vector<double>(aCol.Slice(idx)) * new System.Numerics.Vector<double>(xSlice.Slice(idx));
+                        acc = System.Numerics.Vector.Dot(vacc, System.Numerics.Vector<double>.One);
+                    }
+#endif
+                    for (; idx < len; idx++) acc += aCol[idx] * xSlice[idx];
+                }
+                else
+                {
+                    for (int i = ilo; i <= ihi; i++) acc += a[colOff + i] * x[i * incx];
+                }
                 y[j * incy] += alpha * acc;
             }
+        }
     }
 }

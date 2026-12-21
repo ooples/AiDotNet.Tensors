@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using AiDotNet.Tensors.Distributions.Helpers;
 
@@ -222,22 +223,28 @@ public static class KLDivergence
     private static float[] KlDirichletDirichlet(DirichletDistribution p, DirichletDistribution q)
     {
         if (p.BatchSize != q.BatchSize || p.K != q.K) throw new ArgumentException();
-        var kl = new float[p.BatchSize];
-        for (int b = 0; b < p.BatchSize; b++)
+        int batch = p.BatchSize;
+        int k = p.K;
+        var pConc = p.Concentration;
+        var qConc = q.Concentration;
+        var kl = new float[batch];
+        for (int b = 0; b < batch; b++)
         {
+            int off = b * k;
             float a0p = 0f, a0q = 0f;
-            for (int i = 0; i < p.K; i++)
+            for (int i = 0; i < k; i++)
             {
-                a0p += p.Concentration[b * p.K + i];
-                a0q += q.Concentration[b * p.K + i];
+                a0p += pConc[off + i];
+                a0q += qConc[off + i];
             }
+            float digA0p = SpecialFunctions.Digamma(a0p);
             float term = SpecialFunctions.Lgamma(a0p) - SpecialFunctions.Lgamma(a0q);
-            for (int i = 0; i < p.K; i++)
+            for (int i = 0; i < k; i++)
             {
-                float ap = p.Concentration[b * p.K + i];
-                float aq = q.Concentration[b * p.K + i];
+                float ap = pConc[off + i];
+                float aq = qConc[off + i];
                 term += SpecialFunctions.Lgamma(aq) - SpecialFunctions.Lgamma(ap)
-                      + (ap - aq) * (SpecialFunctions.Digamma(ap) - SpecialFunctions.Digamma(a0p));
+                      + (ap - aq) * (SpecialFunctions.Digamma(ap) - digA0p);
             }
             kl[b] = term;
         }
@@ -268,44 +275,61 @@ public static class KLDivergence
     private static float[] KlMvnMvn(MultivariateNormalDistribution p, MultivariateNormalDistribution q)
     {
         if (p.BatchSize != q.BatchSize || p.D != q.D) throw new ArgumentException();
-        var kl = new float[p.BatchSize];
-        var diff = new float[p.D];
-        var sol = new float[p.D];
-        for (int b = 0; b < p.BatchSize; b++)
+        int batch = p.BatchSize;
+        int d = p.D;
+        int d2 = d * d;
+        var pLoc = p.Loc;
+        var qLoc = q.Loc;
+        var pChol = p.CholeskyL;
+        var qChol = q.CholeskyL;
+        var kl = new float[batch];
+        var sol = ArrayPool<float>.Shared.Rent(d);
+        try
         {
-            // KL = 0.5 · ( tr(Σ_q⁻¹ Σ_p) + (μ_q − μ_p)ᵀ Σ_q⁻¹ (μ_q − μ_p) − D + log(|Σ_q| / |Σ_p|) )
-            float halfLogP = 0f, halfLogQ = 0f;
-            for (int i = 0; i < p.D; i++)
+            for (int b = 0; b < batch; b++)
             {
-                halfLogP += MathF.Log(p.CholeskyL[b * p.D * p.D + i * p.D + i]);
-                halfLogQ += MathF.Log(q.CholeskyL[b * p.D * p.D + i * p.D + i]);
-            }
-            // (μ_q - μ_p) and forward-substitute against L_q.
-            for (int i = 0; i < p.D; i++) diff[i] = p.Loc[b * p.D + i] - q.Loc[b * p.D + i];
-            for (int i = 0; i < p.D; i++)
-            {
-                float s = diff[i];
-                for (int j = 0; j < i; j++) s -= q.CholeskyL[b * p.D * p.D + i * p.D + j] * sol[j];
-                sol[i] = s / q.CholeskyL[b * p.D * p.D + i * p.D + i];
-            }
-            float quad = 0f;
-            for (int i = 0; i < p.D; i++) quad += sol[i] * sol[i];
-            // tr(Σ_q⁻¹ Σ_p): requires solving L_q · Y = L_p column-by-column then summing ‖Y_:i‖².
-            float trace = 0f;
-            for (int j = 0; j < p.D; j++)
-            {
-                // Y_:j satisfies L_q Y_:j = L_p_:j  (only j..D-1 entries non-zero in L_p_:j).
-                for (int i = 0; i < p.D; i++) sol[i] = 0f;
-                for (int i = 0; i < p.D; i++)
+                int vecOff = b * d;
+                int matOff = b * d2;
+                // KL = 0.5 · ( tr(Σ_q⁻¹ Σ_p) + (μ_q − μ_p)ᵀ Σ_q⁻¹ (μ_q − μ_p) − D + log(|Σ_q| / |Σ_p|) )
+                float halfLogP = 0f, halfLogQ = 0f;
+                for (int i = 0; i < d; i++)
                 {
-                    float rhs = i >= j ? p.CholeskyL[b * p.D * p.D + i * p.D + j] : 0f;
-                    float s = rhs;
-                    for (int k = 0; k < i; k++) s -= q.CholeskyL[b * p.D * p.D + i * p.D + k] * sol[k];
-                    sol[i] = s / q.CholeskyL[b * p.D * p.D + i * p.D + i];
+                    int diagIdx = matOff + i * d + i;
+                    halfLogP += MathF.Log(pChol[diagIdx]);
+                    halfLogQ += MathF.Log(qChol[diagIdx]);
                 }
-                for (int i = 0; i < p.D; i++) trace += sol[i] * sol[i];
+                // Forward-substitute L_q · sol = (μ_p - μ_q) directly without an extra diff array.
+                float quad = 0f;
+                for (int i = 0; i < d; i++)
+                {
+                    int rowOff = matOff + i * d;
+                    float s = pLoc[vecOff + i] - qLoc[vecOff + i];
+                    for (int j = 0; j < i; j++) s -= qChol[rowOff + j] * sol[j];
+                    float si = s / qChol[rowOff + i];
+                    sol[i] = si;
+                    quad += si * si;
+                }
+                // tr(Σ_q⁻¹ Σ_p): solve L_q · Y = L_p column-by-column; since L_p is lower-triangular,
+                // Y[0..j-1, j] == 0 identically, so start rows and inner sums at j.
+                float trace = 0f;
+                for (int j = 0; j < d; j++)
+                {
+                    for (int i = j; i < d; i++)
+                    {
+                        int rowOff = matOff + i * d;
+                        float s = pChol[rowOff + j];
+                        for (int k = j; k < i; k++) s -= qChol[rowOff + k] * sol[k];
+                        float si = s / qChol[rowOff + i];
+                        sol[i] = si;
+                        trace += si * si;
+                    }
+                }
+                kl[b] = 0.5f * (trace + quad - d) + halfLogQ - halfLogP;
             }
-            kl[b] = 0.5f * (trace + quad - p.D) + halfLogQ - halfLogP;
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(sol);
         }
         return kl;
     }

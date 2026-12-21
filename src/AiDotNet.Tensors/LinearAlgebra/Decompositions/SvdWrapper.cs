@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
@@ -56,9 +57,45 @@ internal static class SvdWrapper
         int sStride = k;
         int vhStride = vRows * n;
 
+        // With an empty factor dimension and fullMatrices, the non-empty U (m×m) or Vh (n×n) must
+        // still be orthonormal: let the generic path below complete it.
+        if (batch == 0 || (k == 0 && !fullMatrices))
+            return (U, S, Vh);
+
+        if (k > 0 && inData is float[] srcF && uData is float[] uF && sData is float[] sF && vhData is float[] vhF)
+        {
+            var a = ArrayPool<double>.Shared.Rent(inStride);
+            var uD = ArrayPool<double>.Shared.Rent(uStride);
+            var sD = ArrayPool<double>.Shared.Rent(sStride);
+            var vhD = ArrayPool<double>.Shared.Rent(vhStride);
+            try
+            {
+                for (int b = 0; b < batch; b++)
+                {
+                    int offSrc = b * inStride, offU = b * uStride, offS = b * sStride, offVh = b * vhStride;
+                    for (int i = 0; i < inStride; i++) a[i] = srcF[offSrc + i];
+                    Array.Clear(uD, 0, uStride);
+                    Array.Clear(sD, 0, sStride);
+                    Array.Clear(vhD, 0, vhStride);
+                    GenericLinalg<double>.Svd(a, 0, uD, 0, sD, 0, vhD, 0, m, n, uCols, vRows);
+                    for (int i = 0; i < uStride; i++) uF[offU + i] = (float)uD[i];
+                    for (int i = 0; i < k; i++) sF[offS + i] = (float)sD[i];
+                    for (int i = 0; i < vhStride; i++) vhF[offVh + i] = (float)vhD[i];
+                }
+            }
+            finally
+            {
+                ArrayPool<double>.Shared.Return(a);
+                ArrayPool<double>.Shared.Return(uD);
+                ArrayPool<double>.Shared.Return(sD);
+                ArrayPool<double>.Shared.Return(vhD);
+            }
+            return (U, S, Vh);
+        }
+
         for (int b = 0; b < batch; b++)
         {
-            FullSingle(inData, b * inStride, uData, b * uStride,
+            GenericLinalg<T>.Svd(inData, b * inStride, uData, b * uStride,
                 sData, b * sStride, vhData, b * vhStride, m, n, uCols, vRows);
         }
 
@@ -118,44 +155,11 @@ internal static class SvdWrapper
         for (int b = 0; b < batch; b++)
         {
             for (int i = 0; i < m; i++)
-                for (int j = 0; j < k; j++)
-                    uD[b * m * k + i * k + j] = uF[b * m * fullK + i * fullK + j];
-            for (int i = 0; i < k; i++)
-                sD[b * k + i] = sF[b * fullK + i];
-            for (int i = 0; i < k; i++)
-                for (int j = 0; j < n; j++)
-                    vhD[b * k * n + i * n + j] = vhF[b * fullK * n + i * n + j];
+                Array.Copy(uF, b * m * fullK + i * fullK, uD, b * m * k + i * k, k);
+            Array.Copy(sF, b * fullK, sD, b * k, k);
+            Array.Copy(vhF, b * fullK * n, vhD, b * k * n, k * n);
         }
 
         return (U, S, Vh);
-    }
-
-    private static void FullSingle<T>(
-        [ReadOnlyOperand] T[] src, int offSrc,
-        T[] u, int offU, T[] s, int offS, T[] vh, int offVh,
-        int m, int n, int uCols, int vRows)
-        where T : unmanaged, IEquatable<T>, IComparable<T>
-    {
-        // Every element type runs the one-sided Jacobi SVD (LAPACK gesvj's method), which works on A itself: the
-        // Gram route this replaced eigendecomposed AᵀA, squaring the condition number, so a singular value below
-        // about sqrt(eps)·σ_max came back as noise (9.2e-9 for the rank-2 [[.1,.2,.3],[.4,.5,.6],[.7,.8,.9]],
-        // whose third value is about 1e-17), which made rank and nullity tolerances wrong. float is widened to
-        // double for the iteration and rounded once.
-        if (src is float[] srcF && u is float[] uF && s is float[] sF && vh is float[] vhF)
-        {
-            int k = Math.Min(m, n);
-            var a = new double[m * n];
-            for (int i = 0; i < a.Length; i++) a[i] = srcF[offSrc + i];
-            var uD = new double[m * uCols];
-            var sD = new double[k];
-            var vhD = new double[vRows * n];
-            GenericLinalg<double>.Svd(a, 0, uD, 0, sD, 0, vhD, 0, m, n, uCols, vRows);
-            for (int i = 0; i < uD.Length; i++) uF[offU + i] = (float)uD[i];
-            for (int i = 0; i < k; i++) sF[offS + i] = (float)sD[i];
-            for (int i = 0; i < vhD.Length; i++) vhF[offVh + i] = (float)vhD[i];
-            return;
-        }
-
-        GenericLinalg<T>.Svd(src, offSrc, u, offU, s, offS, vh, offVh, m, n, uCols, vRows);
     }
 }

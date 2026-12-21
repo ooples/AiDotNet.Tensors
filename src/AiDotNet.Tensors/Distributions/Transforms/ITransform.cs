@@ -1,4 +1,6 @@
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Distributions.Constraints;
 
 namespace AiDotNet.Tensors.Distributions.Transforms;
@@ -55,15 +57,56 @@ public sealed class AffineTransform : ITransform
     /// <inheritdoc />
     public float[] Forward(float[] x)
     {
-        var y = new float[x.Length];
-        for (int i = 0; i < x.Length; i++) y[i] = Loc + Scale * x[i];
+        int n = x.Length;
+        var y = new float[n];
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+        {
+            int wv = System.Numerics.Vector<float>.Count;
+            var vLoc = new System.Numerics.Vector<float>(Loc);
+            var vScale = new System.Numerics.Vector<float>(Scale);
+            ref float xRef = ref MemoryMarshal.GetArrayDataReference(x);
+            ref float yRef = ref MemoryMarshal.GetArrayDataReference(y);
+            for (; i <= n - wv; i += wv)
+            {
+                var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref xRef, i)));
+                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref yRef, i)), vLoc + vScale * vx);
+            }
+        }
+#endif
+        for (; i < n; i++) y[i] = Loc + Scale * x[i];
         return y;
     }
     /// <inheritdoc />
     public float[] Inverse(float[] y)
     {
-        var x = new float[y.Length];
-        for (int i = 0; i < y.Length; i++) x[i] = (y[i] - Loc) / Scale;
+        int n = y.Length;
+        var x = new float[n];
+        float invScale = 1f / Scale;
+        // A subnormal scale has no finite reciprocal; divide directly in that case.
+        if (float.IsInfinity(invScale))
+        {
+            for (int k = 0; k < n; k++) x[k] = (y[k] - Loc) / Scale;
+            return x;
+        }
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+        {
+            int wv = System.Numerics.Vector<float>.Count;
+            var vLoc = new System.Numerics.Vector<float>(Loc);
+            var vInv = new System.Numerics.Vector<float>(invScale);
+            ref float yRef = ref MemoryMarshal.GetArrayDataReference(y);
+            ref float xRef = ref MemoryMarshal.GetArrayDataReference(x);
+            for (; i <= n - wv; i += wv)
+            {
+                var vy = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref yRef, i)));
+                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref xRef, i)), (vy - vLoc) * vInv);
+            }
+        }
+#endif
+        for (; i < n; i++) x[i] = (y[i] - Loc) * invScale;
         return x;
     }
     /// <inheritdoc />
@@ -71,7 +114,11 @@ public sealed class AffineTransform : ITransform
     {
         float v = MathF.Log(MathF.Abs(Scale));
         var r = new float[x.Length];
+#if NET5_0_OR_GREATER
+        Array.Fill(r, v);
+#else
         for (int i = 0; i < r.Length; i++) r[i] = v;
+#endif
         return r;
     }
 }
@@ -108,7 +155,7 @@ public sealed class ExpTransform : ITransform
     {
         // d(exp x)/dx = exp(x) = y. log|det| = x.
         var r = new float[x.Length];
-        for (int i = 0; i < r.Length; i++) r[i] = x[i];
+        Array.Copy(x, r, x.Length);
         return r;
     }
 }
@@ -222,16 +269,94 @@ public sealed class PowerTransform : ITransform
     /// <inheritdoc />
     public float[] Forward(float[] x)
     {
-        var y = new float[x.Length];
-        for (int i = 0; i < x.Length; i++) y[i] = MathF.Pow(x[i], Exponent);
+        int n = x.Length;
+        var y = new float[n];
+        if (Exponent == 2f)
+        {
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+            {
+                int wv = System.Numerics.Vector<float>.Count;
+                ref float xRef = ref MemoryMarshal.GetArrayDataReference(x);
+                ref float yRef = ref MemoryMarshal.GetArrayDataReference(y);
+                for (; i <= n - wv; i += wv)
+                {
+                    var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref xRef, i)));
+                    Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref yRef, i)), vx * vx);
+                }
+            }
+#endif
+            for (; i < n; i++) y[i] = x[i] * x[i];
+            return y;
+        }
+        if (Exponent == 0.5f)
+        {
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+            {
+                int wv = System.Numerics.Vector<float>.Count;
+                ref float xRef = ref MemoryMarshal.GetArrayDataReference(x);
+                ref float yRef = ref MemoryMarshal.GetArrayDataReference(y);
+                for (; i <= n - wv; i += wv)
+                {
+                    var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref xRef, i)));
+                    Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref yRef, i)), System.Numerics.Vector.SquareRoot(vx));
+                }
+            }
+#endif
+            for (; i < n; i++) y[i] = MathF.Sqrt(x[i]);
+            return y;
+        }
+        for (int i = 0; i < n; i++) y[i] = MathF.Pow(x[i], Exponent);
         return y;
     }
     /// <inheritdoc />
     public float[] Inverse(float[] y)
     {
-        var x = new float[y.Length];
+        int n = y.Length;
+        var x = new float[n];
+        if (Exponent == 2f)
+        {
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+            {
+                int wv = System.Numerics.Vector<float>.Count;
+                ref float yRef = ref MemoryMarshal.GetArrayDataReference(y);
+                ref float xRef = ref MemoryMarshal.GetArrayDataReference(x);
+                for (; i <= n - wv; i += wv)
+                {
+                    var vy = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref yRef, i)));
+                    Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref xRef, i)), System.Numerics.Vector.SquareRoot(vy));
+                }
+            }
+#endif
+            for (; i < n; i++) x[i] = MathF.Sqrt(y[i]);
+            return x;
+        }
+        if (Exponent == 0.5f)
+        {
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+            {
+                int wv = System.Numerics.Vector<float>.Count;
+                ref float yRef = ref MemoryMarshal.GetArrayDataReference(y);
+                ref float xRef = ref MemoryMarshal.GetArrayDataReference(x);
+                for (; i <= n - wv; i += wv)
+                {
+                    var vy = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref yRef, i)));
+                    Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref xRef, i)), vy * vy);
+                }
+            }
+#endif
+            for (; i < n; i++) x[i] = y[i] * y[i];
+            return x;
+        }
         float invExp = 1f / Exponent;
-        for (int i = 0; i < y.Length; i++) x[i] = MathF.Pow(y[i], invExp);
+        for (int i = 0; i < n; i++) x[i] = MathF.Pow(y[i], invExp);
         return x;
     }
     /// <inheritdoc />
@@ -294,7 +419,23 @@ public sealed class ComposeTransform : ITransform
         {
             var next = p.Forward(v);
             var ld = p.LogAbsDetJacobian(v, next);
-            for (int i = 0; i < sum.Length; i++) sum[i] += ld[i];
+            int n = sum.Length;
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+            {
+                int wv = System.Numerics.Vector<float>.Count;
+                ref float sRef = ref MemoryMarshal.GetArrayDataReference(sum);
+                ref float lRef = ref MemoryMarshal.GetArrayDataReference(ld);
+                for (; i <= n - wv; i += wv)
+                {
+                    var vs = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref sRef, i)));
+                    var vl = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref lRef, i)));
+                    Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref sRef, i)), vs + vl);
+                }
+            }
+#endif
+            for (; i < n; i++) sum[i] += ld[i];
             v = next;
         }
         return sum;

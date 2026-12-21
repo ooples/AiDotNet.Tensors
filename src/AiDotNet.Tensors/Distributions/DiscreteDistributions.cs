@@ -1,4 +1,6 @@
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Distributions.Constraints;
 using AiDotNet.Tensors.Distributions.Helpers;
 
@@ -67,7 +69,30 @@ public sealed class BernoulliDistribution : DistributionBase
     public override float[] Mean => (float[])_probs.Clone();
     /// <inheritdoc />
     public override float[] Variance
-    { get { var v = new float[BatchSize]; for (int i = 0; i < BatchSize; i++) v[i] = _probs[i] * (1f - _probs[i]); return v; } }
+    {
+        get
+        {
+            int n = BatchSize;
+            var v = new float[n];
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+            {
+                int wv = System.Numerics.Vector<float>.Count;
+                var vOne = System.Numerics.Vector<float>.One;
+                ref float pRef = ref MemoryMarshal.GetArrayDataReference(_probs);
+                ref float vRef = ref MemoryMarshal.GetArrayDataReference(v);
+                for (; i <= n - wv; i += wv)
+                {
+                    var vp = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref pRef, i)));
+                    Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref vRef, i)), vp * (vOne - vp));
+                }
+            }
+#endif
+            for (; i < n; i++) v[i] = _probs[i] * (1f - _probs[i]);
+            return v;
+        }
+    }
     /// <summary>Direct read access to the validated probs array — used by KL helpers
     /// to avoid the per-access Clone() overhead of the public Probs getter.</summary>
     internal float[] ProbsRaw => _probs;

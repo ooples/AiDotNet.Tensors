@@ -1,4 +1,6 @@
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Distributions.Constraints;
 using AiDotNet.Tensors.Distributions.Helpers;
 
@@ -146,9 +148,25 @@ public sealed class HalfNormalDistribution : DistributionBase
     {
         get
         {
-            var m = new float[BatchSize];
+            int n = BatchSize;
+            var m = new float[n];
             const float SqrtTwoOverPi = 0.79788456080f;
-            for (int i = 0; i < BatchSize; i++) m[i] = Scale[i] * SqrtTwoOverPi;
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+            {
+                int wv = System.Numerics.Vector<float>.Count;
+                var vc = new System.Numerics.Vector<float>(SqrtTwoOverPi);
+                ref float sRef = ref MemoryMarshal.GetArrayDataReference(Scale);
+                ref float mRef = ref MemoryMarshal.GetArrayDataReference(m);
+                for (; i <= n - wv; i += wv)
+                {
+                    var vs = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref sRef, i)));
+                    Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref mRef, i)), vs * vc);
+                }
+            }
+#endif
+            for (; i < n; i++) m[i] = Scale[i] * SqrtTwoOverPi;
             return m;
         }
     }
@@ -157,9 +175,25 @@ public sealed class HalfNormalDistribution : DistributionBase
     {
         get
         {
-            var v = new float[BatchSize];
+            int n = BatchSize;
+            var v = new float[n];
             const float OneMinusTwoOverPi = 0.36338022763f;
-            for (int i = 0; i < BatchSize; i++) v[i] = Scale[i] * Scale[i] * OneMinusTwoOverPi;
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+            {
+                int wv = System.Numerics.Vector<float>.Count;
+                var vc = new System.Numerics.Vector<float>(OneMinusTwoOverPi);
+                ref float sRef = ref MemoryMarshal.GetArrayDataReference(Scale);
+                ref float vRef = ref MemoryMarshal.GetArrayDataReference(v);
+                for (; i <= n - wv; i += wv)
+                {
+                    var vs = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref sRef, i)));
+                    Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref vRef, i)), vs * vs * vc);
+                }
+            }
+#endif
+            for (; i < n; i++) v[i] = Scale[i] * Scale[i] * OneMinusTwoOverPi;
             return v;
         }
     }
@@ -206,10 +240,11 @@ public sealed class CauchyDistribution : DistributionBase
     {
         EnsureValueShape(value);
         var lp = new float[BatchSize];
+        const float NegLogPi = -1.14472988585f;
         for (int i = 0; i < BatchSize; i++)
         {
             float z = (value[i] - Loc[i]) / Scale[i];
-            lp[i] = -MathF.Log(MathF.PI) - MathF.Log(Scale[i]) - MathF.Log(1f + z * z);
+            lp[i] = NegLogPi - MathF.Log(Scale[i]) - MathF.Log(1f + z * z);
         }
         return lp;
     }
@@ -291,11 +326,12 @@ public sealed class HalfCauchyDistribution : DistributionBase
     {
         EnsureValueShape(value);
         var lp = new float[BatchSize];
+        const float LogTwoOverPi = -0.451582705289f;
         for (int i = 0; i < BatchSize; i++)
         {
             if (value[i] < 0) { lp[i] = float.NegativeInfinity; continue; }
             float z = value[i] / Scale[i];
-            lp[i] = MathF.Log(2f / MathF.PI) - MathF.Log(Scale[i]) - MathF.Log(1f + z * z);
+            lp[i] = LogTwoOverPi - MathF.Log(Scale[i]) - MathF.Log(1f + z * z);
         }
         return lp;
     }
@@ -374,8 +410,24 @@ public sealed class LaplaceDistribution : DistributionBase
     {
         get
         {
-            var v = new float[BatchSize];
-            for (int i = 0; i < BatchSize; i++) v[i] = 2f * Scale[i] * Scale[i];
+            int n = BatchSize;
+            var v = new float[n];
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+            {
+                int wv = System.Numerics.Vector<float>.Count;
+                var vTwo = new System.Numerics.Vector<float>(2f);
+                ref float sRef = ref MemoryMarshal.GetArrayDataReference(Scale);
+                ref float vRef = ref MemoryMarshal.GetArrayDataReference(v);
+                for (; i <= n - wv; i += wv)
+                {
+                    var vs = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref sRef, i)));
+                    Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref vRef, i)), vTwo * vs * vs);
+                }
+            }
+#endif
+            for (; i < n; i++) v[i] = 2f * Scale[i] * Scale[i];
             return v;
         }
     }

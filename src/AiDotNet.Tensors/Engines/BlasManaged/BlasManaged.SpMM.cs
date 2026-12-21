@@ -35,17 +35,17 @@ public static partial class BlasManaged
         if (typeof(T) == typeof(float))
         {
             SpMMFloat(
-                (float)(object)alpha, csr, a.Pointers, a.Indices,
+                Unsafe.As<T, float>(ref alpha), csr, a.Pointers, a.Indices,
                 MemoryMarshal.Cast<T, float>(a.Values),
-                MemoryMarshal.Cast<T, float>(b), ldb, n, (float)(object)beta,
+                MemoryMarshal.Cast<T, float>(b), ldb, n, Unsafe.As<T, float>(ref beta),
                 MemoryMarshal.Cast<T, float>(c), ldc, rows, cols, threads);
         }
         else if (typeof(T) == typeof(double))
         {
             SpMMDouble(
-                (double)(object)alpha, csr, a.Pointers, a.Indices,
+                Unsafe.As<T, double>(ref alpha), csr, a.Pointers, a.Indices,
                 MemoryMarshal.Cast<T, double>(a.Values),
-                MemoryMarshal.Cast<T, double>(b), ldb, n, (double)(object)beta,
+                MemoryMarshal.Cast<T, double>(b), ldb, n, Unsafe.As<T, double>(ref beta),
                 MemoryMarshal.Cast<T, double>(c), ldc, rows, cols, threads);
         }
         else
@@ -89,14 +89,14 @@ public static partial class BlasManaged
                     int* pp = (int*)ptrA; int* ip = (int*)indA;
                     double* vp = (double*)valA; double* bb = (double*)bA; double* cc = (double*)cA;
                     double* crow = cc + (long)i * ldc;
-                    for (int j = 0; j < n; j++) crow[j] *= beta;
+                    ScaleRowDouble(crow, n, beta);
                     int s = pp[i], e = pp[i + 1];
                     for (int q = s; q < e; q++)
                     {
                         int k = ip[q];
                         double av = alpha * vp[q];
                         double* brow = bb + (long)k * ldb;
-                        for (int j = 0; j < n; j++) crow[j] += av * brow[j];
+                        AxpyRowDouble(crow, brow, av, n);
                     }
                 }
 
@@ -112,7 +112,7 @@ public static partial class BlasManaged
                 // deterministic. Pre-scale C by beta once, then accumulate columns.
                 double* cc = (double*)cA; double* bb = (double*)bA;
                 int* pp = (int*)ptrA; int* ip = (int*)indA; double* vp = (double*)valA;
-                for (int i = 0; i < rows; i++) { double* crow = cc + (long)i * ldc; for (int j = 0; j < n; j++) crow[j] *= beta; }
+                for (int i = 0; i < rows; i++) ScaleRowDouble(cc + (long)i * ldc, n, beta);
                 for (int k = 0; k < cols; k++)
                 {
                     double* brow = bb + (long)k * ldb;
@@ -121,8 +121,7 @@ public static partial class BlasManaged
                     {
                         int i = ip[q];
                         double av = alpha * vp[q];
-                        double* crow = cc + (long)i * ldc;
-                        for (int j = 0; j < n; j++) crow[j] += av * brow[j];
+                        AxpyRowDouble(cc + (long)i * ldc, brow, av, n);
                     }
                 }
             }
@@ -148,14 +147,14 @@ public static partial class BlasManaged
                     int* pp = (int*)ptrA; int* ip = (int*)indA;
                     float* vp = (float*)valA; float* bb = (float*)bA; float* cc = (float*)cA;
                     float* crow = cc + (long)i * ldc;
-                    for (int j = 0; j < n; j++) crow[j] *= beta;
+                    ScaleRowFloat(crow, n, beta);
                     int s = pp[i], e = pp[i + 1];
                     for (int q = s; q < e; q++)
                     {
                         int k = ip[q];
                         float av = alpha * vp[q];
                         float* brow = bb + (long)k * ldb;
-                        for (int j = 0; j < n; j++) crow[j] += av * brow[j];
+                        AxpyRowFloat(crow, brow, av, n);
                     }
                 }
 
@@ -169,7 +168,7 @@ public static partial class BlasManaged
             {
                 float* cc = (float*)cA; float* bb = (float*)bA;
                 int* pp = (int*)ptrA; int* ip = (int*)indA; float* vp = (float*)valA;
-                for (int i = 0; i < rows; i++) { float* crow = cc + (long)i * ldc; for (int j = 0; j < n; j++) crow[j] *= beta; }
+                for (int i = 0; i < rows; i++) ScaleRowFloat(cc + (long)i * ldc, n, beta);
                 for (int k = 0; k < cols; k++)
                 {
                     float* brow = bb + (long)k * ldb;
@@ -178,12 +177,79 @@ public static partial class BlasManaged
                     {
                         int i = ip[q];
                         float av = alpha * vp[q];
-                        float* crow = cc + (long)i * ldc;
-                        for (int j = 0; j < n; j++) crow[j] += av * brow[j];
+                        AxpyRowFloat(cc + (long)i * ldc, brow, av, n);
                     }
                 }
             }
         }
+    }
+
+    [MethodImpl(Hot)]
+    private static unsafe void ScaleRowFloat(float* row, int n, float beta)
+    {
+        if (beta == 1f) return;
+        if (beta == 0f) { new Span<float>(row, n).Clear(); return; }
+        int j = 0;
+#if NET5_0_OR_GREATER
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+        {
+            int w = System.Numerics.Vector<float>.Count;
+            var vb = new System.Numerics.Vector<float>(beta);
+            for (; j <= n - w; j += w)
+                Unsafe.WriteUnaligned(row + j, Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(row + j) * vb);
+        }
+#endif
+        for (; j < n; j++) row[j] *= beta;
+    }
+
+    [MethodImpl(Hot)]
+    private static unsafe void AxpyRowFloat(float* dst, [ReadOnlyOperand] float* src, float alpha, int n)
+    {
+        int j = 0;
+#if NET5_0_OR_GREATER
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+        {
+            int w = System.Numerics.Vector<float>.Count;
+            var va = new System.Numerics.Vector<float>(alpha);
+            for (; j <= n - w; j += w)
+                Unsafe.WriteUnaligned(dst + j, Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(dst + j) + va * Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(src + j));
+        }
+#endif
+        for (; j < n; j++) dst[j] += alpha * src[j];
+    }
+
+    [MethodImpl(Hot)]
+    private static unsafe void ScaleRowDouble(double* row, int n, double beta)
+    {
+        if (beta == 1.0) return;
+        if (beta == 0.0) { new Span<double>(row, n).Clear(); return; }
+        int j = 0;
+#if NET5_0_OR_GREATER
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<double>.Count)
+        {
+            int w = System.Numerics.Vector<double>.Count;
+            var vb = new System.Numerics.Vector<double>(beta);
+            for (; j <= n - w; j += w)
+                Unsafe.WriteUnaligned(row + j, Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(row + j) * vb);
+        }
+#endif
+        for (; j < n; j++) row[j] *= beta;
+    }
+
+    [MethodImpl(Hot)]
+    private static unsafe void AxpyRowDouble(double* dst, [ReadOnlyOperand] double* src, double alpha, int n)
+    {
+        int j = 0;
+#if NET5_0_OR_GREATER
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<double>.Count)
+        {
+            int w = System.Numerics.Vector<double>.Count;
+            var va = new System.Numerics.Vector<double>(alpha);
+            for (; j <= n - w; j += w)
+                Unsafe.WriteUnaligned(dst + j, Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(dst + j) + va * Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(src + j));
+        }
+#endif
+        for (; j < n; j++) dst[j] += alpha * src[j];
     }
 
     private static void SpMMGeneric<T>(

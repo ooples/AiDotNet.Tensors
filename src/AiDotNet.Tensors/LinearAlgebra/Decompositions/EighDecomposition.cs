@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
@@ -44,26 +46,42 @@ internal static class EighDecomposition
         int matStride = n * n;
         int valStride = n;
 
-        for (int b = 0; b < batch; b++)
-            ComputeSingle(inData, b * matStride, valData, b * valStride, vecData, b * matStride, n, upper);
+        if (typeof(T) != typeof(float) && typeof(T) != typeof(double))
+        {
+            for (int b = 0; b < batch; b++)
+                GenericLinalg<T>.Eigh(inData, b * matStride, valData, b * valStride, vecData, b * matStride, n, upper);
+            return (eigvals, eigvecs);
+        }
+
+        if (batch == 0 || n == 0) return (eigvals, eigvecs);
+
+        var a = ArrayPool<double>.Shared.Rent(matStride);
+        var vmat = ArrayPool<double>.Shared.Rent(matStride);
+        var eigVals = ArrayPool<double>.Shared.Rent(n);
+        var order = ArrayPool<int>.Shared.Rent(n);
+        try
+        {
+            for (int b = 0; b < batch; b++)
+                ComputeSingle(inData, b * matStride, valData, b * valStride, vecData, b * matStride, n, upper, a, vmat, eigVals, order);
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(a);
+            ArrayPool<double>.Shared.Return(vmat);
+            ArrayPool<double>.Shared.Return(eigVals);
+            ArrayPool<int>.Shared.Return(order);
+        }
 
         return (eigvals, eigvecs);
     }
 
     private static void ComputeSingle<T>(
-        [ReadOnlyOperand] T[] src, int offSrc, T[] w, int offW, T[] v, int offV, int n, bool upper)
+        [ReadOnlyOperand] T[] src, int offSrc, T[] w, int offW, T[] v, int offV, int n, bool upper,
+        double[] a, double[] vmat, double[] eigVals, int[] order)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        // decimal / Half / BFloat16: cyclic Jacobi carried out in T with an epsilon-relative stop.
-        if (typeof(T) != typeof(float) && typeof(T) != typeof(double))
-        {
-            GenericLinalg<T>.Eigh(src, offSrc, w, offW, v, offV, n, upper);
-            return;
-        }
-
         // Copy symmetric input to scratch A (working matrix), init V = I.
-        var a = new double[n * n];
-        var vmat = new double[n * n];
+        Array.Clear(vmat, 0, n * n);
         for (int i = 0; i < n; i++)
         {
             for (int j = 0; j < n; j++)
@@ -130,10 +148,8 @@ internal static class EighDecomposition
         }
 
         // Read eigenvalues off the diagonal and sort ascending.
-        var eigVals = new double[n];
-        var order = new int[n];
         for (int i = 0; i < n; i++) { eigVals[i] = a[i * n + i]; order[i] = i; }
-        Array.Sort(eigVals, order);
+        Array.Sort(eigVals, order, 0, n);
 
         for (int i = 0; i < n; i++)
         {
@@ -143,17 +159,23 @@ internal static class EighDecomposition
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double ToDouble<T>(T v)
     {
-        if (typeof(T) == typeof(float)) return (float)(object)v!;
-        if (typeof(T) == typeof(double)) return (double)(object)v!;
+        if (typeof(T) == typeof(float)) return Unsafe.As<T, float>(ref v);
+        if (typeof(T) == typeof(double)) return Unsafe.As<T, double>(ref v);
         throw new NotSupportedException($"Eigh requires float or double, got {typeof(T).Name}.");
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static T FromDouble<T>(double v)
     {
-        if (typeof(T) == typeof(float)) return (T)(object)(float)v;
-        if (typeof(T) == typeof(double)) return (T)(object)v;
+        if (typeof(T) == typeof(float))
+        {
+            float f = (float)v;
+            return Unsafe.As<float, T>(ref f);
+        }
+        if (typeof(T) == typeof(double)) return Unsafe.As<double, T>(ref v);
         throw new NotSupportedException($"Eigh requires float or double, got {typeof(T).Name}.");
     }
 }

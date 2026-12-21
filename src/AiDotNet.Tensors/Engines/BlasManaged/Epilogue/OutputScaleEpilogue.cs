@@ -16,20 +16,58 @@ internal static class OutputScaleEpilogue
     {
         if (typeof(T) == typeof(double))
         {
+            if (m <= 0 || n <= 0) return;
             var cd = MemoryMarshal.Cast<T, double>(c);
-            double s = (double)(object)scale;
+            double s = Unsafe.As<T, double>(ref scale);
+            ref double cRef = ref MemoryMarshal.GetReference(cd);
+            int w = System.Numerics.Vector<double>.Count;
+            bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && n >= w;
+            var vs = new System.Numerics.Vector<double>(s);
             for (int i = 0; i < m; i++)
-                for (int j = 0; j < n; j++)
-                    cd[i * ldc + j] *= s;
+            {
+                int rowOff = i * ldc;
+                int j = 0;
+#if NET5_0_OR_GREATER
+                if (useSimd)
+                {
+                    for (; j <= n - w; j += w)
+                    {
+                        var vc = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), vc * vs);
+                    }
+                }
+#endif
+                for (; j < n; j++)
+                    Unsafe.Add(ref cRef, rowOff + j) *= s;
+            }
             return;
         }
         if (typeof(T) == typeof(float))
         {
+            if (m <= 0 || n <= 0) return;
             var cf = MemoryMarshal.Cast<T, float>(c);
-            float s = (float)(object)scale;
+            float s = Unsafe.As<T, float>(ref scale);
+            ref float cRef = ref MemoryMarshal.GetReference(cf);
+            int w = System.Numerics.Vector<float>.Count;
+            bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && n >= w;
+            var vs = new System.Numerics.Vector<float>(s);
             for (int i = 0; i < m; i++)
-                for (int j = 0; j < n; j++)
-                    cf[i * ldc + j] *= s;
+            {
+                int rowOff = i * ldc;
+                int j = 0;
+#if NET5_0_OR_GREATER
+                if (useSimd)
+                {
+                    for (; j <= n - w; j += w)
+                    {
+                        var vc = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), vc * vs);
+                    }
+                }
+#endif
+                for (; j < n; j++)
+                    Unsafe.Add(ref cRef, rowOff + j) *= s;
+            }
             return;
         }
         throw new NotSupportedException($"OutputScaleEpilogue does not support T={typeof(T).Name}.");

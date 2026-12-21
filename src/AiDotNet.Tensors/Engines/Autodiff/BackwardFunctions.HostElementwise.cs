@@ -1,3 +1,7 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -75,19 +79,88 @@ internal static partial class BackwardFunctions<T>
         ReadOnlySpan<float> x = input.AsSpanUnmarked();
         ReadOnlySpan<float> y = output.AsSpanUnmarked();
         Span<float> d = grad.AsWritableSpanUnmarked();
+        int n = d.Length;
+        int i = 0;
         switch (kind)
         {
             case HostUnaryGradient.Exp:
-                for (int i = 0; i < d.Length; i++) d[i] = g[i] * y[i];
+#if NET5_0_OR_GREATER
+                if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+                {
+                    int w = System.Numerics.Vector<float>.Count;
+                    ref float gRef = ref MemoryMarshal.GetReference(g);
+                    ref float yRef = ref MemoryMarshal.GetReference(y);
+                    ref float dRef = ref MemoryMarshal.GetReference(d);
+                    for (; i <= n - w; i += w)
+                    {
+                        var vg = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref gRef, i)));
+                        var vy = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref yRef, i)));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, i)), vg * vy);
+                    }
+                }
+#endif
+                for (; i < n; i++) d[i] = g[i] * y[i];
                 return true;
             case HostUnaryGradient.Log:
-                for (int i = 0; i < d.Length; i++) d[i] = g[i] / x[i];
+#if NET5_0_OR_GREATER
+                if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+                {
+                    int w = System.Numerics.Vector<float>.Count;
+                    ref float gRef = ref MemoryMarshal.GetReference(g);
+                    ref float xRef = ref MemoryMarshal.GetReference(x);
+                    ref float dRef = ref MemoryMarshal.GetReference(d);
+                    for (; i <= n - w; i += w)
+                    {
+                        var vg = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref gRef, i)));
+                        var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref xRef, i)));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, i)), vg / vx);
+                    }
+                }
+#endif
+                for (; i < n; i++) d[i] = g[i] / x[i];
                 return true;
             case HostUnaryGradient.Sqrt:
-                for (int i = 0; i < d.Length; i++) d[i] = g[i] / (y[i] * 2f);
+#if NET5_0_OR_GREATER
+                if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+                {
+                    int w = System.Numerics.Vector<float>.Count;
+                    var vTwo = new System.Numerics.Vector<float>(2f);
+                    ref float gRef = ref MemoryMarshal.GetReference(g);
+                    ref float yRef = ref MemoryMarshal.GetReference(y);
+                    ref float dRef = ref MemoryMarshal.GetReference(d);
+                    for (; i <= n - w; i += w)
+                    {
+                        var vg = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref gRef, i)));
+                        var vy = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref yRef, i)));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, i)), vg / (vy * vTwo));
+                    }
+                }
+#endif
+                for (; i < n; i++) d[i] = g[i] / (y[i] * 2f);
                 return true;
             case HostUnaryGradient.Abs:
-                for (int i = 0; i < d.Length; i++)
+#if NET5_0_OR_GREATER
+                if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+                {
+                    int w = System.Numerics.Vector<float>.Count;
+                    var vZero = System.Numerics.Vector<float>.Zero;
+                    var vOne = System.Numerics.Vector<float>.One;
+                    var vNegOne = new System.Numerics.Vector<float>(-1f);
+                    ref float gRef = ref MemoryMarshal.GetReference(g);
+                    ref float xRef = ref MemoryMarshal.GetReference(x);
+                    ref float dRef = ref MemoryMarshal.GetReference(d);
+                    for (; i <= n - w; i += w)
+                    {
+                        var vg = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref gRef, i)));
+                        var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref xRef, i)));
+                        var pos = System.Numerics.Vector.GreaterThan(vx, vZero);
+                        var neg = System.Numerics.Vector.LessThan(vx, vZero);
+                        var sign = System.Numerics.Vector.ConditionalSelect(pos, vOne, System.Numerics.Vector.ConditionalSelect(neg, vNegOne, vZero));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, i)), vg * sign);
+                    }
+                }
+#endif
+                for (; i < n; i++)
                 {
                     float v = x[i];
                     d[i] = g[i] * (v > 0f ? 1f : (v < 0f ? -1f : 0f));
@@ -95,7 +168,31 @@ internal static partial class BackwardFunctions<T>
                 return true;
             default:
                 if (!(min <= max)) return false;
-                for (int i = 0; i < d.Length; i++)
+#if NET5_0_OR_GREATER
+                if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+                {
+                    int w = System.Numerics.Vector<float>.Count;
+                    var vMin = new System.Numerics.Vector<float>(min);
+                    var vMax = new System.Numerics.Vector<float>(max);
+                    var vZero = System.Numerics.Vector<float>.Zero;
+                    var vOne = System.Numerics.Vector<float>.One;
+                    var vInf = new System.Numerics.Vector<float>(float.PositiveInfinity);
+                    ref float gRef = ref MemoryMarshal.GetReference(g);
+                    ref float xRef = ref MemoryMarshal.GetReference(x);
+                    ref float dRef = ref MemoryMarshal.GetReference(d);
+                    for (; i <= n - w; i += w)
+                    {
+                        var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref xRef, i)));
+                        var absX = System.Numerics.Vector.Abs(vx);
+                        if (!System.Numerics.Vector.LessThanAll(absX, vInf)) return false;
+                        var vg = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref gRef, i)));
+                        var inRange = System.Numerics.Vector.BitwiseAnd(System.Numerics.Vector.GreaterThanOrEqual(vx, vMin), System.Numerics.Vector.LessThanOrEqual(vx, vMax));
+                        var mask = System.Numerics.Vector.ConditionalSelect(inRange, vOne, vZero);
+                        Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, i)), vg * mask);
+                    }
+                }
+#endif
+                for (; i < n; i++)
                 {
                     float v = x[i];
                     if (float.IsNaN(v) || float.IsInfinity(v)) return false;
@@ -112,19 +209,88 @@ internal static partial class BackwardFunctions<T>
         ReadOnlySpan<double> x = input.AsSpanUnmarked();
         ReadOnlySpan<double> y = output.AsSpanUnmarked();
         Span<double> d = grad.AsWritableSpanUnmarked();
+        int n = d.Length;
+        int i = 0;
         switch (kind)
         {
             case HostUnaryGradient.Exp:
-                for (int i = 0; i < d.Length; i++) d[i] = g[i] * y[i];
+#if NET5_0_OR_GREATER
+                if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<double>.Count)
+                {
+                    int w = System.Numerics.Vector<double>.Count;
+                    ref double gRef = ref MemoryMarshal.GetReference(g);
+                    ref double yRef = ref MemoryMarshal.GetReference(y);
+                    ref double dRef = ref MemoryMarshal.GetReference(d);
+                    for (; i <= n - w; i += w)
+                    {
+                        var vg = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref gRef, i)));
+                        var vy = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref yRef, i)));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, i)), vg * vy);
+                    }
+                }
+#endif
+                for (; i < n; i++) d[i] = g[i] * y[i];
                 return true;
             case HostUnaryGradient.Log:
-                for (int i = 0; i < d.Length; i++) d[i] = g[i] / x[i];
+#if NET5_0_OR_GREATER
+                if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<double>.Count)
+                {
+                    int w = System.Numerics.Vector<double>.Count;
+                    ref double gRef = ref MemoryMarshal.GetReference(g);
+                    ref double xRef = ref MemoryMarshal.GetReference(x);
+                    ref double dRef = ref MemoryMarshal.GetReference(d);
+                    for (; i <= n - w; i += w)
+                    {
+                        var vg = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref gRef, i)));
+                        var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref xRef, i)));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, i)), vg / vx);
+                    }
+                }
+#endif
+                for (; i < n; i++) d[i] = g[i] / x[i];
                 return true;
             case HostUnaryGradient.Sqrt:
-                for (int i = 0; i < d.Length; i++) d[i] = g[i] / (y[i] * 2d);
+#if NET5_0_OR_GREATER
+                if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<double>.Count)
+                {
+                    int w = System.Numerics.Vector<double>.Count;
+                    var vTwo = new System.Numerics.Vector<double>(2d);
+                    ref double gRef = ref MemoryMarshal.GetReference(g);
+                    ref double yRef = ref MemoryMarshal.GetReference(y);
+                    ref double dRef = ref MemoryMarshal.GetReference(d);
+                    for (; i <= n - w; i += w)
+                    {
+                        var vg = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref gRef, i)));
+                        var vy = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref yRef, i)));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, i)), vg / (vy * vTwo));
+                    }
+                }
+#endif
+                for (; i < n; i++) d[i] = g[i] / (y[i] * 2d);
                 return true;
             case HostUnaryGradient.Abs:
-                for (int i = 0; i < d.Length; i++)
+#if NET5_0_OR_GREATER
+                if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<double>.Count)
+                {
+                    int w = System.Numerics.Vector<double>.Count;
+                    var vZero = System.Numerics.Vector<double>.Zero;
+                    var vOne = System.Numerics.Vector<double>.One;
+                    var vNegOne = new System.Numerics.Vector<double>(-1d);
+                    ref double gRef = ref MemoryMarshal.GetReference(g);
+                    ref double xRef = ref MemoryMarshal.GetReference(x);
+                    ref double dRef = ref MemoryMarshal.GetReference(d);
+                    for (; i <= n - w; i += w)
+                    {
+                        var vg = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref gRef, i)));
+                        var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref xRef, i)));
+                        var pos = System.Numerics.Vector.GreaterThan(vx, vZero);
+                        var neg = System.Numerics.Vector.LessThan(vx, vZero);
+                        var sign = System.Numerics.Vector.ConditionalSelect(pos, vOne, System.Numerics.Vector.ConditionalSelect(neg, vNegOne, vZero));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, i)), vg * sign);
+                    }
+                }
+#endif
+                for (; i < n; i++)
                 {
                     double v = x[i];
                     d[i] = g[i] * (v > 0d ? 1d : (v < 0d ? -1d : 0d));
@@ -132,7 +298,31 @@ internal static partial class BackwardFunctions<T>
                 return true;
             default:
                 if (!(min <= max)) return false;
-                for (int i = 0; i < d.Length; i++)
+#if NET5_0_OR_GREATER
+                if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<double>.Count)
+                {
+                    int w = System.Numerics.Vector<double>.Count;
+                    var vMin = new System.Numerics.Vector<double>(min);
+                    var vMax = new System.Numerics.Vector<double>(max);
+                    var vZero = System.Numerics.Vector<double>.Zero;
+                    var vOne = System.Numerics.Vector<double>.One;
+                    var vInf = new System.Numerics.Vector<double>(double.PositiveInfinity);
+                    ref double gRef = ref MemoryMarshal.GetReference(g);
+                    ref double xRef = ref MemoryMarshal.GetReference(x);
+                    ref double dRef = ref MemoryMarshal.GetReference(d);
+                    for (; i <= n - w; i += w)
+                    {
+                        var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref xRef, i)));
+                        var absX = System.Numerics.Vector.Abs(vx);
+                        if (!System.Numerics.Vector.LessThanAll(absX, vInf)) return false;
+                        var vg = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref gRef, i)));
+                        var inRange = System.Numerics.Vector.BitwiseAnd(System.Numerics.Vector.GreaterThanOrEqual(vx, vMin), System.Numerics.Vector.LessThanOrEqual(vx, vMax));
+                        var mask = System.Numerics.Vector.ConditionalSelect(inRange, vOne, vZero);
+                        Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, i)), vg * mask);
+                    }
+                }
+#endif
+                for (; i < n; i++)
                 {
                     double v = x[i];
                     if (double.IsNaN(v) || double.IsInfinity(v)) return false;

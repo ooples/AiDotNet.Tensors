@@ -1,7 +1,10 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -43,12 +46,65 @@ public static class Pruning
         // prune.l1_unstructured semantics.
         using var srcLease = raw.Lease();
         var src = srcLease.Span;
-        var indexed = new (double Mag, int Idx)[total];
-        for (int i = 0; i < total; i++) indexed[i] = (Math.Abs(ops.ToDouble(src[i])), i);
-        Array.Sort(indexed, (a, b) => a.Mag.CompareTo(b.Mag));
         for (int i = 0; i < total; i++) mask[i] = true;
-        for (int k = 0; k < toPrune; k++) mask[indexed[k].Idx] = false;
+        if (typeof(T) == typeof(float))
+        {
+            L1PruneFloat(ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src)), total, toPrune, mask);
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            L1PruneDouble(ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src)), total, toPrune, mask);
+        }
+        else
+        {
+            var indexed = new (double Mag, int Idx)[total];
+            for (int i = 0; i < total; i++) indexed[i] = (Math.Abs(ops.ToDouble(src[i])), i);
+            Array.Sort(indexed, (a, b) => a.Mag.CompareTo(b.Mag));
+            for (int k = 0; k < toPrune; k++) mask[indexed[k].Idx] = false;
+        }
         return new PrunedTensor<T>(raw, mask);
+    }
+
+    private static void L1PruneFloat([ReadOnlyOperand] ref float sRef, int total, int toPrune, bool[] mask)
+    {
+        var mags = ArrayPool<float>.Shared.Rent(total);
+        var idx = ArrayPool<int>.Shared.Rent(total);
+        try
+        {
+            for (int i = 0; i < total; i++) { mags[i] = Math.Abs(Unsafe.Add(ref sRef, i)); idx[i] = i; }
+#if NET5_0_OR_GREATER
+            mags.AsSpan(0, total).Sort(idx.AsSpan(0, total));
+#else
+            Array.Sort(mags, idx, 0, total);
+#endif
+            for (int k = 0; k < toPrune; k++) mask[idx[k]] = false;
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(mags);
+            ArrayPool<int>.Shared.Return(idx);
+        }
+    }
+
+    private static void L1PruneDouble([ReadOnlyOperand] ref double sRef, int total, int toPrune, bool[] mask)
+    {
+        var mags = ArrayPool<double>.Shared.Rent(total);
+        var idx = ArrayPool<int>.Shared.Rent(total);
+        try
+        {
+            for (int i = 0; i < total; i++) { mags[i] = Math.Abs(Unsafe.Add(ref sRef, i)); idx[i] = i; }
+#if NET5_0_OR_GREATER
+            mags.AsSpan(0, total).Sort(idx.AsSpan(0, total));
+#else
+            Array.Sort(mags, idx, 0, total);
+#endif
+            for (int k = 0; k < toPrune; k++) mask[idx[k]] = false;
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(mags);
+            ArrayPool<int>.Shared.Return(idx);
+        }
     }
 
     /// <summary>Random unstructured pruning. <paramref name="seed"/>
@@ -64,15 +120,22 @@ public static class Pruning
         if (toPrune == 0) return new PrunedTensor<T>(raw, mask);
 
         var rng = AiDotNet.Tensors.Helpers.RandomHelper.CreateSeededRandom(seed);
-        var indices = new int[total];
-        for (int i = 0; i < total; i++) indices[i] = i;
-        // Fisher-Yates shuffle, then pick the first `toPrune` to mask out.
-        for (int i = total - 1; i > 0; i--)
+        var indices = ArrayPool<int>.Shared.Rent(total);
+        try
         {
-            int j = rng.Next(i + 1);
-            (indices[i], indices[j]) = (indices[j], indices[i]);
+            for (int i = 0; i < total; i++) indices[i] = i;
+            // Fisher-Yates shuffle, then pick the first `toPrune` to mask out.
+            for (int i = total - 1; i > 0; i--)
+            {
+                int j = rng.Next(i + 1);
+                (indices[i], indices[j]) = (indices[j], indices[i]);
+            }
+            for (int k = 0; k < toPrune; k++) mask[indices[k]] = false;
         }
-        for (int k = 0; k < toPrune; k++) mask[indices[k]] = false;
+        finally
+        {
+            ArrayPool<int>.Shared.Return(indices);
+        }
         return new PrunedTensor<T>(raw, mask);
     }
 
@@ -90,41 +153,211 @@ public static class Pruning
         for (int i = 0; i < dim; i++) outer *= raw._shape[i];
         for (int i = dim + 1; i < raw.Rank; i++) inner *= raw._shape[i];
 
-        var sliceNorms = new double[axisLen];
-        using var srcLease = raw.Lease();
-        var src = srcLease.Span;
-        for (int a = 0; a < axisLen; a++)
+        var sliceNorms = ArrayPool<double>.Shared.Rent(axisLen);
+        var sliceIdx = ArrayPool<int>.Shared.Rent(axisLen);
+        var pruneSlice = ArrayPool<bool>.Shared.Rent(axisLen);
+        try
         {
-            double normN = 0;
-            for (int o = 0; o < outer; o++)
+            using var srcLease = raw.Lease();
+            var src = srcLease.Span;
+            if (typeof(T) == typeof(float) && src.Length > 0)
             {
-                for (int i = 0; i < inner; i++)
+                ComputeSliceNormsFloat(ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src)), outer, axisLen, inner, n, sliceNorms);
+            }
+            else if (typeof(T) == typeof(double) && src.Length > 0)
+            {
+                ComputeSliceNormsDouble(ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src)), outer, axisLen, inner, n, sliceNorms);
+            }
+            else
+            {
+                for (int a = 0; a < axisLen; a++)
                 {
-                    double v = ops.ToDouble(src[(o * axisLen + a) * inner + i]);
-                    normN += Math.Pow(Math.Abs(v), n);
+                    double normN = 0;
+                    for (int o = 0; o < outer; o++)
+                    {
+                        for (int i = 0; i < inner; i++)
+                        {
+                            double v = ops.ToDouble(src[(o * axisLen + a) * inner + i]);
+                            normN += Math.Pow(Math.Abs(v), n);
+                        }
+                    }
+                    sliceNorms[a] = Math.Pow(normN, 1.0 / n);
                 }
             }
-            sliceNorms[a] = Math.Pow(normN, 1.0 / n);
+
+            int toPrune = (int)Math.Round(amount * axisLen);
+            for (int a = 0; a < axisLen; a++) sliceIdx[a] = a;
+#if NET5_0_OR_GREATER
+            sliceNorms.AsSpan(0, axisLen).Sort(sliceIdx.AsSpan(0, axisLen));
+#else
+            Array.Sort(sliceNorms, sliceIdx, 0, axisLen);
+#endif
+            Array.Clear(pruneSlice, 0, axisLen);
+            for (int k = 0; k < toPrune; k++) pruneSlice[sliceIdx[k]] = true;
+
+            var mask = new bool[raw.Length];
+            for (int a = 0; a < axisLen; a++)
+            {
+                bool keep = !pruneSlice[a];
+                for (int o = 0; o < outer; o++)
+                    for (int i = 0; i < inner; i++)
+                        mask[(o * axisLen + a) * inner + i] = keep;
+            }
+            return new PrunedTensor<T>(raw, mask);
         }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(sliceNorms);
+            ArrayPool<int>.Shared.Return(sliceIdx);
+            ArrayPool<bool>.Shared.Return(pruneSlice);
+        }
+    }
 
-        int toPrune = (int)Math.Round(amount * axisLen);
-        // (norm, slice-index) sort + take-k for exact-count pruning
-        // even when norms tie at the cutoff.
-        var indexedNorms = new (double Norm, int Idx)[axisLen];
-        for (int a = 0; a < axisLen; a++) indexedNorms[a] = (sliceNorms[a], a);
-        Array.Sort(indexedNorms, (a, b) => a.Norm.CompareTo(b.Norm));
-        var pruneSlice = new bool[axisLen];
-        for (int k = 0; k < toPrune; k++) pruneSlice[indexedNorms[k].Idx] = true;
-
-        var mask = new bool[raw.Length];
+    private static void ComputeSliceNormsFloat([ReadOnlyOperand] ref float sRef, int outer, int axisLen, int inner, int n, double[] sliceNorms)
+    {
+        int w = System.Numerics.Vector<float>.Count;
+        bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && inner >= w;
+        if (n == 2)
+        {
+            for (int a = 0; a < axisLen; a++)
+            {
+                double sumSq = 0.0;
+                for (int o = 0; o < outer; o++)
+                {
+                    int off = (o * axisLen + a) * inner;
+                    int i = 0;
+#if NET5_0_OR_GREATER
+                    if (useSimd)
+                    {
+                        // Widen before squaring, as the scalar tail does: float squares under/overflow.
+                        var vSum = System.Numerics.Vector<double>.Zero;
+                        for (; i <= inner - w; i += w)
+                        {
+                            var v = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref sRef, off + i)));
+                            System.Numerics.Vector.Widen(v, out var lo, out var hi);
+                            vSum += lo * lo + hi * hi;
+                        }
+                        sumSq += System.Numerics.Vector.Dot(vSum, System.Numerics.Vector<double>.One);
+                    }
+#endif
+                    for (; i < inner; i++) { double v = Unsafe.Add(ref sRef, off + i); sumSq += v * v; }
+                }
+                sliceNorms[a] = Math.Sqrt(sumSq);
+            }
+            return;
+        }
+        if (n == 1)
+        {
+            for (int a = 0; a < axisLen; a++)
+            {
+                double sum = 0.0;
+                for (int o = 0; o < outer; o++)
+                {
+                    int off = (o * axisLen + a) * inner;
+                    int i = 0;
+#if NET5_0_OR_GREATER
+                    if (useSimd)
+                    {
+                        var vSum = System.Numerics.Vector<double>.Zero;
+                        for (; i <= inner - w; i += w)
+                        {
+                            var v = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref sRef, off + i)));
+                            System.Numerics.Vector.Widen(System.Numerics.Vector.Abs(v), out var lo, out var hi);
+                            vSum += lo + hi;
+                        }
+                        sum += System.Numerics.Vector.Dot(vSum, System.Numerics.Vector<double>.One);
+                    }
+#endif
+                    for (; i < inner; i++) sum += Math.Abs(Unsafe.Add(ref sRef, off + i));
+                }
+                sliceNorms[a] = sum;
+            }
+            return;
+        }
+        double invN = 1.0 / n;
         for (int a = 0; a < axisLen; a++)
         {
-            bool keep = !pruneSlice[a];
+            double normN = 0.0;
             for (int o = 0; o < outer; o++)
+            {
+                int off = (o * axisLen + a) * inner;
                 for (int i = 0; i < inner; i++)
-                    mask[(o * axisLen + a) * inner + i] = keep;
+                    normN += Math.Pow(Math.Abs(Unsafe.Add(ref sRef, off + i)), n);
+            }
+            sliceNorms[a] = Math.Pow(normN, invN);
         }
-        return new PrunedTensor<T>(raw, mask);
+    }
+
+    private static void ComputeSliceNormsDouble([ReadOnlyOperand] ref double sRef, int outer, int axisLen, int inner, int n, double[] sliceNorms)
+    {
+        int w = System.Numerics.Vector<double>.Count;
+        bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && inner >= w;
+        if (n == 2)
+        {
+            for (int a = 0; a < axisLen; a++)
+            {
+                double sumSq = 0.0;
+                for (int o = 0; o < outer; o++)
+                {
+                    int off = (o * axisLen + a) * inner;
+                    int i = 0;
+#if NET5_0_OR_GREATER
+                    if (useSimd)
+                    {
+                        var vSum = System.Numerics.Vector<double>.Zero;
+                        for (; i <= inner - w; i += w)
+                        {
+                            var v = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref sRef, off + i)));
+                            vSum += v * v;
+                        }
+                        sumSq += System.Numerics.Vector.Dot(vSum, System.Numerics.Vector<double>.One);
+                    }
+#endif
+                    for (; i < inner; i++) { double v = Unsafe.Add(ref sRef, off + i); sumSq += v * v; }
+                }
+                sliceNorms[a] = Math.Sqrt(sumSq);
+            }
+            return;
+        }
+        if (n == 1)
+        {
+            for (int a = 0; a < axisLen; a++)
+            {
+                double sum = 0.0;
+                for (int o = 0; o < outer; o++)
+                {
+                    int off = (o * axisLen + a) * inner;
+                    int i = 0;
+#if NET5_0_OR_GREATER
+                    if (useSimd)
+                    {
+                        var vSum = System.Numerics.Vector<double>.Zero;
+                        for (; i <= inner - w; i += w)
+                        {
+                            var v = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref sRef, off + i)));
+                            vSum += System.Numerics.Vector.Abs(v);
+                        }
+                        sum += System.Numerics.Vector.Dot(vSum, System.Numerics.Vector<double>.One);
+                    }
+#endif
+                    for (; i < inner; i++) sum += Math.Abs(Unsafe.Add(ref sRef, off + i));
+                }
+                sliceNorms[a] = sum;
+            }
+            return;
+        }
+        double invN = 1.0 / n;
+        for (int a = 0; a < axisLen; a++)
+        {
+            double normN = 0.0;
+            for (int o = 0; o < outer; o++)
+            {
+                int off = (o * axisLen + a) * inner;
+                for (int i = 0; i < inner; i++)
+                    normN += Math.Pow(Math.Abs(Unsafe.Add(ref sRef, off + i)), n);
+            }
+            sliceNorms[a] = Math.Pow(normN, invN);
+        }
     }
 
     /// <summary>Random structured pruning along
@@ -179,32 +412,71 @@ public static class Pruning
         for (int t = 0; t < raws.Length; t++) total += raws[t].Length;
         int toPrune = (int)Math.Round(amount * total);
 
-        var pool = new double[total];
-        int cursor = 0;
-        for (int t = 0; t < raws.Length; t++)
+        var pool = ArrayPool<double>.Shared.Rent(Math.Max(1, total));
+        var idx = ArrayPool<int>.Shared.Rent(Math.Max(1, total));
+        var pruneSet = ArrayPool<bool>.Shared.Rent(Math.Max(1, total));
+        try
         {
-            var span = raws[t].AsSpan();
-            for (int i = 0; i < span.Length; i++) pool[cursor++] = Math.Abs(ops.ToDouble(span[i]));
-        }
-        // Exact-count global pruning via (score, global-index) sort
-        // + take-k. Ties at the cutoff don't bias the prune count.
-        var indexed = new (double Mag, int GlobalIdx)[total];
-        for (int i = 0; i < total; i++) indexed[i] = (pool[i], i);
-        Array.Sort(indexed, (a, b) => a.Mag.CompareTo(b.Mag));
-        var pruneSet = new bool[total];
-        for (int k = 0; k < toPrune; k++) pruneSet[indexed[k].GlobalIdx] = true;
+            int cursor = 0;
+            if (typeof(T) == typeof(float))
+            {
+                for (int t = 0; t < raws.Length; t++)
+                {
+                    var span = raws[t].AsSpan();
+                    if (span.Length > 0)
+                    {
+                        ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(span));
+                        for (int i = 0; i < span.Length; i++) pool[cursor++] = Math.Abs(Unsafe.Add(ref sRef, i));
+                    }
+                }
+            }
+            else if (typeof(T) == typeof(double))
+            {
+                for (int t = 0; t < raws.Length; t++)
+                {
+                    var span = raws[t].AsSpan();
+                    if (span.Length > 0)
+                    {
+                        ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(span));
+                        for (int i = 0; i < span.Length; i++) pool[cursor++] = Math.Abs(Unsafe.Add(ref sRef, i));
+                    }
+                }
+            }
+            else
+            {
+                for (int t = 0; t < raws.Length; t++)
+                {
+                    var span = raws[t].AsSpan();
+                    for (int i = 0; i < span.Length; i++) pool[cursor++] = Math.Abs(ops.ToDouble(span[i]));
+                }
+            }
+            for (int i = 0; i < total; i++) idx[i] = i;
+#if NET5_0_OR_GREATER
+            pool.AsSpan(0, total).Sort(idx.AsSpan(0, total));
+#else
+            Array.Sort(pool, idx, 0, total);
+#endif
+            Array.Clear(pruneSet, 0, total);
+            for (int k = 0; k < toPrune; k++) pruneSet[idx[k]] = true;
 
-        var result = new PrunedTensor<T>[raws.Length];
-        cursor = 0;
-        for (int t = 0; t < raws.Length; t++)
-        {
-            int len = raws[t].Length;
-            var mask = new bool[len];
-            for (int i = 0; i < len; i++) mask[i] = !pruneSet[cursor + i];
-            result[t] = new PrunedTensor<T>(raws[t], mask);
-            cursor += len;
+            var result = new PrunedTensor<T>[raws.Length];
+            cursor = 0;
+            for (int t = 0; t < raws.Length; t++)
+            {
+                int len = raws[t].Length;
+                var mask = new bool[len];
+                for (int i = 0; i < len; i++) mask[i] = !pruneSet[cursor + i];
+                result[t] = new PrunedTensor<T>(raws[t], mask);
+                cursor += len;
+            }
+            return result;
         }
-        return result;
+        finally
+        {
+            ArrayPool<double>.Shared.Return(pool);
+            ArrayPool<int>.Shared.Return(idx);
+            ArrayPool<bool>.Shared.Return(pruneSet);
+        }
     }
 
     /// <summary>Apply a custom user-supplied mask. Mirrors

@@ -7,11 +7,13 @@
 // torchvision-default shims that route through here.
 
 using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
-using System.Runtime.CompilerServices;
 using static AiDotNet.Tensors.Compatibility.MethodImplHelper;
 
 namespace AiDotNet.Tensors.Engines;
@@ -293,6 +295,9 @@ public partial class CpuEngine
     /// </summary>
     private static void InterpolateBicubic2D<T>(Tensor<T> input, Tensor<T> output, bool alignCorners, Interfaces.INumericOperations<T> ops)
     {
+        if (typeof(T) == typeof(float)) { InterpolateBicubic2DFloat(input, output, alignCorners); return; }
+        if (typeof(T) == typeof(double)) { InterpolateBicubic2DDouble(input, output, alignCorners); return; }
+
         int N = input._shape[0], C = input._shape[1];
         int H = input._shape[2], W = input._shape[3];
         int outH = output._shape[2], outW = output._shape[3];
@@ -300,6 +305,8 @@ public partial class CpuEngine
         var src = srcLease.Span;
         using var dstLease = output.LeaseWritable();
         var dst = dstLease.Span;
+        Span<double> wy = stackalloc double[4];
+        Span<double> wx = stackalloc double[4];
 
         for (int n = 0; n < N; n++)
         for (int c = 0; c < C; c++)
@@ -311,13 +318,13 @@ public partial class CpuEngine
                 double sy = SourceCoordinate(y, outH, H, alignCorners);
                 int y0 = (int)Math.Floor(sy);
                 double ty = sy - y0;
-                double[] wy = CubicWeights(ty);
+                CubicWeightsInto(ty, wy);
                 for (int x = 0; x < outW; x++)
                 {
                     double sx = SourceCoordinate(x, outW, W, alignCorners);
                     int x0 = (int)Math.Floor(sx);
                     double tx = sx - x0;
-                    double[] wx = CubicWeights(tx);
+                    CubicWeightsInto(tx, wx);
                     double acc = 0.0;
                     for (int yy = 0; yy < 4; yy++)
                     {
@@ -334,6 +341,24 @@ public partial class CpuEngine
                 }
             }
         }
+    }
+
+    private static void CubicWeightsInto(double t, Span<double> dst)
+    {
+        const double a = -0.75;
+        dst[0] = CubicKernel(1.0 + t, a);
+        dst[1] = CubicKernel(t, a);
+        dst[2] = CubicKernel(1.0 - t, a);
+        dst[3] = CubicKernel(2.0 - t, a);
+    }
+
+    private static void CubicWeightDerivativesInto(double t, Span<double> dst)
+    {
+        const double a = -0.75;
+        dst[0] = CubicKernelDerivative(1.0 + t, a);
+        dst[1] = CubicKernelDerivative(t, a);
+        dst[2] = -CubicKernelDerivative(1.0 - t, a);
+        dst[3] = -CubicKernelDerivative(2.0 - t, a);
     }
 
     /// <summary>Catmull-Rom cubic (a = −0.75), the torchvision default.</summary>
@@ -607,6 +632,23 @@ public partial class CpuEngine
         var output = new Tensor<T>(new[] { N, C, outH, outW });
         if (output.Length == 0) return output;
 
+        if (typeof(T) == typeof(float))
+        {
+            GridSampleFloat(input, grid, output, mode, padding, alignCorners);
+            DifferentiableOps.RecordBinary("GridSample", output, input, grid,
+                BackwardFunctions<T>.GridSampleModeBackward,
+                savedState: new object[] { (int)mode, (int)padding, alignCorners });
+            return output;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            GridSampleDouble(input, grid, output, mode, padding, alignCorners);
+            DifferentiableOps.RecordBinary("GridSample", output, input, grid,
+                BackwardFunctions<T>.GridSampleModeBackward,
+                savedState: new object[] { (int)mode, (int)padding, alignCorners });
+            return output;
+        }
+
         var ops = MathHelper.GetNumericOperations<T>();
         using var srcLease = input.Lease();
         var src = srcLease.Span;
@@ -614,12 +656,12 @@ public partial class CpuEngine
         var g = gLease.Span;
         using var dstLease = output.LeaseWritable();
         var dst = dstLease.Span;
-        var tx = new int[4];
-        var ty = new int[4];
-        var wx = new double[4];
-        var wy = new double[4];
-        var dwx = new double[4];
-        var dwy = new double[4];
+        Span<int> tx = stackalloc int[4];
+        Span<int> ty = stackalloc int[4];
+        Span<double> wx = stackalloc double[4];
+        Span<double> wy = stackalloc double[4];
+        Span<double> dwx = stackalloc double[4];
+        Span<double> dwy = stackalloc double[4];
 
         for (int point = 0; point < N * outH * outW; point++)
         {
@@ -712,14 +754,14 @@ public partial class CpuEngine
     /// as std::nearbyint does.
     /// </remarks>
     private static int GridAxisTaps(double s, int size, GridSampleMode mode, GridSamplePadding padding,
-        bool alignCorners, int[] idx, double[] w, double[] dw)
+        bool alignCorners, Span<int> idx, Span<double> w, Span<double> dw)
     {
         if (mode == GridSampleMode.Bicubic)
         {
             int x0 = (int)Math.Floor(s);
             double t = s - x0;
-            CubicWeights(t).CopyTo(w, 0);
-            CubicWeightDerivatives(t).CopyTo(dw, 0);
+            CubicWeightsInto(t, w);
+            CubicWeightDerivativesInto(t, dw);
             for (int k = 0; k < 4; k++) idx[k] = BicubicTap(x0 - 1 + k, size, padding, alignCorners);
             return 4;
         }
@@ -851,6 +893,11 @@ public partial class CpuEngine
         if (result.Length == 0 || gradOutput.Length == 0) return result;
         if (wantGrid && mode == GridSampleMode.Nearest) return result;
 
+        if (typeof(T) == typeof(float))
+            return GridSampleTapBackwardFloat(gradOutput, input, grid, result, inputShape, mode, padding, alignCorners, wantGrid);
+        if (typeof(T) == typeof(double))
+            return GridSampleTapBackwardDouble(gradOutput, input, grid, result, inputShape, mode, padding, alignCorners, wantGrid);
+
         using var goLease = gradOutput.Lease();
         var go = goLease.Span;
         using var gLease = grid.Lease();
@@ -866,12 +913,12 @@ public partial class CpuEngine
 
         double dsxdgx = alignCorners ? (W - 1) * 0.5 : W * 0.5;
         double dsydgy = alignCorners ? (H - 1) * 0.5 : H * 0.5;
-        var wx = new double[4];
-        var wy = new double[4];
-        var dwx = new double[4];
-        var dwy = new double[4];
-        var tx = new int[4];
-        var ty = new int[4];
+        Span<double> wx = stackalloc double[4];
+        Span<double> wy = stackalloc double[4];
+        Span<double> dwx = stackalloc double[4];
+        Span<double> dwy = stackalloc double[4];
+        Span<int> tx = stackalloc int[4];
+        Span<int> ty = stackalloc int[4];
 
         for (int point = 0; point < N * outH * outW; point++)
         {
@@ -1029,5 +1076,400 @@ public partial class CpuEngine
         return alignCorners
             ? -1.0 + 2.0 * idx / (size - 1)
             : -1.0 + (2.0 * idx + 1.0) / size;
+    }
+
+    private static void InterpolateBicubic2DFloat<T>(Tensor<T> input, Tensor<T> output, bool alignCorners)
+    {
+        int N = input._shape[0], C = input._shape[1], H = input._shape[2], W = input._shape[3];
+        int outH = output._shape[2], outW = output._shape[3];
+        using var srcLease = input.Lease();
+        using var dstLease = output.LeaseWritable();
+        ref float srcRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(srcLease.Span));
+        ref float dstRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dstLease.Span));
+
+        // Precompute x-axis weights and clamped indices once (shared across all N * C * outH rows!)
+        int[] xIdx = ArrayPool<int>.Shared.Rent(outW * 4);
+        double[] xW = ArrayPool<double>.Shared.Rent(outW * 4);
+        try
+        {
+            Span<double> tmpW = stackalloc double[4];
+            for (int x = 0; x < outW; x++)
+            {
+                double sx = SourceCoordinate(x, outW, W, alignCorners);
+                int x0 = (int)Math.Floor(sx);
+                CubicWeightsInto(sx - x0, tmpW);
+                int o = x * 4;
+                for (int xx = 0; xx < 4; xx++)
+                {
+                    xIdx[o + xx] = ClampInt(x0 - 1 + xx, 0, W - 1);
+                    xW[o + xx] = tmpW[xx];
+                }
+            }
+
+            Span<double> wy = stackalloc double[4];
+            Span<int> yIdx = stackalloc int[4];
+            for (int n = 0; n < N; n++)
+            for (int c = 0; c < C; c++)
+            {
+                int srcBase = (n * C + c) * H * W;
+                int dstBase = (n * C + c) * outH * outW;
+                for (int y = 0; y < outH; y++)
+                {
+                    double sy = SourceCoordinate(y, outH, H, alignCorners);
+                    int y0 = (int)Math.Floor(sy);
+                    CubicWeightsInto(sy - y0, wy);
+                    for (int yy = 0; yy < 4; yy++) yIdx[yy] = srcBase + ClampInt(y0 - 1 + yy, 0, H - 1) * W;
+                    int r0 = yIdx[0], r1 = yIdx[1], r2 = yIdx[2], r3 = yIdx[3];
+                    double wy0 = wy[0], wy1 = wy[1], wy2 = wy[2], wy3 = wy[3];
+                    int dstRow = dstBase + y * outW;
+                    for (int x = 0; x < outW; x++)
+                    {
+                        int xo = x * 4;
+                        int xi0 = xIdx[xo], xi1 = xIdx[xo + 1], xi2 = xIdx[xo + 2], xi3 = xIdx[xo + 3];
+                        double wx0 = xW[xo], wx1 = xW[xo + 1], wx2 = xW[xo + 2], wx3 = xW[xo + 3];
+                        double acc =
+                            wy0 * (wx0 * Unsafe.Add(ref srcRef, r0 + xi0) + wx1 * Unsafe.Add(ref srcRef, r0 + xi1) + wx2 * Unsafe.Add(ref srcRef, r0 + xi2) + wx3 * Unsafe.Add(ref srcRef, r0 + xi3)) +
+                            wy1 * (wx0 * Unsafe.Add(ref srcRef, r1 + xi0) + wx1 * Unsafe.Add(ref srcRef, r1 + xi1) + wx2 * Unsafe.Add(ref srcRef, r1 + xi2) + wx3 * Unsafe.Add(ref srcRef, r1 + xi3)) +
+                            wy2 * (wx0 * Unsafe.Add(ref srcRef, r2 + xi0) + wx1 * Unsafe.Add(ref srcRef, r2 + xi1) + wx2 * Unsafe.Add(ref srcRef, r2 + xi2) + wx3 * Unsafe.Add(ref srcRef, r2 + xi3)) +
+                            wy3 * (wx0 * Unsafe.Add(ref srcRef, r3 + xi0) + wx1 * Unsafe.Add(ref srcRef, r3 + xi1) + wx2 * Unsafe.Add(ref srcRef, r3 + xi2) + wx3 * Unsafe.Add(ref srcRef, r3 + xi3));
+                        Unsafe.Add(ref dstRef, dstRow + x) = (float)acc;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(xIdx);
+            ArrayPool<double>.Shared.Return(xW);
+        }
+    }
+
+    private static void InterpolateBicubic2DDouble<T>(Tensor<T> input, Tensor<T> output, bool alignCorners)
+    {
+        int N = input._shape[0], C = input._shape[1], H = input._shape[2], W = input._shape[3];
+        int outH = output._shape[2], outW = output._shape[3];
+        using var srcLease = input.Lease();
+        using var dstLease = output.LeaseWritable();
+        ref double srcRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(srcLease.Span));
+        ref double dstRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dstLease.Span));
+
+        int[] xIdx = ArrayPool<int>.Shared.Rent(outW * 4);
+        double[] xW = ArrayPool<double>.Shared.Rent(outW * 4);
+        try
+        {
+            Span<double> tmpW = stackalloc double[4];
+            for (int x = 0; x < outW; x++)
+            {
+                double sx = SourceCoordinate(x, outW, W, alignCorners);
+                int x0 = (int)Math.Floor(sx);
+                CubicWeightsInto(sx - x0, tmpW);
+                int o = x * 4;
+                for (int xx = 0; xx < 4; xx++)
+                {
+                    xIdx[o + xx] = ClampInt(x0 - 1 + xx, 0, W - 1);
+                    xW[o + xx] = tmpW[xx];
+                }
+            }
+
+            Span<double> wy = stackalloc double[4];
+            Span<int> yIdx = stackalloc int[4];
+            for (int n = 0; n < N; n++)
+            for (int c = 0; c < C; c++)
+            {
+                int srcBase = (n * C + c) * H * W;
+                int dstBase = (n * C + c) * outH * outW;
+                for (int y = 0; y < outH; y++)
+                {
+                    double sy = SourceCoordinate(y, outH, H, alignCorners);
+                    int y0 = (int)Math.Floor(sy);
+                    CubicWeightsInto(sy - y0, wy);
+                    for (int yy = 0; yy < 4; yy++) yIdx[yy] = srcBase + ClampInt(y0 - 1 + yy, 0, H - 1) * W;
+                    int r0 = yIdx[0], r1 = yIdx[1], r2 = yIdx[2], r3 = yIdx[3];
+                    double wy0 = wy[0], wy1 = wy[1], wy2 = wy[2], wy3 = wy[3];
+                    int dstRow = dstBase + y * outW;
+                    for (int x = 0; x < outW; x++)
+                    {
+                        int xo = x * 4;
+                        int xi0 = xIdx[xo], xi1 = xIdx[xo + 1], xi2 = xIdx[xo + 2], xi3 = xIdx[xo + 3];
+                        double wx0 = xW[xo], wx1 = xW[xo + 1], wx2 = xW[xo + 2], wx3 = xW[xo + 3];
+                        double acc =
+                            wy0 * (wx0 * Unsafe.Add(ref srcRef, r0 + xi0) + wx1 * Unsafe.Add(ref srcRef, r0 + xi1) + wx2 * Unsafe.Add(ref srcRef, r0 + xi2) + wx3 * Unsafe.Add(ref srcRef, r0 + xi3)) +
+                            wy1 * (wx0 * Unsafe.Add(ref srcRef, r1 + xi0) + wx1 * Unsafe.Add(ref srcRef, r1 + xi1) + wx2 * Unsafe.Add(ref srcRef, r1 + xi2) + wx3 * Unsafe.Add(ref srcRef, r1 + xi3)) +
+                            wy2 * (wx0 * Unsafe.Add(ref srcRef, r2 + xi0) + wx1 * Unsafe.Add(ref srcRef, r2 + xi1) + wx2 * Unsafe.Add(ref srcRef, r2 + xi2) + wx3 * Unsafe.Add(ref srcRef, r2 + xi3)) +
+                            wy3 * (wx0 * Unsafe.Add(ref srcRef, r3 + xi0) + wx1 * Unsafe.Add(ref srcRef, r3 + xi1) + wx2 * Unsafe.Add(ref srcRef, r3 + xi2) + wx3 * Unsafe.Add(ref srcRef, r3 + xi3));
+                        Unsafe.Add(ref dstRef, dstRow + x) = acc;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(xIdx);
+            ArrayPool<double>.Shared.Return(xW);
+        }
+    }
+
+    private static void GridSampleFloat<T>(Tensor<T> input, Tensor<T> grid, Tensor<T> output,
+        GridSampleMode mode, GridSamplePadding padding, bool alignCorners)
+    {
+        int N = input._shape[0], C = input._shape[1], H = input._shape[2], W = input._shape[3];
+        int outH = grid._shape[1], outW = grid._shape[2];
+        using var srcLease = input.Lease();
+        using var gLease = grid.Lease();
+        using var dstLease = output.LeaseWritable();
+        ref float srcRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(srcLease.Span));
+        ref float gRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(gLease.Span));
+        ref float dstRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dstLease.Span));
+
+        Span<int> tx = stackalloc int[4];
+        Span<int> ty = stackalloc int[4];
+        Span<double> wx = stackalloc double[4];
+        Span<double> wy = stackalloc double[4];
+        Span<double> dwx = stackalloc double[4];
+        Span<double> dwy = stackalloc double[4];
+
+        int outHW = outH * outW;
+        for (int point = 0; point < N * outHW; point++)
+        {
+            int n = point / outHW, rem = point - n * outHW, oy = rem / outW, ox = rem - oy * outW;
+            int gOff = point * 2;
+            double sx = NormalizedToPixel(Unsafe.Add(ref gRef, gOff), W, alignCorners);
+            double sy = NormalizedToPixel(Unsafe.Add(ref gRef, gOff + 1), H, alignCorners);
+            if (!GridPointSamples(sx) || !GridPointSamples(sy))
+            {
+                for (int c = 0; c < C; c++) Unsafe.Add(ref dstRef, ((n * C + c) * outH + oy) * outW + ox) = 0f;
+                continue;
+            }
+            int taps = GridAxisTaps(sx, W, mode, padding, alignCorners, tx, wx, dwx);
+            GridAxisTaps(sy, H, mode, padding, alignCorners, ty, wy, dwy);
+            for (int c = 0; c < C; c++)
+            {
+                int plane = (n * C + c) * H;
+                double acc = 0.0;
+                for (int j = 0; j < taps; j++)
+                {
+                    if (ty[j] < 0) continue;
+                    int row = (plane + ty[j]) * W;
+                    double rowAcc = 0.0;
+                    for (int i = 0; i < taps; i++)
+                        if (tx[i] >= 0) rowAcc += wx[i] * Unsafe.Add(ref srcRef, row + tx[i]);
+                    acc += wy[j] * rowAcc;
+                }
+                Unsafe.Add(ref dstRef, ((n * C + c) * outH + oy) * outW + ox) = (float)acc;
+            }
+        }
+    }
+
+    private static void GridSampleDouble<T>(Tensor<T> input, Tensor<T> grid, Tensor<T> output,
+        GridSampleMode mode, GridSamplePadding padding, bool alignCorners)
+    {
+        int N = input._shape[0], C = input._shape[1], H = input._shape[2], W = input._shape[3];
+        int outH = grid._shape[1], outW = grid._shape[2];
+        using var srcLease = input.Lease();
+        using var gLease = grid.Lease();
+        using var dstLease = output.LeaseWritable();
+        ref double srcRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(srcLease.Span));
+        ref double gRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(gLease.Span));
+        ref double dstRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dstLease.Span));
+
+        Span<int> tx = stackalloc int[4];
+        Span<int> ty = stackalloc int[4];
+        Span<double> wx = stackalloc double[4];
+        Span<double> wy = stackalloc double[4];
+        Span<double> dwx = stackalloc double[4];
+        Span<double> dwy = stackalloc double[4];
+
+        int outHW = outH * outW;
+        for (int point = 0; point < N * outHW; point++)
+        {
+            int n = point / outHW, rem = point - n * outHW, oy = rem / outW, ox = rem - oy * outW;
+            int gOff = point * 2;
+            double sx = NormalizedToPixel(Unsafe.Add(ref gRef, gOff), W, alignCorners);
+            double sy = NormalizedToPixel(Unsafe.Add(ref gRef, gOff + 1), H, alignCorners);
+            if (!GridPointSamples(sx) || !GridPointSamples(sy))
+            {
+                for (int c = 0; c < C; c++) Unsafe.Add(ref dstRef, ((n * C + c) * outH + oy) * outW + ox) = 0.0;
+                continue;
+            }
+            int taps = GridAxisTaps(sx, W, mode, padding, alignCorners, tx, wx, dwx);
+            GridAxisTaps(sy, H, mode, padding, alignCorners, ty, wy, dwy);
+            for (int c = 0; c < C; c++)
+            {
+                int plane = (n * C + c) * H;
+                double acc = 0.0;
+                for (int j = 0; j < taps; j++)
+                {
+                    if (ty[j] < 0) continue;
+                    int row = (plane + ty[j]) * W;
+                    double rowAcc = 0.0;
+                    for (int i = 0; i < taps; i++)
+                        if (tx[i] >= 0) rowAcc += wx[i] * Unsafe.Add(ref srcRef, row + tx[i]);
+                    acc += wy[j] * rowAcc;
+                }
+                Unsafe.Add(ref dstRef, ((n * C + c) * outH + oy) * outW + ox) = acc;
+            }
+        }
+    }
+
+    private static Tensor<T> GridSampleTapBackwardFloat<T>(Tensor<T> gradOutput, Tensor<T>? input, Tensor<T> grid,
+        Tensor<T> result, int[] inputShape, GridSampleMode mode, GridSamplePadding padding, bool alignCorners, bool wantGrid)
+    {
+        int N = inputShape[0], C = inputShape[1], H = inputShape[2], W = inputShape[3];
+        int outH = grid._shape[1], outW = grid._shape[2];
+        int resLen = result.Length;
+
+        using var goLease = gradOutput.Lease();
+        using var gLease = grid.Lease();
+        Tensor<T> srcTensor = wantGrid
+            ? input ?? throw new ArgumentNullException(nameof(input), "The grid gradient needs the forward input.")
+            : gradOutput;
+        using var inLease = srcTensor.Lease();
+
+        ref float goRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(goLease.Span));
+        ref float gRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(gLease.Span));
+        ref float srcRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(inLease.Span));
+
+        double[] acc = ArrayPool<double>.Shared.Rent(resLen);
+        try
+        {
+            Array.Clear(acc, 0, resLen);
+            double dsxdgx = alignCorners ? (W - 1) * 0.5 : W * 0.5;
+            double dsydgy = alignCorners ? (H - 1) * 0.5 : H * 0.5;
+            Span<double> wx = stackalloc double[4];
+            Span<double> wy = stackalloc double[4];
+            Span<double> dwx = stackalloc double[4];
+            Span<double> dwy = stackalloc double[4];
+            Span<int> tx = stackalloc int[4];
+            Span<int> ty = stackalloc int[4];
+
+            int outHW = outH * outW;
+            for (int point = 0; point < N * outHW; point++)
+            {
+                int n = point / outHW, rem = point - n * outHW, oy = rem / outW, ox = rem - oy * outW;
+                int gOff = point * 2;
+                double sx = NormalizedToPixel(Unsafe.Add(ref gRef, gOff), W, alignCorners);
+                double sy = NormalizedToPixel(Unsafe.Add(ref gRef, gOff + 1), H, alignCorners);
+                if (!GridPointSamples(sx) || !GridPointSamples(sy)) continue;
+
+                int taps = GridAxisTaps(sx, W, mode, padding, alignCorners, tx, wx, dwx);
+                GridAxisTaps(sy, H, mode, padding, alignCorners, ty, wy, dwy);
+
+                double gradX = 0.0, gradY = 0.0;
+                for (int c = 0; c < C; c++)
+                {
+                    double gc = Unsafe.Add(ref goRef, ((n * C + c) * outH + oy) * outW + ox);
+                    int plane = (n * C + c) * H;
+                    for (int j = 0; j < taps; j++)
+                    {
+                        if (ty[j] < 0) continue;
+                        int row = (plane + ty[j]) * W;
+                        for (int i = 0; i < taps; i++)
+                        {
+                            if (tx[i] < 0) continue;
+                            if (wantGrid)
+                            {
+                                double v = gc * Unsafe.Add(ref srcRef, row + tx[i]);
+                                gradX += v * dwx[i] * wy[j];
+                                gradY += v * wx[i] * dwy[j];
+                            }
+                            else
+                            {
+                                acc[row + tx[i]] += gc * wx[i] * wy[j];
+                            }
+                        }
+                    }
+                }
+                if (wantGrid)
+                {
+                    acc[gOff] = gradX * dsxdgx;
+                    acc[gOff + 1] = gradY * dsydgy;
+                }
+            }
+
+            using var outLease = result.LeaseWritable();
+            ref float dstRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(outLease.Span));
+            for (int i = 0; i < resLen; i++) Unsafe.Add(ref dstRef, i) = (float)acc[i];
+            return result;
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(acc);
+        }
+    }
+
+    private static Tensor<T> GridSampleTapBackwardDouble<T>(Tensor<T> gradOutput, Tensor<T>? input, Tensor<T> grid,
+        Tensor<T> result, int[] inputShape, GridSampleMode mode, GridSamplePadding padding, bool alignCorners, bool wantGrid)
+    {
+        int N = inputShape[0], C = inputShape[1], H = inputShape[2], W = inputShape[3];
+        int outH = grid._shape[1], outW = grid._shape[2];
+        int resLen = result.Length;
+
+        using var goLease = gradOutput.Lease();
+        using var gLease = grid.Lease();
+        Tensor<T> srcTensor = wantGrid
+            ? input ?? throw new ArgumentNullException(nameof(input), "The grid gradient needs the forward input.")
+            : gradOutput;
+        using var inLease = srcTensor.Lease();
+
+        ref double goRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(goLease.Span));
+        ref double gRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(gLease.Span));
+        ref double srcRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(inLease.Span));
+
+        using var outLease = result.LeaseWritable();
+        ref double dstRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(outLease.Span));
+
+        double dsxdgx = alignCorners ? (W - 1) * 0.5 : W * 0.5;
+        double dsydgy = alignCorners ? (H - 1) * 0.5 : H * 0.5;
+        Span<double> wx = stackalloc double[4];
+        Span<double> wy = stackalloc double[4];
+        Span<double> dwx = stackalloc double[4];
+        Span<double> dwy = stackalloc double[4];
+        Span<int> tx = stackalloc int[4];
+        Span<int> ty = stackalloc int[4];
+
+        int outHW = outH * outW;
+        for (int point = 0; point < N * outHW; point++)
+        {
+            int n = point / outHW, rem = point - n * outHW, oy = rem / outW, ox = rem - oy * outW;
+            int gOff = point * 2;
+            double sx = NormalizedToPixel(Unsafe.Add(ref gRef, gOff), W, alignCorners);
+            double sy = NormalizedToPixel(Unsafe.Add(ref gRef, gOff + 1), H, alignCorners);
+            if (!GridPointSamples(sx) || !GridPointSamples(sy)) continue;
+
+            int taps = GridAxisTaps(sx, W, mode, padding, alignCorners, tx, wx, dwx);
+            GridAxisTaps(sy, H, mode, padding, alignCorners, ty, wy, dwy);
+
+            double gradX = 0.0, gradY = 0.0;
+            for (int c = 0; c < C; c++)
+            {
+                double gc = Unsafe.Add(ref goRef, ((n * C + c) * outH + oy) * outW + ox);
+                int plane = (n * C + c) * H;
+                for (int j = 0; j < taps; j++)
+                {
+                    if (ty[j] < 0) continue;
+                    int row = (plane + ty[j]) * W;
+                    for (int i = 0; i < taps; i++)
+                    {
+                        if (tx[i] < 0) continue;
+                        if (wantGrid)
+                        {
+                            double v = gc * Unsafe.Add(ref srcRef, row + tx[i]);
+                            gradX += v * dwx[i] * wy[j];
+                            gradY += v * wx[i] * dwy[j];
+                        }
+                        else
+                        {
+                            Unsafe.Add(ref dstRef, row + tx[i]) += gc * wx[i] * wy[j];
+                        }
+                    }
+                }
+            }
+            if (wantGrid)
+            {
+                Unsafe.Add(ref dstRef, gOff) = gradX * dsxdgx;
+                Unsafe.Add(ref dstRef, gOff + 1) = gradY * dsydgy;
+            }
+        }
+        return result;
     }
 }
