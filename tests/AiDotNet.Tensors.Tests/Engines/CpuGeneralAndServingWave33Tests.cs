@@ -13,11 +13,11 @@ public sealed class CpuGeneralAndServingWave33Tests
     private static void PoisonPools()
     {
         var d = ArrayPool<double>.Shared.Rent(4096);
-        Array.Fill(d, double.NaN);
+        d.AsSpan().Fill(double.NaN);
         ArrayPool<double>.Shared.Return(d);
 
         var f = ArrayPool<float>.Shared.Rent(4096);
-        Array.Fill(f, float.NaN);
+        f.AsSpan().Fill(float.NaN);
         ArrayPool<float>.Shared.Return(f);
     }
 

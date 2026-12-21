@@ -20,7 +20,7 @@ public class CpuGeneralAndServingWave37Tests
         foreach (int s in sizes)
         {
             var a = ArrayPool<int>.Shared.Rent(s);
-            Array.Fill(a, -999999);
+            a.AsSpan().Fill(-999999);
             list.Add(a);
         }
         foreach (var a in list) ArrayPool<int>.Shared.Return(a);

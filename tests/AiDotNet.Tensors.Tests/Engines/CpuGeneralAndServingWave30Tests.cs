@@ -14,15 +14,15 @@ public sealed class CpuGeneralAndServingWave30Tests
     private static void PoisonPools()
     {
         var f = ArrayPool<float>.Shared.Rent(4096);
-        Array.Fill(f, float.NaN);
+        f.AsSpan().Fill(float.NaN);
         ArrayPool<float>.Shared.Return(f);
 
         var d = ArrayPool<double>.Shared.Rent(4096);
-        Array.Fill(d, double.NaN);
+        d.AsSpan().Fill(double.NaN);
         ArrayPool<double>.Shared.Return(d);
 
         var iArr = ArrayPool<int>.Shared.Rent(1024);
-        Array.Fill(iArr, -999999);
+        iArr.AsSpan().Fill(-999999);
         ArrayPool<int>.Shared.Return(iArr);
     }
 

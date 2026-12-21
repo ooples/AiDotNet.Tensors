@@ -19,10 +19,10 @@ public class CpuGeneralAndServingWave38Tests
         foreach (int s in sizes)
         {
             var f = ArrayPool<float>.Shared.Rent(s);
-            Array.Fill(f, float.NaN);
+            f.AsSpan().Fill(float.NaN);
             fl.Add(f);
             var d = ArrayPool<double>.Shared.Rent(s);
-            Array.Fill(d, double.NaN);
+            d.AsSpan().Fill(double.NaN);
             dl.Add(d);
         }
         foreach (var f in fl) ArrayPool<float>.Shared.Return(f);

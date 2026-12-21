@@ -21,10 +21,10 @@ public class CpuGeneralAndServingWave34Tests
         foreach (int s in sizes)
         {
             var fa = ArrayPool<float>.Shared.Rent(s);
-            Array.Fill(fa, float.NaN);
+            fa.AsSpan().Fill(float.NaN);
             fList.Add(fa);
             var da = ArrayPool<double>.Shared.Rent(s);
-            Array.Fill(da, double.NaN);
+            da.AsSpan().Fill(double.NaN);
             dList.Add(da);
         }
         foreach (var fa in fList) ArrayPool<float>.Shared.Return(fa);

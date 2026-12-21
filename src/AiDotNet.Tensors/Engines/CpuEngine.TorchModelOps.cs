@@ -597,7 +597,7 @@ public partial class CpuEngine
             zp = zeroPoint ?? (symmetric ? 0.0 : Math.Min(Math.Max(Math.Round(qMin - min / step), qMin), qMax));
         }
 
-        double invStep = 1.0 / step;
+        // Divide (not multiply by 1/step): matches the generic path and the GPU kernels bit for bit.
         var shape = (int[])tensor._shape.Clone();
         var result = new Tensor<T>(shape);
         using var yLease = result.LeaseWritable();
@@ -610,7 +610,7 @@ public partial class CpuEngine
             ref float pRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(pLease.Span));
             for (int i = 0; i < len; i++)
             {
-                double q = Math.Round((double)Unsafe.Add(ref xRef, i) * invStep) + zp;
+                double q = Math.Round((double)Unsafe.Add(ref xRef, i) / step) + zp;
                 Unsafe.Add(ref pRef, i) = (q >= qMin && q <= qMax) ? 1f : 0f;
                 double clamped = q < qMin ? qMin : q > qMax ? qMax : q;
                 Unsafe.Add(ref yRef, i) = (float)((clamped - zp) * step);
@@ -622,7 +622,7 @@ public partial class CpuEngine
         {
             for (int i = 0; i < len; i++)
             {
-                double q = Math.Round((double)Unsafe.Add(ref xRef, i) * invStep) + zp;
+                double q = Math.Round((double)Unsafe.Add(ref xRef, i) / step) + zp;
                 double clamped = q < qMin ? qMin : q > qMax ? qMax : q;
                 Unsafe.Add(ref yRef, i) = (float)((clamped - zp) * step);
             }
@@ -660,7 +660,7 @@ public partial class CpuEngine
             zp = zeroPoint ?? (symmetric ? 0.0 : Math.Min(Math.Max(Math.Round(qMin - min / step), qMin), qMax));
         }
 
-        double invStep = 1.0 / step;
+        // Divide (not multiply by 1/step): matches the generic path and the GPU kernels bit for bit.
         var shape = (int[])tensor._shape.Clone();
         var result = new Tensor<T>(shape);
         using var yLease = result.LeaseWritable();
@@ -673,7 +673,7 @@ public partial class CpuEngine
             ref double pRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(pLease.Span));
             for (int i = 0; i < len; i++)
             {
-                double q = Math.Round(Unsafe.Add(ref xRef, i) * invStep) + zp;
+                double q = Math.Round(Unsafe.Add(ref xRef, i) / step) + zp;
                 Unsafe.Add(ref pRef, i) = (q >= qMin && q <= qMax) ? 1.0 : 0.0;
                 double clamped = q < qMin ? qMin : q > qMax ? qMax : q;
                 Unsafe.Add(ref yRef, i) = (clamped - zp) * step;
@@ -685,7 +685,7 @@ public partial class CpuEngine
         {
             for (int i = 0; i < len; i++)
             {
-                double q = Math.Round(Unsafe.Add(ref xRef, i) * invStep) + zp;
+                double q = Math.Round(Unsafe.Add(ref xRef, i) / step) + zp;
                 double clamped = q < qMin ? qMin : q > qMax ? qMax : q;
                 Unsafe.Add(ref yRef, i) = (clamped - zp) * step;
             }
@@ -702,6 +702,8 @@ public partial class CpuEngine
         using var yLease = result.LeaseWritable();
         ref float xRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(xLease.Span));
         ref float yRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(yLease.Span));
+        // Only the k winners are written per row; every other slot must read 0, not whatever the storage held.
+        yLease.Span.Clear();
 
         int[] topIdx = ArrayPool<int>.Shared.Rent(k);
         double[] topVal = ArrayPool<double>.Shared.Rent(k);
@@ -772,6 +774,8 @@ public partial class CpuEngine
         using var yLease = result.LeaseWritable();
         ref double xRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(xLease.Span));
         ref double yRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(yLease.Span));
+        // Only the k winners are written per row; every other slot must read 0, not whatever the storage held.
+        yLease.Span.Clear();
 
         int[] topIdx = ArrayPool<int>.Shared.Rent(k);
         double[] topVal = ArrayPool<double>.Shared.Rent(k);
