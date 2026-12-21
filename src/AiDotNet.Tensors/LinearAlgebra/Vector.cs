@@ -535,6 +535,120 @@ public class Vector<T> : VectorBase<T>, IEnumerable<T>
     /// </remarks>
     public T Variance()
     {
+        using var keepThis = new KeepAliveScope(this);
+        int len = Length;
+        if (len == 0)
+            throw new InvalidOperationException("Cannot calculate variance of an empty vector.");
+
+#if NET5_0_OR_GREATER
+        var span = _memory.Span;
+        if (typeof(T) == typeof(float))
+        {
+            var fSpan = System.Runtime.InteropServices.MemoryMarshal.CreateReadOnlySpan(
+                ref Unsafe.As<T, float>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(span)), len);
+            float sum = 0f;
+            int i = 0;
+            if (System.Runtime.Intrinsics.X86.Avx.IsSupported && len >= 8)
+            {
+                var vSum = System.Runtime.Intrinsics.Vector256<float>.Zero;
+                ref float r = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(fSpan);
+                int simdLen = len & ~7;
+                for (; i < simdLen; i += 8)
+                    vSum = System.Runtime.Intrinsics.X86.Avx.Add(vSum, System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref r, (nuint)i));
+                sum = System.Runtime.Intrinsics.Vector256.Sum(vSum);
+            }
+            for (; i < len; i++) sum += fSpan[i];
+            float meanF = sum / len;
+
+            float varSum = 0f;
+            i = 0;
+            if (System.Runtime.Intrinsics.X86.Avx.IsSupported && len >= 8)
+            {
+                var vMean = System.Runtime.Intrinsics.Vector256.Create(meanF);
+                var vVar = System.Runtime.Intrinsics.Vector256<float>.Zero;
+                ref float r = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(fSpan);
+                int simdLen = len & ~7;
+                if (System.Runtime.Intrinsics.X86.Fma.IsSupported)
+                {
+                    for (; i < simdLen; i += 8)
+                    {
+                        var d = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref r, (nuint)i), vMean);
+                        vVar = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d, d, vVar);
+                    }
+                }
+                else
+                {
+                    for (; i < simdLen; i += 8)
+                    {
+                        var d = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref r, (nuint)i), vMean);
+                        vVar = System.Runtime.Intrinsics.X86.Avx.Add(vVar, System.Runtime.Intrinsics.X86.Avx.Multiply(d, d));
+                    }
+                }
+                varSum = System.Runtime.Intrinsics.Vector256.Sum(vVar);
+            }
+            for (; i < len; i++)
+            {
+                float d = fSpan[i] - meanF;
+                varSum += d * d;
+            }
+            float resF = varSum / len;
+            return Unsafe.As<float, T>(ref resF);
+        }
+
+        if (typeof(T) == typeof(double))
+        {
+            var dSpan = System.Runtime.InteropServices.MemoryMarshal.CreateReadOnlySpan(
+                ref Unsafe.As<T, double>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(span)), len);
+            double sum = 0.0;
+            int i = 0;
+            if (System.Runtime.Intrinsics.X86.Avx.IsSupported && len >= 4)
+            {
+                var vSum = System.Runtime.Intrinsics.Vector256<double>.Zero;
+                ref double r = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(dSpan);
+                int simdLen = len & ~3;
+                for (; i < simdLen; i += 4)
+                    vSum = System.Runtime.Intrinsics.X86.Avx.Add(vSum, System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref r, (nuint)i));
+                sum = System.Runtime.Intrinsics.Vector256.Sum(vSum);
+            }
+            for (; i < len; i++) sum += dSpan[i];
+            double meanD = sum / len;
+
+            double varSum = 0.0;
+            i = 0;
+            if (System.Runtime.Intrinsics.X86.Avx.IsSupported && len >= 4)
+            {
+                var vMean = System.Runtime.Intrinsics.Vector256.Create(meanD);
+                var vVar = System.Runtime.Intrinsics.Vector256<double>.Zero;
+                ref double r = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(dSpan);
+                int simdLen = len & ~3;
+                if (System.Runtime.Intrinsics.X86.Fma.IsSupported)
+                {
+                    for (; i < simdLen; i += 4)
+                    {
+                        var d = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref r, (nuint)i), vMean);
+                        vVar = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d, d, vVar);
+                    }
+                }
+                else
+                {
+                    for (; i < simdLen; i += 4)
+                    {
+                        var d = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref r, (nuint)i), vMean);
+                        vVar = System.Runtime.Intrinsics.X86.Avx.Add(vVar, System.Runtime.Intrinsics.X86.Avx.Multiply(d, d));
+                    }
+                }
+                varSum = System.Runtime.Intrinsics.Vector256.Sum(vVar);
+            }
+            for (; i < len; i++)
+            {
+                double d = dSpan[i] - meanD;
+                varSum += d * d;
+            }
+            double resD = varSum / len;
+            return Unsafe.As<double, T>(ref resD);
+        }
+#endif
+
         T mean = Mean();
         return this.Select(x => _numOps.Square(_numOps.Subtract(x, mean))).Mean();
     }
@@ -551,8 +665,36 @@ public class Vector<T> : VectorBase<T>, IEnumerable<T>
     /// </remarks>
     public Vector<T> Where(Func<T, bool> predicate)
     {
+        if (predicate == null)
+            throw new ArgumentNullException(nameof(predicate));
         using var keepThis = new KeepAliveScope(this);   // holds this while its storage is in use
-        return new Vector<T>(_memory.ToArray().Where(predicate));
+        var span = _memory.Span;
+        int len = span.Length;
+        if (len == 0)
+            return new Vector<T>(0);
+
+        T[] scratch = System.Buffers.ArrayPool<T>.Shared.Rent(len);
+        try
+        {
+            int count = 0;
+            for (int i = 0; i < len; i++)
+            {
+                T item = span[i];
+                if (predicate(item))
+                    scratch[count++] = item;
+            }
+            var result = VA.RentUninitialized<T>(count);
+            scratch.AsSpan(0, count).CopyTo(result.AsWritableSpanUnmarked());
+            return result;
+        }
+        finally
+        {
+#if NET5_0_OR_GREATER
+            System.Buffers.ArrayPool<T>.Shared.Return(scratch, clearArray: RuntimeHelpers.IsReferenceOrContainsReferences<T>());
+#else
+            System.Buffers.ArrayPool<T>.Shared.Return(scratch, clearArray: !typeof(T).IsPrimitive);
+#endif
+        }
     }
 
     /// <summary>
@@ -567,8 +709,16 @@ public class Vector<T> : VectorBase<T>, IEnumerable<T>
     /// </remarks>
     public Vector<TResult> Select<TResult>(Func<T, TResult> selector)
     {
+        if (selector == null)
+            throw new ArgumentNullException(nameof(selector));
         using var keepThis = new KeepAliveScope(this);   // holds this while its storage is in use
-        return new Vector<TResult>(_memory.ToArray().Select(selector));
+        var span = _memory.Span;
+        int len = span.Length;
+        var result = VA.RentUninitialized<TResult>(len);
+        var dst = result.AsWritableSpanUnmarked();
+        for (int i = 0; i < len; i++)
+            dst[i] = selector(span[i]);
+        return result;
     }
 
     /// <summary>
@@ -846,21 +996,42 @@ public class Vector<T> : VectorBase<T>, IEnumerable<T>
     public byte[] Serialize()
     {
         using var keepThis = new KeepAliveScope(this);   // holds this while its storage is in use
-        using var ms = new MemoryStream();
-        using var writer = new BinaryWriter(ms);
+        int len = Length;
+        var bytes = new byte[checked(sizeof(int) + len * sizeof(double))];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(0, sizeof(int)), len);
 
-        // Write length
-        writer.Write(Length);
-
-        // Write each element as bytes
         var span = _memory.Span;
-        for (int i = 0; i < Length; i++)
+#if NET5_0_OR_GREATER
+        if (typeof(T) == typeof(double) && BitConverter.IsLittleEndian)
         {
-            double value = _numOps.ToDouble(span[i]);
-            writer.Write(value);
+            var dSpan = System.Runtime.InteropServices.MemoryMarshal.CreateReadOnlySpan(
+                ref Unsafe.As<T, double>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(span)), len);
+            System.Runtime.InteropServices.MemoryMarshal.AsBytes(dSpan).CopyTo(bytes.AsSpan(sizeof(int)));
+            return bytes;
         }
 
-        return ms.ToArray();
+        if (typeof(T) == typeof(float))
+        {
+            var fSpan = System.Runtime.InteropServices.MemoryMarshal.CreateReadOnlySpan(
+                ref Unsafe.As<T, float>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(span)), len);
+            var dst = bytes.AsSpan(sizeof(int));
+            for (int i = 0; i < len; i++)
+                System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(
+                    dst.Slice(i * sizeof(double), sizeof(double)),
+                    BitConverter.DoubleToInt64Bits((double)fSpan[i]));
+            return bytes;
+        }
+#endif
+
+        var dstGeneric = bytes.AsSpan(sizeof(int));
+        for (int i = 0; i < len; i++)
+        {
+            double value = _numOps.ToDouble(span[i]);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(
+                dstGeneric.Slice(i * sizeof(double), sizeof(double)),
+                BitConverter.DoubleToInt64Bits(value));
+        }
+        return bytes;
     }
 
     /// <summary>
@@ -874,20 +1045,49 @@ public class Vector<T> : VectorBase<T>, IEnumerable<T>
     /// </remarks>
     public static Vector<T> Deserialize(byte[] data)
     {
-        using var ms = new MemoryStream(data);
-        using var reader = new BinaryReader(ms);
+        if (data == null)
+            throw new ArgumentNullException(nameof(data));
+        if (data.Length < sizeof(int))
+            throw new EndOfStreamException("Serialized vector data is too short to contain length header.");
 
-        // Read length
-        int length = reader.ReadInt32();
+        int length = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(0, sizeof(int)));
+        int requiredBytes = checked(sizeof(int) + length * sizeof(double));
+        if (data.Length < requiredBytes)
+            throw new EndOfStreamException("Serialized vector data is truncated.");
 
-        // Read each element
         var result = new Vector<T>(length);
-        for (int i = 0; i < length; i++)
+        var srcBytes = data.AsSpan(sizeof(int), length * sizeof(double));
+
+#if NET5_0_OR_GREATER
+        var dstSpan = result.AsWritableSpanUnmarked();
+        if (typeof(T) == typeof(double) && BitConverter.IsLittleEndian)
         {
-            double value = reader.ReadDouble();
-            result[i] = _numOps.FromDouble(value);
+            var dDst = System.Runtime.InteropServices.MemoryMarshal.CreateSpan(
+                ref Unsafe.As<T, double>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(dstSpan)), length);
+            srcBytes.CopyTo(System.Runtime.InteropServices.MemoryMarshal.AsBytes(dDst));
+            return result;
         }
 
+        if (typeof(T) == typeof(float))
+        {
+            var fDst = System.Runtime.InteropServices.MemoryMarshal.CreateSpan(
+                ref Unsafe.As<T, float>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(dstSpan)), length);
+            for (int i = 0; i < length; i++)
+            {
+                long bits = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(
+                    srcBytes.Slice(i * sizeof(double), sizeof(double)));
+                fDst[i] = (float)BitConverter.Int64BitsToDouble(bits);
+            }
+            return result;
+        }
+#endif
+
+        for (int i = 0; i < length; i++)
+        {
+            long bits = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(
+                srcBytes.Slice(i * sizeof(double), sizeof(double)));
+            result[i] = _numOps.FromDouble(BitConverter.Int64BitsToDouble(bits));
+        }
         return result;
     }
 
@@ -1067,16 +1267,31 @@ public class Vector<T> : VectorBase<T>, IEnumerable<T>
     /// </remarks>
     public Matrix<T> OuterProduct(Vector<T> other)
     {
+        if (other == null)
+            throw new ArgumentNullException(nameof(other));
+        using var keepThis = new KeepAliveScope(this);
+        using var keepOther = new KeepAliveScope(other);
         int m = this.Length;
         int n = other.Length;
-        var _numOps = MathHelper.GetNumericOperations<T>();
+
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+        {
+            Matrix<T> fastResult = MatrixAllocator.RentUninitialized<T>(m, n);
+            var thisSpan = _memory.Span;
+            var otherSpan = other.AsSpanUnmarked();
+            for (int i = 0; i < m; i++)
+                _numOps.MultiplyScalar(otherSpan, thisSpan[i], fastResult.GetRowSpan(i));
+            return fastResult;
+        }
+
+        var numOps = MathHelper.GetNumericOperations<T>();
         Matrix<T> result = new(m, n);
 
         for (int i = 0; i < m; i++)
         {
             for (int j = 0; j < n; j++)
             {
-                result[i, j] = _numOps.Multiply(this[i], other[j]);
+                result[i, j] = numOps.Multiply(this[i], other[j]);
             }
         }
 
@@ -1330,8 +1545,12 @@ public class Vector<T> : VectorBase<T>, IEnumerable<T>
     public Matrix<T> Transpose()
     {
         using var keepThis = new KeepAliveScope(this);   // holds this while its storage is in use
-        // Create a column matrix (Nx1) from this vector
-        // In linear algebra, transposing a row vector (1xN) gives a column vector (Nx1)
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+        {
+            var fast = MatrixAllocator.RentUninitialized<T>(Length, 1);
+            _memory.Span.CopyTo(fast.AsWritableSpanUnmarked());
+            return fast;
+        }
         var result = new Matrix<T>(Length, 1);
         var span = _memory.Span;
         for (int i = 0; i < Length; i++)
@@ -1356,7 +1575,15 @@ public class Vector<T> : VectorBase<T>, IEnumerable<T>
     [MethodImpl(Hot)]
     public Matrix<T> AppendAsMatrix(T value)
     {
-        // Create a 1×(N+1) row matrix: [v1, v2, ..., vN, value]
+        using var keepThis = new KeepAliveScope(this);
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+        {
+            var fast = MatrixAllocator.RentUninitialized<T>(1, Length + 1);
+            var dst = fast.AsWritableSpanUnmarked();
+            _memory.Span.CopyTo(dst);
+            dst[Length] = value;
+            return fast;
+        }
         var result = new Matrix<T>(1, Length + 1);
         for (int i = 0; i < Length; i++)
         {

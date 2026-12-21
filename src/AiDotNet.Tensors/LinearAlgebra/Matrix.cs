@@ -1208,24 +1208,48 @@ public class Matrix<T> : MatrixBase<T>, IEnumerable<T>
     /// </remarks>
     public byte[] Serialize()
     {
-        using var ms = new MemoryStream();
-        using var writer = new BinaryWriter(ms);
+        using var keepThis = new KeepAliveScope(this);
+        int rows = Rows;
+        int cols = Columns;
+        int total = checked(rows * cols);
+        var bytes = new byte[checked(2 * sizeof(int) + total * sizeof(double))];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(0, sizeof(int)), rows);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(sizeof(int), sizeof(int)), cols);
 
-        // Write dimensions
-        writer.Write(Rows);
-        writer.Write(Columns);
-
-        // Write each element as bytes (row-major order)
-        for (int i = 0; i < Rows; i++)
+        var dst = bytes.AsSpan(2 * sizeof(int));
+#if NET5_0_OR_GREATER
+        var span = _memory.Span;
+        if (typeof(T) == typeof(double) && BitConverter.IsLittleEndian)
         {
-            for (int j = 0; j < Columns; j++)
-            {
-                double value = _numOps.ToDouble(this[i, j]);
-                writer.Write(value);
-            }
+            var dSpan = System.Runtime.InteropServices.MemoryMarshal.CreateReadOnlySpan(
+                ref Unsafe.As<T, double>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(span)), total);
+            System.Runtime.InteropServices.MemoryMarshal.AsBytes(dSpan).CopyTo(dst);
+            return bytes;
         }
 
-        return ms.ToArray();
+        if (typeof(T) == typeof(float))
+        {
+            var fSpan = System.Runtime.InteropServices.MemoryMarshal.CreateReadOnlySpan(
+                ref Unsafe.As<T, float>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(span)), total);
+            for (int i = 0; i < total; i++)
+                System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(
+                    dst.Slice(i * sizeof(double), sizeof(double)),
+                    BitConverter.DoubleToInt64Bits((double)fSpan[i]));
+            return bytes;
+        }
+#endif
+
+        for (int i = 0; i < rows; i++)
+        {
+            for (int j = 0; j < cols; j++)
+            {
+                double value = _numOps.ToDouble(this[i, j]);
+                System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(
+                    dst.Slice((i * cols + j) * sizeof(double), sizeof(double)),
+                    BitConverter.DoubleToInt64Bits(value));
+            }
+        }
+        return bytes;
     }
 
     /// <summary>
@@ -1239,24 +1263,54 @@ public class Matrix<T> : MatrixBase<T>, IEnumerable<T>
     /// </remarks>
     public static Matrix<T> Deserialize(byte[] data)
     {
-        using var ms = new MemoryStream(data);
-        using var reader = new BinaryReader(ms);
+        if (data == null)
+            throw new ArgumentNullException(nameof(data));
+        if (data.Length < 2 * sizeof(int))
+            throw new EndOfStreamException("Serialized matrix data is too short to contain dimension header.");
 
-        // Read dimensions
-        int rows = reader.ReadInt32();
-        int columns = reader.ReadInt32();
+        int rows = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(0, sizeof(int)));
+        int columns = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(sizeof(int), sizeof(int)));
+        int total = checked(rows * columns);
+        int requiredBytes = checked(2 * sizeof(int) + total * sizeof(double));
+        if (data.Length < requiredBytes)
+            throw new EndOfStreamException("Serialized matrix data is truncated.");
 
-        // Read each element
         var result = new Matrix<T>(rows, columns);
+        var srcBytes = data.AsSpan(2 * sizeof(int), total * sizeof(double));
+
+#if NET5_0_OR_GREATER
+        var dstSpan = result.AsWritableSpanUnmarked();
+        if (typeof(T) == typeof(double) && BitConverter.IsLittleEndian)
+        {
+            var dDst = System.Runtime.InteropServices.MemoryMarshal.CreateSpan(
+                ref Unsafe.As<T, double>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(dstSpan)), total);
+            srcBytes.CopyTo(System.Runtime.InteropServices.MemoryMarshal.AsBytes(dDst));
+            return result;
+        }
+
+        if (typeof(T) == typeof(float))
+        {
+            var fDst = System.Runtime.InteropServices.MemoryMarshal.CreateSpan(
+                ref Unsafe.As<T, float>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(dstSpan)), total);
+            for (int i = 0; i < total; i++)
+            {
+                long bits = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(
+                    srcBytes.Slice(i * sizeof(double), sizeof(double)));
+                fDst[i] = (float)BitConverter.Int64BitsToDouble(bits);
+            }
+            return result;
+        }
+#endif
+
         for (int i = 0; i < rows; i++)
         {
             for (int j = 0; j < columns; j++)
             {
-                double value = reader.ReadDouble();
-                result[i, j] = _numOps.FromDouble(value);
+                long bits = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(
+                    srcBytes.Slice((i * columns + j) * sizeof(double), sizeof(double)));
+                result[i, j] = _numOps.FromDouble(BitConverter.Int64BitsToDouble(bits));
             }
         }
-
         return result;
     }
 
@@ -1280,11 +1334,9 @@ public class Matrix<T> : MatrixBase<T>, IEnumerable<T>
         if (rowCount < 1 || startRow + rowCount > Rows)
             throw new ArgumentOutOfRangeException(nameof(rowCount));
 
+        using var keepThis = new KeepAliveScope(this);
         Matrix<T> result = MA.RentUninitialized<T>(rowCount, Columns);
-        for (int i = 0; i < rowCount; i++)
-        {
-            _numOps.Copy(GetRowReadOnlySpan(startRow + i), result.GetRowSpan(i));
-        }
+        _memory.Span.Slice(startRow * Columns, rowCount * Columns).CopyTo(result.AsWritableSpanUnmarked());
 
         return result;
     }
@@ -1342,15 +1394,16 @@ public class Matrix<T> : MatrixBase<T>, IEnumerable<T>
         if (rowIndex < 0 || rowIndex >= Rows)
             throw new ArgumentOutOfRangeException(nameof(rowIndex));
 
-        var newMatrix = new Matrix<T>(Rows - 1, Columns);
-        int newRow = 0;
-
-        for (int i = 0; i < Rows; i++)
-        {
-            if (i == rowIndex) continue;
-            _numOps.Copy(GetRowReadOnlySpan(i), newMatrix.GetRowSpan(newRow));
-            newRow++;
-        }
+        using var keepThis = new KeepAliveScope(this);
+        var newMatrix = MA.RentUninitialized<T>(Rows - 1, Columns);
+        var src = _memory.Span;
+        var dst = newMatrix.AsWritableSpanUnmarked();
+        int before = rowIndex * Columns;
+        if (before > 0)
+            src.Slice(0, before).CopyTo(dst);
+        int afterRows = Rows - 1 - rowIndex;
+        if (afterRows > 0)
+            src.Slice((rowIndex + 1) * Columns, afterRows * Columns).CopyTo(dst.Slice(before));
 
         return newMatrix;
     }
@@ -1372,8 +1425,29 @@ public class Matrix<T> : MatrixBase<T>, IEnumerable<T>
         if (columnIndex < 0 || columnIndex >= Columns)
             throw new ArgumentOutOfRangeException(nameof(columnIndex));
 
-        var newMatrix = new Matrix<T>(Rows, Columns - 1);
+        using var keepThis = new KeepAliveScope(this);
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+        {
+            int newCols = Columns - 1;
+            var fastMatrix = MA.RentUninitialized<T>(Rows, newCols);
+            var src = _memory.Span;
+            var dst = fastMatrix.AsWritableSpanUnmarked();
+            int rightCount = newCols - columnIndex;
 
+            for (int i = 0; i < Rows; i++)
+            {
+                int srcOff = i * Columns;
+                int dstOff = i * newCols;
+                if (columnIndex > 0)
+                    src.Slice(srcOff, columnIndex).CopyTo(dst.Slice(dstOff, columnIndex));
+                if (rightCount > 0)
+                    src.Slice(srcOff + columnIndex + 1, rightCount).CopyTo(dst.Slice(dstOff + columnIndex, rightCount));
+            }
+
+            return fastMatrix;
+        }
+
+        var newMatrix = new Matrix<T>(Rows, Columns - 1);
         for (int i = 0; i < Rows; i++)
         {
             int newColumn = 0;
@@ -1407,8 +1481,45 @@ public class Matrix<T> : MatrixBase<T>, IEnumerable<T>
         if (indices == null)
             throw new ArgumentNullException(nameof(indices));
 
-        var indexArray = indices.ToArray();
+        using var keepThis = new KeepAliveScope(this);
+        int cols = Columns;
+        var src = _memory.Span;
 
+        if (indices is IList<int> list)
+        {
+            int newRows = list.Count;
+            for (int i = 0; i < newRows; i++)
+            {
+                int idx = list[i];
+                if ((uint)idx >= (uint)Rows)
+                    throw new ArgumentOutOfRangeException(nameof(indices),
+                        $"Index {idx} at position {i} is out of range. Valid range is 0 to {Rows - 1}.");
+            }
+            var result = MA.RentUninitialized<T>(newRows, cols);
+            var dst = result.AsWritableSpanUnmarked();
+            for (int i = 0; i < newRows; i++)
+                src.Slice(list[i] * cols, cols).CopyTo(dst.Slice(i * cols, cols));
+            return result;
+        }
+
+        if (indices is IReadOnlyList<int> roList)
+        {
+            int newRows = roList.Count;
+            for (int i = 0; i < newRows; i++)
+            {
+                int idx = roList[i];
+                if ((uint)idx >= (uint)Rows)
+                    throw new ArgumentOutOfRangeException(nameof(indices),
+                        $"Index {idx} at position {i} is out of range. Valid range is 0 to {Rows - 1}.");
+            }
+            var result = MA.RentUninitialized<T>(newRows, cols);
+            var dst = result.AsWritableSpanUnmarked();
+            for (int i = 0; i < newRows; i++)
+                src.Slice(roList[i] * cols, cols).CopyTo(dst.Slice(i * cols, cols));
+            return result;
+        }
+
+        var indexArray = indices.ToArray();
         for (int i = 0; i < indexArray.Length; i++)
         {
             if (indexArray[i] < 0 || indexArray[i] >= Rows)
@@ -1416,14 +1527,13 @@ public class Matrix<T> : MatrixBase<T>, IEnumerable<T>
                     $"Index {indexArray[i]} at position {i} is out of range. Valid range is 0 to {Rows - 1}.");
         }
 
-        var newRows = indexArray.Length;
-        var result = new Matrix<T>(newRows, Columns);
-        for (int i = 0; i < newRows; i++)
-        {
-            _numOps.Copy(GetRowReadOnlySpan(indexArray[i]), result.GetRowSpan(i));
-        }
+        var fallbackRows = indexArray.Length;
+        var fallbackResult = MA.RentUninitialized<T>(fallbackRows, cols);
+        var fallbackDst = fallbackResult.AsWritableSpanUnmarked();
+        for (int i = 0; i < fallbackRows; i++)
+            src.Slice(indexArray[i] * cols, cols).CopyTo(fallbackDst.Slice(i * cols, cols));
 
-        return result;
+        return fallbackResult;
     }
 
     /// <summary>

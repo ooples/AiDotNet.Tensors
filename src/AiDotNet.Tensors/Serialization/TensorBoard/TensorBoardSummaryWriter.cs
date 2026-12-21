@@ -4,6 +4,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using AiDotNet.Tensors.Licensing;
+#if NET5_0_OR_GREATER
+using System.Runtime.Intrinsics;
+#endif
 
 namespace AiDotNet.Tensors.Serialization.TensorBoard;
 
@@ -195,15 +198,7 @@ public sealed class TensorBoardSummaryWriter : IDisposable
         }
         if (values.Length == 0) return;
 
-        double min = values[0], max = values[0], sum = 0, sumSq = 0;
-        for (int i = 0; i < values.Length; i++)
-        {
-            double v = values[i];
-            if (v < min) min = v;
-            if (v > max) max = v;
-            sum += v;
-            sumSq += v * v;
-        }
+        ComputeHistogramStats(values, out double min, out double max, out double sum, out double sumSq);
 
         int n = bucketUpperEdges.Length;
         var bucketEdges = new double[n];
@@ -261,15 +256,7 @@ public sealed class TensorBoardSummaryWriter : IDisposable
 
         // Compute summary stats + auto-bin into 30 equal-width buckets
         // — TensorBoard's default-renderer histogram view.
-        double min = values[0], max = values[0], sum = 0, sumSq = 0;
-        for (int i = 0; i < values.Length; i++)
-        {
-            double v = values[i];
-            if (v < min) min = v;
-            if (v > max) max = v;
-            sum += v;
-            sumSq += v * v;
-        }
+        ComputeHistogramStats(values, out double min, out double max, out double sum, out double sumSq);
         // HistogramProto's bucket_limit is parallel to bucket — both
         // arrays must have the same length, and bucket_limit[i] is
         // the *upper* edge of bucket i (not the lower).
@@ -288,14 +275,15 @@ public sealed class TensorBoardSummaryWriter : IDisposable
         {
             const int Buckets = 30;
             double width = (max - min) / Buckets;
+            double invWidth = 1.0 / width;
             bucketEdges = new double[Buckets];
             bucketCounts = new double[Buckets];
             for (int i = 0; i < Buckets; i++) bucketEdges[i] = min + (i + 1) * width;
             for (int i = 0; i < values.Length; i++)
             {
-                int idx = (int)((values[i] - min) / width);
-                if (idx >= Buckets) idx = Buckets - 1;
-                if (idx < 0) idx = 0;
+                int idx = (int)((values[i] - min) * invWidth);
+                if ((uint)idx >= (uint)Buckets)
+                    idx = idx < 0 ? 0 : Buckets - 1;
                 bucketCounts[idx]++;
             }
         }
@@ -513,6 +501,79 @@ public sealed class TensorBoardSummaryWriter : IDisposable
     private static double UnixSeconds()
         => (DateTimeOffset.UtcNow - new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero)).TotalSeconds;
 
+    private readonly byte[] _frameHeader = new byte[12];
+    private readonly byte[] _frameFooter = new byte[4];
+
+    private static void ComputeHistogramStats(ReadOnlySpan<float> values, out double min, out double max, out double sum, out double sumSq)
+    {
+        int len = values.Length;
+        int i = 0;
+        double sMin = values[0];
+        double sMax = values[0];
+        double sSum = 0.0;
+        double sSumSq = 0.0;
+
+#if NET5_0_OR_GREATER
+        if (System.Runtime.Intrinsics.X86.Avx.IsSupported && len >= 8)
+        {
+            ref float r = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(values);
+            var vMin = System.Runtime.Intrinsics.Vector256.Create(values[0]);
+            var vMax = vMin;
+            var vSumLo = System.Runtime.Intrinsics.Vector256<double>.Zero;
+            var vSumHi = System.Runtime.Intrinsics.Vector256<double>.Zero;
+            var vSqLo = System.Runtime.Intrinsics.Vector256<double>.Zero;
+            var vSqHi = System.Runtime.Intrinsics.Vector256<double>.Zero;
+            int simdLen = len & ~7;
+            bool hasFma = System.Runtime.Intrinsics.X86.Fma.IsSupported;
+            for (; i < simdLen; i += 8)
+            {
+                var vf = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref r, (nuint)i);
+                vMin = System.Runtime.Intrinsics.X86.Avx.Min(vMin, vf);
+                vMax = System.Runtime.Intrinsics.X86.Avx.Max(vMax, vf);
+                var dLo = System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(vf.GetLower());
+                var dHi = System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(vf.GetUpper());
+                vSumLo = System.Runtime.Intrinsics.X86.Avx.Add(vSumLo, dLo);
+                vSumHi = System.Runtime.Intrinsics.X86.Avx.Add(vSumHi, dHi);
+                if (hasFma)
+                {
+                    vSqLo = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(dLo, dLo, vSqLo);
+                    vSqHi = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(dHi, dHi, vSqHi);
+                }
+                else
+                {
+                    vSqLo = System.Runtime.Intrinsics.X86.Avx.Add(vSqLo, System.Runtime.Intrinsics.X86.Avx.Multiply(dLo, dLo));
+                    vSqHi = System.Runtime.Intrinsics.X86.Avx.Add(vSqHi, System.Runtime.Intrinsics.X86.Avx.Multiply(dHi, dHi));
+                }
+            }
+
+            var min128 = System.Runtime.Intrinsics.X86.Sse.Min(vMin.GetLower(), vMin.GetUpper());
+            min128 = System.Runtime.Intrinsics.X86.Sse.Min(min128, System.Runtime.Intrinsics.X86.Sse.MoveHighToLow(min128, min128));
+            min128 = System.Runtime.Intrinsics.X86.Sse.Min(min128, System.Runtime.Intrinsics.X86.Sse.Shuffle(min128, min128, 0x55));
+            sMin = min128.ToScalar();
+
+            var max128 = System.Runtime.Intrinsics.X86.Sse.Max(vMax.GetLower(), vMax.GetUpper());
+            max128 = System.Runtime.Intrinsics.X86.Sse.Max(max128, System.Runtime.Intrinsics.X86.Sse.MoveHighToLow(max128, max128));
+            max128 = System.Runtime.Intrinsics.X86.Sse.Max(max128, System.Runtime.Intrinsics.X86.Sse.Shuffle(max128, max128, 0x55));
+            sMax = max128.ToScalar();
+
+            sSum = System.Runtime.Intrinsics.Vector256.Sum(System.Runtime.Intrinsics.X86.Avx.Add(vSumLo, vSumHi));
+            sSumSq = System.Runtime.Intrinsics.Vector256.Sum(System.Runtime.Intrinsics.X86.Avx.Add(vSqLo, vSqHi));
+        }
+#endif
+        for (; i < len; i++)
+        {
+            double v = values[i];
+            if (v < sMin) sMin = v;
+            if (v > sMax) sMax = v;
+            sSum += v;
+            sSumSq += v * v;
+        }
+        min = sMin;
+        max = sMax;
+        sum = sSum;
+        sumSq = sSumSq;
+    }
+
     private void WriteRecord(byte[] payload)
     {
         // TFRecord framing:
@@ -520,21 +581,16 @@ public sealed class TensorBoardSummaryWriter : IDisposable
         //   uint32 LE  masked_crc32(length)
         //   payload
         //   uint32 LE  masked_crc32(payload)
-        Span<byte> lenBytes = stackalloc byte[8];
-        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(lenBytes, (ulong)payload.Length);
-        var lenArr = lenBytes.ToArray();
-        _stream.Write(lenArr, 0, 8);
-
-        uint maskedLenCrc = MaskedCrc32C(lenArr);
-        Span<byte> u32 = stackalloc byte[4];
-        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(u32, maskedLenCrc);
-        _stream.Write(u32.ToArray(), 0, 4);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(_frameHeader.AsSpan(0, 8), (ulong)payload.Length);
+        uint maskedLenCrc = MaskedCrc32C(_frameHeader.AsSpan(0, 8));
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(_frameHeader.AsSpan(8, 4), maskedLenCrc);
+        _stream.Write(_frameHeader, 0, 12);
 
         _stream.Write(payload, 0, payload.Length);
 
         uint maskedPayloadCrc = MaskedCrc32C(payload);
-        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(u32, maskedPayloadCrc);
-        _stream.Write(u32.ToArray(), 0, 4);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(_frameFooter.AsSpan(0, 4), maskedPayloadCrc);
+        _stream.Write(_frameFooter, 0, 4);
     }
 
     private void ThrowIfDisposed()
@@ -560,6 +616,9 @@ public sealed class TensorBoardSummaryWriter : IDisposable
     /// passing a raw CRC fails verification.
     /// </summary>
     internal static uint MaskedCrc32C(byte[] data)
+        => MaskedCrc32C(data.AsSpan());
+
+    internal static uint MaskedCrc32C(ReadOnlySpan<byte> data)
     {
         uint crc = Crc32C(data);
         return ((crc >> 15) | (crc << 17)) + 0xa282ead8u;
@@ -581,10 +640,33 @@ public sealed class TensorBoardSummaryWriter : IDisposable
     }
 
     internal static uint Crc32C(byte[] data)
+        => Crc32C(data.AsSpan());
+
+    internal static uint Crc32C(ReadOnlySpan<byte> data)
     {
         uint crc = 0xFFFFFFFFu;
-        for (int i = 0; i < data.Length; i++)
-            crc = _crc32cTable[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+        int i = 0;
+        int len = data.Length;
+#if NET5_0_OR_GREATER
+        if (System.Runtime.Intrinsics.X86.Sse42.X64.IsSupported && len >= 8)
+        {
+            ulong crc64 = crc;
+            ref byte r = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(data);
+            int len8 = len & ~7;
+            for (; i < len8; i += 8)
+                crc64 = System.Runtime.Intrinsics.X86.Sse42.X64.Crc32(crc64, System.Runtime.CompilerServices.Unsafe.ReadUnaligned<ulong>(ref System.Runtime.CompilerServices.Unsafe.Add(ref r, i)));
+            crc = (uint)crc64;
+        }
+        if (System.Runtime.Intrinsics.X86.Sse42.IsSupported)
+        {
+            for (; i < len; i++)
+                crc = System.Runtime.Intrinsics.X86.Sse42.Crc32(crc, data[i]);
+            return ~crc;
+        }
+#endif
+        var table = _crc32cTable;
+        for (; i < len; i++)
+            crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
         return ~crc;
     }
 
