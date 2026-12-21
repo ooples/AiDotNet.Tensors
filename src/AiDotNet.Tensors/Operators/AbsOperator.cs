@@ -1,5 +1,8 @@
 using System;
+using System.Runtime.CompilerServices;
+#if NET5_0_OR_GREATER
 using System.Runtime.Intrinsics;
+#endif
 using AiDotNet.Tensors.Interfaces;
 
 namespace AiDotNet.Tensors.Operators;
@@ -12,57 +15,49 @@ public readonly struct AbsOperatorDouble : IUnaryOperator<double, double>
     /// <summary>
     /// Computes abs(x) for a single double value.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public double Invoke(double x) => Math.Abs(x);
 
-#if NET5_0_OR_GREATER
+#if NET8_0_OR_GREATER
     /// <summary>
     /// Computes abs(x) for a Vector128 of doubles (2 values).
     /// </summary>
-    public Vector128<double> Invoke(Vector128<double> x)
-    {
-        // Scalar fallback for now - can be optimized with bitwise AND to clear sign bit
-        Span<double> values = stackalloc double[Vector128<double>.Count];
-        x.CopyTo(values);
-
-        for (int i = 0; i < values.Length; i++)
-        {
-            values[i] = Math.Abs(values[i]);
-        }
-
-        return Vector128.Create(values);
-    }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public Vector128<double> Invoke(Vector128<double> x) => Vector128.Abs(x);
 
     /// <summary>
     /// Computes abs(x) for a Vector256 of doubles (4 values).
     /// </summary>
-    public Vector256<double> Invoke(Vector256<double> x)
-    {
-        // Scalar fallback for now - can be optimized with bitwise AND to clear sign bit
-        Span<double> values = stackalloc double[Vector256<double>.Count];
-        x.CopyTo(values);
-
-        for (int i = 0; i < values.Length; i++)
-        {
-            values[i] = Math.Abs(values[i]);
-        }
-
-        return Vector256.Create(values);
-    }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public Vector256<double> Invoke(Vector256<double> x) => Vector256.Abs(x);
 
     /// <summary>
     /// Computes abs(x) for a Vector512 of doubles (8 values).
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public Vector512<double> Invoke(Vector512<double> x) => Vector512.Abs(x);
+#elif NET5_0_OR_GREATER
+    public Vector128<double> Invoke(Vector128<double> x)
+    {
+        Span<double> values = stackalloc double[Vector128<double>.Count];
+        x.CopyTo(values);
+        for (int i = 0; i < values.Length; i++) values[i] = Math.Abs(values[i]);
+        return Vector128.Create(values);
+    }
+
+    public Vector256<double> Invoke(Vector256<double> x)
+    {
+        Span<double> values = stackalloc double[Vector256<double>.Count];
+        x.CopyTo(values);
+        for (int i = 0; i < values.Length; i++) values[i] = Math.Abs(values[i]);
+        return Vector256.Create(values);
+    }
+
     public Vector512<double> Invoke(Vector512<double> x)
     {
-        // Scalar fallback for now - can be optimized with bitwise AND to clear sign bit
         Span<double> values = stackalloc double[Vector512<double>.Count];
         x.CopyTo(values);
-
-        for (int i = 0; i < values.Length; i++)
-        {
-            values[i] = Math.Abs(values[i]);
-        }
-
+        for (int i = 0; i < values.Length; i++) values[i] = Math.Abs(values[i]);
         return Vector512.Create(values);
     }
 #endif
@@ -76,57 +71,49 @@ public readonly struct AbsOperatorFloat : IUnaryOperator<float, float>
     /// <summary>
     /// Computes abs(x) for a single float value.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public float Invoke(float x) => MathF.Abs(x);
 
-#if NET5_0_OR_GREATER
+#if NET8_0_OR_GREATER
     /// <summary>
     /// Computes abs(x) for a Vector128 of floats (4 values).
     /// </summary>
-    public Vector128<float> Invoke(Vector128<float> x)
-    {
-        // Scalar fallback for now - can be optimized with bitwise AND to clear sign bit
-        Span<float> values = stackalloc float[Vector128<float>.Count];
-        x.CopyTo(values);
-
-        for (int i = 0; i < values.Length; i++)
-        {
-            values[i] = MathF.Abs(values[i]);
-        }
-
-        return Vector128.Create(values);
-    }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public Vector128<float> Invoke(Vector128<float> x) => Vector128.Abs(x);
 
     /// <summary>
     /// Computes abs(x) for a Vector256 of floats (8 values).
     /// </summary>
-    public Vector256<float> Invoke(Vector256<float> x)
-    {
-        // Scalar fallback for now - can be optimized with bitwise AND to clear sign bit
-        Span<float> values = stackalloc float[Vector256<float>.Count];
-        x.CopyTo(values);
-
-        for (int i = 0; i < values.Length; i++)
-        {
-            values[i] = MathF.Abs(values[i]);
-        }
-
-        return Vector256.Create(values);
-    }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public Vector256<float> Invoke(Vector256<float> x) => Vector256.Abs(x);
 
     /// <summary>
     /// Computes abs(x) for a Vector512 of floats (16 values).
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public Vector512<float> Invoke(Vector512<float> x) => Vector512.Abs(x);
+#elif NET5_0_OR_GREATER
+    public Vector128<float> Invoke(Vector128<float> x)
+    {
+        Span<float> values = stackalloc float[Vector128<float>.Count];
+        x.CopyTo(values);
+        for (int i = 0; i < values.Length; i++) values[i] = MathF.Abs(values[i]);
+        return Vector128.Create(values);
+    }
+
+    public Vector256<float> Invoke(Vector256<float> x)
+    {
+        Span<float> values = stackalloc float[Vector256<float>.Count];
+        x.CopyTo(values);
+        for (int i = 0; i < values.Length; i++) values[i] = MathF.Abs(values[i]);
+        return Vector256.Create(values);
+    }
+
     public Vector512<float> Invoke(Vector512<float> x)
     {
-        // Scalar fallback for now - can be optimized with bitwise AND to clear sign bit
         Span<float> values = stackalloc float[Vector512<float>.Count];
         x.CopyTo(values);
-
-        for (int i = 0; i < values.Length; i++)
-        {
-            values[i] = MathF.Abs(values[i]);
-        }
-
+        for (int i = 0; i < values.Length; i++) values[i] = MathF.Abs(values[i]);
         return Vector512.Create(values);
     }
 #endif
