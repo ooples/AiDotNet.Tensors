@@ -1,4 +1,6 @@
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Distributions.Constraints;
 using AiDotNet.Tensors.Distributions.Helpers;
 
@@ -84,8 +86,26 @@ public sealed class FisherSnedecorDistribution : DistributionBase
     {
         get
         {
-            var m = new float[BatchSize];
-            for (int i = 0; i < BatchSize; i++)
+            int n = BatchSize;
+            var m = new float[n];
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+            {
+                int wv = System.Numerics.Vector<float>.Count;
+                var vTwo = new System.Numerics.Vector<float>(2f);
+                var vInf = new System.Numerics.Vector<float>(float.PositiveInfinity);
+                ref float d2Ref = ref MemoryMarshal.GetArrayDataReference(Df2);
+                ref float mRef = ref MemoryMarshal.GetArrayDataReference(m);
+                for (; i <= n - wv; i += wv)
+                {
+                    var vd2 = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref d2Ref, i)));
+                    var mask = System.Numerics.Vector.GreaterThan(vd2, vTwo);
+                    Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref mRef, i)), System.Numerics.Vector.ConditionalSelect(mask, vd2 / (vd2 - vTwo), vInf));
+                }
+            }
+#endif
+            for (; i < n; i++)
                 m[i] = Df2[i] > 2f ? Df2[i] / (Df2[i] - 2f) : float.PositiveInfinity;
             return m;
         }
@@ -96,8 +116,31 @@ public sealed class FisherSnedecorDistribution : DistributionBase
     {
         get
         {
-            var v = new float[BatchSize];
-            for (int i = 0; i < BatchSize; i++)
+            int n = BatchSize;
+            var v = new float[n];
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<float>.Count)
+            {
+                int wv = System.Numerics.Vector<float>.Count;
+                var vTwo = new System.Numerics.Vector<float>(2f);
+                var vFour = new System.Numerics.Vector<float>(4f);
+                var vInf = new System.Numerics.Vector<float>(float.PositiveInfinity);
+                ref float d1Ref = ref MemoryMarshal.GetArrayDataReference(Df1);
+                ref float d2Ref = ref MemoryMarshal.GetArrayDataReference(Df2);
+                ref float vRef = ref MemoryMarshal.GetArrayDataReference(v);
+                for (; i <= n - wv; i += wv)
+                {
+                    var vd1 = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref d1Ref, i)));
+                    var vd2 = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref d2Ref, i)));
+                    var mask = System.Numerics.Vector.GreaterThan(vd2, vFour);
+                    var d2m2 = vd2 - vTwo;
+                    var res = (vTwo * vd2 * vd2 * (vd1 + d2m2)) / (vd1 * d2m2 * d2m2 * (vd2 - vFour));
+                    Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref vRef, i)), System.Numerics.Vector.ConditionalSelect(mask, res, vInf));
+                }
+            }
+#endif
+            for (; i < n; i++)
             {
                 float d1 = Df1[i], d2 = Df2[i];
                 if (d2 <= 4f) { v[i] = float.PositiveInfinity; continue; }

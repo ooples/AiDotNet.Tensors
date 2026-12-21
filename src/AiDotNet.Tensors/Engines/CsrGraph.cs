@@ -1,5 +1,8 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines;
@@ -42,49 +45,88 @@ public sealed class CsrGraph
         for (int e = 0; e < columnIndices.Length; e++)
             if ((uint)columnIndices[e] >= (uint)nodeCount)
                 throw new ArgumentException($"Column index {columnIndices[e]} at edge {e} is outside [0, {nodeCount}).", nameof(columnIndices));
-        var seen = new int[nodeCount];
-        for (int row = 0; row < nodeCount; row++)
+        var seen = ArrayPool<int>.Shared.Rent(nodeCount);
+        try
         {
-            for (int e = rowPointers[row]; e < rowPointers[row + 1]; e++)
+            Array.Clear(seen, 0, nodeCount);
+            for (int row = 0; row < nodeCount; row++)
             {
-                if (seen[columnIndices[e]] == row + 1)
-                    throw new ArgumentException($"Duplicate column {columnIndices[e]} in row {row}.", nameof(columnIndices));
-                seen[columnIndices[e]] = row + 1;
+                for (int e = rowPointers[row]; e < rowPointers[row + 1]; e++)
+                {
+                    if (seen[columnIndices[e]] == row + 1)
+                        throw new ArgumentException($"Duplicate column {columnIndices[e]} in row {row}.", nameof(columnIndices));
+                    seen[columnIndices[e]] = row + 1;
+                }
             }
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(seen);
         }
 
         NodeCount = nodeCount;
         RowOffsets = rowPointers;
         Columns = columnIndices;
-
-        // Transpose: for every column j, the (row, edge) pairs that read it, in ascending row order.
-        int edges = columnIndices.Length;
-        var colPtr = new int[nodeCount + 1];
-        for (int e = 0; e < edges; e++) colPtr[columnIndices[e] + 1]++;
-        for (int j = 0; j < nodeCount; j++) colPtr[j + 1] += colPtr[j];
-        var fill = (int[])colPtr.Clone();
-        var cscRows = new int[edges];
-        var cscEdges = new int[edges];
-        var edgeRows = new int[edges];
-        for (int i = 0; i < nodeCount; i++)
-        {
-            for (int e = rowPointers[i]; e < rowPointers[i + 1]; e++)
-            {
-                int slot = fill[columnIndices[e]]++;
-                cscRows[slot] = i;
-                cscEdges[slot] = e;
-                edgeRows[e] = i;
-            }
-        }
-
+        BuildTranspose(nodeCount, rowPointers, columnIndices,
+            out int[] colPtr, out int[] cscRows, out int[] cscEdges, out int[] edgeRows, out bool everyRowHasEdge);
         ColumnPointers = colPtr;
         TransposeRowIndices = cscRows;
         TransposeEdgeIndices = cscEdges;
         EdgeRows = edgeRows;
-        bool everyRowHasEdge = true;
+        EveryRowHasEdge = everyRowHasEdge;
+    }
+
+    private CsrGraph(int nodeCount, int[] ownedRowPointers, int[] ownedColumnIndices, bool trusted)
+    {
+        _ = trusted;
+        NodeCount = nodeCount;
+        RowOffsets = ownedRowPointers;
+        Columns = ownedColumnIndices;
+        BuildTranspose(nodeCount, ownedRowPointers, ownedColumnIndices,
+            out int[] colPtr, out int[] cscRows, out int[] cscEdges, out int[] edgeRows, out bool everyRowHasEdge);
+        ColumnPointers = colPtr;
+        TransposeRowIndices = cscRows;
+        TransposeEdgeIndices = cscEdges;
+        EdgeRows = edgeRows;
+        EveryRowHasEdge = everyRowHasEdge;
+    }
+
+    private static void BuildTranspose(
+        int nodeCount, int[] rowPointers, int[] columnIndices,
+        out int[] colPtr, out int[] cscRows, out int[] cscEdges, out int[] edgeRows, out bool everyRowHasEdge)
+    {
+        // Transpose: for every column j, the (row, edge) pairs that read it, in ascending row order.
+        int edges = columnIndices.Length;
+        colPtr = new int[nodeCount + 1];
+        for (int e = 0; e < edges; e++) colPtr[columnIndices[e] + 1]++;
+        for (int j = 0; j < nodeCount; j++) colPtr[j + 1] += colPtr[j];
+        var fill = ArrayPool<int>.Shared.Rent(nodeCount + 1);
+        cscRows = new int[edges];
+        cscEdges = new int[edges];
+        edgeRows = new int[edges];
+        try
+        {
+            Array.Copy(colPtr, 0, fill, 0, nodeCount + 1);
+            for (int i = 0; i < nodeCount; i++)
+            {
+                int start = rowPointers[i], end = rowPointers[i + 1];
+                for (int e = start; e < end; e++)
+                {
+                    int slot = fill[columnIndices[e]]++;
+                    cscRows[slot] = i;
+                    cscEdges[slot] = e;
+                    edgeRows[e] = i;
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(fill);
+        }
+
+        everyRowHasEdge = true;
         for (int i = 0; i < nodeCount && everyRowHasEdge; i++)
             everyRowHasEdge = rowPointers[i + 1] > rowPointers[i];
-        EveryRowHasEdge = everyRowHasEdge;
     }
 
     /// <summary>The number of nodes.</summary>
@@ -119,20 +161,74 @@ public sealed class CsrGraph
         if (adjacency.Rank != 2 || adjacency.Shape[0] != adjacency.Shape[1] || adjacency.Shape[0] <= 0) return null;
         int n = adjacency.Shape[0];
         var rowPtr = new int[n + 1];
-        var cols = new List<int>();
-        var comparer = EqualityComparer<T>.Default;
+        int[] cols;
         using (var lease = adjacency.Lease())
         {
             var span = lease.Span;
-            for (int i = 0; i < n; i++)
+            if (typeof(T) == typeof(float))
             {
-                var row = span.Slice(i * n, n);
-                for (int j = 0; j < n; j++)
-                    if (!comparer.Equals(row[j], default!)) cols.Add(j);
-                rowPtr[i + 1] = cols.Count;
+                ref float data = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(span));
+                int total = 0;
+                for (int i = 0; i < n; i++)
+                {
+                    int rowOff = i * n;
+                    for (int j = 0; j < n; j++)
+                        if (Unsafe.Add(ref data, rowOff + j) != 0f) total++;
+                    rowPtr[i + 1] = total;
+                }
+                cols = new int[total];
+                int pos = 0;
+                for (int i = 0; i < n; i++)
+                {
+                    int rowOff = i * n;
+                    for (int j = 0; j < n; j++)
+                        if (Unsafe.Add(ref data, rowOff + j) != 0f) cols[pos++] = j;
+                }
+            }
+            else if (typeof(T) == typeof(double))
+            {
+                ref double data = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(span));
+                int total = 0;
+                for (int i = 0; i < n; i++)
+                {
+                    int rowOff = i * n;
+                    for (int j = 0; j < n; j++)
+                        if (Unsafe.Add(ref data, rowOff + j) != 0.0) total++;
+                    rowPtr[i + 1] = total;
+                }
+                cols = new int[total];
+                int pos = 0;
+                for (int i = 0; i < n; i++)
+                {
+                    int rowOff = i * n;
+                    for (int j = 0; j < n; j++)
+                        if (Unsafe.Add(ref data, rowOff + j) != 0.0) cols[pos++] = j;
+                }
+            }
+            else
+            {
+                var zeroArr = new T[1];
+                T zero = zeroArr[0];
+                var comparer = EqualityComparer<T>.Default;
+                int total = 0;
+                for (int i = 0; i < n; i++)
+                {
+                    var row = span.Slice(i * n, n);
+                    for (int j = 0; j < n; j++)
+                        if (!comparer.Equals(row[j], zero)) total++;
+                    rowPtr[i + 1] = total;
+                }
+                cols = new int[total];
+                int pos = 0;
+                for (int i = 0; i < n; i++)
+                {
+                    var row = span.Slice(i * n, n);
+                    for (int j = 0; j < n; j++)
+                        if (!comparer.Equals(row[j], zero)) cols[pos++] = j;
+                }
             }
         }
 
-        return new CsrGraph(n, rowPtr, cols.ToArray());
+        return new CsrGraph(n, rowPtr, cols, trusted: true);
     }
 }

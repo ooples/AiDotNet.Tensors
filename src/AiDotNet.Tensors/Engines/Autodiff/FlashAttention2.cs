@@ -1,3 +1,5 @@
+using System;
+using System.Buffers;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -86,15 +88,17 @@ public static class FlashAttention2
         var o = oLease.Array;
         var logsumexp = new float[B * H * Sq];
 
-        // Per-Q-block scratch reused for every Q tile.
+        // Per-Q-block scratch reused for every Q tile (pooled to avoid heap allocs).
         int Br = Math.Min(blockSizeQ, Sq);
         int Bc = Math.Min(blockSizeKV, Sk);
-        var mRow = new float[Br]; // running max
-        var lRow = new float[Br]; // running denom
-        var oBlock = new float[Br * Dv];
-        var sBlock = new float[Br * Bc];
+        var mRow = ArrayPool<float>.Shared.Rent(Br);
+        var lRow = ArrayPool<float>.Shared.Rent(Br);
+        var oBlock = ArrayPool<float>.Shared.Rent(checked(Br * Dv));
+        var sBlock = ArrayPool<float>.Shared.Rent(checked(Br * Bc));
 
-        for (int b = 0; b < B; b++)
+        try
+        {
+            for (int b = 0; b < B; b++)
         {
             for (int h = 0; h < H; h++)
             {
@@ -203,6 +207,14 @@ public static class FlashAttention2
                     }
                 }
             }
+            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(mRow);
+            ArrayPool<float>.Shared.Return(lRow);
+            ArrayPool<float>.Shared.Return(oBlock);
+            ArrayPool<float>.Shared.Return(sBlock);
         }
 
         return (output, logsumexp);
@@ -298,28 +310,30 @@ public static class FlashAttention2
         var dVArr = dVArrLease.Array;
 
         // Precompute D_i = row-wise sum(dO * O) across Dv — used in dS.
-        var D = new float[B * H * Sq];
-        for (int b = 0; b < B; b++)
-        {
-            for (int h = 0; h < H; h++)
-            {
-                int base_ = ((b * H) + h) * Sq;
-                for (int i = 0; i < Sq; i++)
-                {
-                    int oRow = (base_ + i) * Dv;
-                    float acc = 0f;
-                    for (int d = 0; d < Dv; d++) acc += dO[oRow + d] * o[oRow + d];
-                    D[base_ + i] = acc;
-                }
-            }
-        }
-
         int Br = Math.Min(blockSizeQ, Sq);
         int Bc = Math.Min(blockSizeKV, Sk);
-        var sBlock = new float[Br * Bc];
-        var pBlock = new float[Br * Bc];
+        var D = ArrayPool<float>.Shared.Rent(checked(B * H * Sq));
+        var sBlock = ArrayPool<float>.Shared.Rent(checked(Br * Bc));
+        var pBlock = ArrayPool<float>.Shared.Rent(checked(Br * Bc));
 
-        for (int b = 0; b < B; b++)
+        try
+        {
+            for (int b = 0; b < B; b++)
+            {
+                for (int h = 0; h < H; h++)
+                {
+                    int base_ = ((b * H) + h) * Sq;
+                    for (int i = 0; i < Sq; i++)
+                    {
+                        int oRow = (base_ + i) * Dv;
+                        float acc = 0f;
+                        for (int d = 0; d < Dv; d++) acc += dO[oRow + d] * o[oRow + d];
+                        D[base_ + i] = acc;
+                    }
+                }
+            }
+
+            for (int b = 0; b < B; b++)
         {
             for (int h = 0; h < H; h++)
             {
@@ -416,6 +430,13 @@ public static class FlashAttention2
                     }
                 }
             }
+            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(D);
+            ArrayPool<float>.Shared.Return(sBlock);
+            ArrayPool<float>.Shared.Return(pBlock);
         }
         return (dQ, dK, dV);
     }

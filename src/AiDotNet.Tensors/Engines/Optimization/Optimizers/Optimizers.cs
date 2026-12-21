@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using AiDotNet.Tensors.Engines.Gpu;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -94,13 +95,32 @@ public sealed class SgdOptimizer : OptimizerBase
                     }
                     else
                     {
+                        float oneMinusDamping = 1f - damping;
                         ForEachChunk(p.Length, (start, count) =>
                         {
                             float[] ga = grad.Array;
                             int go = grad.Offset;
-                            for (int i = start; i < start + count; i++)
+                            int end = start + count;
+                            int i = start;
+                            int simdWidth = System.Numerics.Vector<float>.Count;
+                            if (count >= simdWidth)
                             {
-                                v[i] = momentum * v[i] + (1f - damping) * ga[go + i];
+                                var vMom = new System.Numerics.Vector<float>(momentum);
+                                var vOneMinusDamp = new System.Numerics.Vector<float>(oneMinusDamping);
+                                var vLr = new System.Numerics.Vector<float>(lr);
+                                int limit = end - simdWidth;
+                                for (; i <= limit; i += simdWidth)
+                                {
+                                    var gVec = new System.Numerics.Vector<float>(ga, go + i);
+                                    var vVec = vMom * new System.Numerics.Vector<float>(v, i) + vOneMinusDamp * gVec;
+                                    vVec.CopyTo(v, i);
+                                    var updVec = nesterov ? gVec + vMom * vVec : vVec;
+                                    (new System.Numerics.Vector<float>(p, i) - vLr * updVec).CopyTo(p, i);
+                                }
+                            }
+                            for (; i < end; i++)
+                            {
+                                v[i] = momentum * v[i] + oneMinusDamping * ga[go + i];
                                 float upd = nesterov ? ga[go + i] + momentum * v[i] : v[i];
                                 p[i] -= lr * upd;
                             }
@@ -191,14 +211,21 @@ public sealed class AdamOptimizer : OptimizerBase
                     if (wd != 0f)
                     {
                         // Apply L2 weight-decay only at touched indices: g_eff = g + wd*p.
-                        // We allocate-free-ish: mutate a copy of sVal so caller's snapshot is untouched.
-                        var sValEff = new float[sNnz];
-                        for (int k = 0; k < sNnz; k++) sValEff[k] = sVal[k] + wd * p[sIdx[k]];
-                        unsafe
+                        // Pool scratch so caller's snapshot is untouched without per-step heap allocations.
+                        var sValEff = ArrayPool<float>.Shared.Rent(sNnz);
+                        try
                         {
-                            fixed (float* pp = p) fixed (int* pIdx = sIdx) fixed (float* pVal = sValEff)
-                            fixed (float* pm = m) fixed (float* pvv = v)
-                                FusedOptimizer.SparseAdamUpdate(pp, pIdx, pVal, pm, pvv, sNnz, lr, b1, b2, eps, step);
+                            for (int k = 0; k < sNnz; k++) sValEff[k] = sVal[k] + wd * p[sIdx[k]];
+                            unsafe
+                            {
+                                fixed (float* pp = p) fixed (int* pIdx = sIdx) fixed (float* pVal = sValEff)
+                                fixed (float* pm = m) fixed (float* pvv = v)
+                                    FusedOptimizer.SparseAdamUpdate(pp, pIdx, pVal, pm, pvv, sNnz, lr, b1, b2, eps, step);
+                            }
+                        }
+                        finally
+                        {
+                            ArrayPool<float>.Shared.Return(sValEff);
                         }
                     }
                     else

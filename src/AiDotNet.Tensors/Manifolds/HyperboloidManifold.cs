@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Interfaces;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -13,6 +14,8 @@ public sealed class HyperboloidManifold<T>
 {
     private readonly INumericOperations<T> _ops;
     private readonly T _epsilon;
+    private readonly double _curvatureD;
+    private readonly double _sqrtCurvatureD;
 
     public T Curvature { get; }
 
@@ -21,6 +24,8 @@ public sealed class HyperboloidManifold<T>
         _ops = MathHelper.GetNumericOperations<T>();
         Curvature = _ops.FromDouble(1.0);
         _epsilon = _ops.FromDouble(1e-12);
+        _curvatureD = 1.0;
+        _sqrtCurvatureD = 1.0;
         ValidateCurvature();
     }
 
@@ -29,12 +34,16 @@ public sealed class HyperboloidManifold<T>
         _ops = MathHelper.GetNumericOperations<T>();
         Curvature = curvature;
         _epsilon = _ops.FromDouble(1e-12);
+        _curvatureD = _ops.ToDouble(curvature);
         ValidateCurvature();
+        _sqrtCurvatureD = Math.Sqrt(_curvatureD);
     }
 
     public Vector<T> ExpMap(Vector<T> tangent, Vector<T> basePoint)
     {
         EnsureSameLength(tangent, basePoint);
+        if (typeof(T) == typeof(float)) return ExpMapFloat(tangent, basePoint);
+        if (typeof(T) == typeof(double)) return ExpMapDouble(tangent, basePoint);
 
         T sqrtC = _ops.Sqrt(Curvature);
         var baseScaled = Scale(basePoint, sqrtC);
@@ -58,6 +67,8 @@ public sealed class HyperboloidManifold<T>
     public Vector<T> LogMap(Vector<T> point, Vector<T> basePoint)
     {
         EnsureSameLength(point, basePoint);
+        if (typeof(T) == typeof(float)) return LogMapFloat(point, basePoint);
+        if (typeof(T) == typeof(double)) return LogMapDouble(point, basePoint);
 
         T sqrtC = _ops.Sqrt(Curvature);
         var baseScaled = Scale(basePoint, sqrtC);
@@ -79,6 +90,8 @@ public sealed class HyperboloidManifold<T>
     public T Distance(Vector<T> x, Vector<T> y)
     {
         EnsureSameLength(x, y);
+        if (typeof(T) == typeof(float)) return DistanceFloat(x, y);
+        if (typeof(T) == typeof(double)) return DistanceDouble(x, y);
 
         // Scale inputs by sqrt(Curvature) for consistency with ExpMap, LogMap, ParallelTransport
         T sqrtC = _ops.Sqrt(Curvature);
@@ -96,6 +109,8 @@ public sealed class HyperboloidManifold<T>
     {
         EnsureSameLength(x, y);
         EnsureSameLength(x, v);
+        if (typeof(T) == typeof(float)) return ParallelTransportFloat(x, y, v);
+        if (typeof(T) == typeof(double)) return ParallelTransportDouble(x, y, v);
 
         T sqrtC = _ops.Sqrt(Curvature);
         var xScaled = Scale(x, sqrtC);
@@ -179,7 +194,7 @@ public sealed class HyperboloidManifold<T>
 
     private void ValidateCurvature()
     {
-        if (Convert.ToDouble(Curvature) <= 0.0)
+        if (_curvatureD <= 0.0)
             throw new ArgumentOutOfRangeException(nameof(Curvature), "Curvature must be positive.");
     }
 
@@ -189,5 +204,121 @@ public sealed class HyperboloidManifold<T>
             throw new ArgumentOutOfRangeException(nameof(x), "Acosh is only defined for x >= 1.");
 
         return Math.Log(x + Math.Sqrt(x * x - 1.0));
+    }
+
+    private static double SafeDenomD(double v) => Math.Abs(v) > 1e-12 ? v : (v >= 0.0 ? 1e-12 : -1e-12);
+
+    private static double MinkowskiDotFloat(ReadOnlySpan<float> a, ReadOnlySpan<float> b)
+    {
+        if (a.Length == 0) throw new ArgumentException("Vectors must have at least one dimension.");
+        double sum = -(double)a[0] * b[0];
+        for (int i = 1; i < a.Length; i++) sum += (double)a[i] * b[i];
+        return sum;
+    }
+
+    private static double MinkowskiDotDouble(ReadOnlySpan<double> a, ReadOnlySpan<double> b)
+    {
+        if (a.Length == 0) throw new ArgumentException("Vectors must have at least one dimension.");
+        double sum = -a[0] * b[0];
+        for (int i = 1; i < a.Length; i++) sum += a[i] * b[i];
+        return sum;
+    }
+
+    private Vector<T> ExpMapFloat(Vector<T> tangent, Vector<T> basePoint)
+    {
+        var ts = ((Vector<float>)(object)tangent).AsSpan();
+        var bs = ((Vector<float>)(object)basePoint).AsSpan();
+        double norm = Math.Sqrt(Math.Abs(_curvatureD * MinkowskiDotFloat(ts, ts)));
+        if (norm == 0.0) return basePoint;
+        double cosh = Math.Cosh(norm);
+        double sinhScale = Math.Sinh(norm) / norm;
+        int n = ts.Length;
+        var res = new float[n];
+        for (int i = 0; i < n; i++) res[i] = (float)(cosh * bs[i] + sinhScale * ts[i]);
+        return (Vector<T>)(object)new Vector<float>(res);
+    }
+
+    private Vector<T> ExpMapDouble(Vector<T> tangent, Vector<T> basePoint)
+    {
+        var ts = ((Vector<double>)(object)tangent).AsSpan();
+        var bs = ((Vector<double>)(object)basePoint).AsSpan();
+        double norm = Math.Sqrt(Math.Abs(_curvatureD * MinkowskiDotDouble(ts, ts)));
+        if (norm == 0.0) return basePoint;
+        double cosh = Math.Cosh(norm);
+        double sinhScale = Math.Sinh(norm) / norm;
+        int n = ts.Length;
+        var res = new double[n];
+        for (int i = 0; i < n; i++) res[i] = cosh * bs[i] + sinhScale * ts[i];
+        return (Vector<T>)(object)new Vector<double>(res);
+    }
+
+    private Vector<T> LogMapFloat(Vector<T> point, Vector<T> basePoint)
+    {
+        var ps = ((Vector<float>)(object)point).AsSpan();
+        var bs = ((Vector<float>)(object)basePoint).AsSpan();
+        double alpha = -(_curvatureD * MinkowskiDotFloat(bs, ps));
+        int n = ps.Length;
+        var res = new float[n];
+        if (alpha < 1.0 + 1e-12) return (Vector<T>)(object)new Vector<float>(res);
+        double factor = Acosh(alpha) / Math.Sqrt(alpha * alpha - 1.0);
+        for (int i = 0; i < n; i++) res[i] = (float)((ps[i] - alpha * bs[i]) * factor);
+        return (Vector<T>)(object)new Vector<float>(res);
+    }
+
+    private Vector<T> LogMapDouble(Vector<T> point, Vector<T> basePoint)
+    {
+        var ps = ((Vector<double>)(object)point).AsSpan();
+        var bs = ((Vector<double>)(object)basePoint).AsSpan();
+        double alpha = -(_curvatureD * MinkowskiDotDouble(bs, ps));
+        int n = ps.Length;
+        var res = new double[n];
+        if (alpha < 1.0 + 1e-12) return (Vector<T>)(object)new Vector<double>(res);
+        double factor = Acosh(alpha) / Math.Sqrt(alpha * alpha - 1.0);
+        for (int i = 0; i < n; i++) res[i] = (ps[i] - alpha * bs[i]) * factor;
+        return (Vector<T>)(object)new Vector<double>(res);
+    }
+
+    private T DistanceFloat(Vector<T> x, Vector<T> y)
+    {
+        var xs = ((Vector<float>)(object)x).AsSpan();
+        var ys = ((Vector<float>)(object)y).AsSpan();
+        double alpha = Math.Max(1.0, -(_curvatureD * MinkowskiDotFloat(xs, ys)));
+        float dist = (float)(Acosh(alpha) / _sqrtCurvatureD);
+        return Unsafe.As<float, T>(ref dist);
+    }
+
+    private T DistanceDouble(Vector<T> x, Vector<T> y)
+    {
+        var xs = ((Vector<double>)(object)x).AsSpan();
+        var ys = ((Vector<double>)(object)y).AsSpan();
+        double alpha = Math.Max(1.0, -(_curvatureD * MinkowskiDotDouble(xs, ys)));
+        double dist = Acosh(alpha) / _sqrtCurvatureD;
+        return Unsafe.As<double, T>(ref dist);
+    }
+
+    private Vector<T> ParallelTransportFloat(Vector<T> x, Vector<T> y, Vector<T> v)
+    {
+        var xs = ((Vector<float>)(object)x).AsSpan();
+        var ys = ((Vector<float>)(object)y).AsSpan();
+        var vs = ((Vector<float>)(object)v).AsSpan();
+        double denom = SafeDenomD(1.0 + _curvatureD * MinkowskiDotFloat(xs, ys));
+        double factor = (_curvatureD * MinkowskiDotFloat(ys, vs)) / denom;
+        int n = xs.Length;
+        var res = new float[n];
+        for (int i = 0; i < n; i++) res[i] = (float)(vs[i] - (xs[i] + ys[i]) * factor);
+        return (Vector<T>)(object)new Vector<float>(res);
+    }
+
+    private Vector<T> ParallelTransportDouble(Vector<T> x, Vector<T> y, Vector<T> v)
+    {
+        var xs = ((Vector<double>)(object)x).AsSpan();
+        var ys = ((Vector<double>)(object)y).AsSpan();
+        var vs = ((Vector<double>)(object)v).AsSpan();
+        double denom = SafeDenomD(1.0 + _curvatureD * MinkowskiDotDouble(xs, ys));
+        double factor = (_curvatureD * MinkowskiDotDouble(ys, vs)) / denom;
+        int n = xs.Length;
+        var res = new double[n];
+        for (int i = 0; i < n; i++) res[i] = vs[i] - (xs[i] + ys[i]) * factor;
+        return (Vector<T>)(object)new Vector<double>(res);
     }
 }

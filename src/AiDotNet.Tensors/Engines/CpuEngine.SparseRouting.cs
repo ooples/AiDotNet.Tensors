@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
@@ -725,11 +726,13 @@ public partial class CpuEngine
         }, deterministicSafe: true);
     }
 
-    private static (int[] Offsets, int[] SortedSlots) BuildCpuEntryCsr(
+    private static (int[] Offsets, int[] SortedSlots, int SortedCount) BuildCpuEntryCsrPooled(
         int[] idx, int idxOff, int rows, int k, int numEntries)
     {
         int totalSlots = checked(rows * k);
-        var offsets = new int[checked(numEntries + 1)];
+        int offLen = checked(numEntries + 1);
+        var offsets = ArrayPool<int>.Shared.Rent(offLen);
+        Array.Clear(offsets, 0, offLen);
         for (int rk = 0; rk < totalSlots; rk++)
         {
             int entry = idx[idxOff + rk];
@@ -739,59 +742,76 @@ public partial class CpuEngine
         for (int g = 1; g <= numEntries; g++)
             offsets[g] += offsets[g - 1];
 
-        var cursor = (int[])offsets.Clone();
-        var sortedSlots = new int[offsets[numEntries]];
-        for (int rk = 0; rk < totalSlots; rk++)
+        int sortedCount = offsets[numEntries];
+        var cursor = ArrayPool<int>.Shared.Rent(offLen);
+        var sortedSlots = ArrayPool<int>.Shared.Rent(Math.Max(1, sortedCount));
+        try
         {
-            int entry = idx[idxOff + rk];
-            if ((uint)entry < (uint)numEntries)
-                sortedSlots[cursor[entry]++] = rk;
+            Array.Copy(offsets, 0, cursor, 0, offLen);
+            for (int rk = 0; rk < totalSlots; rk++)
+            {
+                int entry = idx[idxOff + rk];
+                if ((uint)entry < (uint)numEntries)
+                    sortedSlots[cursor[entry]++] = rk;
+            }
         }
-        return (offsets, sortedSlots);
+        finally
+        {
+            ArrayPool<int>.Shared.Return(cursor);
+        }
+        return (offsets, sortedSlots, sortedCount);
     }
 
     private static void TopKMixBackwardTableHost<T>(T[] go, int goOff, int[] idx, int idxOff, T[] w, int wOff, T[] dt,
         int rows, int numEntries, int k, int channels)
     {
-        var (offsets, sortedSlots) = BuildCpuEntryCsr(idx, idxOff, rows, k, numEntries);
-        long workEstimate = ((long)sortedSlots.Length + numEntries) * channels;
-        int blocks = (channels + SparseRoutingChannelBlock - 1) / SparseRoutingChannelBlock;
-        if (go is float[] goF && w is float[] wF && dt is float[] dtF)
+        var (offsets, sortedSlots, sortedCount) = BuildCpuEntryCsrPooled(idx, idxOff, rows, k, numEntries);
+        try
         {
-            // One (entry g, channel block) per work item, iterating g's CSR slots in ascending (row, slot) order.
-            CpuParallelSettings.ParallelForOrSerial(0, numEntries * blocks, workEstimate, item =>
+            long workEstimate = ((long)sortedCount + numEntries) * channels;
+            int blocks = (channels + SparseRoutingChannelBlock - 1) / SparseRoutingChannelBlock;
+            if (go is float[] goF && w is float[] wF && dt is float[] dtF)
             {
-                int g = item / blocks, c0 = (item % blocks) * SparseRoutingChannelBlock;
-                int len = Math.Min(SparseRoutingChannelBlock, channels - c0), dst = g * channels + c0;
-                Array.Clear(dtF, dst, len);
-                int start = offsets[g], end = offsets[g + 1];
-                for (int p = start; p < end; p++)
+                // One (entry g, channel block) per work item, iterating g's CSR slots in ascending (row, slot) order.
+                CpuParallelSettings.ParallelForOrSerial(0, numEntries * blocks, workEstimate, item =>
                 {
-                    int rk = sortedSlots[p];
-                    int r = rk / k;
-                    ScaledAccumulate(dtF, dst, wF[wOff + rk], goF, goOff + r * channels + c0, len);
-                }
-            }, deterministicSafe: true);
-        }
-        else if (go is double[] goD && w is double[] wD && dt is double[] dtD)
-        {
-            CpuParallelSettings.ParallelForOrSerial(0, numEntries * blocks, workEstimate, item =>
+                    int g = item / blocks, c0 = (item % blocks) * SparseRoutingChannelBlock;
+                    int len = Math.Min(SparseRoutingChannelBlock, channels - c0), dst = g * channels + c0;
+                    Array.Clear(dtF, dst, len);
+                    int start = offsets[g], end = offsets[g + 1];
+                    for (int p = start; p < end; p++)
+                    {
+                        int rk = sortedSlots[p];
+                        int r = rk / k;
+                        ScaledAccumulate(dtF, dst, wF[wOff + rk], goF, goOff + r * channels + c0, len);
+                    }
+                }, deterministicSafe: true);
+            }
+            else if (go is double[] goD && w is double[] wD && dt is double[] dtD)
             {
-                int g = item / blocks, c0 = (item % blocks) * SparseRoutingChannelBlock;
-                int len = Math.Min(SparseRoutingChannelBlock, channels - c0), dst = g * channels + c0;
-                Array.Clear(dtD, dst, len);
-                int start = offsets[g], end = offsets[g + 1];
-                for (int p = start; p < end; p++)
+                CpuParallelSettings.ParallelForOrSerial(0, numEntries * blocks, workEstimate, item =>
                 {
-                    int rk = sortedSlots[p];
-                    int r = rk / k;
-                    ScaledAccumulate(dtD, dst, wD[wOff + rk], goD, goOff + r * channels + c0, len);
-                }
-            }, deterministicSafe: true);
+                    int g = item / blocks, c0 = (item % blocks) * SparseRoutingChannelBlock;
+                    int len = Math.Min(SparseRoutingChannelBlock, channels - c0), dst = g * channels + c0;
+                    Array.Clear(dtD, dst, len);
+                    int start = offsets[g], end = offsets[g + 1];
+                    for (int p = start; p < end; p++)
+                    {
+                        int rk = sortedSlots[p];
+                        int r = rk / k;
+                        ScaledAccumulate(dtD, dst, wD[wOff + rk], goD, goOff + r * channels + c0, len);
+                    }
+                }, deterministicSafe: true);
+            }
+            else
+            {
+                TopKMixBackwardTableHostGeneric(go, goOff, w, wOff, dt, offsets, sortedSlots, numEntries, k, channels, workEstimate);
+            }
         }
-        else
+        finally
         {
-            TopKMixBackwardTableHostGeneric(go, goOff, w, wOff, dt, offsets, sortedSlots, numEntries, k, channels, workEstimate);
+            ArrayPool<int>.Shared.Return(offsets);
+            ArrayPool<int>.Shared.Return(sortedSlots);
         }
     }
 

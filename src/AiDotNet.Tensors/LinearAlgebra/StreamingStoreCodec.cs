@@ -95,7 +95,48 @@ internal static class StreamingStoreCodec
     /// <c>src.Length * 2</c> bytes.</summary>
     internal static void EncodeFloat(ReadOnlySpan<float> src, Span<byte> dst, bool stochastic)
     {
-        for (int i = 0; i < src.Length; i++)
+        int n = src.Length;
+        int i = 0;
+#if NET8_0_OR_GREATER
+        if (!stochastic && Avx2.IsSupported && n >= 8)
+        {
+            unsafe
+            {
+                fixed (float* pSrc = src)
+                fixed (byte* pDst = dst)
+                {
+                    var vExpMask = Vector256.Create(0x7F800000u);
+                    var vOne = Vector256.Create(1u);
+                    var vBias = Vector256.Create(0x7FFFu);
+                    int limit = n & ~7;
+                    for (; i < limit; i += 8)
+                    {
+                        var vf = Avx.LoadVector256(pSrc + i);
+                        var bits = vf.AsUInt32();
+                        var isNonFinite = Avx2.CompareEqual(Avx2.And(bits, vExpMask), vExpMask);
+                        if (Avx.MoveMask(isNonFinite.AsSingle()) != 0)
+                        {
+                            for (int k = 0; k < 8; k++)
+                            {
+                                ushort raw = EncodeOne(pSrc[i + k], false);
+                                pDst[(i + k) * 2] = (byte)(raw & 0xFF);
+                                pDst[(i + k) * 2 + 1] = (byte)(raw >> 8);
+                            }
+                            continue;
+                        }
+                        var lsb = Avx2.And(Avx2.ShiftRightLogical(bits, 16), vOne);
+                        var rounded = Avx2.ShiftRightLogical(Avx2.Add(Avx2.Add(bits, vBias), lsb), 16);
+                        // Pack 8 uint32 (each in [0, 65535]) into 8 uint16 in lower 128 bits.
+                        var lo128 = rounded.GetLower().AsInt32();
+                        var hi128 = rounded.GetUpper().AsInt32();
+                        var packed = Sse41.PackUnsignedSaturate(lo128, hi128);
+                        Sse2.Store((ushort*)(pDst + i * 2), packed);
+                    }
+                }
+            }
+        }
+#endif
+        for (; i < n; i++)
         {
             ushort raw = EncodeOne(src[i], stochastic);
             dst[i * 2] = (byte)(raw & 0xFF);
@@ -119,7 +160,28 @@ internal static class StreamingStoreCodec
     /// <c>dst.Length * 2</c> bytes.</summary>
     internal static void DecodeFloat(ReadOnlySpan<byte> src, Span<float> dst)
     {
-        for (int i = 0; i < dst.Length; i++)
+        int n = dst.Length;
+        int i = 0;
+#if NET8_0_OR_GREATER
+        if (Avx2.IsSupported && n >= 8)
+        {
+            unsafe
+            {
+                fixed (byte* pSrc = src)
+                fixed (float* pDst = dst)
+                {
+                    int limit = n & ~7;
+                    for (; i < limit; i += 8)
+                    {
+                        var bf16 = Sse2.LoadVector128((ushort*)(pSrc + i * 2));
+                        var u32 = Avx2.ShiftLeftLogical(Avx2.ConvertToVector256Int32(bf16).AsUInt32(), 16);
+                        Avx.Store(pDst + i, u32.AsSingle());
+                    }
+                }
+            }
+        }
+#endif
+        for (; i < n; i++)
         {
             uint raw = (uint)(src[i * 2] | (src[i * 2 + 1] << 8));
             dst[i] = BitsF32(raw << 16);
@@ -361,6 +423,37 @@ internal static class StreamingStoreCodec
         int count = dst.Length;
         int k = count / rows;
         int dataOff = Int8HeaderBytes(rows);
+#if NET8_0_OR_GREATER
+        if (Avx2.IsSupported && k >= 16)
+        {
+            unsafe
+            {
+                fixed (byte* pSrc = src)
+                fixed (float* pDst = dst)
+                {
+                    sbyte* pData = (sbyte*)(pSrc + dataOff);
+                    int limit16 = k & ~15;
+                    for (int r = 0; r < rows; r++)
+                    {
+                        float scale = ReadScaleAt(src, 4 + r * 4);
+                        var vScale = Vector256.Create(scale);
+                        int baseI = r * k;
+                        int j = 0;
+                        for (; j < limit16; j += 16)
+                        {
+                            var b16 = Sse2.LoadVector128(pData + baseI + j);
+                            var lo = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(b16));
+                            var hi = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(b16, 8)));
+                            Avx.Store(pDst + baseI + j, Avx.Multiply(lo, vScale));
+                            Avx.Store(pDst + baseI + j + 8, Avx.Multiply(hi, vScale));
+                        }
+                        for (; j < k; j++) pDst[baseI + j] = pData[baseI + j] * scale;
+                    }
+                }
+            }
+            return;
+        }
+#endif
         for (int r = 0; r < rows; r++)
         {
             float scale = ReadScaleAt(src, 4 + r * 4);

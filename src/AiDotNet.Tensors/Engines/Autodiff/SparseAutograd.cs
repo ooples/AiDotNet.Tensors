@@ -1,6 +1,8 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 using AiDotNet.Tensors.LinearAlgebra.Sparse;
@@ -232,18 +234,35 @@ public static class SparseAutograd
             using var gOutSpanLease = gradOutput.Lease();
             var gOutSpan = gOutSpanLease.Span;
             int gOutRowStride = gradOutput.Shape[1];
-            for (int idx = 0; idx < nnz; idx++)
+            if (typeof(T) == typeof(float))
             {
-                int i = rowIndices[idx];
-                int j = colIndices[idx];
-                T aVal = aValues[idx];
-                int rowStart = j * innerK;
-                var gOutRow = gOutSpan.Slice(i * gOutRowStride, innerK);
-                for (int k = 0; k < innerK; k++)
+                AccumulateSparseTransposeGradFloat(rowIndices, colIndices,
+                    Unsafe.As<T[], float[]>(ref aValues),
+                    ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(gOutSpan)), gOutRowStride,
+                    ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(gradBSpan)), nnz, innerK);
+            }
+            else if (typeof(T) == typeof(double))
+            {
+                AccumulateSparseTransposeGradDouble(rowIndices, colIndices,
+                    Unsafe.As<T[], double[]>(ref aValues),
+                    ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(gOutSpan)), gOutRowStride,
+                    ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(gradBSpan)), nnz, innerK);
+            }
+            else
+            {
+                for (int idx = 0; idx < nnz; idx++)
                 {
-                    gradBSpan[rowStart + k] = ops.Add(
-                        gradBSpan[rowStart + k],
-                        ops.Multiply(aVal, gOutRow[k]));
+                    int i = rowIndices[idx];
+                    int j = colIndices[idx];
+                    T aVal = aValues[idx];
+                    int rowStart = j * innerK;
+                    var gOutRow = gOutSpan.Slice(i * gOutRowStride, innerK);
+                    for (int k = 0; k < innerK; k++)
+                    {
+                        gradBSpan[rowStart + k] = ops.Add(
+                            gradBSpan[rowStart + k],
+                            ops.Multiply(aVal, gOutRow[k]));
+                    }
                 }
             }
         }
@@ -265,6 +284,72 @@ public static class SparseAutograd
         }
         AccumulateGrad(b, gradB, gradAccumulator, engine);
         _ = output;
+    }
+
+    private static void AccumulateSparseTransposeGradFloat(
+        int[] rowIndices, int[] colIndices, float[] aValues,
+        [ReadOnlyOperand] ref float gRef, int gOutRowStride,
+        ref float dRef, int nnz, int innerK)
+    {
+        if (nnz == 0 || innerK == 0) return;
+        int w = System.Numerics.Vector<float>.Count;
+        bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && innerK >= w;
+        for (int idx = 0; idx < nnz; idx++)
+        {
+            int i = rowIndices[idx];
+            int j = colIndices[idx];
+            float aVal = aValues[idx];
+            int dOff = j * innerK;
+            int gOff = i * gOutRowStride;
+            int k = 0;
+#if NET5_0_OR_GREATER
+            if (useSimd)
+            {
+                var va = new System.Numerics.Vector<float>(aVal);
+                for (; k <= innerK - w; k += w)
+                {
+                    var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, dOff + k)));
+                    var vg = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref gRef, gOff + k)));
+                    Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dRef, dOff + k)), vd + va * vg);
+                }
+            }
+#endif
+            for (; k < innerK; k++)
+                Unsafe.Add(ref dRef, dOff + k) += aVal * Unsafe.Add(ref gRef, gOff + k);
+        }
+    }
+
+    private static void AccumulateSparseTransposeGradDouble(
+        int[] rowIndices, int[] colIndices, double[] aValues,
+        [ReadOnlyOperand] ref double gRef, int gOutRowStride,
+        ref double dRef, int nnz, int innerK)
+    {
+        if (nnz == 0 || innerK == 0) return;
+        int w = System.Numerics.Vector<double>.Count;
+        bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && innerK >= w;
+        for (int idx = 0; idx < nnz; idx++)
+        {
+            int i = rowIndices[idx];
+            int j = colIndices[idx];
+            double aVal = aValues[idx];
+            int dOff = j * innerK;
+            int gOff = i * gOutRowStride;
+            int k = 0;
+#if NET5_0_OR_GREATER
+            if (useSimd)
+            {
+                var va = new System.Numerics.Vector<double>(aVal);
+                for (; k <= innerK - w; k += w)
+                {
+                    var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, dOff + k)));
+                    var vg = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref gRef, gOff + k)));
+                    Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dRef, dOff + k)), vd + va * vg);
+                }
+            }
+#endif
+            for (; k < innerK; k++)
+                Unsafe.Add(ref dRef, dOff + k) += aVal * Unsafe.Add(ref gRef, gOff + k);
+        }
     }
 
     private static void SparseMatMulBackward<T>(

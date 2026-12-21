@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines.Optimization.Optimizers;
@@ -149,22 +150,42 @@ public sealed class SparseAdam24Optimizer : OptimizerBase
                 float bc2 = 1f - MathF.Pow(b2, step);
                 float lrAdj = lr / bc1;
                 float bc2Inv = 1f / bc2;
+                float oneMinusB1 = 1f - b1;
+                float oneMinusB2 = 1f - b2;
+                float[] gradArray = grad.Array;
+                int gradOffset = grad.Offset;
 
                 int blocks = p.Length / 4;
                 ForEachChunk(blocks, (start, count) =>
                 {
-                    for (int blk = start; blk < start + count; blk++)
+                    int end = start + count;
+                    int blk = start;
+                    // Align to even block index so paired blocks share a single pattern-byte load.
+                    if ((blk & 1) != 0 && blk < end)
                     {
-                        // Two 2-bit indices per nibble; two nibbles per byte.
+                        byte nib = (byte)((pattern[blk >> 1] >> 4) & 0x0F);
+                        int blockBase = blk << 2;
+                        UpdateOne(blockBase + (nib & 0x3), gradArray, gradOffset, m, v, p, b1, oneMinusB1, b2, oneMinusB2, eps, lrAdj, bc2Inv);
+                        UpdateOne(blockBase + ((nib >> 2) & 0x3), gradArray, gradOffset, m, v, p, b1, oneMinusB1, b2, oneMinusB2, eps, lrAdj, bc2Inv);
+                        blk++;
+                    }
+                    int pairEnd = end - 1;
+                    for (; blk < pairEnd; blk += 2)
+                    {
                         byte b = pattern[blk >> 1];
-                        byte nib = (blk & 1) == 0 ? (byte)(b & 0x0F) : (byte)((b >> 4) & 0x0F);
-                        int idx0 = nib & 0x3;
-                        int idx1 = (nib >> 2) & 0x3;
-                        int blockBase = blk * 4;
-
-                        UpdateOne(blockBase + idx0, grad.Array, grad.Offset, m, v, p, b1, b2, eps, lrAdj, bc2Inv);
-                        if (idx1 != idx0)
-                            UpdateOne(blockBase + idx1, grad.Array, grad.Offset, m, v, p, b1, b2, eps, lrAdj, bc2Inv);
+                        int b0 = blk << 2;
+                        UpdateOne(b0 + (b & 0x3), gradArray, gradOffset, m, v, p, b1, oneMinusB1, b2, oneMinusB2, eps, lrAdj, bc2Inv);
+                        UpdateOne(b0 + ((b >> 2) & 0x3), gradArray, gradOffset, m, v, p, b1, oneMinusB1, b2, oneMinusB2, eps, lrAdj, bc2Inv);
+                        int b1Base = b0 + 4;
+                        UpdateOne(b1Base + ((b >> 4) & 0x3), gradArray, gradOffset, m, v, p, b1, oneMinusB1, b2, oneMinusB2, eps, lrAdj, bc2Inv);
+                        UpdateOne(b1Base + ((b >> 6) & 0x3), gradArray, gradOffset, m, v, p, b1, oneMinusB1, b2, oneMinusB2, eps, lrAdj, bc2Inv);
+                    }
+                    if (blk < end)
+                    {
+                        byte nib = (byte)(pattern[blk >> 1] & 0x0F);
+                        int blockBase = blk << 2;
+                        UpdateOne(blockBase + (nib & 0x3), gradArray, gradOffset, m, v, p, b1, oneMinusB1, b2, oneMinusB2, eps, lrAdj, bc2Inv);
+                        UpdateOne(blockBase + ((nib >> 2) & 0x3), gradArray, gradOffset, m, v, p, b1, oneMinusB1, b2, oneMinusB2, eps, lrAdj, bc2Inv);
                     }
                 });
             }
@@ -173,12 +194,13 @@ public sealed class SparseAdam24Optimizer : OptimizerBase
         finally { EndStep(); }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void UpdateOne(int i, float[] grad, int gradOffset, float[] m, float[] v, float[] p,
-                                  float b1, float b2, float eps, float lrAdj, float bc2Inv)
+                                  float b1, float oneMinusB1, float b2, float oneMinusB2, float eps, float lrAdj, float bc2Inv)
     {
         float gi = grad[gradOffset + i];
-        float mNew = b1 * m[i] + (1f - b1) * gi;
-        float vNew = b2 * v[i] + (1f - b2) * gi * gi;
+        float mNew = b1 * m[i] + oneMinusB1 * gi;
+        float vNew = b2 * v[i] + oneMinusB2 * gi * gi;
         m[i] = mNew;
         v[i] = vNew;
         float vHat = vNew * bc2Inv;

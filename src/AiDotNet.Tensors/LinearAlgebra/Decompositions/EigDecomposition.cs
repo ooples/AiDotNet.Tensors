@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
@@ -82,17 +83,24 @@ internal static class EigDecomposition
 
         // float, double, and the narrow Half / BFloat16 (accumulated in double, rounded on output).
         var work = new Workspace(n);
-        for (int b = 0; b < batch; b++)
+        try
         {
-            for (int i = 0; i < matStride; i++) work.H[i] = ToDouble(inData[b * matStride + i]);
-            work.Solve();
-            int offW = b * valStride, offV = b * vecStride;
-            for (int k = 0; k < n; k++)
+            for (int b = 0; b < batch; b++)
             {
-                valData[offW + k * 2] = FromDouble<T>(work.D[k]);
-                valData[offW + k * 2 + 1] = FromDouble<T>(work.E[k]);
+                for (int i = 0; i < matStride; i++) work.H[i] = ToDouble(inData[b * matStride + i]);
+                work.Solve();
+                int offW = b * valStride, offV = b * vecStride;
+                for (int k = 0; k < n; k++)
+                {
+                    valData[offW + k * 2] = FromDouble<T>(work.D[k]);
+                    valData[offW + k * 2 + 1] = FromDouble<T>(work.E[k]);
+                }
+                work.WriteEigenvectors(vecData, offV);
             }
-            work.WriteEigenvectors(vecData, offV);
+        }
+        finally
+        {
+            work.Return();
         }
 
         return (eigvals, eigvecs);
@@ -115,18 +123,33 @@ internal static class EigDecomposition
         internal Workspace(int n)
         {
             _n = n;
-            H = new double[n * n];
-            V = new double[n * n];
-            D = new double[n];
-            E = new double[n];
-            _ort = new double[n];
-            _scale = new double[n];
+            int n2 = n * n;
+            H = ArrayPool<double>.Shared.Rent(n2);
+            V = ArrayPool<double>.Shared.Rent(n2);
+            D = ArrayPool<double>.Shared.Rent(n);
+            E = ArrayPool<double>.Shared.Rent(n);
+            _ort = ArrayPool<double>.Shared.Rent(n);
+            _scale = ArrayPool<double>.Shared.Rent(n);
+        }
+
+        internal void Return()
+        {
+            ArrayPool<double>.Shared.Return(H);
+            ArrayPool<double>.Shared.Return(V);
+            ArrayPool<double>.Shared.Return(D);
+            ArrayPool<double>.Shared.Return(E);
+            ArrayPool<double>.Shared.Return(_ort);
+            ArrayPool<double>.Shared.Return(_scale);
         }
 
         internal void Solve()
         {
             // dgeev rejects non-finite input; report NaN eigenpairs rather than iterate on NaN shifts.
             if (HasNonFinite()) { FillNaN(); return; }
+            Array.Clear(V, 0, _n * _n);
+            Array.Clear(D, 0, _n);
+            Array.Clear(E, 0, _n);
+            Array.Clear(_ort, 0, _n);
             Balance();
             Orthes();
             Hqr2();
@@ -135,7 +158,8 @@ internal static class EigDecomposition
 
         private bool HasNonFinite()
         {
-            for (int i = 0; i < H.Length; i++)
+            int len = _n * _n;
+            for (int i = 0; i < len; i++)
                 if (double.IsNaN(H[i]) || double.IsInfinity(H[i])) return true;
             return false;
         }
@@ -143,7 +167,8 @@ internal static class EigDecomposition
         private void FillNaN()
         {
             for (int i = 0; i < _n; i++) { D[i] = double.NaN; E[i] = double.NaN; }
-            for (int i = 0; i < V.Length; i++) V[i] = double.NaN;
+            int len = _n * _n;
+            for (int i = 0; i < len; i++) V[i] = double.NaN;
         }
 
         /// <summary>

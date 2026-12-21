@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.LinearAlgebra.Decompositions;
 using AiDotNet.Tensors.Helpers;
 
@@ -91,14 +92,17 @@ internal static class LinearSolvers
         bool upperTri = true;
         bool lowerTri = true;
         bool symmetric = true;
-        for (int i = 0; i < n; i++)
+        for (int i = 0; i < n && (upperTri || lowerTri || symmetric); i++)
         {
-            for (int j = 0; j < n; j++)
+            int rowI = i * n;
+            for (int j = i + 1; j < n; j++)
             {
-                double v = ToDouble(d[i * n + j]);
-                if (i > j && v != 0.0) upperTri = false;
-                if (i < j && v != 0.0) lowerTri = false;
-                if (i != j && v != ToDouble(d[j * n + i])) symmetric = false;
+                double upperVal = ToDouble(d[rowI + j]);
+                double lowerVal = ToDouble(d[j * n + i]);
+                if (lowerVal != 0.0) upperTri = false;
+                if (upperVal != 0.0) lowerTri = false;
+                if (upperVal != lowerVal) symmetric = false;
+                if (!upperTri && !lowerTri && !symmetric) break;
             }
         }
 
@@ -618,17 +622,23 @@ internal static class LinearSolvers
         return result;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double ToDouble<T>(T v)
     {
-        if (typeof(T) == typeof(float)) return (float)(object)v!;
-        if (typeof(T) == typeof(double)) return (double)(object)v!;
+        if (typeof(T) == typeof(float)) return Unsafe.As<T, float>(ref v);
+        if (typeof(T) == typeof(double)) return Unsafe.As<T, double>(ref v);
         throw new NotSupportedException($"Solvers require float or double, got {typeof(T).Name}.");
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static T FromDouble<T>(double v)
     {
-        if (typeof(T) == typeof(float)) return (T)(object)(float)v;
-        if (typeof(T) == typeof(double)) return (T)(object)v;
+        if (typeof(T) == typeof(float))
+        {
+            float f = (float)v;
+            return Unsafe.As<float, T>(ref f);
+        }
+        if (typeof(T) == typeof(double)) return Unsafe.As<double, T>(ref v);
         throw new NotSupportedException($"Solvers require float or double, got {typeof(T).Name}.");
     }
 }

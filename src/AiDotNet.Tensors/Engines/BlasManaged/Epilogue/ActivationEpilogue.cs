@@ -45,22 +45,66 @@ internal static class ActivationEpilogue
         switch (activation)
         {
             case FusedActivationType.ReLU:
-                for (int i = 0; i < m; i++)
-                    for (int j = 0; j < n; j++)
+                if (m > 0 && n > 0)
+                {
+                    ref double cRef = ref MemoryMarshal.GetReference(c);
+                    int w = System.Numerics.Vector<double>.Count;
+                    bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && n >= w;
+                    var vZero = System.Numerics.Vector<double>.Zero;
+                    for (int i = 0; i < m; i++)
                     {
-                        double v = c[i * ldc + j];
-                        if (v < 0) c[i * ldc + j] = 0;
+                        int rowOff = i * ldc;
+                        int j = 0;
+#if NET5_0_OR_GREATER
+                        if (useSimd)
+                        {
+                            for (; j <= n - w; j += w)
+                            {
+                                var v = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
+                                Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), ClampBelow(v, vZero));
+                            }
+                        }
+#endif
+                        for (; j < n; j++)
+                        {
+                            double v = Unsafe.Add(ref cRef, rowOff + j);
+                            if (v < 0) Unsafe.Add(ref cRef, rowOff + j) = 0;
+                        }
                     }
+                }
                 break;
             case FusedActivationType.LeakyReLU:
             {
                 double slope = p?.Alpha ?? 0.01; // default leaky slope 0.01
-                for (int i = 0; i < m; i++)
-                    for (int j = 0; j < n; j++)
+                if (m > 0 && n > 0)
+                {
+                    ref double cRef = ref MemoryMarshal.GetReference(c);
+                    int w = System.Numerics.Vector<double>.Count;
+                    bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && n >= w;
+                    var vZero = System.Numerics.Vector<double>.Zero;
+                    var vSlope = new System.Numerics.Vector<double>(slope);
+                    for (int i = 0; i < m; i++)
                     {
-                        double v = c[i * ldc + j];
-                        c[i * ldc + j] = v >= 0 ? v : slope * v;
+                        int rowOff = i * ldc;
+                        int j = 0;
+#if NET5_0_OR_GREATER
+                        if (useSimd)
+                        {
+                            for (; j <= n - w; j += w)
+                            {
+                                var v = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
+                                var mask = System.Numerics.Vector.GreaterThanOrEqual(v, vZero);
+                                Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), System.Numerics.Vector.ConditionalSelect(mask, v, v * vSlope));
+                            }
+                        }
+#endif
+                        for (; j < n; j++)
+                        {
+                            double v = Unsafe.Add(ref cRef, rowOff + j);
+                            Unsafe.Add(ref cRef, rowOff + j) = v >= 0 ? v : slope * v;
+                        }
                     }
+                }
                 break;
             }
             case FusedActivationType.Sigmoid:
@@ -171,46 +215,161 @@ internal static class ActivationEpilogue
                     }
                 break;
             case FusedActivationType.HardSwish:
-                for (int i = 0; i < m; i++)
-                    for (int j = 0; j < n; j++)
+                if (m > 0 && n > 0)
+                {
+                    ref double cRef = ref MemoryMarshal.GetReference(c);
+                    int w = System.Numerics.Vector<double>.Count;
+                    bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && n >= w;
+                    var vZero = System.Numerics.Vector<double>.Zero;
+                    var vOne = System.Numerics.Vector<double>.One;
+                    var vThree = new System.Numerics.Vector<double>(3.0);
+                    var vInvSix = new System.Numerics.Vector<double>(1.0 / 6.0);
+                    for (int i = 0; i < m; i++)
                     {
-                        double x = c[i * ldc + j];
-                        double t = (x + 3.0) / 6.0;
-                        t = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
-                        c[i * ldc + j] = x * t;
+                        int rowOff = i * ldc;
+                        int j = 0;
+#if NET5_0_OR_GREATER
+                        if (useSimd)
+                        {
+                            for (; j <= n - w; j += w)
+                            {
+                                var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
+                                var vt = ClampAbove(ClampBelow((vx + vThree) * vInvSix, vZero), vOne);
+                                Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), vx * vt);
+                            }
+                        }
+#endif
+                        for (; j < n; j++)
+                        {
+                            double x = Unsafe.Add(ref cRef, rowOff + j);
+                            double t = (x + 3.0) / 6.0;
+                            t = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+                            Unsafe.Add(ref cRef, rowOff + j) = x * t;
+                        }
                     }
+                }
                 break;
             case FusedActivationType.HardSigmoid:
-                for (int i = 0; i < m; i++)
-                    for (int j = 0; j < n; j++)
+                if (m > 0 && n > 0)
+                {
+                    ref double cRef = ref MemoryMarshal.GetReference(c);
+                    int w = System.Numerics.Vector<double>.Count;
+                    bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && n >= w;
+                    var vZero = System.Numerics.Vector<double>.Zero;
+                    var vOne = System.Numerics.Vector<double>.One;
+                    var vThree = new System.Numerics.Vector<double>(3.0);
+                    var vInvSix = new System.Numerics.Vector<double>(1.0 / 6.0);
+                    for (int i = 0; i < m; i++)
                     {
-                        double t = (c[i * ldc + j] + 3.0) / 6.0;
-                        c[i * ldc + j] = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+                        int rowOff = i * ldc;
+                        int j = 0;
+#if NET5_0_OR_GREATER
+                        if (useSimd)
+                        {
+                            for (; j <= n - w; j += w)
+                            {
+                                var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
+                                var vt = ClampAbove(ClampBelow((vx + vThree) * vInvSix, vZero), vOne);
+                                Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), vt);
+                            }
+                        }
+#endif
+                        for (; j < n; j++)
+                        {
+                            double t = (Unsafe.Add(ref cRef, rowOff + j) + 3.0) / 6.0;
+                            Unsafe.Add(ref cRef, rowOff + j) = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+                        }
                     }
+                }
                 break;
             case FusedActivationType.HardTanh:
-                for (int i = 0; i < m; i++)
-                    for (int j = 0; j < n; j++)
+                if (m > 0 && n > 0)
+                {
+                    ref double cRef = ref MemoryMarshal.GetReference(c);
+                    int w = System.Numerics.Vector<double>.Count;
+                    bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && n >= w;
+                    var vLo = new System.Numerics.Vector<double>(-1.0);
+                    var vHi = System.Numerics.Vector<double>.One;
+                    for (int i = 0; i < m; i++)
                     {
-                        double x = c[i * ldc + j];
-                        c[i * ldc + j] = x < -1.0 ? -1.0 : (x > 1.0 ? 1.0 : x);
+                        int rowOff = i * ldc;
+                        int j = 0;
+#if NET5_0_OR_GREATER
+                        if (useSimd)
+                        {
+                            for (; j <= n - w; j += w)
+                            {
+                                var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
+                                Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), ClampAbove(ClampBelow(vx, vLo), vHi));
+                            }
+                        }
+#endif
+                        for (; j < n; j++)
+                        {
+                            double x = Unsafe.Add(ref cRef, rowOff + j);
+                            Unsafe.Add(ref cRef, rowOff + j) = x < -1.0 ? -1.0 : (x > 1.0 ? 1.0 : x);
+                        }
                     }
+                }
                 break;
             case FusedActivationType.ReLU6:
-                for (int i = 0; i < m; i++)
-                    for (int j = 0; j < n; j++)
+                if (m > 0 && n > 0)
+                {
+                    ref double cRef = ref MemoryMarshal.GetReference(c);
+                    int w = System.Numerics.Vector<double>.Count;
+                    bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && n >= w;
+                    var vLo = System.Numerics.Vector<double>.Zero;
+                    var vHi = new System.Numerics.Vector<double>(6.0);
+                    for (int i = 0; i < m; i++)
                     {
-                        double x = c[i * ldc + j];
-                        c[i * ldc + j] = x < 0.0 ? 0.0 : (x > 6.0 ? 6.0 : x);
+                        int rowOff = i * ldc;
+                        int j = 0;
+#if NET5_0_OR_GREATER
+                        if (useSimd)
+                        {
+                            for (; j <= n - w; j += w)
+                            {
+                                var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
+                                Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), ClampAbove(ClampBelow(vx, vLo), vHi));
+                            }
+                        }
+#endif
+                        for (; j < n; j++)
+                        {
+                            double x = Unsafe.Add(ref cRef, rowOff + j);
+                            Unsafe.Add(ref cRef, rowOff + j) = x < 0.0 ? 0.0 : (x > 6.0 ? 6.0 : x);
+                        }
                     }
+                }
                 break;
             case FusedActivationType.SoftSign:
-                for (int i = 0; i < m; i++)
-                    for (int j = 0; j < n; j++)
+                if (m > 0 && n > 0)
+                {
+                    ref double cRef = ref MemoryMarshal.GetReference(c);
+                    int w = System.Numerics.Vector<double>.Count;
+                    bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && n >= w;
+                    var vOne = System.Numerics.Vector<double>.One;
+                    for (int i = 0; i < m; i++)
                     {
-                        double x = c[i * ldc + j];
-                        c[i * ldc + j] = x / (1.0 + Math.Abs(x));
+                        int rowOff = i * ldc;
+                        int j = 0;
+#if NET5_0_OR_GREATER
+                        if (useSimd)
+                        {
+                            for (; j <= n - w; j += w)
+                            {
+                                var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
+                                Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), vx / (vOne + System.Numerics.Vector.Abs(vx)));
+                            }
+                        }
+#endif
+                        for (; j < n; j++)
+                        {
+                            double x = Unsafe.Add(ref cRef, rowOff + j);
+                            Unsafe.Add(ref cRef, rowOff + j) = x / (1.0 + Math.Abs(x));
+                        }
                     }
+                }
                 break;
             case FusedActivationType.None:
                 break;
@@ -235,22 +394,66 @@ internal static class ActivationEpilogue
         switch (activation)
         {
             case FusedActivationType.ReLU:
-                for (int i = 0; i < m; i++)
-                    for (int j = 0; j < n; j++)
+                if (m > 0 && n > 0)
+                {
+                    ref float cRef = ref MemoryMarshal.GetReference(c);
+                    int w = System.Numerics.Vector<float>.Count;
+                    bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && n >= w;
+                    var vZero = System.Numerics.Vector<float>.Zero;
+                    for (int i = 0; i < m; i++)
                     {
-                        float v = c[i * ldc + j];
-                        if (v < 0) c[i * ldc + j] = 0;
+                        int rowOff = i * ldc;
+                        int j = 0;
+#if NET5_0_OR_GREATER
+                        if (useSimd)
+                        {
+                            for (; j <= n - w; j += w)
+                            {
+                                var v = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
+                                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), ClampBelow(v, vZero));
+                            }
+                        }
+#endif
+                        for (; j < n; j++)
+                        {
+                            float v = Unsafe.Add(ref cRef, rowOff + j);
+                            if (v < 0) Unsafe.Add(ref cRef, rowOff + j) = 0;
+                        }
                     }
+                }
                 break;
             case FusedActivationType.LeakyReLU:
             {
                 float slope = p?.Alpha ?? 0.01f;
-                for (int i = 0; i < m; i++)
-                    for (int j = 0; j < n; j++)
+                if (m > 0 && n > 0)
+                {
+                    ref float cRef = ref MemoryMarshal.GetReference(c);
+                    int w = System.Numerics.Vector<float>.Count;
+                    bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && n >= w;
+                    var vZero = System.Numerics.Vector<float>.Zero;
+                    var vSlope = new System.Numerics.Vector<float>(slope);
+                    for (int i = 0; i < m; i++)
                     {
-                        float v = c[i * ldc + j];
-                        c[i * ldc + j] = v >= 0 ? v : slope * v;
+                        int rowOff = i * ldc;
+                        int j = 0;
+#if NET5_0_OR_GREATER
+                        if (useSimd)
+                        {
+                            for (; j <= n - w; j += w)
+                            {
+                                var v = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
+                                var mask = System.Numerics.Vector.GreaterThanOrEqual(v, vZero);
+                                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), System.Numerics.Vector.ConditionalSelect(mask, v, v * vSlope));
+                            }
+                        }
+#endif
+                        for (; j < n; j++)
+                        {
+                            float v = Unsafe.Add(ref cRef, rowOff + j);
+                            Unsafe.Add(ref cRef, rowOff + j) = v >= 0 ? v : slope * v;
+                        }
                     }
+                }
                 break;
             }
             case FusedActivationType.Sigmoid:
@@ -354,46 +557,161 @@ internal static class ActivationEpilogue
                     }
                 break;
             case FusedActivationType.HardSwish:
-                for (int i = 0; i < m; i++)
-                    for (int j = 0; j < n; j++)
+                if (m > 0 && n > 0)
+                {
+                    ref float cRef = ref MemoryMarshal.GetReference(c);
+                    int w = System.Numerics.Vector<float>.Count;
+                    bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && n >= w;
+                    var vZero = System.Numerics.Vector<float>.Zero;
+                    var vOne = System.Numerics.Vector<float>.One;
+                    var vThree = new System.Numerics.Vector<float>(3f);
+                    var vInvSix = new System.Numerics.Vector<float>(1f / 6f);
+                    for (int i = 0; i < m; i++)
                     {
-                        float x = c[i * ldc + j];
-                        float t = (x + 3f) / 6f;
-                        t = t < 0f ? 0f : (t > 1f ? 1f : t);
-                        c[i * ldc + j] = x * t;
+                        int rowOff = i * ldc;
+                        int j = 0;
+#if NET5_0_OR_GREATER
+                        if (useSimd)
+                        {
+                            for (; j <= n - w; j += w)
+                            {
+                                var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
+                                var vt = ClampAbove(ClampBelow((vx + vThree) * vInvSix, vZero), vOne);
+                                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), vx * vt);
+                            }
+                        }
+#endif
+                        for (; j < n; j++)
+                        {
+                            float x = Unsafe.Add(ref cRef, rowOff + j);
+                            float t = (x + 3f) / 6f;
+                            t = t < 0f ? 0f : (t > 1f ? 1f : t);
+                            Unsafe.Add(ref cRef, rowOff + j) = x * t;
+                        }
                     }
+                }
                 break;
             case FusedActivationType.HardSigmoid:
-                for (int i = 0; i < m; i++)
-                    for (int j = 0; j < n; j++)
+                if (m > 0 && n > 0)
+                {
+                    ref float cRef = ref MemoryMarshal.GetReference(c);
+                    int w = System.Numerics.Vector<float>.Count;
+                    bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && n >= w;
+                    var vZero = System.Numerics.Vector<float>.Zero;
+                    var vOne = System.Numerics.Vector<float>.One;
+                    var vThree = new System.Numerics.Vector<float>(3f);
+                    var vInvSix = new System.Numerics.Vector<float>(1f / 6f);
+                    for (int i = 0; i < m; i++)
                     {
-                        float t = (c[i * ldc + j] + 3f) / 6f;
-                        c[i * ldc + j] = t < 0f ? 0f : (t > 1f ? 1f : t);
+                        int rowOff = i * ldc;
+                        int j = 0;
+#if NET5_0_OR_GREATER
+                        if (useSimd)
+                        {
+                            for (; j <= n - w; j += w)
+                            {
+                                var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
+                                var vt = ClampAbove(ClampBelow((vx + vThree) * vInvSix, vZero), vOne);
+                                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), vt);
+                            }
+                        }
+#endif
+                        for (; j < n; j++)
+                        {
+                            float t = (Unsafe.Add(ref cRef, rowOff + j) + 3f) / 6f;
+                            Unsafe.Add(ref cRef, rowOff + j) = t < 0f ? 0f : (t > 1f ? 1f : t);
+                        }
                     }
+                }
                 break;
             case FusedActivationType.HardTanh:
-                for (int i = 0; i < m; i++)
-                    for (int j = 0; j < n; j++)
+                if (m > 0 && n > 0)
+                {
+                    ref float cRef = ref MemoryMarshal.GetReference(c);
+                    int w = System.Numerics.Vector<float>.Count;
+                    bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && n >= w;
+                    var vLo = new System.Numerics.Vector<float>(-1f);
+                    var vHi = System.Numerics.Vector<float>.One;
+                    for (int i = 0; i < m; i++)
                     {
-                        float x = c[i * ldc + j];
-                        c[i * ldc + j] = x < -1f ? -1f : (x > 1f ? 1f : x);
+                        int rowOff = i * ldc;
+                        int j = 0;
+#if NET5_0_OR_GREATER
+                        if (useSimd)
+                        {
+                            for (; j <= n - w; j += w)
+                            {
+                                var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
+                                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), ClampAbove(ClampBelow(vx, vLo), vHi));
+                            }
+                        }
+#endif
+                        for (; j < n; j++)
+                        {
+                            float x = Unsafe.Add(ref cRef, rowOff + j);
+                            Unsafe.Add(ref cRef, rowOff + j) = x < -1f ? -1f : (x > 1f ? 1f : x);
+                        }
                     }
+                }
                 break;
             case FusedActivationType.ReLU6:
-                for (int i = 0; i < m; i++)
-                    for (int j = 0; j < n; j++)
+                if (m > 0 && n > 0)
+                {
+                    ref float cRef = ref MemoryMarshal.GetReference(c);
+                    int w = System.Numerics.Vector<float>.Count;
+                    bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && n >= w;
+                    var vLo = System.Numerics.Vector<float>.Zero;
+                    var vHi = new System.Numerics.Vector<float>(6f);
+                    for (int i = 0; i < m; i++)
                     {
-                        float x = c[i * ldc + j];
-                        c[i * ldc + j] = x < 0f ? 0f : (x > 6f ? 6f : x);
+                        int rowOff = i * ldc;
+                        int j = 0;
+#if NET5_0_OR_GREATER
+                        if (useSimd)
+                        {
+                            for (; j <= n - w; j += w)
+                            {
+                                var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
+                                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), ClampAbove(ClampBelow(vx, vLo), vHi));
+                            }
+                        }
+#endif
+                        for (; j < n; j++)
+                        {
+                            float x = Unsafe.Add(ref cRef, rowOff + j);
+                            Unsafe.Add(ref cRef, rowOff + j) = x < 0f ? 0f : (x > 6f ? 6f : x);
+                        }
                     }
+                }
                 break;
             case FusedActivationType.SoftSign:
-                for (int i = 0; i < m; i++)
-                    for (int j = 0; j < n; j++)
+                if (m > 0 && n > 0)
+                {
+                    ref float cRef = ref MemoryMarshal.GetReference(c);
+                    int w = System.Numerics.Vector<float>.Count;
+                    bool useSimd = System.Numerics.Vector.IsHardwareAccelerated && n >= w;
+                    var vOne = System.Numerics.Vector<float>.One;
+                    for (int i = 0; i < m; i++)
                     {
-                        float x = c[i * ldc + j];
-                        c[i * ldc + j] = x / (1f + Math.Abs(x));
+                        int rowOff = i * ldc;
+                        int j = 0;
+#if NET5_0_OR_GREATER
+                        if (useSimd)
+                        {
+                            for (; j <= n - w; j += w)
+                            {
+                                var vx = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)));
+                                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref cRef, rowOff + j)), vx / (vOne + System.Numerics.Vector.Abs(vx)));
+                            }
+                        }
+#endif
+                        for (; j < n; j++)
+                        {
+                            float x = Unsafe.Add(ref cRef, rowOff + j);
+                            Unsafe.Add(ref cRef, rowOff + j) = x / (1f + Math.Abs(x));
+                        }
                     }
+                }
                 break;
             case FusedActivationType.None:
                 break;
@@ -409,4 +727,16 @@ internal static class ActivationEpilogue
             }
         }
     }
+
+#if NET5_0_OR_GREATER
+    // Lane-wise x < lo ? lo : x and x > hi ? hi : x, matching the scalar tails: a NaN lane stays NaN and -0 stays -0.
+    // Vector.Max/Min differ across runtimes (net8 returns the bound for NaN), so they cannot be used here.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static System.Numerics.Vector<T> ClampBelow<T>(System.Numerics.Vector<T> x, System.Numerics.Vector<T> lo) where T : struct
+        => System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.LessThan<T>(x, lo), lo, x);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static System.Numerics.Vector<T> ClampAbove<T>(System.Numerics.Vector<T> x, System.Numerics.Vector<T> hi) where T : struct
+        => System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.GreaterThan<T>(x, hi), hi, x);
+#endif
 }

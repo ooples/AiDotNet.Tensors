@@ -1,3 +1,7 @@
+using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Interfaces;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -61,6 +65,21 @@ public static class GaussianSplattingOperations
             throw new ArgumentException(
                 $"Number of Gaussians ({numGaussians}) exceeds maximum safe limit ({maxSafeGaussians}) to prevent integer overflow in index calculations.",
                 nameof(means3D));
+        }
+
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            ValidateProjectionInputs(means3D, covariances3D, numGaussians);
+        if (typeof(T) == typeof(float))
+        {
+            ProjectGaussians3DTo2DFloat(means3D, covariances3D, viewMatrix, projMatrix, imageWidth, imageHeight,
+                out means2D, out covariances2D, out depths, out visible);
+            return;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            ProjectGaussians3DTo2DDouble(means3D, covariances3D, viewMatrix, projMatrix, imageWidth, imageHeight,
+                out means2D, out covariances2D, out depths, out visible);
+            return;
         }
 
         var means2DData = new T[numGaussians * 2];
@@ -234,6 +253,13 @@ public static class GaussianSplattingOperations
                 nameof(imageWidth));
         }
 
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            ValidateRasterInputs(means2D, covariances2D, colors, opacities, depths, numGaussians, imageWidth, imageHeight, null);
+        if (typeof(T) == typeof(float))
+            return RasterizeGaussiansFloat(means2D, covariances2D, colors, opacities, depths, imageWidth, imageHeight, tileSize);
+        if (typeof(T) == typeof(double))
+            return RasterizeGaussiansDouble(means2D, covariances2D, colors, opacities, depths, imageWidth, imageHeight, tileSize);
+
         var image = new double[imageHeight * imageWidth * numChannels];
 
         // Sort Gaussians by depth (front to back for alpha blending)
@@ -383,6 +409,21 @@ public static class GaussianSplattingOperations
             throw new ArgumentException(
                 $"Number of Gaussians ({numGaussians}) exceeds maximum safe limit ({maxSafeGaussians}) to prevent integer overflow in index calculations.",
                 nameof(means2D));
+        }
+
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            ValidateRasterInputs(means2D, covariances2D, colors, opacities, depths, numGaussians, imageWidth, imageHeight, outputGradient);
+        if (typeof(T) == typeof(float))
+        {
+            RasterizeGaussiansBackwardFloat(means2D, covariances2D, colors, opacities, depths, imageWidth, imageHeight,
+                outputGradient, tileSize, out means2DGrad, out covariances2DGrad, out colorsGrad, out opacitiesGrad);
+            return;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            RasterizeGaussiansBackwardDouble(means2D, covariances2D, colors, opacities, depths, imageWidth, imageHeight,
+                outputGradient, tileSize, out means2DGrad, out covariances2DGrad, out colorsGrad, out opacitiesGrad);
+            return;
         }
 
         var means2DGradData = new double[numGaussians * 2];
@@ -563,6 +604,13 @@ public static class GaussianSplattingOperations
         if (degree < 0 || degree > 3)
             throw new ArgumentOutOfRangeException(nameof(degree), "Degree must be between 0 and 3.");
 
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            ValidateShInputs(shCoefficients, viewDirections, degree, null);
+        if (typeof(T) == typeof(float))
+            return EvaluateSphericalHarmonicsFloat(shCoefficients, viewDirections, degree);
+        if (typeof(T) == typeof(double))
+            return EvaluateSphericalHarmonicsDouble(shCoefficients, viewDirections, degree);
+
         var numOps = MathHelper.GetNumericOperations<T>();
         int numGaussians = shCoefficients._shape[0];
         int basisCount = (degree + 1) * (degree + 1);
@@ -619,6 +667,13 @@ public static class GaussianSplattingOperations
         if (shCoefficients == null) throw new ArgumentNullException(nameof(shCoefficients));
         if (viewDirections == null) throw new ArgumentNullException(nameof(viewDirections));
         if (outputGradient == null) throw new ArgumentNullException(nameof(outputGradient));
+
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            ValidateShInputs(shCoefficients, viewDirections, degree, outputGradient);
+        if (typeof(T) == typeof(float))
+            return EvaluateSphericalHarmonicsBackwardFloat(shCoefficients, viewDirections, degree, outputGradient);
+        if (typeof(T) == typeof(double))
+            return EvaluateSphericalHarmonicsBackwardDouble(shCoefficients, viewDirections, degree, outputGradient);
 
         var numOps = MathHelper.GetNumericOperations<T>();
         int numGaussians = shCoefficients._shape[0];
@@ -998,6 +1053,938 @@ public static class GaussianSplattingOperations
         if (value <= 0.0) return 0.0;
         if (value >= 1.0) return 1.0;
         return value;
+    }
+
+    private static void ComputeSphericalHarmonicsBasisInto(double x, double y, double z, int degree, Span<double> basis)
+    {
+        basis[0] = 0.282095;
+        if (degree >= 1)
+        {
+            basis[1] = 0.488603 * y;
+            basis[2] = 0.488603 * z;
+            basis[3] = 0.488603 * x;
+        }
+        if (degree >= 2)
+        {
+            basis[4] = 1.092548 * x * y;
+            basis[5] = 1.092548 * y * z;
+            basis[6] = 0.315392 * (3.0 * z * z - 1.0);
+            basis[7] = 1.092548 * x * z;
+            basis[8] = 0.546274 * (x * x - y * y);
+        }
+        if (degree >= 3)
+        {
+            basis[9] = 0.590044 * y * (3.0 * x * x - y * y);
+            basis[10] = 2.890611 * x * y * z;
+            basis[11] = 0.457046 * y * (5.0 * z * z - 1.0);
+            basis[12] = 0.373176 * z * (5.0 * z * z - 3.0);
+            basis[13] = 0.457046 * x * (5.0 * z * z - 1.0);
+            basis[14] = 1.445306 * z * (x * x - y * y);
+            basis[15] = 0.590044 * x * (x * x - 3.0 * y * y);
+        }
+    }
+
+    private static void ProjectGaussians3DTo2DFloat<T>(
+        Tensor<T> means3D, Tensor<T> covariances3D, Matrix<T> viewMatrix, Matrix<T> projMatrix,
+        int imageWidth, int imageHeight,
+        out Tensor<T> means2D, out Tensor<T> covariances2D, out Tensor<T> depths, out Tensor<bool> visible)
+    {
+        int numGaussians = means3D._shape[0];
+        bool isUpper6 = covariances3D._shape[1] == 6;
+        bool isMat3x3 = !isUpper6 && covariances3D._shape.Length == 3;
+        if (!isUpper6 && !isMat3x3)
+            throw new ArgumentException(
+                $"Unsupported covariance shape: expected [N, 6] or [N, 3, 3], got [{string.Join(", ", covariances3D._shape)}]",
+                nameof(covariances3D));
+
+        means2D = new Tensor<T>(new[] { numGaussians, 2 });
+        covariances2D = new Tensor<T>(new[] { numGaussians, 3 });
+        depths = new Tensor<T>(new[] { numGaussians });
+        visible = new Tensor<bool>(new[] { numGaussians });
+
+        var vm = (Matrix<float>)(object)viewMatrix;
+        var pm = (Matrix<float>)(object)projMatrix;
+        double v00 = vm[0, 0], v01 = vm[0, 1], v02 = vm[0, 2], v03 = vm[0, 3];
+        double v10 = vm[1, 0], v11 = vm[1, 1], v12 = vm[1, 2], v13 = vm[1, 3];
+        double v20 = vm[2, 0], v21 = vm[2, 1], v22 = vm[2, 2], v23 = vm[2, 3];
+        double p00 = pm[0, 0], p11 = pm[1, 1];
+        double cx = imageWidth * 0.5, cy = imageHeight * 0.5;
+        double minX = -(double)imageWidth, maxX = 2.0 * (double)imageWidth;
+        double minY = -(double)imageHeight, maxY = 2.0 * (double)imageHeight;
+
+        using var m3Lease = means3D.Lease();
+        using var c3Lease = covariances3D.Lease();
+        using var m2Lease = means2D.LeaseWritable();
+        using var c2Lease = covariances2D.LeaseWritable();
+        using var dLease = depths.LeaseWritable();
+        using var vLease = visible.LeaseWritable();
+
+        ref float m3Ref = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(m3Lease.Span));
+        ref float c3Ref = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(c3Lease.Span));
+        ref float m2Ref = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(m2Lease.Span));
+        ref float c2Ref = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(c2Lease.Span));
+        ref float dRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dLease.Span));
+        var vSpan = vLease.Span;
+
+        for (int i = 0; i < numGaussians; i++)
+        {
+            int mOff = i * 3;
+            double mx = Unsafe.Add(ref m3Ref, mOff);
+            double my = Unsafe.Add(ref m3Ref, mOff + 1);
+            double mz = Unsafe.Add(ref m3Ref, mOff + 2);
+            double camX = v00 * mx + v01 * my + v02 * mz + v03;
+            double camY = v10 * mx + v11 * my + v12 * mz + v13;
+            double camZ = v20 * mx + v21 * my + v22 * mz + v23;
+            if (camZ <= 0.001) { vSpan[i] = false; continue; }
+
+            double invZ = 1.0 / camZ;
+            double screenX = p00 * camX * invZ * cx + cx;
+            double screenY = p11 * camY * invZ * cy + cy;
+            if (screenX < minX || screenX > maxX || screenY < minY || screenY > maxY) { vSpan[i] = false; continue; }
+
+            double c00, c01, c02, c11, c12, c22;
+            if (isUpper6)
+            {
+                int o = i * 6;
+                c00 = Unsafe.Add(ref c3Ref, o);
+                c01 = Unsafe.Add(ref c3Ref, o + 1);
+                c02 = Unsafe.Add(ref c3Ref, o + 2);
+                c11 = Unsafe.Add(ref c3Ref, o + 3);
+                c12 = Unsafe.Add(ref c3Ref, o + 4);
+                c22 = Unsafe.Add(ref c3Ref, o + 5);
+            }
+            else
+            {
+                int o = i * 9;
+                c00 = Unsafe.Add(ref c3Ref, o);
+                c01 = Unsafe.Add(ref c3Ref, o + 1);
+                c02 = Unsafe.Add(ref c3Ref, o + 2);
+                c11 = Unsafe.Add(ref c3Ref, o + 4);
+                c12 = Unsafe.Add(ref c3Ref, o + 5);
+                c22 = Unsafe.Add(ref c3Ref, o + 8);
+            }
+
+            double invZ2 = invZ * invZ;
+            double j00 = p00 * invZ;
+            double j02 = -p00 * camX * invZ2;
+            double j11 = p11 * invZ;
+            double j12 = -p11 * camY * invZ2;
+
+            double cov2D_00 = j00 * j00 * c00 + 2.0 * j00 * j02 * c02 + j02 * j02 * c22 + 0.3;
+            double cov2D_01 = j00 * j11 * c01 + j00 * j12 * c02 + j02 * j11 * c12 + j02 * j12 * c22;
+            double cov2D_11 = j11 * j11 * c11 + 2.0 * j11 * j12 * c12 + j12 * j12 * c22 + 0.3;
+
+            Unsafe.Add(ref m2Ref, i * 2) = (float)screenX;
+            Unsafe.Add(ref m2Ref, i * 2 + 1) = (float)screenY;
+            Unsafe.Add(ref c2Ref, i * 3) = (float)cov2D_00;
+            Unsafe.Add(ref c2Ref, i * 3 + 1) = (float)cov2D_01;
+            Unsafe.Add(ref c2Ref, i * 3 + 2) = (float)cov2D_11;
+            Unsafe.Add(ref dRef, i) = (float)camZ;
+            vSpan[i] = true;
+        }
+    }
+
+    private static void ProjectGaussians3DTo2DDouble<T>(
+        Tensor<T> means3D, Tensor<T> covariances3D, Matrix<T> viewMatrix, Matrix<T> projMatrix,
+        int imageWidth, int imageHeight,
+        out Tensor<T> means2D, out Tensor<T> covariances2D, out Tensor<T> depths, out Tensor<bool> visible)
+    {
+        int numGaussians = means3D._shape[0];
+        bool isUpper6 = covariances3D._shape[1] == 6;
+        bool isMat3x3 = !isUpper6 && covariances3D._shape.Length == 3;
+        if (!isUpper6 && !isMat3x3)
+            throw new ArgumentException(
+                $"Unsupported covariance shape: expected [N, 6] or [N, 3, 3], got [{string.Join(", ", covariances3D._shape)}]",
+                nameof(covariances3D));
+
+        means2D = new Tensor<T>(new[] { numGaussians, 2 });
+        covariances2D = new Tensor<T>(new[] { numGaussians, 3 });
+        depths = new Tensor<T>(new[] { numGaussians });
+        visible = new Tensor<bool>(new[] { numGaussians });
+
+        var vm = (Matrix<double>)(object)viewMatrix;
+        var pm = (Matrix<double>)(object)projMatrix;
+        double v00 = vm[0, 0], v01 = vm[0, 1], v02 = vm[0, 2], v03 = vm[0, 3];
+        double v10 = vm[1, 0], v11 = vm[1, 1], v12 = vm[1, 2], v13 = vm[1, 3];
+        double v20 = vm[2, 0], v21 = vm[2, 1], v22 = vm[2, 2], v23 = vm[2, 3];
+        double p00 = pm[0, 0], p11 = pm[1, 1];
+        double cx = imageWidth * 0.5, cy = imageHeight * 0.5;
+        double minX = -(double)imageWidth, maxX = 2.0 * (double)imageWidth;
+        double minY = -(double)imageHeight, maxY = 2.0 * (double)imageHeight;
+
+        using var m3Lease = means3D.Lease();
+        using var c3Lease = covariances3D.Lease();
+        using var m2Lease = means2D.LeaseWritable();
+        using var c2Lease = covariances2D.LeaseWritable();
+        using var dLease = depths.LeaseWritable();
+        using var vLease = visible.LeaseWritable();
+
+        ref double m3Ref = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(m3Lease.Span));
+        ref double c3Ref = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(c3Lease.Span));
+        ref double m2Ref = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(m2Lease.Span));
+        ref double c2Ref = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(c2Lease.Span));
+        ref double dRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dLease.Span));
+        var vSpan = vLease.Span;
+
+        for (int i = 0; i < numGaussians; i++)
+        {
+            int mOff = i * 3;
+            double mx = Unsafe.Add(ref m3Ref, mOff);
+            double my = Unsafe.Add(ref m3Ref, mOff + 1);
+            double mz = Unsafe.Add(ref m3Ref, mOff + 2);
+            double camX = v00 * mx + v01 * my + v02 * mz + v03;
+            double camY = v10 * mx + v11 * my + v12 * mz + v13;
+            double camZ = v20 * mx + v21 * my + v22 * mz + v23;
+            if (camZ <= 0.001) { vSpan[i] = false; continue; }
+
+            double invZ = 1.0 / camZ;
+            double screenX = p00 * camX * invZ * cx + cx;
+            double screenY = p11 * camY * invZ * cy + cy;
+            if (screenX < minX || screenX > maxX || screenY < minY || screenY > maxY) { vSpan[i] = false; continue; }
+
+            double c00, c01, c02, c11, c12, c22;
+            if (isUpper6)
+            {
+                int o = i * 6;
+                c00 = Unsafe.Add(ref c3Ref, o);
+                c01 = Unsafe.Add(ref c3Ref, o + 1);
+                c02 = Unsafe.Add(ref c3Ref, o + 2);
+                c11 = Unsafe.Add(ref c3Ref, o + 3);
+                c12 = Unsafe.Add(ref c3Ref, o + 4);
+                c22 = Unsafe.Add(ref c3Ref, o + 5);
+            }
+            else
+            {
+                int o = i * 9;
+                c00 = Unsafe.Add(ref c3Ref, o);
+                c01 = Unsafe.Add(ref c3Ref, o + 1);
+                c02 = Unsafe.Add(ref c3Ref, o + 2);
+                c11 = Unsafe.Add(ref c3Ref, o + 4);
+                c12 = Unsafe.Add(ref c3Ref, o + 5);
+                c22 = Unsafe.Add(ref c3Ref, o + 8);
+            }
+
+            double invZ2 = invZ * invZ;
+            double j00 = p00 * invZ;
+            double j02 = -p00 * camX * invZ2;
+            double j11 = p11 * invZ;
+            double j12 = -p11 * camY * invZ2;
+
+            double cov2D_00 = j00 * j00 * c00 + 2.0 * j00 * j02 * c02 + j02 * j02 * c22 + 0.3;
+            double cov2D_01 = j00 * j11 * c01 + j00 * j12 * c02 + j02 * j11 * c12 + j02 * j12 * c22;
+            double cov2D_11 = j11 * j11 * c11 + 2.0 * j11 * j12 * c12 + j12 * j12 * c22 + 0.3;
+
+            Unsafe.Add(ref m2Ref, i * 2) = screenX;
+            Unsafe.Add(ref m2Ref, i * 2 + 1) = screenY;
+            Unsafe.Add(ref c2Ref, i * 3) = cov2D_00;
+            Unsafe.Add(ref c2Ref, i * 3 + 1) = cov2D_01;
+            Unsafe.Add(ref c2Ref, i * 3 + 2) = cov2D_11;
+            Unsafe.Add(ref dRef, i) = camZ;
+            vSpan[i] = true;
+        }
+    }
+
+    private struct PreparedGaussian
+    {
+        public int OrigIdx;
+        public double Mx, My, A, B, C, InvDet, InvA, InvB, InvC, Opacity, Radius;
+        public bool ValidDet;
+    }
+
+    private static Tensor<T> RasterizeGaussiansFloat<T>(
+        Tensor<T> means2D, Tensor<T> covariances2D, Tensor<T> colors, Tensor<T> opacities, Tensor<T> depths,
+        int imageWidth, int imageHeight, int tileSize)
+    {
+        int numGaussians = means2D._shape[0];
+        int numChannels = colors._shape[1];
+        var output = new Tensor<T>(new[] { imageHeight, imageWidth, numChannels });
+
+        using var mLease = means2D.Lease();
+        using var cLease = covariances2D.Lease();
+        using var colLease = colors.Lease();
+        using var opLease = opacities.Lease();
+        using var dLease = depths.Lease();
+        using var outLease = output.LeaseWritable();
+
+        ref float mRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(mLease.Span));
+        ref float cRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(cLease.Span));
+        ref float colRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(colLease.Span));
+        ref float opRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(opLease.Span));
+        ref float dRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dLease.Span));
+        ref float outRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(outLease.Span));
+
+        int[] sortedIdx = ArrayPool<int>.Shared.Rent(numGaussians);
+        double[] sortKeys = ArrayPool<double>.Shared.Rent(numGaussians);
+        var prepped = ArrayPool<PreparedGaussian>.Shared.Rent(numGaussians);
+        double[] accum = ArrayPool<double>.Shared.Rent(numChannels);
+        try
+        {
+            for (int i = 0; i < numGaussians; i++) { sortedIdx[i] = i; sortKeys[i] = Unsafe.Add(ref dRef, i); }
+            Array.Sort(sortKeys, sortedIdx, 0, numGaussians);
+            OrderEqualDepthsByIndex(sortKeys, sortedIdx, numGaussians);
+
+            for (int i = 0; i < numGaussians; i++)
+            {
+                int idx = sortedIdx[i];
+                double a = Unsafe.Add(ref cRef, idx * 3);
+                double b = Unsafe.Add(ref cRef, idx * 3 + 1);
+                double c = Unsafe.Add(ref cRef, idx * 3 + 2);
+                double det = a * c - b * b;
+                if (det <= 1e-10) det = 1e-10;
+                double invDet = 1.0 / det;
+                prepped[i] = new PreparedGaussian
+                {
+                    OrigIdx = idx,
+                    Mx = Unsafe.Add(ref mRef, idx * 2),
+                    My = Unsafe.Add(ref mRef, idx * 2 + 1),
+                    InvA = c * invDet,
+                    InvB = -b * invDet,
+                    InvC = a * invDet,
+                    Opacity = Sigmoid(Unsafe.Add(ref opRef, idx)),
+                    Radius = 3.0 * Math.Sqrt(Math.Max(a, c)),
+                };
+            }
+
+            for (int py = 0; py < imageHeight; py++)
+            {
+                for (int px = 0; px < imageWidth; px++)
+                {
+                    double transmittance = 1.0;
+                    Array.Clear(accum, 0, numChannels);
+                    for (int gi = 0; gi < numGaussians; gi++)
+                    {
+                        ref var g = ref prepped[gi];
+                        double dx = px - g.Mx;
+                        double dy = py - g.My;
+                        if (Math.Abs(dx) > g.Radius || Math.Abs(dy) > g.Radius) continue;
+                        double exponent = -0.5 * (g.InvA * dx * dx + 2.0 * g.InvB * dx * dy + g.InvC * dy * dy);
+                        if (exponent < -20.0) continue;
+                        double alpha = g.Opacity * Math.Exp(exponent);
+                        if (alpha < 1e-6) continue;
+                        double ta = transmittance * alpha;
+                        int colBase = g.OrigIdx * numChannels;
+                        for (int ch = 0; ch < numChannels; ch++)
+                            accum[ch] += ta * Unsafe.Add(ref colRef, colBase + ch);
+                        transmittance *= (1.0 - alpha);
+                        if (transmittance < 1e-4) break;
+                    }
+                    int outBase = (py * imageWidth + px) * numChannels;
+                    for (int ch = 0; ch < numChannels; ch++)
+                        Unsafe.Add(ref outRef, outBase + ch) = (float)Clamp01(accum[ch]);
+                }
+            }
+            return output;
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(sortedIdx);
+            ArrayPool<double>.Shared.Return(sortKeys);
+            ArrayPool<PreparedGaussian>.Shared.Return(prepped);
+            ArrayPool<double>.Shared.Return(accum);
+        }
+    }
+
+    private static Tensor<T> RasterizeGaussiansDouble<T>(
+        Tensor<T> means2D, Tensor<T> covariances2D, Tensor<T> colors, Tensor<T> opacities, Tensor<T> depths,
+        int imageWidth, int imageHeight, int tileSize)
+    {
+        int numGaussians = means2D._shape[0];
+        int numChannels = colors._shape[1];
+        var output = new Tensor<T>(new[] { imageHeight, imageWidth, numChannels });
+
+        using var mLease = means2D.Lease();
+        using var cLease = covariances2D.Lease();
+        using var colLease = colors.Lease();
+        using var opLease = opacities.Lease();
+        using var dLease = depths.Lease();
+        using var outLease = output.LeaseWritable();
+
+        ref double mRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(mLease.Span));
+        ref double cRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(cLease.Span));
+        ref double colRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(colLease.Span));
+        ref double opRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(opLease.Span));
+        ref double dRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dLease.Span));
+        ref double outRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(outLease.Span));
+
+        int[] sortedIdx = ArrayPool<int>.Shared.Rent(numGaussians);
+        double[] sortKeys = ArrayPool<double>.Shared.Rent(numGaussians);
+        var prepped = ArrayPool<PreparedGaussian>.Shared.Rent(numGaussians);
+        double[] accum = ArrayPool<double>.Shared.Rent(numChannels);
+        try
+        {
+            for (int i = 0; i < numGaussians; i++) { sortedIdx[i] = i; sortKeys[i] = Unsafe.Add(ref dRef, i); }
+            Array.Sort(sortKeys, sortedIdx, 0, numGaussians);
+            OrderEqualDepthsByIndex(sortKeys, sortedIdx, numGaussians);
+
+            for (int i = 0; i < numGaussians; i++)
+            {
+                int idx = sortedIdx[i];
+                double a = Unsafe.Add(ref cRef, idx * 3);
+                double b = Unsafe.Add(ref cRef, idx * 3 + 1);
+                double c = Unsafe.Add(ref cRef, idx * 3 + 2);
+                double det = a * c - b * b;
+                if (det <= 1e-10) det = 1e-10;
+                double invDet = 1.0 / det;
+                prepped[i] = new PreparedGaussian
+                {
+                    OrigIdx = idx,
+                    Mx = Unsafe.Add(ref mRef, idx * 2),
+                    My = Unsafe.Add(ref mRef, idx * 2 + 1),
+                    InvA = c * invDet,
+                    InvB = -b * invDet,
+                    InvC = a * invDet,
+                    Opacity = Sigmoid(Unsafe.Add(ref opRef, idx)),
+                    Radius = 3.0 * Math.Sqrt(Math.Max(a, c)),
+                };
+            }
+
+            for (int py = 0; py < imageHeight; py++)
+            {
+                for (int px = 0; px < imageWidth; px++)
+                {
+                    double transmittance = 1.0;
+                    Array.Clear(accum, 0, numChannels);
+                    for (int gi = 0; gi < numGaussians; gi++)
+                    {
+                        ref var g = ref prepped[gi];
+                        double dx = px - g.Mx;
+                        double dy = py - g.My;
+                        if (Math.Abs(dx) > g.Radius || Math.Abs(dy) > g.Radius) continue;
+                        double exponent = -0.5 * (g.InvA * dx * dx + 2.0 * g.InvB * dx * dy + g.InvC * dy * dy);
+                        if (exponent < -20.0) continue;
+                        double alpha = g.Opacity * Math.Exp(exponent);
+                        if (alpha < 1e-6) continue;
+                        double ta = transmittance * alpha;
+                        int colBase = g.OrigIdx * numChannels;
+                        for (int ch = 0; ch < numChannels; ch++)
+                            accum[ch] += ta * Unsafe.Add(ref colRef, colBase + ch);
+                        transmittance *= (1.0 - alpha);
+                        if (transmittance < 1e-4) break;
+                    }
+                    int outBase = (py * imageWidth + px) * numChannels;
+                    for (int ch = 0; ch < numChannels; ch++)
+                        Unsafe.Add(ref outRef, outBase + ch) = Clamp01(accum[ch]);
+                }
+            }
+            return output;
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(sortedIdx);
+            ArrayPool<double>.Shared.Return(sortKeys);
+            ArrayPool<PreparedGaussian>.Shared.Return(prepped);
+            ArrayPool<double>.Shared.Return(accum);
+        }
+    }
+
+    private static void RasterizeGaussiansBackwardFloat<T>(
+        Tensor<T> means2D, Tensor<T> covariances2D, Tensor<T> colors, Tensor<T> opacities, Tensor<T> depths,
+        int imageWidth, int imageHeight, Tensor<T> outputGradient, int tileSize,
+        out Tensor<T> means2DGrad, out Tensor<T> covariances2DGrad, out Tensor<T> colorsGrad, out Tensor<T> opacitiesGrad)
+    {
+        int numGaussians = means2D._shape[0];
+        int numChannels = colors._shape[1];
+
+        using var mLease = means2D.Lease();
+        using var cLease = covariances2D.Lease();
+        using var colLease = colors.Lease();
+        using var opLease = opacities.Lease();
+        using var dLease = depths.Lease();
+        using var ogLease = outputGradient.Lease();
+
+        ref float mRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(mLease.Span));
+        ref float cRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(cLease.Span));
+        ref float colRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(colLease.Span));
+        ref float opRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(opLease.Span));
+        ref float dRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dLease.Span));
+        ref float ogRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(ogLease.Span));
+
+        int[] sortedIdx = ArrayPool<int>.Shared.Rent(numGaussians);
+        double[] sortKeys = ArrayPool<double>.Shared.Rent(numGaussians);
+        var prepped = ArrayPool<PreparedGaussian>.Shared.Rent(numGaussians);
+        double[] m2GradD = ArrayPool<double>.Shared.Rent(numGaussians * 2);
+        double[] c2GradD = ArrayPool<double>.Shared.Rent(numGaussians * 3);
+        double[] colGradD = ArrayPool<double>.Shared.Rent(numGaussians * numChannels);
+        double[] opGradD = ArrayPool<double>.Shared.Rent(numGaussians);
+        try
+        {
+            Array.Clear(m2GradD, 0, numGaussians * 2);
+            Array.Clear(c2GradD, 0, numGaussians * 3);
+            Array.Clear(colGradD, 0, numGaussians * numChannels);
+            Array.Clear(opGradD, 0, numGaussians);
+
+            for (int i = 0; i < numGaussians; i++) { sortedIdx[i] = i; sortKeys[i] = Unsafe.Add(ref dRef, i); }
+            Array.Sort(sortKeys, sortedIdx, 0, numGaussians);
+            OrderEqualDepthsByIndex(sortKeys, sortedIdx, numGaussians);
+
+            for (int i = 0; i < numGaussians; i++)
+            {
+                int idx = sortedIdx[i];
+                double a = Unsafe.Add(ref cRef, idx * 3);
+                double b = Unsafe.Add(ref cRef, idx * 3 + 1);
+                double c = Unsafe.Add(ref cRef, idx * 3 + 2);
+                double det = a * c - b * b;
+                bool valid = det > 1e-10;
+                double invDet = valid ? 1.0 / det : 0.0;
+                prepped[i] = new PreparedGaussian
+                {
+                    OrigIdx = idx,
+                    Mx = Unsafe.Add(ref mRef, idx * 2),
+                    My = Unsafe.Add(ref mRef, idx * 2 + 1),
+                    A = a, B = b, C = c,
+                    InvDet = invDet,
+                    InvA = c * invDet,
+                    InvB = -b * invDet,
+                    InvC = a * invDet,
+                    Opacity = Sigmoid(Unsafe.Add(ref opRef, idx)),
+                    Radius = valid ? 3.0 * Math.Sqrt(Math.Max(a, c)) : -1.0,
+                    ValidDet = valid,
+                };
+            }
+
+            for (int py = 0; py < imageHeight; py++)
+            {
+                for (int px = 0; px < imageWidth; px++)
+                {
+                    int pixBase = (py * imageWidth + px) * numChannels;
+                    double transmittance = 1.0;
+                    for (int gi = 0; gi < numGaussians; gi++)
+                    {
+                        ref var g = ref prepped[gi];
+                        if (!g.ValidDet) continue;
+                        double dx = px - g.Mx;
+                        double dy = py - g.My;
+                        if (Math.Abs(dx) > g.Radius || Math.Abs(dy) > g.Radius) continue;
+                        double exponent = -0.5 * (g.InvA * dx * dx + 2.0 * g.InvB * dx * dy + g.InvC * dy * dy);
+                        if (exponent < -20.0) continue;
+                        double weight = Math.Exp(exponent);
+                        double alpha = g.Opacity * weight;
+                        if (alpha < 1e-6) continue;
+
+                        int idx = g.OrigIdx;
+                        int colBase = idx * numChannels;
+                        double dL_dalpha = 0.0;
+                        double ta = transmittance * alpha;
+                        for (int ch = 0; ch < numChannels; ch++)
+                        {
+                            double pg = Unsafe.Add(ref ogRef, pixBase + ch);
+                            dL_dalpha += pg * transmittance * Unsafe.Add(ref colRef, colBase + ch);
+                            colGradD[colBase + ch] += pg * ta;
+                        }
+
+                        opGradD[idx] += dL_dalpha * weight * g.Opacity * (1.0 - g.Opacity);
+                        double dL_dWeight = dL_dalpha * g.Opacity;
+                        double dL_dExp = dL_dWeight * weight;
+                        m2GradD[idx * 2] += dL_dExp * (g.InvA * dx + g.InvB * dy);
+                        m2GradD[idx * 2 + 1] += dL_dExp * (g.InvB * dx + g.InvC * dy);
+
+                        double dL_dInvA = dL_dExp * (-0.5) * dx * dx;
+                        double dL_dInvB = dL_dExp * (-1.0) * dx * dy;
+                        double dL_dInvC = dL_dExp * (-0.5) * dy * dy;
+                        double invDet2 = g.InvDet * g.InvDet;
+                        c2GradD[idx * 3] += invDet2 * (-dL_dInvA * g.C * g.C + dL_dInvB * g.B * g.C - dL_dInvC * g.B * g.B);
+                        c2GradD[idx * 3 + 1] += invDet2 * (2.0 * dL_dInvA * g.B * g.C + dL_dInvB * (-g.A * g.C - g.B * g.B) + 2.0 * dL_dInvC * g.A * g.B);
+                        c2GradD[idx * 3 + 2] += invDet2 * (-dL_dInvA * g.B * g.B + dL_dInvB * g.A * g.B - dL_dInvC * g.A * g.A);
+
+                        transmittance *= (1.0 - alpha);
+                        if (transmittance < 1e-4) break;
+                    }
+                }
+            }
+
+            means2DGrad = new Tensor<T>(new[] { numGaussians, 2 });
+            covariances2DGrad = new Tensor<T>(new[] { numGaussians, 3 });
+            colorsGrad = new Tensor<T>(new[] { numGaussians, numChannels });
+            opacitiesGrad = new Tensor<T>(new[] { numGaussians });
+            using var mgL = means2DGrad.LeaseWritable();
+            using var cgL = covariances2DGrad.LeaseWritable();
+            using var colGL = colorsGrad.LeaseWritable();
+            using var opGL = opacitiesGrad.LeaseWritable();
+            ref float mgR = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(mgL.Span));
+            ref float cgR = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(cgL.Span));
+            ref float colGR = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(colGL.Span));
+            ref float opGR = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(opGL.Span));
+            for (int i = 0; i < numGaussians * 2; i++) Unsafe.Add(ref mgR, i) = (float)m2GradD[i];
+            for (int i = 0; i < numGaussians * 3; i++) Unsafe.Add(ref cgR, i) = (float)c2GradD[i];
+            for (int i = 0; i < numGaussians * numChannels; i++) Unsafe.Add(ref colGR, i) = (float)colGradD[i];
+            for (int i = 0; i < numGaussians; i++) Unsafe.Add(ref opGR, i) = (float)opGradD[i];
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(sortedIdx);
+            ArrayPool<double>.Shared.Return(sortKeys);
+            ArrayPool<PreparedGaussian>.Shared.Return(prepped);
+            ArrayPool<double>.Shared.Return(m2GradD);
+            ArrayPool<double>.Shared.Return(c2GradD);
+            ArrayPool<double>.Shared.Return(colGradD);
+            ArrayPool<double>.Shared.Return(opGradD);
+        }
+    }
+
+    private static void RasterizeGaussiansBackwardDouble<T>(
+        Tensor<T> means2D, Tensor<T> covariances2D, Tensor<T> colors, Tensor<T> opacities, Tensor<T> depths,
+        int imageWidth, int imageHeight, Tensor<T> outputGradient, int tileSize,
+        out Tensor<T> means2DGrad, out Tensor<T> covariances2DGrad, out Tensor<T> colorsGrad, out Tensor<T> opacitiesGrad)
+    {
+        int numGaussians = means2D._shape[0];
+        int numChannels = colors._shape[1];
+
+        using var mLease = means2D.Lease();
+        using var cLease = covariances2D.Lease();
+        using var colLease = colors.Lease();
+        using var opLease = opacities.Lease();
+        using var dLease = depths.Lease();
+        using var ogLease = outputGradient.Lease();
+
+        ref double mRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(mLease.Span));
+        ref double cRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(cLease.Span));
+        ref double colRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(colLease.Span));
+        ref double opRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(opLease.Span));
+        ref double dRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dLease.Span));
+        ref double ogRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(ogLease.Span));
+
+        means2DGrad = new Tensor<T>(new[] { numGaussians, 2 });
+        covariances2DGrad = new Tensor<T>(new[] { numGaussians, 3 });
+        colorsGrad = new Tensor<T>(new[] { numGaussians, numChannels });
+        opacitiesGrad = new Tensor<T>(new[] { numGaussians });
+        using var mgL = means2DGrad.LeaseWritable();
+        using var cgL = covariances2DGrad.LeaseWritable();
+        using var colGL = colorsGrad.LeaseWritable();
+        using var opGL = opacitiesGrad.LeaseWritable();
+        ref double mgR = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(mgL.Span));
+        ref double cgR = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(cgL.Span));
+        ref double colGR = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(colGL.Span));
+        ref double opGR = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(opGL.Span));
+
+        int[] sortedIdx = ArrayPool<int>.Shared.Rent(numGaussians);
+        double[] sortKeys = ArrayPool<double>.Shared.Rent(numGaussians);
+        var prepped = ArrayPool<PreparedGaussian>.Shared.Rent(numGaussians);
+        try
+        {
+            for (int i = 0; i < numGaussians; i++) { sortedIdx[i] = i; sortKeys[i] = Unsafe.Add(ref dRef, i); }
+            Array.Sort(sortKeys, sortedIdx, 0, numGaussians);
+            OrderEqualDepthsByIndex(sortKeys, sortedIdx, numGaussians);
+
+            for (int i = 0; i < numGaussians; i++)
+            {
+                int idx = sortedIdx[i];
+                double a = Unsafe.Add(ref cRef, idx * 3);
+                double b = Unsafe.Add(ref cRef, idx * 3 + 1);
+                double c = Unsafe.Add(ref cRef, idx * 3 + 2);
+                double det = a * c - b * b;
+                bool valid = det > 1e-10;
+                double invDet = valid ? 1.0 / det : 0.0;
+                prepped[i] = new PreparedGaussian
+                {
+                    OrigIdx = idx,
+                    Mx = Unsafe.Add(ref mRef, idx * 2),
+                    My = Unsafe.Add(ref mRef, idx * 2 + 1),
+                    A = a, B = b, C = c,
+                    InvDet = invDet,
+                    InvA = c * invDet,
+                    InvB = -b * invDet,
+                    InvC = a * invDet,
+                    Opacity = Sigmoid(Unsafe.Add(ref opRef, idx)),
+                    Radius = valid ? 3.0 * Math.Sqrt(Math.Max(a, c)) : -1.0,
+                    ValidDet = valid,
+                };
+            }
+
+            for (int py = 0; py < imageHeight; py++)
+            {
+                for (int px = 0; px < imageWidth; px++)
+                {
+                    int pixBase = (py * imageWidth + px) * numChannels;
+                    double transmittance = 1.0;
+                    for (int gi = 0; gi < numGaussians; gi++)
+                    {
+                        ref var g = ref prepped[gi];
+                        if (!g.ValidDet) continue;
+                        double dx = px - g.Mx;
+                        double dy = py - g.My;
+                        if (Math.Abs(dx) > g.Radius || Math.Abs(dy) > g.Radius) continue;
+                        double exponent = -0.5 * (g.InvA * dx * dx + 2.0 * g.InvB * dx * dy + g.InvC * dy * dy);
+                        if (exponent < -20.0) continue;
+                        double weight = Math.Exp(exponent);
+                        double alpha = g.Opacity * weight;
+                        if (alpha < 1e-6) continue;
+
+                        int idx = g.OrigIdx;
+                        int colBase = idx * numChannels;
+                        double dL_dalpha = 0.0;
+                        double ta = transmittance * alpha;
+                        for (int ch = 0; ch < numChannels; ch++)
+                        {
+                            double pg = Unsafe.Add(ref ogRef, pixBase + ch);
+                            dL_dalpha += pg * transmittance * Unsafe.Add(ref colRef, colBase + ch);
+                            Unsafe.Add(ref colGR, colBase + ch) += pg * ta;
+                        }
+
+                        Unsafe.Add(ref opGR, idx) += dL_dalpha * weight * g.Opacity * (1.0 - g.Opacity);
+                        double dL_dWeight = dL_dalpha * g.Opacity;
+                        double dL_dExp = dL_dWeight * weight;
+                        Unsafe.Add(ref mgR, idx * 2) += dL_dExp * (g.InvA * dx + g.InvB * dy);
+                        Unsafe.Add(ref mgR, idx * 2 + 1) += dL_dExp * (g.InvB * dx + g.InvC * dy);
+
+                        double dL_dInvA = dL_dExp * (-0.5) * dx * dx;
+                        double dL_dInvB = dL_dExp * (-1.0) * dx * dy;
+                        double dL_dInvC = dL_dExp * (-0.5) * dy * dy;
+                        double invDet2 = g.InvDet * g.InvDet;
+                        Unsafe.Add(ref cgR, idx * 3) += invDet2 * (-dL_dInvA * g.C * g.C + dL_dInvB * g.B * g.C - dL_dInvC * g.B * g.B);
+                        Unsafe.Add(ref cgR, idx * 3 + 1) += invDet2 * (2.0 * dL_dInvA * g.B * g.C + dL_dInvB * (-g.A * g.C - g.B * g.B) + 2.0 * dL_dInvC * g.A * g.B);
+                        Unsafe.Add(ref cgR, idx * 3 + 2) += invDet2 * (-dL_dInvA * g.B * g.B + dL_dInvB * g.A * g.B - dL_dInvC * g.A * g.A);
+
+                        transmittance *= (1.0 - alpha);
+                        if (transmittance < 1e-4) break;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(sortedIdx);
+            ArrayPool<double>.Shared.Return(sortKeys);
+            ArrayPool<PreparedGaussian>.Shared.Return(prepped);
+        }
+    }
+
+    private static Tensor<T> EvaluateSphericalHarmonicsFloat<T>(Tensor<T> shCoefficients, Tensor<T> viewDirections, int degree)
+    {
+        int numGaussians = shCoefficients._shape[0];
+        int basisCount = (degree + 1) * (degree + 1);
+        int numChannels = shCoefficients._shape[2];
+        bool broadcastDir = viewDirections._shape[0] == 1;
+        var colors = new Tensor<T>(new[] { numGaussians, numChannels });
+
+        using var shLease = shCoefficients.Lease();
+        using var vdLease = viewDirections.Lease();
+        using var cLease = colors.LeaseWritable();
+        ref float shRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(shLease.Span));
+        ref float vdRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(vdLease.Span));
+        ref float cRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(cLease.Span));
+
+        Span<double> basis = stackalloc double[16];
+        for (int i = 0; i < numGaussians; i++)
+        {
+            int dOff = (broadcastDir ? 0 : i) * 3;
+            double dx = Unsafe.Add(ref vdRef, dOff);
+            double dy = Unsafe.Add(ref vdRef, dOff + 1);
+            double dz = Unsafe.Add(ref vdRef, dOff + 2);
+            double norm = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+            if (norm > 0.0) { double inv = 1.0 / norm; dx *= inv; dy *= inv; dz *= inv; }
+            ComputeSphericalHarmonicsBasisInto(dx, dy, dz, degree, basis);
+            int shBase = i * basisCount * numChannels;
+            int outBase = i * numChannels;
+            for (int ch = 0; ch < numChannels; ch++)
+            {
+                double color = 0.0;
+                for (int b = 0; b < basisCount; b++)
+                    color += Unsafe.Add(ref shRef, shBase + b * numChannels + ch) * basis[b];
+                Unsafe.Add(ref cRef, outBase + ch) = (float)Clamp01(color);
+            }
+        }
+        return colors;
+    }
+
+    private static Tensor<T> EvaluateSphericalHarmonicsDouble<T>(Tensor<T> shCoefficients, Tensor<T> viewDirections, int degree)
+    {
+        int numGaussians = shCoefficients._shape[0];
+        int basisCount = (degree + 1) * (degree + 1);
+        int numChannels = shCoefficients._shape[2];
+        bool broadcastDir = viewDirections._shape[0] == 1;
+        var colors = new Tensor<T>(new[] { numGaussians, numChannels });
+
+        using var shLease = shCoefficients.Lease();
+        using var vdLease = viewDirections.Lease();
+        using var cLease = colors.LeaseWritable();
+        ref double shRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(shLease.Span));
+        ref double vdRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(vdLease.Span));
+        ref double cRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(cLease.Span));
+
+        Span<double> basis = stackalloc double[16];
+        for (int i = 0; i < numGaussians; i++)
+        {
+            int dOff = (broadcastDir ? 0 : i) * 3;
+            double dx = Unsafe.Add(ref vdRef, dOff);
+            double dy = Unsafe.Add(ref vdRef, dOff + 1);
+            double dz = Unsafe.Add(ref vdRef, dOff + 2);
+            double norm = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+            if (norm > 0.0) { double inv = 1.0 / norm; dx *= inv; dy *= inv; dz *= inv; }
+            ComputeSphericalHarmonicsBasisInto(dx, dy, dz, degree, basis);
+            int shBase = i * basisCount * numChannels;
+            int outBase = i * numChannels;
+            for (int ch = 0; ch < numChannels; ch++)
+            {
+                double color = 0.0;
+                for (int b = 0; b < basisCount; b++)
+                    color += Unsafe.Add(ref shRef, shBase + b * numChannels + ch) * basis[b];
+                Unsafe.Add(ref cRef, outBase + ch) = Clamp01(color);
+            }
+        }
+        return colors;
+    }
+
+    private static Tensor<T> EvaluateSphericalHarmonicsBackwardFloat<T>(
+        Tensor<T> shCoefficients, Tensor<T> viewDirections, int degree, Tensor<T> outputGradient)
+    {
+        int numGaussians = shCoefficients._shape[0];
+        int basisCount = (degree + 1) * (degree + 1);
+        int numChannels = shCoefficients._shape[2];
+        bool broadcastDir = viewDirections._shape[0] == 1;
+        var shGrad = new Tensor<T>(new[] { numGaussians, basisCount, numChannels });
+
+        using var shLease = shCoefficients.Lease();
+        using var vdLease = viewDirections.Lease();
+        using var ogLease = outputGradient.Lease();
+        using var sgLease = shGrad.LeaseWritable();
+        ref float shRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(shLease.Span));
+        ref float vdRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(vdLease.Span));
+        ref float ogRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(ogLease.Span));
+        ref float sgRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(sgLease.Span));
+
+        Span<double> basis = stackalloc double[16];
+        for (int i = 0; i < numGaussians; i++)
+        {
+            int dOff = (broadcastDir ? 0 : i) * 3;
+            double dx = Unsafe.Add(ref vdRef, dOff);
+            double dy = Unsafe.Add(ref vdRef, dOff + 1);
+            double dz = Unsafe.Add(ref vdRef, dOff + 2);
+            double norm = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+            if (norm > 0.0) { double inv = 1.0 / norm; dx *= inv; dy *= inv; dz *= inv; }
+            ComputeSphericalHarmonicsBasisInto(dx, dy, dz, degree, basis);
+            int shBase = i * basisCount * numChannels;
+            int gBase = i * numChannels;
+            for (int ch = 0; ch < numChannels; ch++)
+            {
+                // Forward clamps the color to [0, 1]; a saturated channel passes no gradient (as the generic path).
+                double preclamp = 0.0;
+                for (int b = 0; b < basisCount; b++)
+                    preclamp += Unsafe.Add(ref shRef, shBase + b * numChannels + ch) * basis[b];
+                double g = preclamp < 0.0 || preclamp > 1.0 ? 0.0 : Unsafe.Add(ref ogRef, gBase + ch);
+                for (int b = 0; b < basisCount; b++)
+                    Unsafe.Add(ref sgRef, shBase + b * numChannels + ch) = (float)(g * basis[b]);
+            }
+        }
+        return shGrad;
+    }
+
+    private static Tensor<T> EvaluateSphericalHarmonicsBackwardDouble<T>(
+        Tensor<T> shCoefficients, Tensor<T> viewDirections, int degree, Tensor<T> outputGradient)
+    {
+        int numGaussians = shCoefficients._shape[0];
+        int basisCount = (degree + 1) * (degree + 1);
+        int numChannels = shCoefficients._shape[2];
+        bool broadcastDir = viewDirections._shape[0] == 1;
+        var shGrad = new Tensor<T>(new[] { numGaussians, basisCount, numChannels });
+
+        using var shLease = shCoefficients.Lease();
+        using var vdLease = viewDirections.Lease();
+        using var ogLease = outputGradient.Lease();
+        using var sgLease = shGrad.LeaseWritable();
+        ref double shRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(shLease.Span));
+        ref double vdRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(vdLease.Span));
+        ref double ogRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(ogLease.Span));
+        ref double sgRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(sgLease.Span));
+
+        Span<double> basis = stackalloc double[16];
+        for (int i = 0; i < numGaussians; i++)
+        {
+            int dOff = (broadcastDir ? 0 : i) * 3;
+            double dx = Unsafe.Add(ref vdRef, dOff);
+            double dy = Unsafe.Add(ref vdRef, dOff + 1);
+            double dz = Unsafe.Add(ref vdRef, dOff + 2);
+            double norm = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+            if (norm > 0.0) { double inv = 1.0 / norm; dx *= inv; dy *= inv; dz *= inv; }
+            ComputeSphericalHarmonicsBasisInto(dx, dy, dz, degree, basis);
+            int shBase = i * basisCount * numChannels;
+            int gBase = i * numChannels;
+            for (int ch = 0; ch < numChannels; ch++)
+            {
+                // Forward clamps the color to [0, 1]; a saturated channel passes no gradient (as the generic path).
+                double preclamp = 0.0;
+                for (int b = 0; b < basisCount; b++)
+                    preclamp += Unsafe.Add(ref shRef, shBase + b * numChannels + ch) * basis[b];
+                double g = preclamp < 0.0 || preclamp > 1.0 ? 0.0 : Unsafe.Add(ref ogRef, gBase + ch);
+                for (int b = 0; b < basisCount; b++)
+                    Unsafe.Add(ref sgRef, shBase + b * numChannels + ch) = g * basis[b];
+            }
+        }
+        return shGrad;
+    }
+
+    // Array.Sort is not stable; equal depths must keep input order (as OrderBy did), since alpha compositing and
+    // its early cutoff depend on blend order. Sorts each run of equal keys by original index.
+    private static void OrderEqualDepthsByIndex(double[] keys, int[] idx, int n)
+    {
+        int start = 0;
+        while (start < n)
+        {
+            int end = start + 1;
+            while (end < n && keys[end].CompareTo(keys[start]) == 0) end++;
+            if (end - start > 1) Array.Sort(idx, start, end - start);
+            start = end;
+        }
+    }
+
+    private static void RequireShape<TT>(Tensor<TT> t, string name, params int[] expected)
+    {
+        if (t is null) throw new ArgumentNullException(name);
+        bool ok = t.Rank == expected.Length;
+        for (int d = 0; ok && d < expected.Length; d++) ok = t._shape[d] == expected[d];
+        if (!ok)
+            throw new ArgumentException(
+                $"{name} must have shape [{string.Join(", ", expected)}]; got [{string.Join(", ", t._shape)}].", name);
+    }
+
+    private static void RequireLength<TT>(Tensor<TT> t, string name, long expected)
+    {
+        if (t is null) throw new ArgumentNullException(name);
+        if (t.Length != expected)
+            throw new ArgumentException($"{name} must hold {expected} values; got shape [{string.Join(", ", t._shape)}].", name);
+    }
+
+    // The typed kernels read through unchecked refs, so the shapes they index are checked before dispatch.
+    private static void ValidateProjectionInputs<T>(Tensor<T> means3D, Tensor<T> covariances3D, int numGaussians)
+    {
+        RequireShape(means3D, nameof(means3D), numGaussians, 3);
+        if (covariances3D.Rank == 2 && covariances3D._shape[1] == 6)
+            RequireShape(covariances3D, nameof(covariances3D), numGaussians, 6);
+        else
+            RequireShape(covariances3D, nameof(covariances3D), numGaussians, 3, 3);
+    }
+
+    private static void ValidateRasterInputs<T>(Tensor<T> means2D, Tensor<T> covariances2D, Tensor<T> colors,
+        Tensor<T> opacities, Tensor<T> depths, int numGaussians, int imageWidth, int imageHeight, Tensor<T>? outputGradient)
+    {
+        if (imageWidth < 0) throw new ArgumentOutOfRangeException(nameof(imageWidth));
+        if (imageHeight < 0) throw new ArgumentOutOfRangeException(nameof(imageHeight));
+        RequireShape(means2D, nameof(means2D), numGaussians, 2);
+        RequireShape(covariances2D, nameof(covariances2D), numGaussians, 3);
+        if (colors is null) throw new ArgumentNullException(nameof(colors));
+        if (colors.Rank != 2) RequireShape(colors, nameof(colors), numGaussians, 3);
+        RequireShape(colors, nameof(colors), numGaussians, colors._shape[1]);
+        RequireLength(opacities, nameof(opacities), numGaussians);
+        RequireLength(depths, nameof(depths), numGaussians);
+        if (outputGradient is not null)
+            RequireLength(outputGradient, nameof(outputGradient), (long)imageHeight * imageWidth * colors._shape[1]);
+    }
+
+    private static void ValidateShInputs<T>(Tensor<T> shCoefficients, Tensor<T> viewDirections, int degree, Tensor<T>? outputGradient)
+    {
+        if (degree < 0 || degree > 3)
+            throw new ArgumentOutOfRangeException(nameof(degree), "Degree must be between 0 and 3.");
+        if (shCoefficients.Rank != 3)
+            throw new ArgumentException($"shCoefficients must have shape [numGaussians, basisCount, channels]; got [{string.Join(", ", shCoefficients._shape)}].", nameof(shCoefficients));
+        int numGaussians = shCoefficients._shape[0];
+        int basisCount = (degree + 1) * (degree + 1);
+        int numChannels = shCoefficients._shape[2];
+        RequireShape(shCoefficients, nameof(shCoefficients), numGaussians, basisCount, numChannels);
+        if (viewDirections.Rank != 2 || viewDirections._shape[1] != 3
+            || (viewDirections._shape[0] != 1 && viewDirections._shape[0] != numGaussians))
+            throw new ArgumentException(
+                $"viewDirections must have shape [1, 3] or [{numGaussians}, 3]; got [{string.Join(", ", viewDirections._shape)}].", nameof(viewDirections));
+        if (outputGradient is not null)
+            RequireLength(outputGradient, nameof(outputGradient), (long)numGaussians * numChannels);
     }
 
     #endregion

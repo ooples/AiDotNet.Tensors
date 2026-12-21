@@ -1,6 +1,7 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System;
+using System.Buffers;
 using AiDotNet.Tensors.Distributions.Constraints;
 using AiDotNet.Tensors.Distributions.Helpers;
 using AiDotNet.Tensors.Engines.Autodiff;
@@ -168,8 +169,7 @@ public sealed class RelaxedOneHotCategoricalInt4Distribution : DistributionBase
         var dense = Dequantize(quant);
         var output = new Tensor<float>((int[])logits._shape.Clone());
         using var dstLease = output.LeaseWritable();
-        var dst = dstLease.Span;
-        for (int i = 0; i < dense.Length; i++) dst[i] = dense[i];
+        dense.AsSpan().CopyTo(dstLease.Span);
 
         if (DifferentiableOps._anyTapeActive == 0) return output;
         DifferentiableOps.RecordUnary(
@@ -220,30 +220,7 @@ public sealed class RelaxedOneHotCategoricalInt4Distribution : DistributionBase
         if (logits.Length != batch * K)
             throw new ArgumentException(
                 $"logits length {logits.Length} must equal batch ({batch}) × K ({K}).", nameof(logits));
-        var dense = new float[batch * K];
-
-        // Gumbel-softmax — same formula as the FP32 RelaxedOneHotCategorical.
-        for (int b = 0; b < batch; b++)
-        {
-            float maxV = float.NegativeInfinity;
-            for (int i = 0; i < K; i++)
-            {
-                double u = rng.NextDouble();
-                if (u < 1e-12) u = 1e-12;
-                float g = -MathF.Log(-MathF.Log((float)u));
-                float v = (logits[b * K + i] + g) / Temperature[b];
-                dense[b * K + i] = v;
-                if (v > maxV) maxV = v;
-            }
-            double s = 0;
-            for (int i = 0; i < K; i++)
-            {
-                dense[b * K + i] = MathF.Exp(dense[b * K + i] - maxV);
-                s += dense[b * K + i];
-            }
-            for (int i = 0; i < K; i++) dense[b * K + i] = (float)(dense[b * K + i] / s);
-        }
-
+        int totalElements = batch * K;
         // Per-row int4 quantisation. Each row gets its own scale
         // group(s) so a group never spans the tail of row n and the
         // head of row n+1 — the scale is row-local by construction.
@@ -252,41 +229,76 @@ public sealed class RelaxedOneHotCategoricalInt4Distribution : DistributionBase
         int groupsPerRow = (K + groupSize - 1) / groupSize;
         int totalGroups = groupsPerRow * batch;
 
-        int packedBytes = (dense.Length + 1) / 2;
+        int packedBytes = (totalElements + 1) / 2;
         var packed = new PackedInt4[packedBytes];
         var combinedScales = new float[totalGroups];
 
-        // Quantize each row independently; copy the row's scale slots
-        // into the combined scales array at the matching offsets, and
-        // copy the packed nibbles into the right byte offset.
-        // Row n's K elements occupy bytes [n·K/2, (n+1)·K/2) when K is
-        // even; when K is odd, rows share a byte at the boundary, which
-        // we sidestep by quantizing one row at a time into a temporary
-        // packed buffer and then merging nibbles.
-        var rowDense = new float[K];
-        var rowPacked = new PackedInt4[(K + 1) / 2];
-        for (int b = 0; b < batch; b++)
+        bool evenK = (K & 1) == 0;
+        int rowPackedLen = (K + 1) / 2;
+        float[] rowDense = ArrayPool<float>.Shared.Rent(K);
+        PackedInt4[]? rowPacked = evenK ? null : ArrayPool<PackedInt4>.Shared.Rent(rowPackedLen);
+        try
         {
-            Array.Copy(dense, b * K, rowDense, 0, K);
-            Array.Clear(rowPacked, 0, rowPacked.Length);
-            var rowScale = QuantizationHelpers.QuantizeInt4(rowDense, rowPacked, groupSize);
-            // Copy scales for this row into the combined array.
-            Array.Copy(rowScale.Scales, 0, combinedScales, b * groupsPerRow, groupsPerRow);
-            // Merge the row's nibbles into the global packed buffer.
-            for (int i = 0; i < K; i++)
+            var rowDenseSpan = rowDense.AsSpan(0, K);
+            for (int b = 0; b < batch; b++)
             {
-                int globalIdx = b * K + i;
-                int srcByte = i >> 1;
-                bool srcHi = (i & 1) == 1;
-                int nibble = srcHi ? (rowPacked[srcByte].RawValue >> 4) & 0x0F
-                                   : rowPacked[srcByte].RawValue & 0x0F;
-                int dstByte = globalIdx >> 1;
-                bool dstHi = (globalIdx & 1) == 1;
-                int existing = packed[dstByte].RawValue;
-                int mask = dstHi ? 0x0F : 0xF0;
-                int shift = dstHi ? 4 : 0;
-                packed[dstByte] = new PackedInt4((byte)((existing & mask) | (nibble << shift)));
+                int rowOff = b * K;
+                float invTemp = 1f / Temperature[b];
+                // Gumbel-softmax — same formula as the FP32 RelaxedOneHotCategorical,
+                // computed directly in the pooled row buffer (eliminates full [batch * K] dense allocation).
+                float maxV = float.NegativeInfinity;
+                for (int i = 0; i < K; i++)
+                {
+                    double u = rng.NextDouble();
+                    if (u < 1e-12) u = 1e-12;
+                    float g = -MathF.Log(-MathF.Log((float)u));
+                    float v = (logits[rowOff + i] + g) * invTemp;
+                    rowDenseSpan[i] = v;
+                    if (v > maxV) maxV = v;
+                }
+                double s = 0;
+                for (int i = 0; i < K; i++)
+                {
+                    float e = MathF.Exp(rowDenseSpan[i] - maxV);
+                    rowDenseSpan[i] = e;
+                    s += e;
+                }
+                double invS = 1.0 / s;
+                for (int i = 0; i < K; i++) rowDenseSpan[i] = (float)(rowDenseSpan[i] * invS);
+
+                if (evenK)
+                {
+                    var dstSlice = packed.AsSpan(b * (K >> 1), K >> 1);
+                    var rowScale = QuantizationHelpers.QuantizeInt4(rowDenseSpan, dstSlice, groupSize);
+                    Array.Copy(rowScale.Scales, 0, combinedScales, b * groupsPerRow, groupsPerRow);
+                }
+                else if (rowPacked is not null)
+                {
+                    var rowPackedSpan = rowPacked.AsSpan(0, rowPackedLen);
+                    rowPackedSpan.Clear();
+                    var rowScale = QuantizationHelpers.QuantizeInt4(rowDenseSpan, rowPackedSpan, groupSize);
+                    Array.Copy(rowScale.Scales, 0, combinedScales, b * groupsPerRow, groupsPerRow);
+                    for (int i = 0; i < K; i++)
+                    {
+                        int globalIdx = rowOff + i;
+                        int srcByte = i >> 1;
+                        bool srcHi = (i & 1) == 1;
+                        int nibble = srcHi ? (rowPackedSpan[srcByte].RawValue >> 4) & 0x0F
+                                           : rowPackedSpan[srcByte].RawValue & 0x0F;
+                        int dstByte = globalIdx >> 1;
+                        bool dstHi = (globalIdx & 1) == 1;
+                        int existing = packed[dstByte].RawValue;
+                        int mask = dstHi ? 0x0F : 0xF0;
+                        int shift = dstHi ? 4 : 0;
+                        packed[dstByte] = new PackedInt4((byte)((existing & mask) | (nibble << shift)));
+                    }
+                }
             }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(rowDense);
+            if (rowPacked is not null) ArrayPool<PackedInt4>.Shared.Return(rowPacked);
         }
 
         // The combined scale's "groupSize" is still per-row groupSize,
@@ -324,41 +336,65 @@ public sealed class RelaxedOneHotCategoricalInt4Distribution : DistributionBase
             throw new InvalidOperationException(
                 "Scale.Scales length insufficient for per-row groups.");
 
+        var packedValues = sample.PackedValues;
+        var scales = sample.Scale.Scales;
+        const float floor = 1e-4f;
+        int simdWidth = System.Numerics.Vector<float>.Count;
+        var vFloor = new System.Numerics.Vector<float>(floor);
+
         for (int b = 0; b < batch; b++)
         {
-            for (int i = 0; i < kDim; i++)
+            int rowBase = b * kDim;
+            int scaleBase = b * groupsPerRow;
+            // Walk by group so each scale is loaded once without per-element division.
+            for (int g = 0; g < groupsPerRow; g++)
             {
-                int globalIdx = b * kDim + i;
-                int srcByte = globalIdx >> 1;
-                bool hi = (globalIdx & 1) == 1;
-                int rawByte = sample.PackedValues[srcByte].RawValue;
-                int nibble = hi ? (rawByte >> 4) & 0x0F : rawByte & 0x0F;
-                // Sign-extend 4-bit two's-complement.
-                if ((nibble & 0x08) != 0) nibble |= unchecked((int)0xFFFFFFF0);
-                int rowGroup = i / groupSize;
-                float scale = sample.Scale.Scales[b * groupsPerRow + rowGroup];
-                dense[globalIdx] = nibble * scale;
+                float scale = scales[scaleBase + g];
+                int iStart = g * groupSize;
+                int iEnd = Math.Min(iStart + groupSize, kDim);
+                for (int i = iStart; i < iEnd; i++)
+                {
+                    int globalIdx = rowBase + i;
+                    int rawByte = packedValues[globalIdx >> 1].RawValue;
+                    int nibble = (globalIdx & 1) == 1 ? (rawByte >> 4) & 0x0F : rawByte & 0x0F;
+                    // Sign-extend 4-bit two's-complement.
+                    if ((nibble & 0x08) != 0) nibble |= unchecked((int)0xFFFFFFF0);
+                    dense[globalIdx] = nibble * scale;
+                }
             }
 
-            // Post-quant cleanup: clamp every cell into a positive
-            // ε-floor (rounding can push a cell to 0 or slightly
-            // negative), then renormalise so each row sums to 1.
-            // Without the floor, τ·log(y) in the LogProb formula
-            // blows up on the cells the int4 codec collapsed to 0.
-            // The floor is small enough that the dominant cell's
-            // probability mass stays nearly intact after
-            // renormalisation, but log(floor) = log(1e-4) ≈ -9.2
-            // bounds the per-cell log-prob contribution.
-            const float floor = 1e-4f;
+            // Post-quant cleanup: clamp every cell into a positive ε-floor, then renormalise.
             float rowSum = 0f;
-            for (int i = 0; i < kDim; i++)
+            int j = 0;
+            if (kDim >= simdWidth)
             {
-                int idx = b * kDim + i;
-                if (dense[idx] < floor) dense[idx] = floor;
-                rowSum += dense[idx];
+                var vSum = System.Numerics.Vector<float>.Zero;
+                int limit = kDim - simdWidth;
+                for (; j <= limit; j += simdWidth)
+                {
+                    var v = System.Numerics.Vector.Max(new System.Numerics.Vector<float>(dense, rowBase + j), vFloor);
+                    v.CopyTo(dense, rowBase + j);
+                    vSum += v;
+                }
+                for (int lane = 0; lane < simdWidth; lane++) rowSum += vSum[lane];
+            }
+            for (; j < kDim; j++)
+            {
+                int idx = rowBase + j;
+                float val = dense[idx];
+                if (val < floor) { val = floor; dense[idx] = val; }
+                rowSum += val;
             }
             float invSum = 1f / rowSum;
-            for (int i = 0; i < kDim; i++) dense[b * kDim + i] *= invSum;
+            int m = 0;
+            if (kDim >= simdWidth)
+            {
+                var vInv = new System.Numerics.Vector<float>(invSum);
+                int limit = kDim - simdWidth;
+                for (; m <= limit; m += simdWidth)
+                    (new System.Numerics.Vector<float>(dense, rowBase + m) * vInv).CopyTo(dense, rowBase + m);
+            }
+            for (; m < kDim; m++) dense[rowBase + m] *= invSum;
         }
         return dense;
     }
@@ -372,24 +408,35 @@ public sealed class RelaxedOneHotCategoricalInt4Distribution : DistributionBase
         // accuracy: < 0.5 nats per dim degradation vs FP32, the #263
         // acceptance threshold (validated in the tests).
         EnsureValueShape(value);
-        var lp = new float[BatchSize];
-        for (int b = 0; b < BatchSize; b++)
+        int batch = BatchSize;
+        var lp = new float[batch];
+        float lgammaK = SpecialFunctions.Lgamma(K);
+        float[] z = ArrayPool<float>.Shared.Rent(K);
+        try
         {
-            float t = Temperature[b];
-            float c = SpecialFunctions.Lgamma(K) + (K - 1) * MathF.Log(t);
-            float maxV = float.NegativeInfinity;
-            var z = new float[K];
-            for (int i = 0; i < K; i++)
+            for (int b = 0; b < batch; b++)
             {
-                z[i] = Logits[b * K + i] - t * MathF.Log(MathF.Max(value[b * K + i], 1e-30f));
-                if (z[i] > maxV) maxV = z[i];
+                int rowOff = b * K;
+                float t = Temperature[b];
+                float c = lgammaK + (K - 1) * MathF.Log(t);
+                float maxV = float.NegativeInfinity;
+                double term2 = 0;
+                for (int i = 0; i < K; i++)
+                {
+                    float zi = Logits[rowOff + i] - t * MathF.Log(MathF.Max(value[rowOff + i], 1e-30f));
+                    z[i] = zi;
+                    if (zi > maxV) maxV = zi;
+                    term2 += zi;
+                }
+                double sumExp = 0;
+                for (int i = 0; i < K; i++) sumExp += Math.Exp(z[i] - maxV);
+                double lse = maxV + Math.Log(sumExp);
+                lp[b] = (float)(c + term2 - K * lse);
             }
-            double sumExp = 0;
-            for (int i = 0; i < K; i++) sumExp += Math.Exp(z[i] - maxV);
-            double lse = maxV + Math.Log(sumExp);
-            double term2 = 0;
-            for (int i = 0; i < K; i++) term2 += z[i];
-            lp[b] = (float)(c + term2 - K * lse);
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(z);
         }
         return lp;
     }
@@ -442,9 +489,21 @@ public sealed class RelaxedOneHotCategoricalInt4Distribution : DistributionBase
             // softmax(logits)) is the multinomial-variance proxy that
             // the FP32 base returns; we mirror it for parity.
             var mean = Mean;
-            var v = new float[mean.Length];
-            for (int i = 0; i < v.Length; i++) v[i] = mean[i] * (1f - mean[i]);
-            return v;
+            int len = mean.Length;
+            int simdWidth = System.Numerics.Vector<float>.Count;
+            int i = 0;
+            if (len >= simdWidth)
+            {
+                var vOne = System.Numerics.Vector<float>.One;
+                int limit = len - simdWidth;
+                for (; i <= limit; i += simdWidth)
+                {
+                    var vm = new System.Numerics.Vector<float>(mean, i);
+                    (vm * (vOne - vm)).CopyTo(mean, i);
+                }
+            }
+            for (; i < len; i++) mean[i] = mean[i] * (1f - mean[i]);
+            return mean;
         }
     }
 }
@@ -535,8 +594,7 @@ public sealed class RelaxedOneHotCategoricalFp4Distribution : DistributionBase
         var dense = Dequantize(packed);
         var output = new Tensor<float>((int[])logits._shape.Clone());
         using var dstLease = output.LeaseWritable();
-        var dst = dstLease.Span;
-        for (int i = 0; i < dense.Length; i++) dst[i] = dense[i];
+        dense.AsSpan().CopyTo(dstLease.Span);
 
         if (DifferentiableOps._anyTapeActive == 0) return output;
         DifferentiableOps.RecordUnary(
@@ -580,44 +638,50 @@ public sealed class RelaxedOneHotCategoricalFp4Distribution : DistributionBase
         if (logits.Length != batch * K)
             throw new ArgumentException(
                 $"logits length {logits.Length} must equal batch ({batch}) × K ({K}).", nameof(logits));
-        var dense = new float[batch * K];
-
-        for (int b = 0; b < batch; b++)
-        {
-            float maxV = float.NegativeInfinity;
-            for (int i = 0; i < K; i++)
-            {
-                double u = rng.NextDouble();
-                if (u < 1e-12) u = 1e-12;
-                float g = -MathF.Log(-MathF.Log((float)u));
-                float v = (logits[b * K + i] + g) / Temperature[b];
-                dense[b * K + i] = v;
-                if (v > maxV) maxV = v;
-            }
-            double s = 0;
-            for (int i = 0; i < K; i++)
-            {
-                dense[b * K + i] = MathF.Exp(dense[b * K + i] - maxV);
-                s += dense[b * K + i];
-            }
-            for (int i = 0; i < K; i++) dense[b * K + i] = (float)(dense[b * K + i] / s);
-        }
-
-        // Pack to FP4: two 4-bit codes per byte, low nibble is the
-        // even-indexed lane, high nibble is the odd-indexed lane.
-        // Mirror the int4 storage convention so a mixed-codec
-        // pipeline reads identically at the byte level.
-        int packedBytes = (dense.Length + 1) / 2;
+        int totalElements = batch * K;
+        int packedBytes = (totalElements + 1) / 2;
         var packed = new byte[packedBytes];
-        for (int i = 0; i < dense.Length; i++)
+        float[] rowBuf = ArrayPool<float>.Shared.Rent(K);
+        try
         {
-            int code = Fp4E2M1.ToIndex(dense[i]) & 0x0F;
-            int dstByte = i >> 1;
-            bool hi = (i & 1) == 1;
-            byte existing = packed[dstByte];
-            int mask = hi ? 0x0F : 0xF0;
-            int shift = hi ? 4 : 0;
-            packed[dstByte] = (byte)((existing & mask) | (code << shift));
+            for (int b = 0; b < batch; b++)
+            {
+                int rowOff = b * K;
+                float invTemp = 1f / Temperature[b];
+                float maxV = float.NegativeInfinity;
+                for (int i = 0; i < K; i++)
+                {
+                    double u = rng.NextDouble();
+                    if (u < 1e-12) u = 1e-12;
+                    float g = -MathF.Log(-MathF.Log((float)u));
+                    float v = (logits[rowOff + i] + g) * invTemp;
+                    rowBuf[i] = v;
+                    if (v > maxV) maxV = v;
+                }
+                double s = 0;
+                for (int i = 0; i < K; i++)
+                {
+                    float e = MathF.Exp(rowBuf[i] - maxV);
+                    rowBuf[i] = e;
+                    s += e;
+                }
+                double invS = 1.0 / s;
+                for (int i = 0; i < K; i++)
+                {
+                    int code = Fp4E2M1.ToIndex((float)(rowBuf[i] * invS)) & 0x0F;
+                    int globalIdx = rowOff + i;
+                    int dstByte = globalIdx >> 1;
+                    bool hi = (globalIdx & 1) == 1;
+                    byte existing = packed[dstByte];
+                    int mask = hi ? 0x0F : 0xF0;
+                    int shift = hi ? 4 : 0;
+                    packed[dstByte] = (byte)((existing & mask) | (code << shift));
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(rowBuf);
         }
         return packed;
     }
@@ -669,24 +733,35 @@ public sealed class RelaxedOneHotCategoricalFp4Distribution : DistributionBase
     public override float[] LogProb(float[] value)
     {
         EnsureValueShape(value);
-        var lp = new float[BatchSize];
-        for (int b = 0; b < BatchSize; b++)
+        int batch = BatchSize;
+        var lp = new float[batch];
+        float lgammaK = SpecialFunctions.Lgamma(K);
+        float[] z = ArrayPool<float>.Shared.Rent(K);
+        try
         {
-            float t = Temperature[b];
-            float c = SpecialFunctions.Lgamma(K) + (K - 1) * MathF.Log(t);
-            float maxV = float.NegativeInfinity;
-            var z = new float[K];
-            for (int i = 0; i < K; i++)
+            for (int b = 0; b < batch; b++)
             {
-                z[i] = Logits[b * K + i] - t * MathF.Log(MathF.Max(value[b * K + i], 1e-30f));
-                if (z[i] > maxV) maxV = z[i];
+                int rowOff = b * K;
+                float t = Temperature[b];
+                float c = lgammaK + (K - 1) * MathF.Log(t);
+                float maxV = float.NegativeInfinity;
+                double term2 = 0;
+                for (int i = 0; i < K; i++)
+                {
+                    float zi = Logits[rowOff + i] - t * MathF.Log(MathF.Max(value[rowOff + i], 1e-30f));
+                    z[i] = zi;
+                    if (zi > maxV) maxV = zi;
+                    term2 += zi;
+                }
+                double sumExp = 0;
+                for (int i = 0; i < K; i++) sumExp += Math.Exp(z[i] - maxV);
+                double lse = maxV + Math.Log(sumExp);
+                lp[b] = (float)(c + term2 - K * lse);
             }
-            double sumExp = 0;
-            for (int i = 0; i < K; i++) sumExp += Math.Exp(z[i] - maxV);
-            double lse = maxV + Math.Log(sumExp);
-            double term2 = 0;
-            for (int i = 0; i < K; i++) term2 += z[i];
-            lp[b] = (float)(c + term2 - K * lse);
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(z);
         }
         return lp;
     }
@@ -729,9 +804,21 @@ public sealed class RelaxedOneHotCategoricalFp4Distribution : DistributionBase
         get
         {
             var mean = Mean;
-            var v = new float[mean.Length];
-            for (int i = 0; i < v.Length; i++) v[i] = mean[i] * (1f - mean[i]);
-            return v;
+            int len = mean.Length;
+            int simdWidth = System.Numerics.Vector<float>.Count;
+            int i = 0;
+            if (len >= simdWidth)
+            {
+                var vOne = System.Numerics.Vector<float>.One;
+                int limit = len - simdWidth;
+                for (; i <= limit; i += simdWidth)
+                {
+                    var vm = new System.Numerics.Vector<float>(mean, i);
+                    (vm * (vOne - vm)).CopyTo(mean, i);
+                }
+            }
+            for (; i < len; i++) mean[i] = mean[i] * (1f - mean[i]);
+            return mean;
         }
     }
 }
