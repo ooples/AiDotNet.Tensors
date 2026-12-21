@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 #if NET5_0_OR_GREATER
 using System.Runtime.Intrinsics;
 #endif
@@ -9,84 +10,119 @@ namespace AiDotNet.Tensors.Operators;
 /// <summary>
 /// Implements the exponential function base 2 (2^x) using hardware-accelerated SIMD instructions.
 /// </summary>
-/// <remarks>
-/// <para>
-/// This operator provides optimized implementations of exp2(x) for:
-/// - Scalar float/double (using Math.Pow(2.0, x) for accuracy)
-/// - Vector128 (SSE/NEON): 2 doubles or 4 floats
-/// - Vector256 (AVX2): 4 doubles or 8 floats
-/// - Vector512 (AVX-512): 8 doubles or 16 floats
-/// </para>
-/// <para>
-/// <b>Algorithm:</b>
-/// For scalar operations, delegates to Math.Pow for maximum accuracy.
-/// For SIMD operations, uses polynomial approximations with range reduction
-/// for efficient computation across multiple values simultaneously.
-/// </para>
-/// <para>
-/// <b>Performance:</b>
-/// SIMD implementations provide 4-12x speedup over scalar Math.Pow for large arrays.
-/// </para>
-/// </remarks>
 public readonly struct Exp2OperatorDouble : IUnaryOperator<double, double>
 {
     /// <summary>
     /// Computes 2^x for a single double value.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public double Invoke(double x) => Math.Pow(2.0, x);
 
-#if NET5_0_OR_GREATER
+#if NET8_0_OR_GREATER
+    private const double Ln2 = 0.693147180559945309417232121458;
+    private const double MaxInput = 1024.0;
+    private const double MinInput = -1074.0;
+
     /// <summary>
     /// Computes 2^x for a Vector128 of doubles (2 values).
     /// </summary>
-    /// <remarks>
-    /// For now, uses scalar fallback. Future optimization can add polynomial approximation.
-    /// </remarks>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector128<double> Invoke(Vector128<double> x)
     {
-        // Scalar fallback for now - can be optimized with polynomial approximation
-        Span<double> values = stackalloc double[Vector128<double>.Count];
-        x.CopyTo(values);
+        var clamped = Vector128.Min(Vector128.Max(x, Vector128.Create(MinInput)), Vector128.Create(1023.999999999999));
+        var k = Vector128.Floor(clamped + Vector128.Create(0.5));
+        var r = (clamped - k) * Vector128.Create(Ln2);
 
-        for (int i = 0; i < values.Length; i++)
-        {
-            values[i] = Math.Pow(2.0, values[i]);
-        }
+        var p = Vector128.Create(1.0 / 39916800.0);
+        p = p * r + Vector128.Create(1.0 / 3628800.0);
+        p = p * r + Vector128.Create(1.0 / 362880.0);
+        p = p * r + Vector128.Create(1.0 / 40320.0);
+        p = p * r + Vector128.Create(1.0 / 5040.0);
+        p = p * r + Vector128.Create(1.0 / 720.0);
+        p = p * r + Vector128.Create(1.0 / 120.0);
+        p = p * r + Vector128.Create(1.0 / 24.0);
+        p = p * r + Vector128.Create(1.0 / 6.0);
+        p = p * r + Vector128.Create(0.5);
+        p = p * r + Vector128.Create(1.0);
+        p = p * r + Vector128.Create(1.0);
 
-        return Vector128.Create(values);
+        var ki = Vector128.ConvertToInt64(k);
+        var k1 = Vector128.ShiftRightArithmetic(ki, 1);
+        var k2 = ki - k1;
+        var s1 = Vector128.ShiftLeft(k1 + Vector128.Create(1023L), 52).AsDouble();
+        var s2 = Vector128.ShiftLeft(k2 + Vector128.Create(1023L), 52).AsDouble();
+        var res = (p * s1) * s2;
+
+        res = Vector128.ConditionalSelect(Vector128.GreaterThanOrEqual(x, Vector128.Create(MaxInput)), Vector128.Create(double.PositiveInfinity), res);
+        res = Vector128.ConditionalSelect(Vector128.LessThan(x, Vector128.Create(MinInput)), Vector128<double>.Zero, res);
+        return Vector128.ConditionalSelect(Vector128.Equals(x, x), res, x);
     }
 
     /// <summary>
     /// Computes 2^x for a Vector256 of doubles (4 values).
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector256<double> Invoke(Vector256<double> x)
     {
-        // Scalar fallback for now - can be optimized with polynomial approximation
-        Span<double> values = stackalloc double[Vector256<double>.Count];
-        x.CopyTo(values);
+        var clamped = Vector256.Min(Vector256.Max(x, Vector256.Create(MinInput)), Vector256.Create(1023.999999999999));
+        var k = Vector256.Floor(clamped + Vector256.Create(0.5));
+        var r = (clamped - k) * Vector256.Create(Ln2);
 
-        for (int i = 0; i < values.Length; i++)
-        {
-            values[i] = Math.Pow(2.0, values[i]);
-        }
+        var p = Vector256.Create(1.0 / 39916800.0);
+        p = p * r + Vector256.Create(1.0 / 3628800.0);
+        p = p * r + Vector256.Create(1.0 / 362880.0);
+        p = p * r + Vector256.Create(1.0 / 40320.0);
+        p = p * r + Vector256.Create(1.0 / 5040.0);
+        p = p * r + Vector256.Create(1.0 / 720.0);
+        p = p * r + Vector256.Create(1.0 / 120.0);
+        p = p * r + Vector256.Create(1.0 / 24.0);
+        p = p * r + Vector256.Create(1.0 / 6.0);
+        p = p * r + Vector256.Create(0.5);
+        p = p * r + Vector256.Create(1.0);
+        p = p * r + Vector256.Create(1.0);
 
-        return Vector256.Create(values);
+        var ki = Vector256.ConvertToInt64(k);
+        var k1 = Vector256.ShiftRightArithmetic(ki, 1);
+        var k2 = ki - k1;
+        var s1 = Vector256.ShiftLeft(k1 + Vector256.Create(1023L), 52).AsDouble();
+        var s2 = Vector256.ShiftLeft(k2 + Vector256.Create(1023L), 52).AsDouble();
+        var res = (p * s1) * s2;
+
+        res = Vector256.ConditionalSelect(Vector256.GreaterThanOrEqual(x, Vector256.Create(MaxInput)), Vector256.Create(double.PositiveInfinity), res);
+        res = Vector256.ConditionalSelect(Vector256.LessThan(x, Vector256.Create(MinInput)), Vector256<double>.Zero, res);
+        return Vector256.ConditionalSelect(Vector256.Equals(x, x), res, x);
     }
 
     /// <summary>
     /// Computes 2^x for a Vector512 of doubles (8 values).
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector512<double> Invoke(Vector512<double> x)
     {
-        // Scalar fallback for now - can be optimized with polynomial approximation
+        return Vector512.Create(Invoke(x.GetLower()), Invoke(x.GetUpper()));
+    }
+#elif NET5_0_OR_GREATER
+    public Vector128<double> Invoke(Vector128<double> x)
+    {
+        Span<double> values = stackalloc double[Vector128<double>.Count];
+        x.CopyTo(values);
+        for (int i = 0; i < values.Length; i++) values[i] = Math.Pow(2.0, values[i]);
+        return Vector128.Create(values);
+    }
+
+    public Vector256<double> Invoke(Vector256<double> x)
+    {
+        Span<double> values = stackalloc double[Vector256<double>.Count];
+        x.CopyTo(values);
+        for (int i = 0; i < values.Length; i++) values[i] = Math.Pow(2.0, values[i]);
+        return Vector256.Create(values);
+    }
+
+    public Vector512<double> Invoke(Vector512<double> x)
+    {
         Span<double> values = stackalloc double[Vector512<double>.Count];
         x.CopyTo(values);
-
-        for (int i = 0; i < values.Length; i++)
-        {
-            values[i] = Math.Pow(2.0, values[i]);
-        }
-
+        for (int i = 0; i < values.Length; i++) values[i] = Math.Pow(2.0, values[i]);
         return Vector512.Create(values);
     }
 #endif
@@ -100,57 +136,104 @@ public readonly struct Exp2OperatorFloat : IUnaryOperator<float, float>
     /// <summary>
     /// Computes 2^x for a single float value.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public float Invoke(float x) => MathF.Pow(2.0f, x);
 
-#if NET5_0_OR_GREATER
+#if NET8_0_OR_GREATER
+    private const float Ln2 = 0.6931471805599453f;
+    private const float MaxInput = 128.0f;
+    private const float MinInput = -149.0f;
+
     /// <summary>
     /// Computes 2^x for a Vector128 of floats (4 values).
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector128<float> Invoke(Vector128<float> x)
     {
-        // Scalar fallback for now - can be optimized with polynomial approximation
-        Span<float> values = stackalloc float[Vector128<float>.Count];
-        x.CopyTo(values);
+        var clamped = Vector128.Min(Vector128.Max(x, Vector128.Create(MinInput)), Vector128.Create(127.99999f));
+        var k = Vector128.Floor(clamped + Vector128.Create(0.5f));
+        var r = (clamped - k) * Vector128.Create(Ln2);
 
-        for (int i = 0; i < values.Length; i++)
-        {
-            values[i] = MathF.Pow(2.0f, values[i]);
-        }
+        var p = Vector128.Create(1.0f / 720.0f);
+        p = p * r + Vector128.Create(1.0f / 120.0f);
+        p = p * r + Vector128.Create(1.0f / 24.0f);
+        p = p * r + Vector128.Create(1.0f / 6.0f);
+        p = p * r + Vector128.Create(0.5f);
+        p = p * r + Vector128.Create(1.0f);
+        p = p * r + Vector128.Create(1.0f);
 
-        return Vector128.Create(values);
+        var ki = Vector128.ConvertToInt32(k);
+        var k1 = Vector128.ShiftRightArithmetic(ki, 1);
+        var k2 = ki - k1;
+        var s1 = Vector128.ShiftLeft(k1 + Vector128.Create(127), 23).AsSingle();
+        var s2 = Vector128.ShiftLeft(k2 + Vector128.Create(127), 23).AsSingle();
+        var res = (p * s1) * s2;
+
+        res = Vector128.ConditionalSelect(Vector128.GreaterThanOrEqual(x, Vector128.Create(MaxInput)), Vector128.Create(float.PositiveInfinity), res);
+        res = Vector128.ConditionalSelect(Vector128.LessThan(x, Vector128.Create(MinInput)), Vector128<float>.Zero, res);
+        return Vector128.ConditionalSelect(Vector128.Equals(x, x), res, x);
     }
 
     /// <summary>
     /// Computes 2^x for a Vector256 of floats (8 values).
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector256<float> Invoke(Vector256<float> x)
     {
-        // Scalar fallback for now - can be optimized with polynomial approximation
-        Span<float> values = stackalloc float[Vector256<float>.Count];
-        x.CopyTo(values);
+        var clamped = Vector256.Min(Vector256.Max(x, Vector256.Create(MinInput)), Vector256.Create(127.99999f));
+        var k = Vector256.Floor(clamped + Vector256.Create(0.5f));
+        var r = (clamped - k) * Vector256.Create(Ln2);
 
-        for (int i = 0; i < values.Length; i++)
-        {
-            values[i] = MathF.Pow(2.0f, values[i]);
-        }
+        var p = Vector256.Create(1.0f / 720.0f);
+        p = p * r + Vector256.Create(1.0f / 120.0f);
+        p = p * r + Vector256.Create(1.0f / 24.0f);
+        p = p * r + Vector256.Create(1.0f / 6.0f);
+        p = p * r + Vector256.Create(0.5f);
+        p = p * r + Vector256.Create(1.0f);
+        p = p * r + Vector256.Create(1.0f);
 
-        return Vector256.Create(values);
+        var ki = Vector256.ConvertToInt32(k);
+        var k1 = Vector256.ShiftRightArithmetic(ki, 1);
+        var k2 = ki - k1;
+        var s1 = Vector256.ShiftLeft(k1 + Vector256.Create(127), 23).AsSingle();
+        var s2 = Vector256.ShiftLeft(k2 + Vector256.Create(127), 23).AsSingle();
+        var res = (p * s1) * s2;
+
+        res = Vector256.ConditionalSelect(Vector256.GreaterThanOrEqual(x, Vector256.Create(MaxInput)), Vector256.Create(float.PositiveInfinity), res);
+        res = Vector256.ConditionalSelect(Vector256.LessThan(x, Vector256.Create(MinInput)), Vector256<float>.Zero, res);
+        return Vector256.ConditionalSelect(Vector256.Equals(x, x), res, x);
     }
 
     /// <summary>
     /// Computes 2^x for a Vector512 of floats (16 values).
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector512<float> Invoke(Vector512<float> x)
     {
-        // Scalar fallback for now - can be optimized with polynomial approximation
+        return Vector512.Create(Invoke(x.GetLower()), Invoke(x.GetUpper()));
+    }
+#elif NET5_0_OR_GREATER
+    public Vector128<float> Invoke(Vector128<float> x)
+    {
+        Span<float> values = stackalloc float[Vector128<float>.Count];
+        x.CopyTo(values);
+        for (int i = 0; i < values.Length; i++) values[i] = MathF.Pow(2.0f, values[i]);
+        return Vector128.Create(values);
+    }
+
+    public Vector256<float> Invoke(Vector256<float> x)
+    {
+        Span<float> values = stackalloc float[Vector256<float>.Count];
+        x.CopyTo(values);
+        for (int i = 0; i < values.Length; i++) values[i] = MathF.Pow(2.0f, values[i]);
+        return Vector256.Create(values);
+    }
+
+    public Vector512<float> Invoke(Vector512<float> x)
+    {
         Span<float> values = stackalloc float[Vector512<float>.Count];
         x.CopyTo(values);
-
-        for (int i = 0; i < values.Length; i++)
-        {
-            values[i] = MathF.Pow(2.0f, values[i]);
-        }
-
+        for (int i = 0; i < values.Length; i++) values[i] = MathF.Pow(2.0f, values[i]);
         return Vector512.Create(values);
     }
 #endif
