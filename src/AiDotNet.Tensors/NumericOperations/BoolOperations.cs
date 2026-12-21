@@ -150,14 +150,16 @@ public class BoolOperations : INumericOperations<bool>
         int w = Vector<byte>.Count;
         if (Vector.IsHardwareAccelerated && len >= w)
         {
+            var vOne = Vector<byte>.One;
             int end = len - (len % w);
             ref byte xRef = ref MemoryMarshal.GetReference(xb);
             ref byte yRef = ref MemoryMarshal.GetReference(yb);
             ref byte dRef = ref MemoryMarshal.GetReference(db);
             for (; i < end; i += w)
             {
-                var vx = Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref xRef, i));
-                var vy = Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref yRef, i));
+                // Normalize any nonzero byte to 1 before AND so non-canonical bool bytes (e.g. 2 & 1) match logical &&.
+                var vx = Vector.Min(Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref xRef, i)), vOne);
+                var vy = Vector.Min(Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref yRef, i)), vOne);
                 Unsafe.WriteUnaligned(ref Unsafe.Add(ref dRef, i), Vector.BitwiseAnd(vx, vy));
             }
         }
@@ -177,13 +179,14 @@ public class BoolOperations : INumericOperations<bool>
         int w = Vector<byte>.Count;
         if (Vector.IsHardwareAccelerated && len >= w)
         {
+            var vOne = Vector<byte>.One;
             int end = len - (len % w);
             ref byte xRef = ref MemoryMarshal.GetReference(xb);
             ref byte yRef = ref MemoryMarshal.GetReference(yb);
             for (; i < end; i += w)
             {
-                var vx = Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref xRef, i));
-                var vy = Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref yRef, i));
+                var vx = Vector.Min(Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref xRef, i)), vOne);
+                var vy = Vector.Min(Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref yRef, i)), vOne);
                 if (!Vector.EqualsAll(Vector.BitwiseAnd(vx, vy), Vector<byte>.Zero))
                     return true;
             }
@@ -192,11 +195,36 @@ public class BoolOperations : INumericOperations<bool>
             if (x[i] && y[i]) return true;
         return false;
     }
-    public bool Sum(ReadOnlySpan<bool> x) => MemoryMarshal.AsBytes(x).IndexOf((byte)1) >= 0;
+    private static bool AnyNonZero(ReadOnlySpan<bool> x)
+    {
+        var xb = MemoryMarshal.AsBytes(x);
+#if NET8_0_OR_GREATER
+        return xb.IndexOfAnyExcept((byte)0) >= 0;
+#else
+        int len = xb.Length;
+        int i = 0;
+        int w = Vector<byte>.Count;
+        if (Vector.IsHardwareAccelerated && len >= w)
+        {
+            int end = len - (len % w);
+            ref byte xRef = ref MemoryMarshal.GetReference(xb);
+            for (; i < end; i += w)
+            {
+                var vx = Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref xRef, i));
+                if (!Vector.EqualsAll(vx, Vector<byte>.Zero))
+                    return true;
+            }
+        }
+        for (; i < len; i++)
+            if (xb[i] != 0) return true;
+        return false;
+#endif
+    }
+    public bool Sum(ReadOnlySpan<bool> x) => AnyNonZero(x);
     public bool Max(ReadOnlySpan<bool> x)
     {
         if (x.IsEmpty) throw new ArgumentException("Span cannot be empty.", nameof(x));
-        return MemoryMarshal.AsBytes(x).IndexOf((byte)1) >= 0;
+        return AnyNonZero(x);
     }
     public bool Min(ReadOnlySpan<bool> x)
     {
