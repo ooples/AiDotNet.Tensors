@@ -66,6 +66,7 @@ public sealed class CpuGeneralAndServingWave52Tests
         Assert.Equal(vals, loadedCsr.DataVector.ToArray());
     }
 
+#if NET5_0_OR_GREATER
     [Fact]
     public void TensorView_GetFlatAndCopyTo_MatchesStrided2DAnd3D()
     {
@@ -102,6 +103,7 @@ public sealed class CpuGeneralAndServingWave52Tests
                     Assert.Equal(expected, dst3d[flat]);
                 }
     }
+#endif
 
     [Fact]
     public void SafetensorsMmapReader_ReadsTypedAndRawPayloads()

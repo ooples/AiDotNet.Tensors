@@ -10,6 +10,7 @@ namespace AiDotNet.Tensors.Tests.Engines;
 
 public class CpuGeneralAndServingWave46Tests
 {
+#if NET5_0_OR_GREATER
     [Fact]
     public void BFloat16Kernels_AllOpsAndMatmul_MatchFloatReference()
     {
@@ -113,6 +114,7 @@ public class CpuGeneralAndServingWave46Tests
                 Assert.True(Math.Abs(outQ4[i * n + j] - (float)sum) < 1e-3f);
             }
     }
+#endif
 
     [Fact]
     public void CpuEngine_DataEncode_NativeFastPath_ExactBitParity()
@@ -123,7 +125,7 @@ public class CpuGeneralAndServingWave46Tests
         byte[] fBytes = engine.TensorToBytes(fT, NumericStorageType.Float32, littleEndian: true);
         Assert.Equal(fArr.Length * 4, fBytes.Length);
         for (int i = 0; i < fArr.Length; i++)
-            Assert.Equal(BitConverter.SingleToInt32Bits(fArr[i]), BitConverter.ToInt32(fBytes, i * 4));
+            Assert.Equal(BitConverter.ToInt32(BitConverter.GetBytes(fArr[i]), 0), BitConverter.ToInt32(fBytes, i * 4));
 
         var iArr = new int[] { int.MinValue, -1, 0, 42, int.MaxValue };
         var iT = new Tensor<int>(iArr, new[] { iArr.Length });

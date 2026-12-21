@@ -48,6 +48,7 @@ public sealed class CpuGeneralAndServingWave42Tests
         }
     }
 
+#if NET7_0_OR_GREATER
     [Theory]
     [InlineData(16)]
     [InlineData(256)]
@@ -80,6 +81,7 @@ public sealed class CpuGeneralAndServingWave42Tests
             }
         }
     }
+#endif
 
     [Fact]
     public void BackwardGradientBufferPlanner_SwapRemoveAndPooledArrays_ValidDisjointAssignment()

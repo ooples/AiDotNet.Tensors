@@ -39,7 +39,7 @@ public class CpuGeneralAndServingWave45Tests
         Assert.False(ops.Min(a));
 
         var allTrue = new bool[n];
-        Array.Fill(allTrue, true);
+        for (int i = 0; i < n; i++) allTrue[i] = true;
         Assert.True(ops.Min(allTrue));
         var allFalse = new bool[n];
         Assert.False(ops.Sum(allFalse));
