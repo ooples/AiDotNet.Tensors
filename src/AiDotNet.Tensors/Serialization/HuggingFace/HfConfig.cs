@@ -81,9 +81,24 @@ public sealed class HfConfig
         if (path is null) throw new ArgumentNullException(nameof(path));
         if (!File.Exists(path))
             throw new FileNotFoundException($"HF config file not found: {path}");
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        using var doc = JsonDocument.Parse(fs);
+        using var doc = ParseJsonFile(path);
         return ParseDocument(doc);
+    }
+
+    /// <summary>
+    /// Parses a JSON file the way <c>JsonDocument.Parse(File.ReadAllText(path))</c> would, streaming the bytes when
+    /// they are UTF-8 (BOM or not) and decoding by the byte-order mark when the file is UTF-16 or UTF-32.
+    /// </summary>
+    internal static JsonDocument ParseJsonFile(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        int b0 = fs.ReadByte(), b1 = fs.ReadByte();
+        fs.Position = 0;
+        // FF FE: UTF-16 LE or UTF-32 LE; FE FF: UTF-16 BE; 00 00: UTF-32 BE (00 00 FE FF).
+        bool wideBom = (b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF) || (b0 == 0x00 && b1 == 0x00);
+        if (!wideBom) return JsonDocument.Parse(fs);
+        using var reader = new StreamReader(fs, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        return JsonDocument.Parse(reader.ReadToEnd());
     }
 
     /// <summary>Parses an in-memory JSON string.</summary>

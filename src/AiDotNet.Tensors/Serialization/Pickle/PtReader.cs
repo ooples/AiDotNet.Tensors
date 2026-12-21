@@ -98,6 +98,8 @@ public sealed class PtReader
     private static PtReader ReadZipFormat(Stream stream)
     {
         var reader = new PtReader();
+        // Upper bound for trusting an entry's declared size (see ReadZipEntryBytes).
+        long archiveLength = stream.CanSeek ? stream.Length : 0;
         using var zip = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true);
 
         // Index zip entries once in O(N) so persistent-id storage lookups are O(1) instead of O(N^2).
@@ -125,7 +127,7 @@ public sealed class PtReader
             ? pickleEntry.FullName.Substring(0, pickleEntry.FullName.Length - "data.pkl".Length)
             : "";
 
-        byte[] pickleBytes = ReadZipEntryBytes(pickleEntry);
+        byte[] pickleBytes = ReadZipEntryBytes(pickleEntry, archiveLength);
 
         var interp = new PickleInterpreter(new MemoryStream(pickleBytes));
         WireDispatch(interp,
@@ -147,7 +149,7 @@ public sealed class PtReader
                         $".pt file references storage '{entryPath}' but the zip archive doesn't " +
                         $"contain that entry. Checkpoint is corrupt.");
 
-                return new RawStorage(arr[1]?.ToString() ?? "FloatStorage", ReadZipEntryBytes(storageEntry));
+                return new RawStorage(arr[1]?.ToString() ?? "FloatStorage", ReadZipEntryBytes(storageEntry, archiveLength));
             });
         var result = interp.Load();
         reader._root = result;
@@ -155,11 +157,15 @@ public sealed class PtReader
         return reader;
     }
 
-    private static byte[] ReadZipEntryBytes(ZipArchiveEntry entry)
+    private static byte[] ReadZipEntryBytes(ZipArchiveEntry entry, long archiveLength)
     {
         long expectedLen = entry.Length;
         using var es = entry.Open();
-        if (expectedLen > 0 && expectedLen <= int.MaxValue)
+        // The declared size comes from the archive headers, which ZipArchive does not check against the decompressed
+        // data. Size the buffer from it only when the archive itself is at least that large (always true for the
+        // stored entries torch.save writes), so a crafted header cannot force a huge allocation up front; anything
+        // else grows with the bytes actually read.
+        if (expectedLen > 0 && expectedLen <= int.MaxValue && expectedLen <= archiveLength)
         {
             int len = (int)expectedLen;
             var buf = new byte[len];

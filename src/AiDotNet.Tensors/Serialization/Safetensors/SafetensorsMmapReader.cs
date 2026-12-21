@@ -165,14 +165,8 @@ public sealed class SafetensorsMmapReader : IDisposable
                 $"Tensor '{name}' has {elementCount} elements > int.MaxValue.");
 
         var data = new T[elementCount];
-        long absoluteOffset = _dataBlockStart + entry.DataOffsetStart;
         if (byteLen > 0)
-        {
-            if (absoluteOffset + byteLen > _view.Capacity)
-                throw new EndOfStreamException(
-                    $"Tensor '{name}' range [{absoluteOffset}, {absoluteOffset + byteLen}) exceeds mapped file capacity {_view.Capacity}.");
-            CopyFromView(absoluteOffset, MemoryMarshal.AsBytes(data.AsSpan()));
-        }
+            CopyFromView(name, entry.DataOffsetStart, MemoryMarshal.AsBytes(data.AsSpan()));
 
         var intShape = new int[entry.Shape.Length];
         for (int i = 0; i < entry.Shape.Length; i++)
@@ -202,18 +196,23 @@ public sealed class SafetensorsMmapReader : IDisposable
                 $"Tensor '{name}' is {byteLen} bytes — cannot fit in a single byte[].");
         var buf = new byte[byteLen];
         if (byteLen > 0)
-        {
-            long absoluteOffset = _dataBlockStart + entry.DataOffsetStart;
-            if (absoluteOffset + byteLen > _view.Capacity)
-                throw new EndOfStreamException(
-                    $"Tensor '{name}' range [{absoluteOffset}, {absoluteOffset + byteLen}) exceeds mapped file capacity {_view.Capacity}.");
-            CopyFromView(absoluteOffset, buf.AsSpan());
-        }
+            CopyFromView(name, entry.DataOffsetStart, buf.AsSpan());
         return buf;
     }
 
-    private unsafe void CopyFromView(long absoluteOffset, Span<byte> destination)
+    private unsafe void CopyFromView(string name, long dataOffset, Span<byte> destination)
     {
+        // The offsets come from the file header. Bound them by subtraction (no sum that a crafted value could
+        // overflow past the checks) before any pointer arithmetic.
+        long capacity = _view.Capacity;
+        long length = destination.Length;
+        if (dataOffset < 0 || _dataBlockStart < 0 || _dataBlockStart > capacity || dataOffset > capacity - _dataBlockStart)
+            throw new EndOfStreamException($"Tensor '{name}' offset {dataOffset} lies outside the mapped file (capacity {capacity}).");
+        long absoluteOffset = _dataBlockStart + dataOffset;
+        if (length > capacity - absoluteOffset)
+            throw new EndOfStreamException(
+                $"Tensor '{name}' range [{absoluteOffset}, +{length}) exceeds mapped file capacity {capacity}.");
+
         byte* basePtr = null;
         _view.SafeMemoryMappedViewHandle.AcquirePointer(ref basePtr);
         try

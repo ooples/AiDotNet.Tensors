@@ -206,8 +206,7 @@ public sealed class ShardedSafetensorsReader : IDisposable
         var metadata = new Dictionary<string, string>(StringComparer.Ordinal);
         try
         {
-            using var fs = new FileStream(indexPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-            using var doc = JsonDocument.Parse(fs);
+            using var doc = AiDotNet.Tensors.Serialization.HuggingFace.HfConfig.ParseJsonFile(indexPath);
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
                 throw new InvalidDataException("Sharded index root must be a JSON object.");
