@@ -109,7 +109,7 @@ public class BoolOperations : INumericOperations<bool>
                 Unsafe.WriteUnaligned(ref Unsafe.Add(ref dRef, i), Vector.BitwiseOr(vx, vy));
             }
         }
-        for (; i < len; i++) destination[i] = x[i] | y[i];
+        for (; i < len; i++) destination[i] = x[i] || y[i];
     }
     public void Subtract(ReadOnlySpan<bool> x, ReadOnlySpan<bool> y, Span<bool> destination)
     {
@@ -161,7 +161,7 @@ public class BoolOperations : INumericOperations<bool>
                 Unsafe.WriteUnaligned(ref Unsafe.Add(ref dRef, i), Vector.BitwiseAnd(vx, vy));
             }
         }
-        for (; i < len; i++) destination[i] = x[i] & y[i];
+        for (; i < len; i++) destination[i] = x[i] && y[i];
     }
     public void Divide(ReadOnlySpan<bool> x, ReadOnlySpan<bool> y, Span<bool> destination)
     {
@@ -189,7 +189,7 @@ public class BoolOperations : INumericOperations<bool>
             }
         }
         for (; i < len; i++)
-            if (x[i] & y[i]) return true;
+            if (x[i] && y[i]) return true;
         return false;
     }
     public bool Sum(ReadOnlySpan<bool> x) => MemoryMarshal.AsBytes(x).IndexOf((byte)1) >= 0;
