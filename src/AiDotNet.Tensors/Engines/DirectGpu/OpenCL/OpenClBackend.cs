@@ -732,14 +732,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                     var octonionProgram = CompileOrLoadCached(OctonionKernels.GetSource(), optimizationFlags, "Octonion kernels");
                     // Commit program + kernels together, as the Detection block does, so a kernel that fails to build
                     // does not leave _kernelCache half-populated.
-                    var built = new System.Collections.Generic.List<(string, DirectOpenClKernel)>();
-                    foreach (var name in OctonionKernels.GetKernelNames())
-                    {
-                        if (!_kernelCache.ContainsKey(name))
-                            built.Add((name, new DirectOpenClKernel(_context, octonionProgram, name)));
-                    }
-                    _programs.Add(octonionProgram);
-                    foreach (var (name, kernel) in built) _kernelCache[name] = kernel;
+                    CommitKernelModule(_context, octonionProgram, OctonionKernels.GetKernelNames(), skipCached: true);
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
@@ -751,14 +744,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                 try
                 {
                     var missingLookupProgram = CompileOrLoadCached(OpenClMissingLookupKernels.GetSource(), optimizationFlags, "Missing-lookup kernels");
-                    var built = new System.Collections.Generic.List<(string, DirectOpenClKernel)>();
-                    foreach (var name in OpenClMissingLookupKernels.GetKernelNames())
-                    {
-                        if (!_kernelCache.ContainsKey(name))
-                            built.Add((name, new DirectOpenClKernel(_context, missingLookupProgram, name)));
-                    }
-                    _programs.Add(missingLookupProgram);
-                    foreach (var (name, kernel) in built) _kernelCache[name] = kernel;
+                    CommitKernelModule(_context, missingLookupProgram, OpenClMissingLookupKernels.GetKernelNames(), skipCached: true);
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
@@ -938,11 +924,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                 try
                 {
                     var tunedProgram = CompileOrLoadCached(Kernels.OpenClTunedRowKernels.GetSource(), OpenClBuildOptions.SafeMathFlags, "Tuned row kernels");
-                    var built = new System.Collections.Generic.List<(string, DirectOpenClKernel)>();
-                    foreach (var name in Kernels.OpenClTunedRowKernels.GetKernelNames())
-                        built.Add((name, new DirectOpenClKernel(_context, tunedProgram, name)));
-                    _programs.Add(tunedProgram);
-                    foreach (var (name, kernel) in built) _kernelCache[name] = kernel;
+                    CommitKernelModule(_context, tunedProgram, Kernels.OpenClTunedRowKernels.GetKernelNames());
                 }
                 catch (Exception ex)
                 {
@@ -965,11 +947,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                 {
                     var f43Program = CompileOrLoadCached(Kernels.WinogradF43Kernels.Source, OpenClBuildOptions.SafeMathFlags,
                         "Winograd F(4x4,3x3) kernels");
-                    var builtF43 = new System.Collections.Generic.List<(string, DirectOpenClKernel)>();
-                    foreach (var name in Kernels.WinogradF43Kernels.GetKernelNames())
-                        builtF43.Add((name, new DirectOpenClKernel(_context, f43Program, name)));
-                    _programs.Add(f43Program);
-                    foreach (var (name, kernel) in builtF43) _kernelCache[name] = kernel;
+                    CommitKernelModule(_context, f43Program, Kernels.WinogradF43Kernels.GetKernelNames());
                 }
                 catch (Exception ex)
                 {
@@ -980,11 +958,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                 try
                 {
                     var gemvProgram = CompileOrLoadCached(Kernels.GemvKernels.Source, OpenClBuildOptions.SafeMathFlags, "GEMV kernels");
-                    var builtGemv = new System.Collections.Generic.List<(string, DirectOpenClKernel)>();
-                    foreach (var name in Kernels.GemvKernels.GetKernelNames())
-                        builtGemv.Add((name, new DirectOpenClKernel(_context, gemvProgram, name)));
-                    _programs.Add(gemvProgram);
-                    foreach (var (name, kernel) in builtGemv) _kernelCache[name] = kernel;
+                    CommitKernelModule(_context, gemvProgram, Kernels.GemvKernels.GetKernelNames());
                 }
                 catch (Exception ex)
                 {
@@ -995,11 +969,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                 try
                 {
                     var rbProgram = CompileOrLoadCached(Kernels.BatchedGemmKernels.Source, OpenClBuildOptions.SafeMathFlags, "Batched GEMM kernels");
-                    var builtRb = new System.Collections.Generic.List<(string, DirectOpenClKernel)>();
-                    foreach (var name in Kernels.BatchedGemmKernels.GetKernelNames())
-                        builtRb.Add((name, new DirectOpenClKernel(_context, rbProgram, name)));
-                    _programs.Add(rbProgram);
-                    foreach (var (name, kernel) in builtRb) _kernelCache[name] = kernel;
+                    CommitKernelModule(_context, rbProgram, Kernels.BatchedGemmKernels.GetKernelNames());
                 }
                 catch (Exception ex)
                 {
@@ -1010,11 +980,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                 try
                 {
                     var wfProgram = CompileOrLoadCached(Kernels.WinogradFusedKernels.Source, OpenClBuildOptions.SafeMathFlags, "Fused Winograd kernels");
-                    var builtWf = new System.Collections.Generic.List<(string, DirectOpenClKernel)>();
-                    foreach (var name in Kernels.WinogradFusedKernels.GetKernelNames())
-                        builtWf.Add((name, new DirectOpenClKernel(_context, wfProgram, name)));
-                    _programs.Add(wfProgram);
-                    foreach (var (name, kernel) in builtWf) _kernelCache[name] = kernel;
+                    CommitKernelModule(_context, wfProgram, Kernels.WinogradFusedKernels.GetKernelNames());
                 }
                 catch (Exception ex)
                 {
@@ -1036,6 +1002,19 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                     System.Diagnostics.Debug.WriteLine($"OpenCL Parity-210 compilation failed: {ex.Message}");
                 }
 
+                // The FP32-only parity kernels (fmax, fmin, heaviside, greater_equal, less_equal): no double and no 64-bit
+                // atomics, so they build on devices the module below does not (an Intel Xe iGPU has no cl_khr_fp64). Strict
+                // math, committed together, like the module below.
+                try
+                {
+                    var parityFloatProgram = CompileOrLoadCached(OpenClTorchParityElementwiseKernels.GetFloatSource(), OpenClBuildOptions.StrictMathFlags, "Torch parity FP32 kernels");
+                    CommitKernelModule(_context, parityFloatProgram, OpenClTorchParityElementwiseKernels.GetFloatKernelNames());
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"OpenCL torch parity FP32 compilation failed: {ex.Message}");
+                }
+
                 // PyTorch-parity elementwise kernels (#1126), built with strict IEEE math: they reproduce the CPU reference
                 // on NaN, infinity and -0 inputs, which the relaxed flags let the compiler assume away. Optional: they need
                 // cl_khr_fp64 and 64-bit atomics; on a device without them the module fails to build, the kernels stay
@@ -1044,11 +1023,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                 try
                 {
                     var torchParityProgram = CompileOrLoadCached(OpenClTorchParityElementwiseKernels.GetSource(), OpenClBuildOptions.StrictMathFlags, "Torch parity elementwise kernels");
-                    var built = new System.Collections.Generic.List<(string, DirectOpenClKernel)>();
-                    foreach (var name in OpenClTorchParityElementwiseKernels.GetKernelNames())
-                        built.Add((name, new DirectOpenClKernel(_context, torchParityProgram, name)));
-                    _programs.Add(torchParityProgram);
-                    foreach (var (name, kernel) in built) _kernelCache[name] = kernel;
+                    CommitKernelModule(_context, torchParityProgram, OpenClTorchParityElementwiseKernels.GetKernelNames());
                 }
                 catch (Exception ex)
                 {
@@ -1061,11 +1036,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                 try
                 {
                     var modelOpsProgram = CompileOrLoadCached(TorchModelOpsTranslation.OpenCl, OpenClBuildOptions.StrictMathFlags, "Torch model-op kernels");
-                    var built = new System.Collections.Generic.List<(string, DirectOpenClKernel)>();
-                    foreach (var name in TorchModelOpsKernels.KernelNames)
-                        built.Add((name, new DirectOpenClKernel(_context, modelOpsProgram, name)));
-                    _programs.Add(modelOpsProgram);
-                    foreach (var (name, kernel) in built) _kernelCache[name] = kernel;
+                    CommitKernelModule(_context, modelOpsProgram, TorchModelOpsKernels.KernelNames);
                 }
                 catch (Exception ex)
                 {
@@ -1083,11 +1054,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                     var detectionProgram = CompileOrLoadCached(OpenClDetectionKernels.GetSource(), optimizationFlags, "Detection kernels");
                     // Commit program + kernels together so a partial failure
                     // doesn't leave _kernelCache in a half-populated state.
-                    var built = new System.Collections.Generic.List<(string, DirectOpenClKernel)>();
-                    foreach (var name in OpenClDetectionKernels.GetKernelNames())
-                        built.Add((name, new DirectOpenClKernel(_context, detectionProgram, name)));
-                    _programs.Add(detectionProgram);
-                    foreach (var (name, kernel) in built) _kernelCache[name] = kernel;
+                    CommitKernelModule(_context, detectionProgram, OpenClDetectionKernels.GetKernelNames());
                 }
                 catch (Exception ex)
                 {
@@ -1104,11 +1071,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                     var annProgram = CompileOrLoadCached(OpenClAnnKernels.GetSource(), optimizationFlags, "ANN kernels");
                     // Commit program + kernels together so a partial failure
                     // doesn't leave _kernelCache in a half-populated state.
-                    var built = new System.Collections.Generic.List<(string, DirectOpenClKernel)>();
-                    foreach (var name in OpenClAnnKernels.GetKernelNames())
-                        built.Add((name, new DirectOpenClKernel(_context, annProgram, name)));
-                    _programs.Add(annProgram);
-                    foreach (var (name, kernel) in built) _kernelCache[name] = kernel;
+                    CommitKernelModule(_context, annProgram, OpenClAnnKernels.GetKernelNames());
                 }
                 catch (Exception ex)
                 {
@@ -1119,11 +1082,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                 try
                 {
                     var geometryProgram = CompileOrLoadCached(OpenClGeometryKernels.GetSource(), optimizationFlags, "Geometry kernels");
-                    var built = new System.Collections.Generic.List<(string, DirectOpenClKernel)>();
-                    foreach (var name in OpenClGeometryKernels.GetKernelNames())
-                        built.Add((name, new DirectOpenClKernel(_context, geometryProgram, name)));
-                    _programs.Add(geometryProgram);
-                    foreach (var (name, kernel) in built) _kernelCache[name] = kernel;
+                    CommitKernelModule(_context, geometryProgram, OpenClGeometryKernels.GetKernelNames());
                 }
                 catch (Exception ex)
                 {
@@ -1136,11 +1095,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                     // Strict: the bins must match the CpuEngine's IEEE float edges, and fast-relaxed math may rewrite
                     // the exact-division correction (div_rn) or the corner rounding.
                     var roiProgram = CompileOrLoadCached(OpenClRoiKernels.GetSource(), OpenClBuildOptions.StrictMathFlags, "RoI kernels");
-                    var built = new System.Collections.Generic.List<(string, DirectOpenClKernel)>();
-                    foreach (var name in OpenClRoiKernels.GetKernelNames())
-                        built.Add((name, new DirectOpenClKernel(_context, roiProgram, name)));
-                    _programs.Add(roiProgram);
-                    foreach (var (name, kernel) in built) _kernelCache[name] = kernel;
+                    CommitKernelModule(_context, roiProgram, OpenClRoiKernels.GetKernelNames());
                 }
                 catch (Exception ex)
                 {
@@ -1151,11 +1106,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                 try
                 {
                     var audioProgram = CompileOrLoadCached(OpenClAudioKernels.GetSource(), optimizationFlags, "Audio kernels");
-                    var built = new System.Collections.Generic.List<(string, DirectOpenClKernel)>();
-                    foreach (var name in OpenClAudioKernels.GetKernelNames())
-                        built.Add((name, new DirectOpenClKernel(_context, audioProgram, name)));
-                    _programs.Add(audioProgram);
-                    foreach (var (name, kernel) in built) _kernelCache[name] = kernel;
+                    CommitKernelModule(_context, audioProgram, OpenClAudioKernels.GetKernelNames());
                 }
                 catch (Exception ex)
                 {
@@ -1253,6 +1204,46 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         /// </summary>
         /// <param name="globalSize">The global size</param>
         /// <returns>Optimal local size that respects GPU limits</returns>
+        // Owns a freshly compiled program and the kernels built from it until Commit hands them to the backend. Disposing a
+        // stage that was never committed releases them, so a kernel that fails to build leaves nothing unowned.
+        private sealed class StagedKernelModule : IDisposable
+        {
+            private DirectOpenClProgram? _program;
+            internal System.Collections.Generic.List<(string Name, DirectOpenClKernel Kernel)> Kernels { get; } =
+                new System.Collections.Generic.List<(string Name, DirectOpenClKernel Kernel)>();
+
+            internal StagedKernelModule(DirectOpenClProgram program) => _program = program;
+
+            internal System.Collections.Generic.List<(string Name, DirectOpenClKernel Kernel)> Commit()
+            {
+                _program = null;
+                return Kernels;
+            }
+
+            public void Dispose()
+            {
+                if (_program is null) return;
+                foreach (var (_, kernel) in Kernels) kernel.Dispose();
+                _program.Dispose();
+                _program = null;
+            }
+        }
+
+        // Builds every named kernel from a freshly compiled program and commits program and kernels together. Until the
+        // commit nothing in _programs or _kernelCache owns them, so a kernel that fails to build releases everything this
+        // call staged (kernels and program) before the failure propagates to the caller's catch. With skipCached, names
+        // another module already registered keep their existing kernel.
+        private void CommitKernelModule(DirectOpenClContext context, DirectOpenClProgram program,
+            System.Collections.Generic.IEnumerable<string> names, bool skipCached = false)
+        {
+            using var staged = new StagedKernelModule(program);
+            foreach (var name in names.Where(n => !skipCached || !_kernelCache.ContainsKey(n)))
+                staged.Kernels.Add((name, new DirectOpenClKernel(context, program, name)));
+            var kernels = staged.Commit();
+            _programs.Add(program);
+            foreach (var (name, kernel) in kernels) _kernelCache[name] = kernel;
+        }
+
         // One Winograd kernel group as its own program, so one group's build failure cannot drop the other's
         // candidates. A failure leaves the group's names absent from _kernelCache, which is what readiness reads.
         private void CompileWinogradModule(WinogradKernelGroup group, string label)
@@ -1264,22 +1255,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                 var program = CompileOrLoadCached(
                     WinogradF23KernelTemplate.GetModuleSource(WinogradKernelDialect.OpenCl, group),
                     OpenClBuildOptions.SafeMathFlags, label);
-                var built = new System.Collections.Generic.List<(string, DirectOpenClKernel)>();
-                try
-                {
-                    foreach (var name in WinogradF23KernelTemplate.GetKernelNames(group))
-                        built.Add((name, new DirectOpenClKernel(context, program, name)));
-                }
-                catch
-                {
-                    // Nothing is in _kernelCache or _programs yet, so Dispose could not reach these. Release what
-                    // this call staged before letting the catch below log the failure.
-                    foreach (var (_, kernel) in built) kernel.Dispose();
-                    program.Dispose();
-                    throw;
-                }
-                _programs.Add(program);
-                foreach (var (name, kernel) in built) _kernelCache[name] = kernel;
+                CommitKernelModule(context, program, WinogradF23KernelTemplate.GetKernelNames(group));
             }
             catch (Exception ex)
             {

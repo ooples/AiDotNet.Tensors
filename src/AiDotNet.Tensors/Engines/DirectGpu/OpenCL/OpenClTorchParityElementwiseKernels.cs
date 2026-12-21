@@ -7,6 +7,8 @@
 // Bessel, erfcx or normal-quantile builtins, so those are ports of SpecialFunctions' series, asymptotic expansions and
 // quadratures over the same Gauss-Legendre nodes. Requires cl_khr_fp64 and cl_khr_int64_base_atomics (the 64-bit
 // validation flag); a device without them fails to build this module and the ops keep their host fallback.
+// The bit-exact float ops (fmax, fmin, heaviside, greater_equal, less_equal) need neither, so they are a separate
+// module (GetFloatSource) that builds on every OpenCL device, Intel iGPUs without cl_khr_fp64 included.
 namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL;
 
 /// <summary>OpenCL source for the PyTorch-parity elementwise kernels.</summary>
@@ -504,32 +506,6 @@ __kernel void parity_mvlgamma(__global const float* restrict x, __global float* 
 }
 
 // ---- binary kernels (same shape) ----
-
-// fmax / fmin: NaN-ignoring max / min, decided on the bits (a device may flush subnormals in fmax / fmin and in
-// compares). Equal operands are the same value but for zeros, where max is +0 and min is -0 (Math.Max / Math.Min).
-uint parity_fmax_bits(uint a, uint b) { return xf_isnan(a) ? b : xf_isnan(b) ? a : xf_gt(a, b) ? a : xf_gt(b, a) ? b : (a & b); }
-uint parity_fmin_bits(uint a, uint b) { return xf_isnan(a) ? b : xf_isnan(b) ? a : xf_lt(a, b) ? a : xf_lt(b, a) ? b : (a | b); }
-
-__kernel void parity_fmax(__global const float* restrict a, __global const float* restrict b, __global float* restrict y, int n)
-{ PARITY_INDEX y[i] = as_float(parity_fmax_bits(as_uint(a[i]), as_uint(b[i]))); }
-
-__kernel void parity_fmin(__global const float* restrict a, __global const float* restrict b, __global float* restrict y, int n)
-{ PARITY_INDEX y[i] = as_float(parity_fmin_bits(as_uint(a[i]), as_uint(b[i]))); }
-
-// heaviside: isnan(x) ? x : x < 0 ? 0 : x > 0 ? 1 : values
-__kernel void parity_heaviside(__global const float* restrict x, __global const float* restrict v, __global float* restrict y, int n)
-{
-    PARITY_INDEX
-    float t = x[i];
-    y[i] = isnan(t) ? t : (t < 0.0f ? 0.0f : (t > 0.0f ? 1.0f : v[i]));
-}
-
-// greater_equal / less_equal: 1 or 0 (a comparison with NaN is false, as in .NET), on the bits as fmax.
-__kernel void parity_greater_equal(__global const float* restrict a, __global const float* restrict b, __global float* restrict y, int n)
-{ PARITY_INDEX y[i] = xf_bool(xf_ge(as_uint(a[i]), as_uint(b[i]))); }
-
-__kernel void parity_less_equal(__global const float* restrict a, __global const float* restrict b, __global float* restrict y, int n)
-{ PARITY_INDEX y[i] = xf_bool(xf_le(as_uint(a[i]), as_uint(b[i]))); }
 
 __kernel void parity_igamma(__global const float* restrict as, __global const float* restrict xs, __global float* restrict y, int n)
 {
@@ -1343,6 +1319,48 @@ __kernel void parity_grid_sample_3d_backward(__global const float* restrict x, _
 }
 ";
 
+    /// <summary>
+    /// The FP32-only kernels: compare and select on the bits, no double and no 64-bit atomics, so this module builds on
+    /// a device without cl_khr_fp64 (an Intel Xe iGPU) where <see cref="GetSource"/> does not.
+    /// </summary>
+    public static string GetFloatSource() => ExactFloatKernels.OpenCl + @"
+#define PARITY_INDEX int i = (int)get_global_id(0); if (i >= n) return;
+
+// ---- binary kernels (same shape) ----
+
+// fmax / fmin: NaN-ignoring max / min, decided on the bits (a device may flush subnormals in fmax / fmin and in
+// compares). Equal operands are the same value but for zeros, where max is +0 and min is -0 (Math.Max / Math.Min).
+uint parity_fmax_bits(uint a, uint b) { return xf_isnan(a) ? b : xf_isnan(b) ? a : xf_gt(a, b) ? a : xf_gt(b, a) ? b : (a & b); }
+uint parity_fmin_bits(uint a, uint b) { return xf_isnan(a) ? b : xf_isnan(b) ? a : xf_lt(a, b) ? a : xf_lt(b, a) ? b : (a | b); }
+
+__kernel void parity_fmax(__global const float* restrict a, __global const float* restrict b, __global float* restrict y, int n)
+{ PARITY_INDEX y[i] = as_float(parity_fmax_bits(as_uint(a[i]), as_uint(b[i]))); }
+
+__kernel void parity_fmin(__global const float* restrict a, __global const float* restrict b, __global float* restrict y, int n)
+{ PARITY_INDEX y[i] = as_float(parity_fmin_bits(as_uint(a[i]), as_uint(b[i]))); }
+
+// heaviside: isnan(x) ? x : x < 0 ? 0 : x > 0 ? 1 : values
+__kernel void parity_heaviside(__global const float* restrict x, __global const float* restrict v, __global float* restrict y, int n)
+{
+    PARITY_INDEX
+    float t = x[i];
+    y[i] = isnan(t) ? t : (t < 0.0f ? 0.0f : (t > 0.0f ? 1.0f : v[i]));
+}
+
+// greater_equal / less_equal: 1 or 0 (a comparison with NaN is false, as in .NET), on the bits as fmax.
+__kernel void parity_greater_equal(__global const float* restrict a, __global const float* restrict b, __global float* restrict y, int n)
+{ PARITY_INDEX y[i] = xf_bool(xf_ge(as_uint(a[i]), as_uint(b[i]))); }
+
+__kernel void parity_less_equal(__global const float* restrict a, __global const float* restrict b, __global float* restrict y, int n)
+{ PARITY_INDEX y[i] = xf_bool(xf_le(as_uint(a[i]), as_uint(b[i]))); }
+";
+
+    /// <summary>The kernels of <see cref="GetFloatSource"/>.</summary>
+    public static string[] GetFloatKernelNames() => new[]
+    {
+        "parity_fmax", "parity_fmin", "parity_heaviside", "parity_greater_equal", "parity_less_equal",
+    };
+
     private static readonly string ScanBlockText = ScanBlock.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
     // The CPU quadratures' Gauss-Legendre rules (96 nodes on [0, pi], 32 per unit tail panel), emitted as program-scope
@@ -1365,7 +1383,7 @@ __kernel void parity_grid_sample_3d_backward(__global const float* restrict x, _
     public static string[] GetKernelNames() => new[]
     {
         "parity_celu", "parity_hardtanh", "parity_logsigmoid", "parity_softsign", "parity_logit", "parity_sinc",
-        "parity_erf", "parity_fmax", "parity_fmin", "parity_heaviside", "parity_greater_equal", "parity_less_equal",
+        "parity_erf",
         "parity_bessel_j0", "parity_bessel_j1", "parity_bessel_y0", "parity_bessel_y1", "parity_bessel_i0", "parity_bessel_i1",
         "parity_erfcx", "parity_ndtr", "parity_ndtri", "parity_entr", "parity_signbit", "parity_isposinf", "parity_isneginf",
         "parity_polynomial", "parity_log_ndtr", "parity_bessel_k0", "parity_bessel_k1", "parity_bessel_k0e", "parity_bessel_k1e",

@@ -84,8 +84,14 @@ public sealed class GeneratedKernelSemanticsTests
         Assert.Equal(NegZeroBits, SingleBits(GeneratedKernelSimdMath.MinScalar(+0.0f, -0.0f)));
         Assert.Equal(PosZeroBits, SingleBits(GeneratedKernelSimdMath.MinScalar(+0.0f, +0.0f)));
 
-        var vNegZero = new System.Numerics.Vector<float>(-0.0f);
-        var vPosZero = new System.Numerics.Vector<float>(+0.0f);
+        // From arrays: on .NET Framework the JIT folds new Vector<float>(-0.0f) into a +0 broadcast (see
+        // CpuDotNetJitEmitter), which made this test compare +0 with +0; an array keeps the sign bit.
+        var negZeros = new float[System.Numerics.Vector<float>.Count];
+        for (int i = 0; i < negZeros.Length; i++) negZeros[i] = -0.0f;
+        var vNegZero = new System.Numerics.Vector<float>(negZeros);
+        var vPosZero = new System.Numerics.Vector<float>(new float[System.Numerics.Vector<float>.Count]);
+        for (int lane = 0; lane < System.Numerics.Vector<float>.Count; lane++)
+            Assert.Equal(NegZeroBits, SingleBits(vNegZero[lane]));
         for (int lane = 0; lane < System.Numerics.Vector<float>.Count; lane++)
         {
             Assert.Equal(PosZeroBits, SingleBits(GeneratedKernelSimdMath.MaxPortable(vNegZero, vPosZero)[lane]));

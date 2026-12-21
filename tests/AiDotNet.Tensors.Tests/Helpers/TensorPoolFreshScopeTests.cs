@@ -42,14 +42,22 @@ public class TensorPoolFreshScopeTests
         var seen = new bool[Chunks];
         var thread = new int[Chunks];
         int caller = Environment.CurrentManagedThreadId;
+        // A busy host can let the calling thread drain every chunk before a worker wakes, which would leave nothing
+        // to check. The caller's first chunk therefore holds until a worker has taken one (bounded), so the workers
+        // are guaranteed to run part of the op whenever the executor dispatches to them at all.
+        using var workerJoined = new ManualResetEventSlim(false);
+        int callerWaited = 0;
         void Run() => PersistentParallelExecutor.Instance.Execute(Chunks, c =>
         {
             seen[c] = TensorPool.ForceFreshAllocations;
             thread[c] = Environment.CurrentManagedThreadId;
+            if (thread[c] != caller) workerJoined.Set();
+            else if (Interlocked.Exchange(ref callerWaited, 1) == 0) workerJoined.Wait(TimeSpan.FromSeconds(30));
             Thread.SpinWait(20000);   // keep the chunks long enough for the workers to take some
         });
 
         using (TensorPool.ForceFreshAllocationsScope(!processDefault)) Run();
+        Assert.True(workerJoined.IsSet, "no intra-op worker ran any chunk within 30 s, so the scope was never tested on one");
         Assert.Contains(thread, id => id != caller);
         for (int c = 0; c < Chunks; c++)
             Assert.True(seen[c] == !processDefault, $"chunk {c} on thread {thread[c]} (caller {caller}) did not see the scope");

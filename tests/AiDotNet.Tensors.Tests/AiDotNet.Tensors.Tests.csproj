@@ -84,6 +84,13 @@
     <Reference Include="System.IO.Compression.FileSystem" />
   </ItemGroup>
 
+  <!-- .NET Framework ignores the IgnoresAccessChecksTo attribute System.Reflection.DispatchProxy relies on, so its
+       "ProxyBuilder" dynamic assembly must be a friend to proxy this assembly's internal mock types and interfaces
+       (e.g. KnowledgeDistillationFusedKernelTests.MockKdGpuBackendProxy / IMockKdBackend). -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net471' or '$(TargetFramework)' == 'net462'">
+    <InternalsVisibleTo Include="ProxyBuilder" />
+  </ItemGroup>
+
   <!-- Machine-code / JIT-emitter tests need System.Runtime.Intrinsics.X86,
        function pointers, and MethodImplOptions.AggressiveOptimization — none of
        which exist on net471. The kernels they cover are net5.0+ only (see the

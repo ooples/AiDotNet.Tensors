@@ -142,22 +142,8 @@ public class GpuElementTypeTests : IClassFixture<DirectGpuTensorEngineTestFixtur
         RoundTrip(backend, GpuElementType.Int8, new sbyte[] { 1, -2, sbyte.MaxValue, sbyte.MinValue, 0 });
         RoundTrip(backend, GpuElementType.UInt8, new byte[] { 1, 2, byte.MaxValue, 0, 128 });
         RoundTrip(backend, GpuElementType.Bool, new[] { true, false, true, true, false });
-#if NET6_0_OR_GREATER
+        // On every TFM: the Half shim (frameworks without System.Half) stores the 16 binary16 bits, the device layout.
         RoundTrip(backend, GpuElementType.Float16, new[] { (Half)1.5f, (Half)(-2.25f), Half.MaxValue, Half.Epsilon, (Half)0f });
-#else
-        // Without System.Half the Half shim is float-backed: it does not have the two-byte device layout, so a typed
-        // transfer of it is refused rather than reinterpreted.
-        if (backend.SupportsElementType(GpuElementType.Float16))
-        {
-            using var halves = backend.AllocateBuffer(5, GpuElementType.Float16);
-            Assert.Throws<NotSupportedException>(() => backend.UploadBuffer<Half>(halves, new Half[5]));
-            Assert.Throws<NotSupportedException>(() => backend.DownloadBuffer<Half>(halves, new Half[5]));
-        }
-        else
-        {
-            Assert.Throws<NotSupportedException>(() => backend.AllocateBuffer(5, GpuElementType.Float16));
-        }
-#endif
         RoundTrip(backend, GpuElementType.BFloat16, new[] { (BFloat16)1.5f, (BFloat16)(-2.25f), (BFloat16)3f, (BFloat16)0f, (BFloat16)100f });
     }
 

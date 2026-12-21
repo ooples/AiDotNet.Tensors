@@ -333,6 +333,29 @@ public sealed class GpuCpuEdgeValueComparisonTests
            || ToBits(expected) == ToBits(actual)
            || (zeroSignFree && expected == 0f && actual == 0f);
 
+    /// <summary>
+    /// The OpenCL fmax / fmin / heaviside / greater_equal / less_equal kernels must not depend on cl_khr_fp64 or 64-bit
+    /// atomics: they were in the FP64 parity module, so on an Intel Xe iGPU (no cl_khr_fp64) that module failed to build
+    /// and all five ops silently read their inputs back for the host fallback. Checked on the source, so it holds on
+    /// any machine, with or without such a device.
+    /// </summary>
+    [Fact]
+    public void OpenClFloatParityKernels_BuildWithoutFp64()
+    {
+        string floatSource = AiDotNet.Tensors.Engines.DirectGpu.OpenCL.OpenClTorchParityElementwiseKernels.GetFloatSource();
+        string fp64Source = AiDotNet.Tensors.Engines.DirectGpu.OpenCL.OpenClTorchParityElementwiseKernels.GetSource();
+        foreach (var token in new[] { "double", "cl_khr_fp64", "cl_khr_int64", "atom_", "atomic_" })
+            Assert.DoesNotContain(token, floatSource);
+        var names = AiDotNet.Tensors.Engines.DirectGpu.OpenCL.OpenClTorchParityElementwiseKernels.GetFloatKernelNames();
+        Assert.Equal(new[] { "parity_fmax", "parity_fmin", "parity_heaviside", "parity_greater_equal", "parity_less_equal" }, names);
+        foreach (var name in names)
+        {
+            Assert.Contains("__kernel void " + name + "(", floatSource);
+            Assert.DoesNotContain("__kernel void " + name + "(", fp64Source);
+            Assert.DoesNotContain(name, AiDotNet.Tensors.Engines.DirectGpu.OpenCL.OpenClTorchParityElementwiseKernels.GetKernelNames());
+        }
+    }
+
     private static string Show(float v) => $"{v:R} (0x{ToBits(v):X8})";
 
     [SkippableTheory]
