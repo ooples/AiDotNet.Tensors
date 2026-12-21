@@ -170,11 +170,13 @@ public sealed class SafetensorsMmapReader : IDisposable
             // Copy in element slices of at most 1 GiB: a byte span of the whole array cannot exceed int.MaxValue,
             // but a typed array (with gcAllowVeryLargeObjects / 64-bit) can. Each slice is range-checked.
             int sliceElems = (1 << 30) / elementSize;
-            for (int start = 0; start < data.Length; start += sliceElems)
+            int start = 0;
+            while (start < data.Length)
             {
                 int count = Math.Min(sliceElems, data.Length - start);
                 CopyFromView(name, checked(entry.DataOffsetStart + (long)start * elementSize),
                     MemoryMarshal.AsBytes(data.AsSpan(start, count)));
+                start += count;
             }
         }
 
