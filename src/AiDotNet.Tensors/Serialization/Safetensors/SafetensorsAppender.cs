@@ -1,5 +1,6 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -60,6 +61,7 @@ public sealed class SafetensorsAppender
 {
     private readonly string _path;
     private readonly List<PendingNewTensor> _newTensors = new();
+    private readonly HashSet<string> _newNames = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _newMetadata = new(StringComparer.Ordinal);
 
     /// <summary>
@@ -111,15 +113,15 @@ public sealed class SafetensorsAppender
         if (name == "__metadata__")
             throw new ArgumentException(
                 "'__metadata__' is reserved for the metadata dict.", nameof(name));
-        for (int i = 0; i < _newTensors.Count; i++)
-            if (_newTensors[i].Name == name)
-                throw new ArgumentException($"Tensor name '{name}' already staged.", nameof(name));
+        if (_newNames.Contains(name))
+            throw new ArgumentException($"Tensor name '{name}' already staged.", nameof(name));
 
         using var tensorKeep1 = new KeepAliveScope(tensor);
         var bytes = MemoryMarshal.AsBytes(tensor.AsSpanUnmarked()).ToArray();
         var dtype = MapClrTypeToDtype(typeof(T));
         var shape = new long[tensor._shape.Length];
         for (int i = 0; i < shape.Length; i++) shape[i] = tensor._shape[i];
+        _newNames.Add(name);
         _newTensors.Add(new PendingNewTensor(name, dtype, shape, bytes));
     }
 
@@ -134,9 +136,9 @@ public sealed class SafetensorsAppender
         if (name == "__metadata__")
             throw new ArgumentException(
                 "'__metadata__' is reserved for the metadata dict.", nameof(name));
-        for (int i = 0; i < _newTensors.Count; i++)
-            if (_newTensors[i].Name == name)
-                throw new ArgumentException($"Tensor name '{name}' already staged.", nameof(name));
+        if (_newNames.Contains(name))
+            throw new ArgumentException($"Tensor name '{name}' already staged.", nameof(name));
+        _newNames.Add(name);
         _newTensors.Add(new PendingNewTensor(name, dtype, (long[])shape.Clone(), (byte[])payload.Clone()));
     }
 
@@ -157,15 +159,17 @@ public sealed class SafetensorsAppender
         long existingDataLength;
 
         using (var fs = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.Read))
-        using (var reader = SafetensorsReader.FromStream(fs))
         {
+            long dataBlockStart = ReadDataBlockStart(fs);
+            fs.Seek(0, SeekOrigin.Begin);
+            using var reader = SafetensorsReader.FromStream(fs);
             existingEntries = new Dictionary<string, SafetensorsTensorEntry>(reader.Entries.Count, StringComparer.Ordinal);
             foreach (var kv in reader.Entries)
                 existingEntries[kv.Key] = kv.Value;
-            existingMetadata = new Dictionary<string, string>(StringComparer.Ordinal);
+            existingMetadata = new Dictionary<string, string>(reader.Metadata.Count, StringComparer.Ordinal);
             foreach (var kv in reader.Metadata) existingMetadata[kv.Key] = kv.Value;
-            existingDataLength = fs.Length - GetDataBlockStartFromExistingFile(_path);
-            existingHeaderEndOffset = fs.Length - existingDataLength;
+            existingHeaderEndOffset = dataBlockStart;
+            existingDataLength = fs.Length - dataBlockStart;
         }
 
         foreach (var nt in _newTensors)
@@ -192,17 +196,8 @@ public sealed class SafetensorsAppender
         var mergedMetadata = new Dictionary<string, string>(existingMetadata, StringComparer.Ordinal);
         foreach (var kv in _newMetadata) mergedMetadata[kv.Key] = kv.Value;
 
-        byte[] newHeaderJson = BuildHeader(existingEntries, newPlanned, mergedMetadata);
-
-        // Pad to 8-byte alignment (same convention SafetensorsWriter uses).
-        int padTo8 = (int)(8 - (newHeaderJson.Length % 8)) % 8;
-        if (padTo8 > 0)
-        {
-            var padded = new byte[newHeaderJson.Length + padTo8];
-            Buffer.BlockCopy(newHeaderJson, 0, padded, 0, newHeaderJson.Length);
-            for (int i = 0; i < padTo8; i++) padded[newHeaderJson.Length + i] = (byte)' ';
-            newHeaderJson = padded;
-        }
+        using var headerStream = BuildAlignedHeaderStream(existingEntries, newPlanned, mergedMetadata);
+        int headerLen = (int)headerStream.Length;
 
         // Write to a temp file alongside the original. Use the same
         // directory so File.Replace works (cross-volume rename
@@ -214,10 +209,16 @@ public sealed class SafetensorsAppender
             using (var dst = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
             {
                 // 8-byte LE u64 header length.
+#if NET5_0_OR_GREATER
+                Span<byte> lenPrefix = stackalloc byte[8];
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(lenPrefix, (ulong)headerLen);
+                dst.Write(lenPrefix);
+#else
                 var lenPrefix = new byte[8];
-                System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(lenPrefix, (ulong)newHeaderJson.Length);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(lenPrefix, (ulong)headerLen);
                 dst.Write(lenPrefix, 0, 8);
-                dst.Write(newHeaderJson, 0, newHeaderJson.Length);
+#endif
+                dst.Write(headerStream.GetBuffer(), 0, headerLen);
 
                 // Existing data block — stream from src starting at the
                 // existing data-block offset.
@@ -248,13 +249,20 @@ public sealed class SafetensorsAppender
         return existingEntries.Count + _newTensors.Count;
     }
 
-    // The reader exposes Entries.DataOffsetStart relative to the start
-    // of the data block; we need the absolute file offset of byte 0
-    // of the data block to slice the existing payload. Re-parse just
-    // the 8-byte header-length prefix to recover it.
-    private static long GetDataBlockStartFromExistingFile(string path)
+    private static long ReadDataBlockStart(Stream fs)
     {
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+#if NET5_0_OR_GREATER
+        Span<byte> lenBytes = stackalloc byte[8];
+        int read = 0;
+        while (read < 8)
+        {
+            int n = fs.Read(lenBytes.Slice(read));
+            if (n == 0) throw new InvalidDataException("Existing file too short to read header length prefix.");
+            read += n;
+        }
+        ulong headerLen = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(lenBytes);
+        return 8L + (long)headerLen;
+#else
         var lenBytes = new byte[8];
         int read = 0;
         while (read < 8)
@@ -265,71 +273,84 @@ public sealed class SafetensorsAppender
         }
         ulong headerLen = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(lenBytes);
         return 8L + (long)headerLen;
+#endif
     }
 
     private static void CopyExactly(Stream src, Stream dst, long byteCount)
     {
-        const int BufSize = 64 * 1024;
-        var buf = new byte[BufSize];
-        long remaining = byteCount;
-        while (remaining > 0)
+        if (byteCount <= 0) return;
+        int bufSize = (int)Math.Min(byteCount, 64 * 1024);
+        byte[] buf = ArrayPool<byte>.Shared.Rent(bufSize);
+        try
         {
-            int want = (int)Math.Min(remaining, BufSize);
-            int got = src.Read(buf, 0, want);
-            if (got == 0)
-                throw new EndOfStreamException(
-                    $"Unexpected EOF copying existing data block ({byteCount - remaining}/{byteCount} bytes).");
-            dst.Write(buf, 0, got);
-            remaining -= got;
+            long remaining = byteCount;
+            while (remaining > 0)
+            {
+                int want = (int)Math.Min(remaining, bufSize);
+                int got = src.Read(buf, 0, want);
+                if (got == 0)
+                    throw new EndOfStreamException(
+                        $"Unexpected EOF copying existing data block ({byteCount - remaining}/{byteCount} bytes).");
+                dst.Write(buf, 0, got);
+                remaining -= got;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
         }
     }
 
-    private static byte[] BuildHeader(
+    private static MemoryStream BuildAlignedHeaderStream(
         Dictionary<string, SafetensorsTensorEntry> existing,
         List<(PendingNewTensor T, long Start, long End)> newPlanned,
         Dictionary<string, string> metadata)
     {
-        using var ms = new MemoryStream();
-        using var jw = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = false });
-        jw.WriteStartObject();
-        if (metadata.Count > 0)
+        var ms = new MemoryStream(Math.Max(256, (existing.Count + newPlanned.Count) * 96));
+        using (var jw = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = false }))
         {
-            jw.WriteStartObject("__metadata__");
-            foreach (var kv in metadata) jw.WriteString(kv.Key, kv.Value);
+            jw.WriteStartObject();
+            if (metadata.Count > 0)
+            {
+                jw.WriteStartObject("__metadata__");
+                foreach (var kv in metadata) jw.WriteString(kv.Key, kv.Value);
+                jw.WriteEndObject();
+            }
+            // Existing entries keep their offsets — the data block layout
+            // doesn't shift, only the header does.
+            foreach (var kv in existing)
+            {
+                jw.WriteStartObject(kv.Key);
+                jw.WriteString("dtype", kv.Value.Dtype.ToHeaderString());
+                jw.WriteStartArray("shape");
+                foreach (var d in kv.Value.Shape) jw.WriteNumberValue(d);
+                jw.WriteEndArray();
+                jw.WriteStartArray("data_offsets");
+                jw.WriteNumberValue(kv.Value.DataOffsetStart);
+                jw.WriteNumberValue(kv.Value.DataOffsetEnd);
+                jw.WriteEndArray();
+                jw.WriteEndObject();
+            }
+            // New entries appended after.
+            foreach (var (t, start, end) in newPlanned)
+            {
+                jw.WriteStartObject(t.Name);
+                jw.WriteString("dtype", t.Dtype.ToHeaderString());
+                jw.WriteStartArray("shape");
+                foreach (var d in t.Shape) jw.WriteNumberValue(d);
+                jw.WriteEndArray();
+                jw.WriteStartArray("data_offsets");
+                jw.WriteNumberValue(start);
+                jw.WriteNumberValue(end);
+                jw.WriteEndArray();
+                jw.WriteEndObject();
+            }
             jw.WriteEndObject();
         }
-        // Existing entries keep their offsets — the data block layout
-        // doesn't shift, only the header does.
-        foreach (var kv in existing)
-        {
-            jw.WriteStartObject(kv.Key);
-            jw.WriteString("dtype", kv.Value.Dtype.ToHeaderString());
-            jw.WriteStartArray("shape");
-            foreach (var d in kv.Value.Shape) jw.WriteNumberValue(d);
-            jw.WriteEndArray();
-            jw.WriteStartArray("data_offsets");
-            jw.WriteNumberValue(kv.Value.DataOffsetStart);
-            jw.WriteNumberValue(kv.Value.DataOffsetEnd);
-            jw.WriteEndArray();
-            jw.WriteEndObject();
-        }
-        // New entries appended after.
-        foreach (var (t, start, end) in newPlanned)
-        {
-            jw.WriteStartObject(t.Name);
-            jw.WriteString("dtype", t.Dtype.ToHeaderString());
-            jw.WriteStartArray("shape");
-            foreach (var d in t.Shape) jw.WriteNumberValue(d);
-            jw.WriteEndArray();
-            jw.WriteStartArray("data_offsets");
-            jw.WriteNumberValue(start);
-            jw.WriteNumberValue(end);
-            jw.WriteEndArray();
-            jw.WriteEndObject();
-        }
-        jw.WriteEndObject();
-        jw.Flush();
-        return ms.ToArray();
+        int padTo8 = (8 - ((int)ms.Length % 8)) % 8;
+        for (int i = 0; i < padTo8; i++)
+            ms.WriteByte((byte)' ');
+        return ms;
     }
 
     private static SafetensorsDtype MapClrTypeToDtype(Type t)

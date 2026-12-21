@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Buffers.Binary;
 using System.IO;
 using System.Text;
 using AiDotNet.Tensors.Helpers.Autotune;
@@ -21,7 +23,7 @@ internal static class TrainingPlanWriter
                 "Cannot serialize a training plan that has no retained forward steps. " +
                 "This plan may have been constructed before plan serialization support was added.");
 
-        using var body = new MemoryStream();
+        using var body = new MemoryStream(Math.Max(512, forwardSteps.Length * 128));
         using var writer = new BinaryWriter(body, Encoding.UTF8, leaveOpen: true);
 
         var inputShape = plan.SerializedInputShape ?? Array.Empty<int>();
@@ -41,9 +43,7 @@ internal static class TrainingPlanWriter
 
         // Tensor-codec version + hardware fingerprint
         writer.Write(PlanFormatConstants.TensorCodecVersion);
-        var fpBytes = Encoding.UTF8.GetBytes(HardwareFingerprint.Current);
-        writer.Write(fpBytes.Length);
-        writer.Write(fpBytes);
+        WriteUtf8StringPooled(writer, HardwareFingerprint.Current);
 
         // ── Tensor table ────────────────────────────────────────────────
         var tensorMap = TensorTableWriter.BuildMap(
@@ -87,17 +87,23 @@ internal static class TrainingPlanWriter
         int bodyLength = (int)body.Length;
         ulong checksum = XXHash64.Compute(body.GetBuffer(), 0, bodyLength);
         body.WriteTo(stream);
-        using var footerWriter = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
-        footerWriter.Write((long)bodyLength);
-        footerWriter.Write(checksum); // ulong — reader uses ToUInt64
+#if NET5_0_OR_GREATER
+        Span<byte> footer = stackalloc byte[16];
+        BinaryPrimitives.WriteInt64LittleEndian(footer, bodyLength);
+        BinaryPrimitives.WriteUInt64LittleEndian(footer.Slice(8), checksum);
+        stream.Write(footer);
+#else
+        var footer = new byte[16];
+        BinaryPrimitives.WriteInt64LittleEndian(footer.AsSpan(0, 8), bodyLength);
+        BinaryPrimitives.WriteUInt64LittleEndian(footer.AsSpan(8, 8), checksum);
+        stream.Write(footer, 0, 16);
+#endif
     }
 
     private static void WriteStep<T>(BinaryWriter writer, CompiledStep<T> step, TensorIdMap<T> tensorMap)
     {
         writer.Write((byte)step.OpType);
-        var nameBytes = Encoding.UTF8.GetBytes(step.OpName);
-        writer.Write(nameBytes.Length);
-        writer.Write(nameBytes);
+        WriteUtf8StringPooled(writer, step.OpName);
 
         byte gradientFlags = (byte)(
             (step.RecordedUnderNoGrad ? PlanFormatConstants.OpGradientFlagRecordedUnderNoGrad : 0)
@@ -115,5 +121,26 @@ internal static class TrainingPlanWriter
         writer.Write(tensorMap.GetId(step.OutputBuffer));
 
         SavedStateSerializer.Write(writer, step.SavedState, tensorMap);
+    }
+
+    private static void WriteUtf8StringPooled(BinaryWriter writer, string value)
+    {
+        if (value.Length == 0)
+        {
+            writer.Write(0);
+            return;
+        }
+        int maxBytes = Encoding.UTF8.GetMaxByteCount(value.Length);
+        byte[] buf = ArrayPool<byte>.Shared.Rent(maxBytes);
+        try
+        {
+            int written = Encoding.UTF8.GetBytes(value, 0, value.Length, buf, 0);
+            writer.Write(written);
+            writer.Write(buf, 0, written);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+        }
     }
 }
