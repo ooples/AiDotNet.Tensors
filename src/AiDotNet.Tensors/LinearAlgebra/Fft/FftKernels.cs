@@ -13,6 +13,10 @@
 // FFT surface for the library.
 
 using System;
+using System.Buffers;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Fft;
 
@@ -141,38 +145,47 @@ internal static class FftKernels
         var cIm = plan.ChirpIm;
 
         // a[i] = x[i] * c[i]  for i in [0, n), zero-padded to M.
-        Span<double> a = new double[2 * m];
-        for (int i = 0; i < n; i++)
+        double[] rented = ArrayPool<double>.Shared.Rent(2 * m);
+        try
         {
-            double xRe = buf[2 * i];
-            double xIm = buf[2 * i + 1];
-            a[2 * i] = xRe * cRe[i] - xIm * cIm[i];
-            a[2 * i + 1] = xRe * cIm[i] + xIm * cRe[i];
-        }
+            Span<double> a = rented.AsSpan(0, 2 * m);
+            for (int i = 0; i < n; i++)
+            {
+                double xRe = buf[2 * i];
+                double xIm = buf[2 * i + 1];
+                a[2 * i] = xRe * cRe[i] - xIm * cIm[i];
+                a[2 * i + 1] = xRe * cIm[i] + xIm * cRe[i];
+            }
+            if (m > n)
+                a.Slice(2 * n, 2 * (m - n)).Clear();
 
-        // Convolve: A = FFT(a); multiply by pre-transformed B spectrum from the
-        // cached plan (plan.BSpectrum{Re,Im}); IFFT; final chirp multiply.
-        IterativeRadix2(a, m, inverse: false);
-        var bRe = plan.BSpectrumRe;
-        var bIm = plan.BSpectrumIm;
-        for (int i = 0; i < m; i++)
-        {
-            double aRe = a[2 * i];
-            double aIm = a[2 * i + 1];
-            a[2 * i] = aRe * bRe[i] - aIm * bIm[i];
-            a[2 * i + 1] = aRe * bIm[i] + aIm * bRe[i];
-        }
-        IterativeRadix2(a, m, inverse: true);
-        double invM = 1.0 / m;
-        for (int i = 0; i < 2 * m; i++) a[i] *= invM;
+            // Convolve: A = FFT(a); multiply by pre-transformed B spectrum from the
+            // cached plan (plan.BSpectrum{Re,Im}); IFFT; final chirp multiply.
+            IterativeRadix2(a, m, inverse: false);
+            var bRe = plan.BSpectrumRe;
+            var bIm = plan.BSpectrumIm;
+            for (int i = 0; i < m; i++)
+            {
+                double aRe = a[2 * i];
+                double aIm = a[2 * i + 1];
+                a[2 * i] = aRe * bRe[i] - aIm * bIm[i];
+                a[2 * i + 1] = aRe * bIm[i] + aIm * bRe[i];
+            }
+            IterativeRadix2(a, m, inverse: true);
 
-        // Final chirp multiply: X[k] = c[k] · (a ⊛ b)[k].
-        for (int k = 0; k < n; k++)
+            // Final chirp multiply fused with 1/M inverse scaling (only 0..n-1 needed).
+            double invM = 1.0 / m;
+            for (int k = 0; k < n; k++)
+            {
+                double rRe = a[2 * k] * invM;
+                double rIm = a[2 * k + 1] * invM;
+                buf[2 * k] = rRe * cRe[k] - rIm * cIm[k];
+                buf[2 * k + 1] = rRe * cIm[k] + rIm * cRe[k];
+            }
+        }
+        finally
         {
-            double rRe = a[2 * k];
-            double rIm = a[2 * k + 1];
-            buf[2 * k] = rRe * cRe[k] - rIm * cIm[k];
-            buf[2 * k + 1] = rRe * cIm[k] + rIm * cRe[k];
+            ArrayPool<double>.Shared.Return(rented);
         }
     }
 
@@ -212,7 +225,23 @@ internal static class FftKernels
     {
         double scale = ScaleFor(n, inverse, norm);
         if (scale == 1.0) return;
-        for (int i = 0; i < 2 * n; i++) buf[i] *= scale;
+        int len = 2 * n;
+        int i = 0;
+        int w = System.Numerics.Vector<double>.Count;
+        if (System.Numerics.Vector.IsHardwareAccelerated && len >= w)
+        {
+            var vScale = new System.Numerics.Vector<double>(scale);
+            int end = len - (len % w);
+            ref double bRef = ref MemoryMarshal.GetReference(buf);
+            for (; i < end; i += w)
+            {
+                var v = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(
+                    ref Unsafe.As<double, byte>(ref Unsafe.Add(ref bRef, i)));
+                Unsafe.WriteUnaligned(
+                    ref Unsafe.As<double, byte>(ref Unsafe.Add(ref bRef, i)), v * vScale);
+            }
+        }
+        for (; i < len; i++) buf[i] *= scale;
     }
 
     /// <summary>

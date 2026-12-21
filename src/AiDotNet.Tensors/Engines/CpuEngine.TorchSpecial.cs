@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Helpers;
@@ -23,13 +25,48 @@ public partial class CpuEngine
         Func<IEngine, Tensor<T>, Tensor<T>, Tensor<T>>? recordedDerivative = null)
     {
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
-        BackwardFunction<T>? backward = derivative is null ? null : SpecialBackward<T>.Unary;
-        object[]? saved = derivative is null ? null
-            : recordedDerivative is null ? new object[] { derivative } : new object[] { derivative, recordedDerivative };
-        var lazy = TryRecordLazyUnary(opName, tensor, replay, backward, saved);
-        if (lazy != null) return lazy;
-        var ops = MathHelper.GetNumericOperations<T>();
-        var result = ElementwiseUnary(tensor, v => ops.FromDouble(f(ops.ToDouble(v))), opName);
+        bool needRecord = derivative is not null && (GraphMode.IsActive || DifferentiableOps.IsRecording<T>());
+        BackwardFunction<T>? backward = needRecord ? SpecialBackward<T>.Unary : null;
+        object[]? saved = null;
+        if (needRecord && derivative is not null)
+            saved = recordedDerivative is null ? new object[] { derivative } : new object[] { derivative, recordedDerivative };
+        if (GraphMode.IsActive)
+        {
+            var lazy = TryRecordLazyUnary(opName, tensor, replay, backward, saved);
+            if (lazy != null) return lazy;
+        }
+        Tensor<T> result;
+        if (typeof(T) == typeof(float))
+        {
+            var srcSpan = tensor.ReadFlattened().Span;
+            var res = TensorAllocator.Rent<T>(tensor._shape);
+            using var dstLease = res.LeaseWritable();
+            var dstSpan = dstLease.Span;
+            ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(srcSpan));
+            ref float dRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dstSpan));
+            int len = srcSpan.Length;
+            for (int i = 0; i < len; i++)
+                Unsafe.Add(ref dRef, i) = (float)f(Unsafe.Add(ref sRef, i));
+            result = res;
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            var srcSpan = tensor.ReadFlattened().Span;
+            var res = TensorAllocator.Rent<T>(tensor._shape);
+            using var dstLease = res.LeaseWritable();
+            var dstSpan = dstLease.Span;
+            ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(srcSpan));
+            ref double dRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dstSpan));
+            int len = srcSpan.Length;
+            for (int i = 0; i < len; i++)
+                Unsafe.Add(ref dRef, i) = f(Unsafe.Add(ref sRef, i));
+            result = res;
+        }
+        else
+        {
+            var ops = MathHelper.GetNumericOperations<T>();
+            result = ElementwiseUnary(tensor, v => ops.FromDouble(f(ops.ToDouble(v))), opName);
+        }
         if (backward != null) DifferentiableOps.RecordUnary(opName, result, tensor, backward, saved);
         return result;
     }
@@ -43,13 +80,47 @@ public partial class CpuEngine
         if (a == null) throw new ArgumentNullException(nameof(a));
         if (b == null) throw new ArgumentNullException(nameof(b));
         bool differentiable = da is not null || db is not null;
-        BackwardFunction<T>? backward = differentiable ? SpecialBackward<T>.Binary : null;
-        object[]? saved = !differentiable ? null
+        bool needRecord = differentiable && (GraphMode.IsActive || DifferentiableOps.IsRecording<T>());
+        BackwardFunction<T>? backward = needRecord ? SpecialBackward<T>.Binary : null;
+        object[]? saved = !needRecord ? null
             : recorded is null ? new object[] { new BinaryDerivatives(da, db) } : new object[] { new BinaryDerivatives(da, db), recorded };
-        var lazy = TryRecordLazyBinary(opName, a, b, replay, backward, saved);
-        if (lazy != null) return lazy;
-        var ops = MathHelper.GetNumericOperations<T>();
-        var result = ElementwiseBinary(a, b, (x, y) => ops.FromDouble(f(ops.ToDouble(x), ops.ToDouble(y))), opName);
+        if (GraphMode.IsActive)
+        {
+            var lazy = TryRecordLazyBinary(opName, a, b, replay, backward, saved);
+            if (lazy != null) return lazy;
+        }
+        Tensor<T> result;
+        if (a._shape.AsSpan().SequenceEqual(b._shape) && (typeof(T) == typeof(float) || typeof(T) == typeof(double)))
+        {
+            var aSpan = a.ReadFlattened().Span;
+            var bSpan = b.ReadFlattened().Span;
+            var res = TensorAllocator.Rent<T>(a._shape);
+            using var dstLease = res.LeaseWritable();
+            var dstSpan = dstLease.Span;
+            int len = aSpan.Length;
+            if (typeof(T) == typeof(float))
+            {
+                ref float aRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(aSpan));
+                ref float bRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(bSpan));
+                ref float dRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dstSpan));
+                for (int i = 0; i < len; i++)
+                    Unsafe.Add(ref dRef, i) = (float)f(Unsafe.Add(ref aRef, i), Unsafe.Add(ref bRef, i));
+            }
+            else
+            {
+                ref double aRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(aSpan));
+                ref double bRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(bSpan));
+                ref double dRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dstSpan));
+                for (int i = 0; i < len; i++)
+                    Unsafe.Add(ref dRef, i) = f(Unsafe.Add(ref aRef, i), Unsafe.Add(ref bRef, i));
+            }
+            result = res;
+        }
+        else
+        {
+            var ops = MathHelper.GetNumericOperations<T>();
+            result = ElementwiseBinary(a, b, (x, y) => ops.FromDouble(f(ops.ToDouble(x), ops.ToDouble(y))), opName);
+        }
         if (backward != null) DifferentiableOps.RecordBinary(opName, result, a, b, backward, saved);
         return result;
     }
@@ -64,8 +135,11 @@ public partial class CpuEngine
     {
         if (!IsIntegral<T>())
             throw new NotSupportedException($"{opName} is defined for integer tensors only; got {typeof(T).Name}.");
-        var lazy = TryRecordLazyBinary(opName, a, b, replay);
-        if (lazy != null) return lazy;
+        if (GraphMode.IsActive)
+        {
+            var lazy = TryRecordLazyBinary(opName, a, b, replay);
+            if (lazy != null) return lazy;
+        }
         return ElementwiseBinary(a, b,
             (x, y) => FromLong<T>(f(ToLong(x), ToLong(y))), opName);
     }
@@ -187,48 +261,252 @@ public partial class CpuEngine
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorBitwiseAnd<T>(Tensor<T> a, Tensor<T> b)
-        => IntegerBinary("TensorBitwiseAnd", a, b, (x, y) => x & y, e => e.TensorBitwiseAnd(a, b));
+    {
+        if (a is null) throw new ArgumentNullException(nameof(a));
+        if (b is null) throw new ArgumentNullException(nameof(b));
+        if (!GraphMode.IsActive && a._shape.AsSpan().SequenceEqual(b._shape) && TryBitwiseBinarySimd(a, b, 0, out var fast))
+            return fast;
+        return IntegerBinary("TensorBitwiseAnd", a, b, (x, y) => x & y, e => e.TensorBitwiseAnd(a, b));
+    }
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorBitwiseOr<T>(Tensor<T> a, Tensor<T> b)
-        => IntegerBinary("TensorBitwiseOr", a, b, (x, y) => x | y, e => e.TensorBitwiseOr(a, b));
+    {
+        if (a is null) throw new ArgumentNullException(nameof(a));
+        if (b is null) throw new ArgumentNullException(nameof(b));
+        if (!GraphMode.IsActive && a._shape.AsSpan().SequenceEqual(b._shape) && TryBitwiseBinarySimd(a, b, 1, out var fast))
+            return fast;
+        return IntegerBinary("TensorBitwiseOr", a, b, (x, y) => x | y, e => e.TensorBitwiseOr(a, b));
+    }
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorBitwiseXor<T>(Tensor<T> a, Tensor<T> b)
-        => IntegerBinary("TensorBitwiseXor", a, b, (x, y) => x ^ y, e => e.TensorBitwiseXor(a, b));
+    {
+        if (a is null) throw new ArgumentNullException(nameof(a));
+        if (b is null) throw new ArgumentNullException(nameof(b));
+        if (!GraphMode.IsActive && a._shape.AsSpan().SequenceEqual(b._shape) && TryBitwiseBinarySimd(a, b, 2, out var fast))
+            return fast;
+        return IntegerBinary("TensorBitwiseXor", a, b, (x, y) => x ^ y, e => e.TensorBitwiseXor(a, b));
+    }
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorBitwiseNot<T>(Tensor<T> tensor)
     {
         if (!IsIntegral<T>())
             throw new NotSupportedException($"TensorBitwiseNot is defined for integer tensors only; got {typeof(T).Name}.");
-        var lazy = TryRecordLazyUnary("TensorBitwiseNot", tensor, e => e.TensorBitwiseNot(tensor));
-        if (lazy != null) return lazy;
+        if (tensor == null) throw new ArgumentNullException(nameof(tensor));
+        if (GraphMode.IsActive)
+        {
+            var lazy = TryRecordLazyUnary("TensorBitwiseNot", tensor, e => e.TensorBitwiseNot(tensor));
+            if (lazy != null) return lazy;
+        }
+        if (TryBitwiseNotSimd(tensor, out var fast))
+            return fast;
         // ~x in the element type's own width (unsigned types wrap within it).
         return ElementwiseUnary(tensor, v => FromLong<T>(Mask<T>(~ToLong(v))), "TensorBitwiseNot");
     }
 
-    private static long ToLong<T>(T value) => value switch
+    private static bool TryBitwiseBinarySimd<T>(Tensor<T> a, Tensor<T> b, int op, out Tensor<T> result)
     {
-        ulong u => unchecked((long)u),
-        _ => Convert.ToInt64(value),
-    };
+        if (typeof(T) == typeof(int))
+        {
+            var aSpan = a.ReadFlattened().Span;
+            var bSpan = b.ReadFlattened().Span;
+            result = TensorAllocator.Rent<T>(a._shape);
+            using var dLease = result.LeaseWritable();
+            var dSpan = dLease.Span;
+            int len = aSpan.Length;
+            ref int aRef = ref Unsafe.As<T, int>(ref MemoryMarshal.GetReference(aSpan));
+            ref int bRef = ref Unsafe.As<T, int>(ref MemoryMarshal.GetReference(bSpan));
+            ref int dRef = ref Unsafe.As<T, int>(ref MemoryMarshal.GetReference(dSpan));
+            int i = 0;
+            int w = System.Numerics.Vector<int>.Count;
+            if (System.Numerics.Vector.IsHardwareAccelerated && len >= w)
+            {
+                int end = len - (len % w);
+                for (; i < end; i += w)
+                {
+                    var va = Unsafe.ReadUnaligned<System.Numerics.Vector<int>>(ref Unsafe.As<int, byte>(ref Unsafe.Add(ref aRef, i)));
+                    var vb = Unsafe.ReadUnaligned<System.Numerics.Vector<int>>(ref Unsafe.As<int, byte>(ref Unsafe.Add(ref bRef, i)));
+                    var vr = op == 0 ? System.Numerics.Vector.BitwiseAnd(va, vb)
+                           : op == 1 ? System.Numerics.Vector.BitwiseOr(va, vb)
+                           : System.Numerics.Vector.Xor(va, vb);
+                    Unsafe.WriteUnaligned(ref Unsafe.As<int, byte>(ref Unsafe.Add(ref dRef, i)), vr);
+                }
+            }
+            if (op == 0) for (; i < len; i++) Unsafe.Add(ref dRef, i) = Unsafe.Add(ref aRef, i) & Unsafe.Add(ref bRef, i);
+            else if (op == 1) for (; i < len; i++) Unsafe.Add(ref dRef, i) = Unsafe.Add(ref aRef, i) | Unsafe.Add(ref bRef, i);
+            else for (; i < len; i++) Unsafe.Add(ref dRef, i) = Unsafe.Add(ref aRef, i) ^ Unsafe.Add(ref bRef, i);
+            return true;
+        }
+        if (typeof(T) == typeof(long))
+        {
+            var aSpan = a.ReadFlattened().Span;
+            var bSpan = b.ReadFlattened().Span;
+            result = TensorAllocator.Rent<T>(a._shape);
+            using var dLease = result.LeaseWritable();
+            var dSpan = dLease.Span;
+            int len = aSpan.Length;
+            ref long aRef = ref Unsafe.As<T, long>(ref MemoryMarshal.GetReference(aSpan));
+            ref long bRef = ref Unsafe.As<T, long>(ref MemoryMarshal.GetReference(bSpan));
+            ref long dRef = ref Unsafe.As<T, long>(ref MemoryMarshal.GetReference(dSpan));
+            int i = 0;
+            int w = System.Numerics.Vector<long>.Count;
+            if (System.Numerics.Vector.IsHardwareAccelerated && len >= w)
+            {
+                int end = len - (len % w);
+                for (; i < end; i += w)
+                {
+                    var va = Unsafe.ReadUnaligned<System.Numerics.Vector<long>>(ref Unsafe.As<long, byte>(ref Unsafe.Add(ref aRef, i)));
+                    var vb = Unsafe.ReadUnaligned<System.Numerics.Vector<long>>(ref Unsafe.As<long, byte>(ref Unsafe.Add(ref bRef, i)));
+                    var vr = op == 0 ? System.Numerics.Vector.BitwiseAnd(va, vb)
+                           : op == 1 ? System.Numerics.Vector.BitwiseOr(va, vb)
+                           : System.Numerics.Vector.Xor(va, vb);
+                    Unsafe.WriteUnaligned(ref Unsafe.As<long, byte>(ref Unsafe.Add(ref dRef, i)), vr);
+                }
+            }
+            if (op == 0) for (; i < len; i++) Unsafe.Add(ref dRef, i) = Unsafe.Add(ref aRef, i) & Unsafe.Add(ref bRef, i);
+            else if (op == 1) for (; i < len; i++) Unsafe.Add(ref dRef, i) = Unsafe.Add(ref aRef, i) | Unsafe.Add(ref bRef, i);
+            else for (; i < len; i++) Unsafe.Add(ref dRef, i) = Unsafe.Add(ref aRef, i) ^ Unsafe.Add(ref bRef, i);
+            return true;
+        }
+        if (typeof(T) == typeof(byte))
+        {
+            var aSpan = a.ReadFlattened().Span;
+            var bSpan = b.ReadFlattened().Span;
+            result = TensorAllocator.Rent<T>(a._shape);
+            using var dLease = result.LeaseWritable();
+            var dSpan = dLease.Span;
+            int len = aSpan.Length;
+            ref byte aRef = ref Unsafe.As<T, byte>(ref MemoryMarshal.GetReference(aSpan));
+            ref byte bRef = ref Unsafe.As<T, byte>(ref MemoryMarshal.GetReference(bSpan));
+            ref byte dRef = ref Unsafe.As<T, byte>(ref MemoryMarshal.GetReference(dSpan));
+            int i = 0;
+            int w = System.Numerics.Vector<byte>.Count;
+            if (System.Numerics.Vector.IsHardwareAccelerated && len >= w)
+            {
+                int end = len - (len % w);
+                for (; i < end; i += w)
+                {
+                    var va = Unsafe.ReadUnaligned<System.Numerics.Vector<byte>>(ref Unsafe.Add(ref aRef, i));
+                    var vb = Unsafe.ReadUnaligned<System.Numerics.Vector<byte>>(ref Unsafe.Add(ref bRef, i));
+                    var vr = op == 0 ? System.Numerics.Vector.BitwiseAnd(va, vb)
+                           : op == 1 ? System.Numerics.Vector.BitwiseOr(va, vb)
+                           : System.Numerics.Vector.Xor(va, vb);
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref dRef, i), vr);
+                }
+            }
+            if (op == 0) for (; i < len; i++) Unsafe.Add(ref dRef, i) = (byte)(Unsafe.Add(ref aRef, i) & Unsafe.Add(ref bRef, i));
+            else if (op == 1) for (; i < len; i++) Unsafe.Add(ref dRef, i) = (byte)(Unsafe.Add(ref aRef, i) | Unsafe.Add(ref bRef, i));
+            else for (; i < len; i++) Unsafe.Add(ref dRef, i) = (byte)(Unsafe.Add(ref aRef, i) ^ Unsafe.Add(ref bRef, i));
+            return true;
+        }
+        result = a;
+        return false;
+    }
 
-    // The element type's value of a 64-bit result, wrapping (unchecked) as the type's own arithmetic would.
+    private static bool TryBitwiseNotSimd<T>(Tensor<T> tensor, out Tensor<T> result)
+    {
+        if (typeof(T) == typeof(int))
+        {
+            var sSpan = tensor.ReadFlattened().Span;
+            result = TensorAllocator.Rent<T>(tensor._shape);
+            using var dLease = result.LeaseWritable();
+            var dSpan = dLease.Span;
+            int len = sSpan.Length;
+            ref int sRef = ref Unsafe.As<T, int>(ref MemoryMarshal.GetReference(sSpan));
+            ref int dRef = ref Unsafe.As<T, int>(ref MemoryMarshal.GetReference(dSpan));
+            int i = 0;
+            int w = System.Numerics.Vector<int>.Count;
+            if (System.Numerics.Vector.IsHardwareAccelerated && len >= w)
+            {
+                int end = len - (len % w);
+                for (; i < end; i += w)
+                {
+                    var v = Unsafe.ReadUnaligned<System.Numerics.Vector<int>>(ref Unsafe.As<int, byte>(ref Unsafe.Add(ref sRef, i)));
+                    Unsafe.WriteUnaligned(ref Unsafe.As<int, byte>(ref Unsafe.Add(ref dRef, i)), System.Numerics.Vector.OnesComplement(v));
+                }
+            }
+            for (; i < len; i++) Unsafe.Add(ref dRef, i) = ~Unsafe.Add(ref sRef, i);
+            return true;
+        }
+        if (typeof(T) == typeof(long))
+        {
+            var sSpan = tensor.ReadFlattened().Span;
+            result = TensorAllocator.Rent<T>(tensor._shape);
+            using var dLease = result.LeaseWritable();
+            var dSpan = dLease.Span;
+            int len = sSpan.Length;
+            ref long sRef = ref Unsafe.As<T, long>(ref MemoryMarshal.GetReference(sSpan));
+            ref long dRef = ref Unsafe.As<T, long>(ref MemoryMarshal.GetReference(dSpan));
+            int i = 0;
+            int w = System.Numerics.Vector<long>.Count;
+            if (System.Numerics.Vector.IsHardwareAccelerated && len >= w)
+            {
+                int end = len - (len % w);
+                for (; i < end; i += w)
+                {
+                    var v = Unsafe.ReadUnaligned<System.Numerics.Vector<long>>(ref Unsafe.As<long, byte>(ref Unsafe.Add(ref sRef, i)));
+                    Unsafe.WriteUnaligned(ref Unsafe.As<long, byte>(ref Unsafe.Add(ref dRef, i)), System.Numerics.Vector.OnesComplement(v));
+                }
+            }
+            for (; i < len; i++) Unsafe.Add(ref dRef, i) = ~Unsafe.Add(ref sRef, i);
+            return true;
+        }
+        if (typeof(T) == typeof(byte))
+        {
+            var sSpan = tensor.ReadFlattened().Span;
+            result = TensorAllocator.Rent<T>(tensor._shape);
+            using var dLease = result.LeaseWritable();
+            var dSpan = dLease.Span;
+            int len = sSpan.Length;
+            ref byte sRef = ref Unsafe.As<T, byte>(ref MemoryMarshal.GetReference(sSpan));
+            ref byte dRef = ref Unsafe.As<T, byte>(ref MemoryMarshal.GetReference(dSpan));
+            int i = 0;
+            int w = System.Numerics.Vector<byte>.Count;
+            if (System.Numerics.Vector.IsHardwareAccelerated && len >= w)
+            {
+                int end = len - (len % w);
+                for (; i < end; i += w)
+                {
+                    var v = Unsafe.ReadUnaligned<System.Numerics.Vector<byte>>(ref Unsafe.Add(ref sRef, i));
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref dRef, i), System.Numerics.Vector.OnesComplement(v));
+                }
+            }
+            for (; i < len; i++) Unsafe.Add(ref dRef, i) = (byte)~Unsafe.Add(ref sRef, i);
+            return true;
+        }
+        result = tensor;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static long ToLong<T>(T value)
+    {
+        if (typeof(T) == typeof(int)) return Unsafe.As<T, int>(ref value);
+        if (typeof(T) == typeof(long)) return Unsafe.As<T, long>(ref value);
+        if (typeof(T) == typeof(byte)) return Unsafe.As<T, byte>(ref value);
+        if (typeof(T) == typeof(sbyte)) return Unsafe.As<T, sbyte>(ref value);
+        if (typeof(T) == typeof(short)) return Unsafe.As<T, short>(ref value);
+        if (typeof(T) == typeof(ushort)) return Unsafe.As<T, ushort>(ref value);
+        if (typeof(T) == typeof(uint)) return Unsafe.As<T, uint>(ref value);
+        if (typeof(T) == typeof(ulong)) return unchecked((long)Unsafe.As<T, ulong>(ref value));
+        return Convert.ToInt64(value);
+    }
+
+    // The element type's value of a 64-bit result, wrapping (unchecked) without heap boxing.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static T FromLong<T>(long value)
     {
-        object boxed = unchecked(Type.GetTypeCode(typeof(T)) switch
-        {
-            TypeCode.SByte => (object)(sbyte)value,
-            TypeCode.Byte => (byte)value,
-            TypeCode.Int16 => (short)value,
-            TypeCode.UInt16 => (ushort)value,
-            TypeCode.Int32 => (int)value,
-            TypeCode.UInt32 => (uint)value,
-            TypeCode.UInt64 => (ulong)value,
-            _ => value,
-        });
-        return (T)boxed;
+        if (typeof(T) == typeof(int)) { int v = unchecked((int)value); return Unsafe.As<int, T>(ref v); }
+        if (typeof(T) == typeof(long)) { return Unsafe.As<long, T>(ref value); }
+        if (typeof(T) == typeof(byte)) { byte v = unchecked((byte)value); return Unsafe.As<byte, T>(ref v); }
+        if (typeof(T) == typeof(sbyte)) { sbyte v = unchecked((sbyte)value); return Unsafe.As<sbyte, T>(ref v); }
+        if (typeof(T) == typeof(short)) { short v = unchecked((short)value); return Unsafe.As<short, T>(ref v); }
+        if (typeof(T) == typeof(ushort)) { ushort v = unchecked((ushort)value); return Unsafe.As<ushort, T>(ref v); }
+        if (typeof(T) == typeof(uint)) { uint v = unchecked((uint)value); return Unsafe.As<uint, T>(ref v); }
+        if (typeof(T) == typeof(ulong)) { ulong v = unchecked((ulong)value); return Unsafe.As<ulong, T>(ref v); }
+        return (T)Convert.ChangeType(value, typeof(T));
     }
 
     // Reduces a 64-bit result to the element type's range (two's complement wrap for unsigned types).
