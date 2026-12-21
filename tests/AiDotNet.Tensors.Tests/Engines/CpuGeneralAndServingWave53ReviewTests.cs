@@ -60,6 +60,36 @@ public sealed class CpuGeneralAndServingWave53ReviewTests
         Assert.Throws<ArgumentException>(() => bits.Dot(bx, new Bit[n + 1]));
     }
 
+    [Theory]
+    [InlineData(3)]    // scalar tail only
+    [InlineData(67)]   // vector loop plus tail
+    public void Bool_SubtractAndNegate_TreatAnyNonzeroByteAsTrue(int n)
+    {
+        var xBytes = new byte[n];
+        var yBytes = new byte[n];
+        for (int i = 0; i < n; i++)
+        {
+            xBytes[i] = (byte)(i % 3);         // 0, 1, 2
+            yBytes[i] = (byte)(i / 3 % 3);
+        }
+        var x = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, bool>(xBytes);
+        var y = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, bool>(yBytes);
+        var ops = new BoolOperations();
+        var difference = new bool[n];
+        var negated = new bool[n];
+        ops.Subtract(x, y, difference);
+        ops.Negate(x, negated);
+
+        // Compare the raw bytes, so a non-canonical true in the output is caught too.
+        var differenceBytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(difference.AsSpan()).ToArray();
+        var negatedBytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(negated.AsSpan()).ToArray();
+        for (int i = 0; i < n; i++)
+        {
+            Assert.Equal((xBytes[i] != 0) != (yBytes[i] != 0) ? 1 : 0, differenceBytes[i]);
+            Assert.Equal(xBytes[i] == 0 ? 1 : 0, negatedBytes[i]);
+        }
+    }
+
     [Fact]
     public void SmoothQuant_HugeRatio_StaysFiniteAndClamps()
     {

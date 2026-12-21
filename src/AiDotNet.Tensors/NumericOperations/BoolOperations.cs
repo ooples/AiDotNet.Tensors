@@ -124,18 +124,20 @@ public class BoolOperations : INumericOperations<bool>
         int w = Vector<byte>.Count;
         if (Vector.IsHardwareAccelerated && len >= w)
         {
+            var vOne = Vector<byte>.One;
             int end = len - (len % w);
             ref byte xRef = ref MemoryMarshal.GetReference(xb);
             ref byte yRef = ref MemoryMarshal.GetReference(yb);
             ref byte dRef = ref MemoryMarshal.GetReference(db);
             for (; i < end; i += w)
             {
-                var vx = Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref xRef, i));
-                var vy = Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref yRef, i));
+                // Normalize any nonzero byte to 1 before XOR so two different true bytes (e.g. 2 ^ 1) cancel to false.
+                var vx = Vector.Min(Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref xRef, i)), vOne);
+                var vy = Vector.Min(Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref yRef, i)), vOne);
                 Unsafe.WriteUnaligned(ref Unsafe.Add(ref dRef, i), Vector.Xor(vx, vy));
             }
         }
-        for (; i < len; i++) destination[i] = x[i] ^ y[i];
+        for (; i < len; i++) destination[i] = (xb[i] != 0) != (yb[i] != 0);
     }
     public void Multiply(ReadOnlySpan<bool> x, ReadOnlySpan<bool> y, Span<bool> destination)
     {
@@ -277,11 +279,12 @@ public class BoolOperations : INumericOperations<bool>
             ref byte dRef = ref MemoryMarshal.GetReference(db);
             for (; i < end; i += w)
             {
-                var vx = Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref xRef, i));
+                // Normalize any nonzero byte to 1 first: a true byte of 2 would otherwise become 3 and stay true.
+                var vx = Vector.Min(Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref xRef, i)), vOne);
                 Unsafe.WriteUnaligned(ref Unsafe.Add(ref dRef, i), Vector.Xor(vx, vOne));
             }
         }
-        for (; i < len; i++) destination[i] = !x[i];
+        for (; i < len; i++) destination[i] = xb[i] == 0;
     }
     public void Clip(ReadOnlySpan<bool> x, bool min, bool max, Span<bool> destination) => VectorizedOperationsFallback.Clip(_instance, x, min, max, destination);
     public void Pow(ReadOnlySpan<bool> x, bool power, Span<bool> destination) => MultiplyScalar(x, power, destination);
