@@ -1,4 +1,5 @@
 using AiDotNet.Tensors.Engines.DirectGpu;
+using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines.Gpu.Graph.Optimization;
 
@@ -25,7 +26,7 @@ public sealed class KernelFusionPass : IGraphOptimizationPass
             return nodes;
         }
 
-        var result = new List<ExecutionNode>();
+        var result = new List<ExecutionNode>(nodes.Count);
         var processedNodeIds = new HashSet<int>();
         int fusionCount = 0;
 
@@ -95,43 +96,64 @@ public sealed class KernelFusionPass : IGraphOptimizationPass
         HashSet<int> processed,
         OptimizationContext context)
     {
-        // Look for GEMM -> Bias -> Activation pattern
-        var gemmOutput = gemmNode.OutputTensors.FirstOrDefault();
-        if (gemmOutput == null)
+        if (gemmNode.OutputTensors.Count == 0)
         {
             return null;
         }
 
-        // Find direct dependents that use the GEMM output
-        var dependents = FindDirectDependents(gemmNode, allNodes, processed);
-
-        // Look for bias addition
-        var biasNode = dependents.OfType<KernelNode>()
-            .FirstOrDefault(n => n.KernelType == KernelType.ElementWise &&
-                                 n.Parameters.TryGetValue("Operation", out var op) &&
-                                 (ElementWiseOp)op == ElementWiseOp.Add);
+        KernelNode? biasNode = null;
+        var gemmDeps = gemmNode.Dependents;
+        for (int i = 0; i < gemmDeps.Count; i++)
+        {
+            if (gemmDeps[i] is KernelNode kn &&
+                !processed.Contains(kn.NodeId) &&
+                kn.KernelType == KernelType.ElementWise &&
+                kn.Parameters.TryGetValue("Operation", out var op) &&
+                (ElementWiseOp)op == ElementWiseOp.Add)
+            {
+                biasNode = kn;
+                break;
+            }
+        }
 
         if (biasNode == null)
         {
             return null;
         }
 
-        // Look for activation after bias
-        var biasOutput = biasNode.OutputTensors.FirstOrDefault();
-        var activationNode = biasOutput != null
-            ? FindDirectDependents(biasNode, allNodes, processed)
-                .OfType<KernelNode>()
-                .FirstOrDefault(n => n.KernelType == KernelType.Activation)
-            : null;
+        KernelNode? activationNode = null;
+        if (biasNode.OutputTensors.Count > 0)
+        {
+            var biasDeps = biasNode.Dependents;
+            for (int i = 0; i < biasDeps.Count; i++)
+            {
+                if (biasDeps[i] is KernelNode kn &&
+                    !processed.Contains(kn.NodeId) &&
+                    kn.KernelType == KernelType.Activation)
+                {
+                    activationNode = kn;
+                    break;
+                }
+            }
+        }
 
-        // Create fused node
-        var fusedNodes = new List<ExecutionNode> { gemmNode, biasNode };
+        var fusedNodes = new List<ExecutionNode>(activationNode != null ? 3 : 2) { gemmNode, biasNode };
         if (activationNode != null)
         {
             fusedNodes.Add(activationNode);
         }
 
-        var biasInput = biasNode.InputTensors.FirstOrDefault(t => !gemmNode.OutputTensors.Contains(t));
+        Tensor<float>? biasInput = null;
+        var biasInputs = biasNode.InputTensors;
+        var gemmOutputs = gemmNode.OutputTensors;
+        for (int i = 0; i < biasInputs.Count; i++)
+        {
+            if (!ContainsTensor(gemmOutputs, biasInputs[i]))
+            {
+                biasInput = biasInputs[i];
+                break;
+            }
+        }
         if (biasInput == null)
         {
             return null;
@@ -180,22 +202,7 @@ public sealed class KernelFusionPass : IGraphOptimizationPass
                 gemmInputs[0], gemmInputs[1], biasInput, finalOutput,
                 m, n, k, fusedAction, fusedNodes);
 
-        // Transfer dependencies from ALL fused nodes, not just the first one
-        // This ensures the fused node respects all data dependencies
-        var fusedNodeIds = new HashSet<int>(fusedNodes.Select(n => n.NodeId));
-
-        foreach (var fusedOriginal in fusedNodes)
-        {
-            foreach (var dep in fusedOriginal.Dependencies)
-            {
-                // Don't add other fused nodes as dependencies (they're being fused into this node)
-                if (!fusedNodeIds.Contains(dep.NodeId))
-                {
-                    fusedNode.AddDependency(dep);
-                }
-            }
-        }
-
+        TransferDependencies(fusedNode, fusedNodes);
         return new FusionResult(fusedNode, fusedNodes);
     }
 
@@ -205,34 +212,46 @@ public sealed class KernelFusionPass : IGraphOptimizationPass
         HashSet<int> processed,
         OptimizationContext context)
     {
-        // Look for Conv -> BatchNorm -> Activation pattern
-        var convOutput = convNode.OutputTensors.FirstOrDefault();
-        if (convOutput == null)
+        if (convNode.OutputTensors.Count == 0)
         {
             return null;
         }
 
-        var dependents = FindDirectDependents(convNode, allNodes, processed);
-
-        // Look for batch normalization
-        var batchNormNode = dependents.OfType<KernelNode>()
-            .FirstOrDefault(n => n.KernelType == KernelType.BatchNorm);
+        KernelNode? batchNormNode = null;
+        var convDeps = convNode.Dependents;
+        for (int i = 0; i < convDeps.Count; i++)
+        {
+            if (convDeps[i] is KernelNode kn &&
+                !processed.Contains(kn.NodeId) &&
+                kn.KernelType == KernelType.BatchNorm)
+            {
+                batchNormNode = kn;
+                break;
+            }
+        }
 
         if (batchNormNode == null)
         {
             return null;
         }
 
-        // Look for activation after batch norm
-        var bnOutput = batchNormNode.OutputTensors.FirstOrDefault();
-        var activationNode = bnOutput != null
-            ? FindDirectDependents(batchNormNode, allNodes, processed)
-                .OfType<KernelNode>()
-                .FirstOrDefault(n => n.KernelType == KernelType.Activation)
-            : null;
+        KernelNode? activationNode = null;
+        if (batchNormNode.OutputTensors.Count > 0)
+        {
+            var bnDeps = batchNormNode.Dependents;
+            for (int i = 0; i < bnDeps.Count; i++)
+            {
+                if (bnDeps[i] is KernelNode kn &&
+                    !processed.Contains(kn.NodeId) &&
+                    kn.KernelType == KernelType.Activation)
+                {
+                    activationNode = kn;
+                    break;
+                }
+            }
+        }
 
-        // Create fused node
-        var fusedNodes = new List<ExecutionNode> { convNode, batchNormNode };
+        var fusedNodes = new List<ExecutionNode>(activationNode != null ? 3 : 2) { convNode, batchNormNode };
         if (activationNode != null)
         {
             fusedNodes.Add(activationNode);
@@ -244,9 +263,17 @@ public sealed class KernelFusionPass : IGraphOptimizationPass
             ? (FusedActivationType)act
             : FusedActivationType.None;
 
-        var allInputs = convNode.InputTensors
-            .Concat(batchNormNode.InputTensors.Where(t => !convNode.OutputTensors.Contains(t)))
-            .ToArray();
+        var convInputs = convNode.InputTensors;
+        var bnInputs = batchNormNode.InputTensors;
+        var convOutputs = convNode.OutputTensors;
+        int extraCount = 0;
+        for (int i = 0; i < bnInputs.Count; i++)
+            if (!ContainsTensor(convOutputs, bnInputs[i])) extraCount++;
+        var allInputs = new Tensor<float>[convInputs.Count + extraCount];
+        for (int i = 0; i < convInputs.Count; i++) allInputs[i] = convInputs[i];
+        int dstIdx = convInputs.Count;
+        for (int i = 0; i < bnInputs.Count; i++)
+            if (!ContainsTensor(convOutputs, bnInputs[i])) allInputs[dstIdx++] = bnInputs[i];
 
         Action<IDirectGpuBackend, IGpuStream?> fusedAction = (backend, stream) =>
         {
@@ -272,20 +299,7 @@ public sealed class KernelFusionPass : IGraphOptimizationPass
             fusedNodes,
             activation);
 
-        // Transfer dependencies from ALL fused nodes, not just the first one
-        var fusedNodeIds = new HashSet<int>(fusedNodes.Select(n => n.NodeId));
-
-        foreach (var fusedOriginal in fusedNodes)
-        {
-            foreach (var dep in fusedOriginal.Dependencies)
-            {
-                if (!fusedNodeIds.Contains(dep.NodeId))
-                {
-                    fusedNode.AddDependency(dep);
-                }
-            }
-        }
-
+        TransferDependencies(fusedNode, fusedNodes);
         return new FusionResult(fusedNode, fusedNodes);
     }
 
@@ -295,24 +309,30 @@ public sealed class KernelFusionPass : IGraphOptimizationPass
         HashSet<int> processed,
         OptimizationContext context)
     {
-        // Look for LayerNorm -> Activation pattern
-        var lnOutput = layerNormNode.OutputTensors.FirstOrDefault();
-        if (lnOutput == null)
+        if (layerNormNode.OutputTensors.Count == 0)
         {
             return null;
         }
 
-        var dependents = FindDirectDependents(layerNormNode, allNodes, processed);
-
-        var activationNode = dependents.OfType<KernelNode>()
-            .FirstOrDefault(n => n.KernelType == KernelType.Activation);
+        KernelNode? activationNode = null;
+        var lnDeps = layerNormNode.Dependents;
+        for (int i = 0; i < lnDeps.Count; i++)
+        {
+            if (lnDeps[i] is KernelNode kn &&
+                !processed.Contains(kn.NodeId) &&
+                kn.KernelType == KernelType.Activation)
+            {
+                activationNode = kn;
+                break;
+            }
+        }
 
         if (activationNode == null)
         {
             return null;
         }
 
-        var fusedNodes = new List<ExecutionNode> { layerNormNode, activationNode };
+        var fusedNodes = new List<ExecutionNode>(2) { layerNormNode, activationNode };
         var finalOutput = activationNode.OutputTensors[0];
         var activation = activationNode.Parameters.TryGetValue("Activation", out var act)
             ? (FusedActivationType)act
@@ -320,47 +340,54 @@ public sealed class KernelFusionPass : IGraphOptimizationPass
 
         Action<IDirectGpuBackend, IGpuStream?> fusedAction = (backend, stream) =>
         {
-            // Execute LayerNorm+Activation sequentially within a single fused node.
-            // The fusion provides optimization by enabling buffer reuse and reducing
-            // graph traversal overhead even without a dedicated fused kernel.
             layerNormNode.Execute(backend);
             activationNode.Execute(backend);
         };
 
+        var lnInputs = layerNormNode.InputTensors;
+        var lnInputArray = new Tensor<float>[lnInputs.Count];
+        for (int i = 0; i < lnInputs.Count; i++) lnInputArray[i] = lnInputs[i];
+
         var fusedNode = new FusedKernelNode(
             FusedOperationType.LayerNormActivation,
-            layerNormNode.InputTensors.ToArray(),
+            lnInputArray,
             new[] { finalOutput },
             fusedAction,
             fusedNodes,
             activation);
 
-        // Transfer dependencies from ALL fused nodes, not just the first one
-        var fusedNodeIds = new HashSet<int>(fusedNodes.Select(n => n.NodeId));
+        TransferDependencies(fusedNode, fusedNodes);
+        return new FusionResult(fusedNode, fusedNodes);
+    }
 
-        foreach (var fusedOriginal in fusedNodes)
+    private static bool ContainsTensor(IReadOnlyList<Tensor<float>> list, Tensor<float> target)
+    {
+        for (int i = 0; i < list.Count; i++)
         {
-            foreach (var dep in fusedOriginal.Dependencies)
+            if (ReferenceEquals(list[i], target) || list[i].Equals(target)) return true;
+        }
+        return false;
+    }
+
+    private static void TransferDependencies(FusedKernelNode fusedNode, List<ExecutionNode> fusedNodes)
+    {
+        for (int i = 0; i < fusedNodes.Count; i++)
+        {
+            var deps = fusedNodes[i].Dependencies;
+            for (int d = 0; d < deps.Count; d++)
             {
-                if (!fusedNodeIds.Contains(dep.NodeId))
+                var dep = deps[d];
+                bool isFused = false;
+                for (int k = 0; k < fusedNodes.Count; k++)
+                {
+                    if (fusedNodes[k].NodeId == dep.NodeId) { isFused = true; break; }
+                }
+                if (!isFused)
                 {
                     fusedNode.AddDependency(dep);
                 }
             }
         }
-
-        return new FusionResult(fusedNode, fusedNodes);
-    }
-
-    private static List<ExecutionNode> FindDirectDependents(
-        ExecutionNode node,
-        List<ExecutionNode> allNodes,
-        HashSet<int> processed)
-    {
-        return allNodes
-            .Where(n => !processed.Contains(n.NodeId) &&
-                        n.Dependencies.Contains(node))
-            .ToList();
     }
 
     private sealed class FusionResult

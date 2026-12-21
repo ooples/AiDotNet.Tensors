@@ -276,10 +276,18 @@ public static class GradCheck
         using var tape = new GradientTape<T>();
         var output = function(inputs);
         var loss = eng.ReduceSum(eng.TensorMultiply(output, outputGradient), null);
-        var grads = tape.ComputeGradients(loss, inputs.ToArray());
-        return inputs.Select(input => grads.TryGetValue(input, out var g) && g is not null
-            ? RoIAlignPlan.FromDoubles<T>(RoIAlignPlan.ToDoubles(g), (int[])input._shape.Clone())
-            : new Tensor<T>((int[])input._shape.Clone())).ToArray();
+        var inputArr = new Tensor<T>[inputs.Count];
+        for (int i = 0; i < inputs.Count; i++) inputArr[i] = inputs[i];
+        var grads = tape.ComputeGradients(loss, inputArr);
+        var result = new Tensor<T>[inputs.Count];
+        for (int i = 0; i < inputs.Count; i++)
+        {
+            var input = inputs[i];
+            result[i] = grads.TryGetValue(input, out var g) && g is not null
+                ? RoIAlignPlan.FromDoubles<T>(RoIAlignPlan.ToDoubles(g), (int[])input._shape.Clone())
+                : new Tensor<T>((int[])input._shape.Clone());
+        }
+        return result;
     }
 
     /// <summary>
@@ -295,9 +303,24 @@ public static class GradCheck
             throw new ArgumentException(
                 $"Shapes differ: analytical [{string.Join(", ", analytical._shape)}], numerical [{string.Join(", ", numerical._shape)}].");
         var tally = new Tally(absoluteTolerance, relativeTolerance);
-        var a = RoIAlignPlan.ToDoubles(analytical);
-        var n = RoIAlignPlan.ToDoubles(numerical);
-        for (int i = 0; i < a.Length; i++) tally.Add(1, 0, i, a[i], n[i]);
+        if (typeof(T) == typeof(float))
+        {
+            var aSpan = ((Tensor<float>)(object)analytical).Contiguous().AsSpan();
+            var nSpan = ((Tensor<float>)(object)numerical).Contiguous().AsSpan();
+            for (int i = 0; i < aSpan.Length; i++) tally.Add(1, 0, i, aSpan[i], nSpan[i]);
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            var aSpan = ((Tensor<double>)(object)analytical).Contiguous().AsSpan();
+            var nSpan = ((Tensor<double>)(object)numerical).Contiguous().AsSpan();
+            for (int i = 0; i < aSpan.Length; i++) tally.Add(1, 0, i, aSpan[i], nSpan[i]);
+        }
+        else
+        {
+            var a = RoIAlignPlan.ToDoubles(analytical);
+            var n = RoIAlignPlan.ToDoubles(numerical);
+            for (int i = 0; i < a.Length; i++) tally.Add(1, 0, i, a[i], n[i]);
+        }
         return tally.ToResult(maxReportedMismatches, secondOrder: false, Array.Empty<int>());
     }
 
@@ -307,13 +330,25 @@ public static class GradCheck
 
     private static double DefaultRelativeTolerance<T>() => typeof(T) == typeof(double) ? 1e-3 : 1e-2;
 
-    // ⟨output, weight⟩ in double precision.
+    // ⟨output, weight⟩ in double precision without allocating a temporary double[].
     private static double Contract<T>(Tensor<T> output, double[] weight)
     {
-        var values = RoIAlignPlan.ToDoubles(output);
-        if (values.Length != weight.Length)
-            throw new ArgumentException($"The function's output has {values.Length} elements; the output gradient has {weight.Length}.");
+        if (output.Length != weight.Length)
+            throw new ArgumentException($"The function's output has {output.Length} elements; the output gradient has {weight.Length}.");
         double sum = 0;
+        if (typeof(T) == typeof(float))
+        {
+            var span = ((Tensor<float>)(object)output).Contiguous().AsSpan();
+            for (int i = 0; i < span.Length; i++) sum += span[i] * weight[i];
+            return sum;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            var span = ((Tensor<double>)(object)output).Contiguous().AsSpan();
+            for (int i = 0; i < span.Length; i++) sum += span[i] * weight[i];
+            return sum;
+        }
+        var values = RoIAlignPlan.ToDoubles(output);
         for (int i = 0; i < values.Length; i++) sum += values[i] * weight[i];
         return sum;
     }
@@ -400,9 +435,13 @@ public static class GradCheck
 
         internal GradCheckResult ToResult(int maxReported, bool secondOrder, IReadOnlyList<int> inputsWithoutGradient)
         {
+            if (_failures.Count == 0 || maxReported <= 0)
+            {
+                return new GradCheckResult(_checked, _failures.Count, _maxAbs, _maxRel, Array.Empty<GradCheckMismatch>(), secondOrder, inputsWithoutGradient);
+            }
             var worst = _failures
                 .OrderByDescending(f => double.IsNaN(f.AbsoluteError) ? double.PositiveInfinity : f.AbsoluteError - f.Allowed)
-                .Take(Math.Max(0, maxReported))
+                .Take(maxReported)
                 .ToList();
             return new GradCheckResult(_checked, _failures.Count, _maxAbs, _maxRel, worst, secondOrder, inputsWithoutGradient);
         }
@@ -424,7 +463,16 @@ public static class GradCheck
             _inputs = inputs;
             _options = options;
             _engine = options.Engine ?? AiDotNetEngine.Current;
-            _checkedInputs = (options.InputsToCheck ?? Enumerable.Range(0, inputs.Count).ToArray()).ToArray();
+            if (options.InputsToCheck is { } specified)
+            {
+                _checkedInputs = new int[specified.Count];
+                for (int i = 0; i < specified.Count; i++) _checkedInputs[i] = specified[i];
+            }
+            else
+            {
+                _checkedInputs = new int[inputs.Count];
+                for (int i = 0; i < inputs.Count; i++) _checkedInputs[i] = i;
+            }
             foreach (int index in _checkedInputs)
                 if (index < 0 || index >= inputs.Count)
                     throw new ArgumentOutOfRangeException(nameof(options), $"InputsToCheck names input {index}; there are {inputs.Count}.");
@@ -432,8 +480,12 @@ public static class GradCheck
             ValidateEpsilon(_epsilon);
             if (options.MaxElementsPerInput is <= 0)
                 throw new ArgumentOutOfRangeException(nameof(options), "MaxElementsPerInput must be positive.");
-            if (_checkedInputs.Length == 0 || _checkedInputs.Distinct().Count() != _checkedInputs.Length)
+            if (_checkedInputs.Length == 0)
                 throw new ArgumentException("Select at least one input, without duplicate indices.", nameof(options));
+            for (int i = 0; i < _checkedInputs.Length; i++)
+                for (int j = i + 1; j < _checkedInputs.Length; j++)
+                    if (_checkedInputs[i] == _checkedInputs[j])
+                        throw new ArgumentException("Select at least one input, without duplicate indices.", nameof(options));
         }
 
         internal GradCheckResult Execute()
@@ -481,7 +533,9 @@ public static class GradCheck
             using var tape = new GradientTape<T>();
             var output = _function(_inputs);
             var loss = _engine.ReduceSum(_engine.TensorMultiply(output, weightTensor), null);
-            var grads = tape.ComputeGradients(loss, _checkedInputs.Select(i => _inputs[i]).ToArray(), createGraph);
+            var sources = new Tensor<T>[_checkedInputs.Length];
+            for (int i = 0; i < _checkedInputs.Length; i++) sources[i] = _inputs[_checkedInputs[i]];
+            var grads = tape.ComputeGradients(loss, sources, createGraph);
             missing = new List<int>();
             var result = new Dictionary<int, double[]>();
             foreach (int index in _checkedInputs)
@@ -511,7 +565,8 @@ public static class GradCheck
             {
                 var output = _function(_inputs);
                 var loss = _engine.ReduceSum(_engine.TensorMultiply(output, weightTensor), null);
-                var sources = _checkedInputs.Select(i => _inputs[i]).ToArray();
+                var sources = new Tensor<T>[_checkedInputs.Length];
+                for (int i = 0; i < _checkedInputs.Length; i++) sources[i] = _inputs[_checkedInputs[i]];
                 var first = tape.ComputeGradients(loss, sources, createGraph: true);
                 Tensor<T>? h = null;
                 foreach (int index in _checkedInputs)
