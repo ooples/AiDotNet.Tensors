@@ -178,9 +178,6 @@ public sealed class NestedTensor<T>
         using var dstLease = padded.LeaseWritable();
         var dst = dstLease.Span;
 
-        // Pre-fill with padding so short rows tail off cleanly.
-        for (int i = 0; i < dst.Length; i++) dst[i] = padding;
-
         if (FeatureSize > 0)
         {
             int rowStridePadded = padLen * FeatureSize;
@@ -188,10 +185,14 @@ public sealed class NestedTensor<T>
             {
                 int rowLen = RowLength(b);
                 int writable = Math.Min(rowLen, padLen);
+                int writeElems = writable * FeatureSize;
                 int srcStart = Offsets[b] * FeatureSize;
                 int dstStart = b * rowStridePadded;
-                src.Slice(srcStart, writable * FeatureSize)
-                   .CopyTo(dst.Slice(dstStart, writable * FeatureSize));
+                if (writeElems > 0)
+                    src.Slice(srcStart, writeElems).CopyTo(dst.Slice(dstStart, writeElems));
+                int tailElems = rowStridePadded - writeElems;
+                if (tailElems > 0)
+                    dst.Slice(dstStart + writeElems, tailElems).Fill(padding);
             }
         }
         else
@@ -202,7 +203,11 @@ public sealed class NestedTensor<T>
                 int writable = Math.Min(rowLen, padLen);
                 int srcStart = Offsets[b];
                 int dstStart = b * padLen;
-                src.Slice(srcStart, writable).CopyTo(dst.Slice(dstStart, writable));
+                if (writable > 0)
+                    src.Slice(srcStart, writable).CopyTo(dst.Slice(dstStart, writable));
+                int tailElems = padLen - writable;
+                if (tailElems > 0)
+                    dst.Slice(dstStart + writable, tailElems).Fill(padding);
             }
         }
         return padded;
