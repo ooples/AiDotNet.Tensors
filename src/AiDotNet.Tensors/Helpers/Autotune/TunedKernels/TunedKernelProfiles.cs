@@ -25,19 +25,29 @@ public static class TunedKernelProfiles
     private static readonly KernelId PersistCategory = new("tuned-kernel", "registry");
     private static readonly Lazy<IReadOnlyList<ProfileDocument>> s_shipped = new(LoadShipped);
     private static readonly List<ProfileDocument> s_runtime = new();
+    private static ProfileDocument[] s_runtimeSnapshot = Array.Empty<ProfileDocument>();
     private static readonly object s_runtimeLock = new();
+    private static readonly JsonSerializerOptions s_jsonIndented = new() { WriteIndented = true };
 
     /// <summary>Adds a profile document at runtime (hosts shipping their own device profiles, and tests).</summary>
     public static void AddProfile(string json)
     {
         var doc = Parse(json) ?? throw new ArgumentException("Not a schema-1 tuned-kernel profile.", nameof(json));
-        lock (s_runtimeLock) s_runtime.Add(doc);
+        lock (s_runtimeLock)
+        {
+            s_runtime.Add(doc);
+            Volatile.Write(ref s_runtimeSnapshot, s_runtime.ToArray());
+        }
     }
 
     /// <summary>Removes runtime-added profiles (tests).</summary>
     internal static void ClearRuntimeProfiles()
     {
-        lock (s_runtimeLock) s_runtime.Clear();
+        lock (s_runtimeLock)
+        {
+            s_runtime.Clear();
+            Volatile.Write(ref s_runtimeSnapshot, Array.Empty<ProfileDocument>());
+        }
     }
 
     /// <summary>Looks up a candidate id for the key: runtime profiles, then shipped, then persisted decisions.</summary>
@@ -47,21 +57,12 @@ public static class TunedKernelProfiles
         out string? candidateId, string poolKey = "")
     {
         string shapeText = shape.ToString();
-        ProfileDocument[] runtime;
-        lock (s_runtimeLock) runtime = s_runtime.ToArray();
-        foreach (var doc in runtime.Concat(s_shipped.Value))
-        {
-            if (!DeviceMatches(doc.Device, device)) continue;
-            foreach (var e in doc.Entries)
-            {
-                if (e.Op == op.ToString() && e.Shape == shapeText &&
-                    (!deterministic || e.Deterministic) && !string.IsNullOrEmpty(e.Candidate))
-                {
-                    candidateId = e.Candidate;
-                    return true;
-                }
-            }
-        }
+        string opText = op.ToString();
+        var runtime = Volatile.Read(ref s_runtimeSnapshot);
+        if (TryFindInDocs(runtime, opText, device, shapeText, deterministic, out candidateId))
+            return true;
+        if (TryFindInDocs(s_shipped.Value, opText, device, shapeText, deterministic, out candidateId))
+            return true;
 
         candidateId = null;
         if (!TunedKernelPolicy.PersistDecisions) return false;
@@ -76,6 +77,29 @@ public static class TunedKernelProfiles
         {
             return false;
         }
+    }
+
+    private static bool TryFindInDocs(IReadOnlyList<ProfileDocument> docs, string opText, string device,
+        string shapeText, bool deterministic, out string? candidateId)
+    {
+        for (int i = 0; i < docs.Count; i++)
+        {
+            var doc = docs[i];
+            if (!DeviceMatches(doc.Device, device)) continue;
+            var entries = doc.Entries;
+            for (int j = 0; j < entries.Count; j++)
+            {
+                var e = entries[j];
+                if (e.Op == opText && e.Shape == shapeText &&
+                    (!deterministic || e.Deterministic) && !string.IsNullOrEmpty(e.Candidate))
+                {
+                    candidateId = e.Candidate;
+                    return true;
+                }
+            }
+        }
+        candidateId = null;
+        return false;
     }
 
     /// <summary>Persists a measured decision so later processes on this machine reuse it.</summary>
@@ -102,20 +126,23 @@ public static class TunedKernelProfiles
     /// <summary>Serializes decisions as a shippable profile document for <paramref name="device"/>.</summary>
     public static string ExportProfile(string device, IEnumerable<TunedKernelDecision> decisions, bool deterministic)
     {
-        var entries = decisions
-            .Where(d => d.Device == device &&
-                        (d.Reason == TunedKernelDecisionReason.Tuned || d.Reason == TunedKernelDecisionReason.ReferenceWon))
-            .Select(d => new ProfileEntry
+        var entries = new List<ProfileEntry>();
+        foreach (var d in decisions)
+        {
+            if (d.Device != device) continue;
+            if (d.Reason != TunedKernelDecisionReason.Tuned && d.Reason != TunedKernelDecisionReason.ReferenceWon)
+                continue;
+            entries.Add(new ProfileEntry
             {
                 Op = d.Op.ToString(),
                 Shape = d.Shape.ToString(),
                 Deterministic = deterministic,
                 Candidate = d.CandidateId,
                 Speedup = double.IsNaN(d.MedianSpeedup) ? 1.0 : Math.Round(d.MedianSpeedup, 3),
-            })
-            .ToList();
+            });
+        }
         return JsonSerializer.Serialize(new ProfileDocument { SchemaVersion = SchemaVersion, Device = device, Entries = entries },
-            new JsonSerializerOptions { WriteIndented = true });
+            s_jsonIndented);
     }
 
     private static KernelId PersistKey(TunedKernelOp op, string device, string poolKey) =>
@@ -131,10 +158,16 @@ public static class TunedKernelProfiles
         return new ShapeProfile(all);
     }
 
-    private static bool DeviceMatches(string pattern, string device) =>
-        pattern.EndsWith("*", StringComparison.Ordinal)
-            ? device.StartsWith(pattern.Substring(0, pattern.Length - 1), StringComparison.Ordinal)
-            : string.Equals(pattern, device, StringComparison.Ordinal);
+    private static bool DeviceMatches(string pattern, string device)
+    {
+        if (pattern.Length > 0 && pattern[pattern.Length - 1] == '*')
+        {
+            int prefixLen = pattern.Length - 1;
+            return device.Length >= prefixLen
+                && string.Compare(device, 0, pattern, 0, prefixLen, StringComparison.Ordinal) == 0;
+        }
+        return string.Equals(pattern, device, StringComparison.Ordinal);
+    }
 
     private static IReadOnlyList<ProfileDocument> LoadShipped()
     {

@@ -35,7 +35,15 @@ public sealed class GraphCompiler
     public GraphCompiler(GpuExecutionOptions options, IEnumerable<IGraphOptimizationPass> passes)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
-        _passes = passes?.OrderBy(p => p.Priority).ToList() ?? new List<IGraphOptimizationPass>();
+        if (passes != null)
+        {
+            _passes = new List<IGraphOptimizationPass>(passes);
+            _passes.Sort(static (a, b) => a.Priority.CompareTo(b.Priority));
+        }
+        else
+        {
+            _passes = new List<IGraphOptimizationPass>();
+        }
     }
 
     /// <summary>
@@ -71,7 +79,7 @@ public sealed class GraphCompiler
         var context = new OptimizationContext(_options, backend);
         context.Statistics.OriginalNodeCount = nodes.Count;
 
-        var sw = Stopwatch.StartNew();
+        long startTicks = Stopwatch.GetTimestamp();
 
         GpuStreamPool? streamPool = null;
         try
@@ -84,30 +92,32 @@ public sealed class GraphCompiler
             }
 
             // Initialize pass statistics
-            foreach (var pass in _passes)
+            for (int i = 0; i < _passes.Count; i++)
             {
+                var pass = _passes[i];
                 context.Statistics.PassStats[pass.Name] = new PassStatistics { PassName = pass.Name };
             }
 
             // Run optimization passes
             var optimizedNodes = nodes;
-            foreach (var pass in _passes)
+            for (int i = 0; i < _passes.Count; i++)
             {
+                var pass = _passes[i];
                 if (!pass.IsEnabled)
                 {
                     continue;
                 }
 
-                var passSw = Stopwatch.StartNew();
+                long passStart = Stopwatch.GetTimestamp();
                 int beforeCount = optimizedNodes.Count;
 
                 optimizedNodes = pass.Apply(optimizedNodes, context);
 
-                passSw.Stop();
+                long passElapsedTicks = Stopwatch.GetTimestamp() - passStart;
 
                 if (context.Statistics.PassStats.TryGetValue(pass.Name, out var stats))
                 {
-                    stats.Duration = passSw.Elapsed;
+                    stats.Duration = TimeSpan.FromTicks((long)(passElapsedTicks * (10_000_000.0 / Stopwatch.Frequency)));
                     if (stats.NodeCountDelta == 0)
                     {
                         stats.NodeCountDelta = optimizedNodes.Count - beforeCount;
@@ -115,14 +125,16 @@ public sealed class GraphCompiler
                 }
             }
 
-            sw.Stop();
+            long totalElapsedTicks = Stopwatch.GetTimestamp() - startTicks;
 
             // Compute final statistics
             context.Statistics.OptimizedNodeCount = optimizedNodes.Count;
-            context.Statistics.OptimizationTime = sw.Elapsed;
+            context.Statistics.OptimizationTime = TimeSpan.FromTicks((long)(totalElapsedTicks * (10_000_000.0 / Stopwatch.Frequency)));
 
-            int originalCost = nodes.Sum(n => n.EstimatedCost);
-            int optimizedCost = optimizedNodes.Sum(n => n.EstimatedCost);
+            int originalCost = 0;
+            for (int i = 0; i < nodes.Count; i++) originalCost += nodes[i].EstimatedCost;
+            int optimizedCost = 0;
+            for (int i = 0; i < optimizedNodes.Count; i++) optimizedCost += optimizedNodes[i].EstimatedCost;
             context.Statistics.EstimatedCostReduction = originalCost > 0
                 ? (double)(originalCost - optimizedCost) / originalCost
                 : 0;
@@ -191,16 +203,19 @@ public sealed class GraphCompiler
     /// <param name="enabled">Whether to enable the pass.</param>
     public void SetPassEnabled(string passName, bool enabled)
     {
-        var pass = _passes.FirstOrDefault(p => p.Name == passName);
-        if (pass != null)
+        for (int i = 0; i < _passes.Count; i++)
         {
-            pass.IsEnabled = enabled;
+            if (_passes[i].Name == passName)
+            {
+                _passes[i].IsEnabled = enabled;
+                return;
+            }
         }
     }
 
     private static List<IGraphOptimizationPass> CreateDefaultPasses(GpuExecutionOptions options)
     {
-        var passes = new List<IGraphOptimizationPass>
+        var passes = new List<IGraphOptimizationPass>(6)
         {
             new DeadCodeEliminationPass { IsEnabled = true },
             new KernelFusionPass { IsEnabled = options.EnableAutoFusion },
@@ -210,6 +225,7 @@ public sealed class GraphCompiler
             new PrefetchPass { IsEnabled = options.EnablePrefetch }
         };
 
-        return passes.OrderBy(p => p.Priority).ToList();
+        passes.Sort(static (a, b) => a.Priority.CompareTo(b.Priority));
+        return passes;
     }
 }

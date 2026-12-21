@@ -139,8 +139,11 @@ public partial class CpuEngine
     // uninitialized memory under a compiled step's fresh allocations, and a first-step loss that changed run to run.
     private static void RealizeOperands<T>(List<Tensor<T>> operands)
     {
-        foreach (var node in operands.Select(operand => operand.LazySource).OfType<ILazyNode>().Where(lazy => !lazy.IsRealized))
-            node.Realize(node.RecordingEngine);
+        for (int i = 0; i < operands.Count; i++)
+        {
+            if (operands[i].LazySource is ILazyNode node && !node.IsRealized)
+                node.Realize(node.RecordingEngine);
+        }
     }
 
     // Realizing the operands also runs the in-place writes they depend on, and the plan runs those again every step:
@@ -149,8 +152,18 @@ public partial class CpuEngine
     // the tensor leaves the trace as the trace found it.
     private static Action SaveOperandWrites<T>(List<Tensor<T>> operands)
     {
+        Stack<ILazyNode>? pending = null;
+        for (int i = 0; i < operands.Count; i++)
+        {
+            if (operands[i].LazySource is ILazyNode lazy && !lazy.IsRealized)
+            {
+                pending ??= new Stack<ILazyNode>(operands.Count);
+                pending.Push(lazy);
+            }
+        }
+        if (pending is null) return static () => { };
+
         var seen = new HashSet<ILazyNode>();
-        var pending = new Stack<ILazyNode>(operands.Select(operand => operand.LazySource).OfType<ILazyNode>());
         var saved = new HashSet<object>();
         var restores = new List<Action>();
         var writes = new List<ILazyNode>();
@@ -165,8 +178,8 @@ public partial class CpuEngine
         if (writes.Count == 0) return static () => { };
         return () =>
         {
-            foreach (var putBack in restores) putBack();
-            foreach (var write in writes) write.IsRealized = false;
+            for (int i = 0; i < restores.Count; i++) restores[i]();
+            for (int i = 0; i < writes.Count; i++) writes[i].IsRealized = false;
         };
     }
 
@@ -334,8 +347,11 @@ public partial class CpuEngine
     {
         const System.Reflection.BindingFlags fields =
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
-        foreach (var field in closure.GetType().GetFields(fields).Where(candidate => !candidate.FieldType.IsValueType))
+        var fieldInfos = closure.GetType().GetFields(fields);
+        for (int i = 0; i < fieldInfos.Length; i++)
         {
+            var field = fieldInfos[i];
+            if (field.FieldType.IsValueType) continue;
             var value = field.GetValue(closure);
             if (value is Tensor<int> indices)
             {
@@ -392,8 +408,10 @@ public partial class CpuEngine
     private protected static Tensor<T>?[] Combine<T>(params IEnumerable<Tensor<T>>[] groups)
     {
         var all = new List<Tensor<T>?>();
-        foreach (var group in groups.Where(g => g is not null))
-            all.AddRange(group);
+        for (int i = 0; i < groups.Length; i++)
+        {
+            if (groups[i] is not null) all.AddRange(groups[i]);
+        }
         return all.ToArray();
     }
 }
