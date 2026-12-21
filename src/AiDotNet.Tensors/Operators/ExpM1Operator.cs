@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 #if NET5_0_OR_GREATER
 using System.Runtime.Intrinsics;
 #endif
@@ -9,33 +10,6 @@ namespace AiDotNet.Tensors.Operators;
 /// <summary>
 /// Implements the exp(x) - 1 function with numerical stability for small x values.
 /// </summary>
-/// <remarks>
-/// <para>
-/// This operator provides optimized implementations of exp(x) - 1 for:
-/// - Scalar float/double (using Math.Exp for accuracy)
-/// - Vector128 (SSE/NEON): 2 doubles or 4 floats
-/// - Vector256 (AVX2): 4 doubles or 8 floats
-/// - Vector512 (AVX-512): 8 doubles or 16 floats
-/// </para>
-/// <para>
-/// <b>Algorithm:</b>
-/// For .NET 7.0+, uses double.ExpM1/float.ExpM1 which provides better numerical stability
-/// for values near zero compared to Math.Exp(x) - 1.
-/// For older frameworks, falls back to Math.Exp(x) - 1.
-/// </para>
-/// <para>
-/// <b>Numerical Stability:</b>
-/// When x is very small, exp(x) is close to 1, and subtracting 1 causes
-/// catastrophic cancellation. ExpM1 avoids this by computing the result
-/// more accurately using Taylor series expansion for small values.
-/// </para>
-/// <para>
-/// <b>Use Cases:</b>
-/// - Loss functions and probability computations where x is near zero
-/// - Gradient calculations in neural networks
-/// - Statistical distributions requiring accurate near-zero computation
-/// </para>
-/// </remarks>
 public readonly struct ExpM1OperatorDouble : IUnaryOperator<double, double>
 {
     /// <summary>
@@ -44,63 +18,124 @@ public readonly struct ExpM1OperatorDouble : IUnaryOperator<double, double>
     /// <param name="x">Input value</param>
     /// <returns>exp(x) - 1 computed with numerical stability for small x</returns>
 #if NET7_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public double Invoke(double x) => double.ExpM1(x);
 #else
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public double Invoke(double x) => Math.Exp(x) - 1.0;
 #endif
 
-#if NET5_0_OR_GREATER
+#if NET8_0_OR_GREATER
+    private const double InvLn2 = 1.44269504088896340736;
+    private const double Ln2Hi = 0.6931471803691238;
+    private const double Ln2Lo = 1.9082149292705877e-10;
+    private const double MaxInput = 709.782712893384;
+    private const double MinInput = -40.0;
+    private const double SmallThreshold = 0.35;
+    private const double C2 = 0.5;
+    private const double C3 = 0.16666666666666666;
+    private const double C4 = 0.041666666666666664;
+    private const double C5 = 0.008333333333333333;
+    private const double C6 = 0.001388888888888889;
+    private const double C7 = 0.0001984126984126984;
+    private const double C8 = 2.48015873015873e-5;
+    private const double C9 = 2.755731922398589e-6;
+    private const double C10 = 2.755731922398589e-7;
+    private const double C11 = 2.505210838544172e-8;
+    private const double C12 = 2.08767569878681e-9;
+    private const double C13 = 1.6059043836821613e-10;
+
     /// <summary>
     /// Computes exp(x) - 1 for a Vector128 of doubles (2 values).
     /// </summary>
-    /// <remarks>
-    /// Uses scalar fallback. Future optimization can add polynomial approximation.
-    /// </remarks>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector128<double> Invoke(Vector128<double> x)
     {
-        Span<double> values = stackalloc double[Vector128<double>.Count];
-        x.CopyTo(values);
+        var isNan = ~Vector128.Equals(x, x);
+        var isOverflow = Vector128.GreaterThan(x, Vector128.Create(MaxInput));
+        var isUnderflow = Vector128.LessThan(x, Vector128.Create(MinInput));
+        var isSmall = Vector128.LessThan(Vector128.Abs(x), Vector128.Create(SmallThreshold));
 
-        for (int i = 0; i < values.Length; i++)
-        {
-#if NET7_0_OR_GREATER
-            values[i] = double.ExpM1(values[i]);
-#else
-            values[i] = Math.Exp(values[i]) - 1.0;
-#endif
-        }
+        var xc = Vector128.Min(Vector128.Max(x, Vector128.Create(MinInput)), Vector128.Create(MaxInput));
+        var k = Vector128.Floor(xc * Vector128.Create(InvLn2) + Vector128.Create(0.5));
+        var r = Vector128.ConditionalSelect(isSmall, x, (xc - k * Vector128.Create(Ln2Hi)) - k * Vector128.Create(Ln2Lo));
 
-        return Vector128.Create(values);
+        var poly = Vector128.Create(C13) * r + Vector128.Create(C12);
+        poly = poly * r + Vector128.Create(C11);
+        poly = poly * r + Vector128.Create(C10);
+        poly = poly * r + Vector128.Create(C9);
+        poly = poly * r + Vector128.Create(C8);
+        poly = poly * r + Vector128.Create(C7);
+        poly = poly * r + Vector128.Create(C6);
+        poly = poly * r + Vector128.Create(C5);
+        poly = poly * r + Vector128.Create(C4);
+        poly = poly * r + Vector128.Create(C3);
+        poly = poly * r + Vector128.Create(C2);
+        var smallRes = r * (Vector128<double>.One + r * poly);
+
+        var ki = Vector128.ConvertToInt64(k);
+        var pow2k = Vector128.ShiftLeft(ki + Vector128.Create(1023L), 52).AsDouble();
+        var largeRes = (Vector128<double>.One + smallRes) * pow2k - Vector128<double>.One;
+
+        var result = Vector128.ConditionalSelect(isSmall, smallRes, largeRes);
+        result = Vector128.ConditionalSelect(isUnderflow, Vector128.Create(-1.0), result);
+        result = Vector128.ConditionalSelect(isOverflow, Vector128.Create(double.PositiveInfinity), result);
+        result = Vector128.ConditionalSelect(isNan, x, result);
+        return result;
     }
 
     /// <summary>
     /// Computes exp(x) - 1 for a Vector256 of doubles (4 values).
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector256<double> Invoke(Vector256<double> x)
     {
-        Span<double> values = stackalloc double[Vector256<double>.Count];
-        x.CopyTo(values);
+        var isNan = ~Vector256.Equals(x, x);
+        var isOverflow = Vector256.GreaterThan(x, Vector256.Create(MaxInput));
+        var isUnderflow = Vector256.LessThan(x, Vector256.Create(MinInput));
+        var isSmall = Vector256.LessThan(Vector256.Abs(x), Vector256.Create(SmallThreshold));
 
-        for (int i = 0; i < values.Length; i++)
-        {
-#if NET7_0_OR_GREATER
-            values[i] = double.ExpM1(values[i]);
-#else
-            values[i] = Math.Exp(values[i]) - 1.0;
-#endif
-        }
+        var xc = Vector256.Min(Vector256.Max(x, Vector256.Create(MinInput)), Vector256.Create(MaxInput));
+        var k = Vector256.Floor(xc * Vector256.Create(InvLn2) + Vector256.Create(0.5));
+        var r = Vector256.ConditionalSelect(isSmall, x, (xc - k * Vector256.Create(Ln2Hi)) - k * Vector256.Create(Ln2Lo));
 
-        return Vector256.Create(values);
+        var poly = Vector256.Create(C13) * r + Vector256.Create(C12);
+        poly = poly * r + Vector256.Create(C11);
+        poly = poly * r + Vector256.Create(C10);
+        poly = poly * r + Vector256.Create(C9);
+        poly = poly * r + Vector256.Create(C8);
+        poly = poly * r + Vector256.Create(C7);
+        poly = poly * r + Vector256.Create(C6);
+        poly = poly * r + Vector256.Create(C5);
+        poly = poly * r + Vector256.Create(C4);
+        poly = poly * r + Vector256.Create(C3);
+        poly = poly * r + Vector256.Create(C2);
+        var smallRes = r * (Vector256<double>.One + r * poly);
+
+        var ki = Vector256.ConvertToInt64(k);
+        var pow2k = Vector256.ShiftLeft(ki + Vector256.Create(1023L), 52).AsDouble();
+        var largeRes = (Vector256<double>.One + smallRes) * pow2k - Vector256<double>.One;
+
+        var result = Vector256.ConditionalSelect(isSmall, smallRes, largeRes);
+        result = Vector256.ConditionalSelect(isUnderflow, Vector256.Create(-1.0), result);
+        result = Vector256.ConditionalSelect(isOverflow, Vector256.Create(double.PositiveInfinity), result);
+        result = Vector256.ConditionalSelect(isNan, x, result);
+        return result;
     }
 
     /// <summary>
     /// Computes exp(x) - 1 for a Vector512 of doubles (8 values).
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector512<double> Invoke(Vector512<double> x)
     {
-        Span<double> values = stackalloc double[Vector512<double>.Count];
+        return Vector512.Create(Invoke(x.GetLower()), Invoke(x.GetUpper()));
+    }
+#elif NET5_0_OR_GREATER
+    public Vector128<double> Invoke(Vector128<double> x)
+    {
+        Span<double> values = stackalloc double[Vector128<double>.Count];
         x.CopyTo(values);
-
         for (int i = 0; i < values.Length; i++)
         {
 #if NET7_0_OR_GREATER
@@ -109,7 +144,36 @@ public readonly struct ExpM1OperatorDouble : IUnaryOperator<double, double>
             values[i] = Math.Exp(values[i]) - 1.0;
 #endif
         }
+        return Vector128.Create(values);
+    }
 
+    public Vector256<double> Invoke(Vector256<double> x)
+    {
+        Span<double> values = stackalloc double[Vector256<double>.Count];
+        x.CopyTo(values);
+        for (int i = 0; i < values.Length; i++)
+        {
+#if NET7_0_OR_GREATER
+            values[i] = double.ExpM1(values[i]);
+#else
+            values[i] = Math.Exp(values[i]) - 1.0;
+#endif
+        }
+        return Vector256.Create(values);
+    }
+
+    public Vector512<double> Invoke(Vector512<double> x)
+    {
+        Span<double> values = stackalloc double[Vector512<double>.Count];
+        x.CopyTo(values);
+        for (int i = 0; i < values.Length; i++)
+        {
+#if NET7_0_OR_GREATER
+            values[i] = double.ExpM1(values[i]);
+#else
+            values[i] = Math.Exp(values[i]) - 1.0;
+#endif
+        }
         return Vector512.Create(values);
     }
 #endif
@@ -126,60 +190,103 @@ public readonly struct ExpM1OperatorFloat : IUnaryOperator<float, float>
     /// <param name="x">Input value</param>
     /// <returns>exp(x) - 1 computed with numerical stability for small x</returns>
 #if NET7_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public float Invoke(float x) => float.ExpM1(x);
 #else
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public float Invoke(float x) => MathF.Exp(x) - 1.0f;
 #endif
 
-#if NET5_0_OR_GREATER
+#if NET8_0_OR_GREATER
+    private const float InvLn2 = 1.44269504f;
+    private const float Ln2Hi = 0.693115234375f;
+    private const float Ln2Lo = 3.194618329871446e-5f;
+    private const float MaxInput = 88.722839f;
+    private const float MinInput = -18.0f;
+    private const float SmallThreshold = 0.35f;
+    private const float C2 = 0.5f;
+    private const float C3 = 0.16666667f;
+    private const float C4 = 0.041666668f;
+    private const float C5 = 0.008333334f;
+    private const float C6 = 0.0013888889f;
+
     /// <summary>
     /// Computes exp(x) - 1 for a Vector128 of floats (4 values).
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector128<float> Invoke(Vector128<float> x)
     {
-        Span<float> values = stackalloc float[Vector128<float>.Count];
-        x.CopyTo(values);
+        var isNan = ~Vector128.Equals(x, x);
+        var isOverflow = Vector128.GreaterThan(x, Vector128.Create(MaxInput));
+        var isUnderflow = Vector128.LessThan(x, Vector128.Create(MinInput));
+        var isSmall = Vector128.LessThan(Vector128.Abs(x), Vector128.Create(SmallThreshold));
 
-        for (int i = 0; i < values.Length; i++)
-        {
-#if NET7_0_OR_GREATER
-            values[i] = float.ExpM1(values[i]);
-#else
-            values[i] = MathF.Exp(values[i]) - 1.0f;
-#endif
-        }
+        var xc = Vector128.Min(Vector128.Max(x, Vector128.Create(MinInput)), Vector128.Create(MaxInput));
+        var k = Vector128.Floor(xc * Vector128.Create(InvLn2) + Vector128.Create(0.5f));
+        var r = Vector128.ConditionalSelect(isSmall, x, (xc - k * Vector128.Create(Ln2Hi)) - k * Vector128.Create(Ln2Lo));
 
-        return Vector128.Create(values);
+        var poly = Vector128.Create(C6) * r + Vector128.Create(C5);
+        poly = poly * r + Vector128.Create(C4);
+        poly = poly * r + Vector128.Create(C3);
+        poly = poly * r + Vector128.Create(C2);
+        var smallRes = r * (Vector128<float>.One + r * poly);
+
+        var ki = Vector128.ConvertToInt32(k);
+        var pow2k = Vector128.ShiftLeft(ki + Vector128.Create(127), 23).AsSingle();
+        var largeRes = (Vector128<float>.One + smallRes) * pow2k - Vector128<float>.One;
+
+        var result = Vector128.ConditionalSelect(isSmall, smallRes, largeRes);
+        result = Vector128.ConditionalSelect(isUnderflow, Vector128.Create(-1.0f), result);
+        result = Vector128.ConditionalSelect(isOverflow, Vector128.Create(float.PositiveInfinity), result);
+        result = Vector128.ConditionalSelect(isNan, x, result);
+        return result;
     }
 
     /// <summary>
     /// Computes exp(x) - 1 for a Vector256 of floats (8 values).
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector256<float> Invoke(Vector256<float> x)
     {
-        Span<float> values = stackalloc float[Vector256<float>.Count];
-        x.CopyTo(values);
+        var isNan = ~Vector256.Equals(x, x);
+        var isOverflow = Vector256.GreaterThan(x, Vector256.Create(MaxInput));
+        var isUnderflow = Vector256.LessThan(x, Vector256.Create(MinInput));
+        var isSmall = Vector256.LessThan(Vector256.Abs(x), Vector256.Create(SmallThreshold));
 
-        for (int i = 0; i < values.Length; i++)
-        {
-#if NET7_0_OR_GREATER
-            values[i] = float.ExpM1(values[i]);
-#else
-            values[i] = MathF.Exp(values[i]) - 1.0f;
-#endif
-        }
+        var xc = Vector256.Min(Vector256.Max(x, Vector256.Create(MinInput)), Vector256.Create(MaxInput));
+        var k = Vector256.Floor(xc * Vector256.Create(InvLn2) + Vector256.Create(0.5f));
+        var r = Vector256.ConditionalSelect(isSmall, x, (xc - k * Vector256.Create(Ln2Hi)) - k * Vector256.Create(Ln2Lo));
 
-        return Vector256.Create(values);
+        var poly = Vector256.Create(C6) * r + Vector256.Create(C5);
+        poly = poly * r + Vector256.Create(C4);
+        poly = poly * r + Vector256.Create(C3);
+        poly = poly * r + Vector256.Create(C2);
+        var smallRes = r * (Vector256<float>.One + r * poly);
+
+        var ki = Vector256.ConvertToInt32(k);
+        var pow2k = Vector256.ShiftLeft(ki + Vector256.Create(127), 23).AsSingle();
+        var largeRes = (Vector256<float>.One + smallRes) * pow2k - Vector256<float>.One;
+
+        var result = Vector256.ConditionalSelect(isSmall, smallRes, largeRes);
+        result = Vector256.ConditionalSelect(isUnderflow, Vector256.Create(-1.0f), result);
+        result = Vector256.ConditionalSelect(isOverflow, Vector256.Create(float.PositiveInfinity), result);
+        result = Vector256.ConditionalSelect(isNan, x, result);
+        return result;
     }
 
     /// <summary>
     /// Computes exp(x) - 1 for a Vector512 of floats (16 values).
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector512<float> Invoke(Vector512<float> x)
     {
-        Span<float> values = stackalloc float[Vector512<float>.Count];
+        return Vector512.Create(Invoke(x.GetLower()), Invoke(x.GetUpper()));
+    }
+#elif NET5_0_OR_GREATER
+    public Vector128<float> Invoke(Vector128<float> x)
+    {
+        Span<float> values = stackalloc float[Vector128<float>.Count];
         x.CopyTo(values);
-
         for (int i = 0; i < values.Length; i++)
         {
 #if NET7_0_OR_GREATER
@@ -188,7 +295,36 @@ public readonly struct ExpM1OperatorFloat : IUnaryOperator<float, float>
             values[i] = MathF.Exp(values[i]) - 1.0f;
 #endif
         }
+        return Vector128.Create(values);
+    }
 
+    public Vector256<float> Invoke(Vector256<float> x)
+    {
+        Span<float> values = stackalloc float[Vector256<float>.Count];
+        x.CopyTo(values);
+        for (int i = 0; i < values.Length; i++)
+        {
+#if NET7_0_OR_GREATER
+            values[i] = float.ExpM1(values[i]);
+#else
+            values[i] = MathF.Exp(values[i]) - 1.0f;
+#endif
+        }
+        return Vector256.Create(values);
+    }
+
+    public Vector512<float> Invoke(Vector512<float> x)
+    {
+        Span<float> values = stackalloc float[Vector512<float>.Count];
+        x.CopyTo(values);
+        for (int i = 0; i < values.Length; i++)
+        {
+#if NET7_0_OR_GREATER
+            values[i] = float.ExpM1(values[i]);
+#else
+            values[i] = MathF.Exp(values[i]) - 1.0f;
+#endif
+        }
         return Vector512.Create(values);
     }
 #endif
