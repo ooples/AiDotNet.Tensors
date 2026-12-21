@@ -313,11 +313,19 @@ public static class BFloat16Kernels
             {
                 var v = Bf16ToFloatX8(ref Unsafe.Add(ref xRef, i));
                 var s = SimdKernels.FastSigmoid256(v);
-                // FastSigmoid256 clamps its exponent at 87, so sigmoid bottoms out near 1.65e-38 instead of 0 and
-                // v * s stays visibly nonzero for huge negative v. Saturate that range to v * 0, the scalar limit.
-                var prod = Avx.BlendVariable(Avx.Multiply(v, s), Avx.Multiply(v, Vector256<float>.Zero),
-                    Avx.CompareLessThan(v, Vector256.Create(-87f)));
-                FloatX8ToBf16(prod, dst.Slice(i, 8));
+                // FastSigmoid256 clamps its exponent at 87, so below that it no longer tracks the sigmoid (it bottoms
+                // out near 1.65e-38). Blocks with such lanes use the scalar formula, which keeps the tiny results
+                // BF16 can represent and returns zero once exp overflows.
+                if (Avx.MoveMask(Avx.CompareLessThan(v, Vector256.Create(-87f))) != 0)
+                {
+                    for (int l = 0; l < 8; l++)
+                    {
+                        float vl = (float)x[i + l];
+                        dst[i + l] = BFloat16.FromFloat(vl * (1f / (1f + MathF.Exp(-vl))));
+                    }
+                    continue;
+                }
+                FloatX8ToBf16(Avx.Multiply(v, s), dst.Slice(i, 8));
             }
         }
         for (; i < n; i++)

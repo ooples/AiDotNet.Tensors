@@ -273,7 +273,7 @@ public class BitOperations : INumericOperations<Bit>
     /// <summary>Dot product = count of positions where both are True.</summary>
     public Bit Dot(ReadOnlySpan<Bit> x, ReadOnlySpan<Bit> y)
     {
-        if (y.Length < x.Length) throw new ArgumentException("y must be at least as long as x.", nameof(y));
+        if (y.Length != x.Length) throw new ArgumentException("x and y must have the same length.", nameof(y));
         var xb = MemoryMarshal.AsBytes(x);
         var yb = MemoryMarshal.AsBytes(y);
         int len = xb.Length;

@@ -56,6 +56,8 @@ public sealed class CpuGeneralAndServingWave53ReviewTests
         Assert.Throws<ArgumentException>(() => bools.Multiply(x, x, new bool[n - 1]));
         Assert.Throws<ArgumentException>(() => bools.Negate(x, new bool[n - 1]));
         Assert.Throws<ArgumentException>(() => bools.Dot(x, new bool[n - 1]));
+        Assert.Throws<ArgumentException>(() => bools.Dot(x, new bool[n + 1]));
+        Assert.Throws<ArgumentException>(() => bits.Dot(bx, new Bit[n + 1]));
     }
 
     [Fact]
@@ -72,6 +74,17 @@ public sealed class CpuGeneralAndServingWave53ReviewTests
         SmoothQuant.ApplyToActivations(act, batch: 2, inC: 1, smoothingFactor: new[] { 1e-40f });
         Assert.Equal(1f, act[0], 3);
         Assert.Equal(1f, act[1], 3);
+    }
+
+    [Fact]
+    public void SmoothQuant_ApplyToActivations_ProductOverflow_DividesDirectly()
+    {
+        var act = new[] { 3.57730144e31f, 3.57730144e31f };
+        SmoothQuant.ApplyToActivations(act, batch: 2, inC: 1, smoothingFactor: new[] { 1.05127448e-7f });
+        float expected = 3.57730144e31f / 1.05127448e-7f;
+        Assert.False(float.IsInfinity(act[0]));
+        Assert.Equal(expected, act[0]);
+        Assert.Equal(expected, act[1]);
     }
 
     [Fact]
@@ -219,6 +232,14 @@ public sealed class CpuGeneralAndServingWave53ReviewTests
         var dst = new BFloat16[9];
         BFloat16Kernels.Silu(x, dst);
         for (int i = 0; i < dst.Length; i++) Assert.Equal(0f, (float)dst[i]);
+
+        // Just below the sigmoid approximation's clamp the scalar result is tiny but representable; every lane
+        // (vector block and tail) must keep it.
+        for (int i = 0; i < x.Length; i++) x[i] = BFloat16.FromFloat(-88f);
+        BFloat16Kernels.Silu(x, dst);
+        float tail = (float)dst[8];
+        Assert.True(tail < 0f, $"scalar tail {tail}");
+        for (int i = 0; i < dst.Length; i++) Assert.Equal(tail, (float)dst[i]);
     }
 
     [Fact]

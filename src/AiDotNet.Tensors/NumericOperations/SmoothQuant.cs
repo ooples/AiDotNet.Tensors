@@ -297,6 +297,26 @@ public static class SmoothQuant
                 return;
             }
         }
+        // A normal reciprocal above 1 can still overflow x * (1/s) where x / s is finite (3.6e31 * 9.5e6). The
+        // product of two floats is exact in double, so one absmax pass decides whether any element could.
+        double maxInv = 0;
+        for (int j = 0; j < invS.Length; j++) maxInv = Math.Max(maxInv, Math.Abs((double)invS[j]));
+        if (maxInv > 1.0)
+        {
+            float absMax = 0f;
+            var all = activations.Slice(0, batch * inC);
+            for (int k = 0; k < all.Length; k++)
+            {
+                float a = Math.Abs(all[k]);
+                if (a > absMax && !float.IsInfinity(a)) absMax = a;
+            }
+            if ((double)absMax * maxInv > float.MaxValue)
+            {
+                for (int b = 0; b < batch; b++)
+                    DivideRowInPlace(activations.Slice(b * inC, inC), inC, smoothingFactor);
+                return;
+            }
+        }
         MultiplyRowsInPlace(activations, batch, inC, invS);
     }
 
