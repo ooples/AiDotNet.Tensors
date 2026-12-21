@@ -395,7 +395,9 @@ public static class SavedTensorRecipes
             ref float r = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(data);
             int simdLen = len & ~7;
             for (; i < simdLen; i += 8)
-                vMax = Avx.Max(vMax, Avx.And(Vector256.LoadUnsafe(ref r, (nuint)i), absMask));
+                // MAXPS returns its second operand when either is NaN, so keeping vMax second skips NaN lanes
+                // exactly like the scalar `v > absMax` scan below.
+                vMax = Avx.Max(Avx.And(Vector256.LoadUnsafe(ref r, (nuint)i), absMask), vMax);
             var v128 = Sse.Max(vMax.GetLower(), vMax.GetUpper());
             v128 = Sse.Max(v128, Sse.MoveHighToLow(v128, v128));
             v128 = Sse.Max(v128, Sse.Shuffle(v128, v128, 0x55));

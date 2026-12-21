@@ -1653,7 +1653,8 @@ internal static class FusedOptimizer
             for (; i < simdLen; i += 8)
             {
                 var g = Avx.LoadVector256(grad + i);
-                var vNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(v + i), Avx.Multiply(v1mRho, Avx.Multiply(g, g)));
+                // ((1-rho)*g)*g, the scalar tail's order: squaring g first overflows a decade sooner.
+                var vNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(v + i), Avx.Multiply(Avx.Multiply(v1mRho, g), g));
                 Avx.Store(v + i, vNew);
                 var gAvgNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(gradAvg + i), Avx.Multiply(v1mRho, g));
                 Avx.Store(gradAvg + i, gAvgNew);

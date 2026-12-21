@@ -972,14 +972,9 @@ public static class CpuFusedOperations
         float epsilon,
         FusedActivationType activation)
     {
-        if (input.Length < batchSize * featureSize)
-            throw new ArgumentException("Input size mismatch", nameof(input));
-        if (gamma.Length < featureSize)
-            throw new ArgumentException("Gamma size mismatch", nameof(gamma));
-        if (beta.Length < featureSize)
-            throw new ArgumentException("Beta size mismatch", nameof(beta));
-        if (output.Length < batchSize * featureSize)
-            throw new ArgumentException("Output size mismatch", nameof(output));
+        ValidateRowBuffers(batchSize, featureSize, input, nameof(input), output, nameof(output));
+        ValidateParamBuffer(gamma, nameof(gamma), featureSize);
+        ValidateParamBuffer(beta, nameof(beta), featureSize);
 
         if (batchSize >= 4)
         {
@@ -1192,6 +1187,12 @@ public static class CpuFusedOperations
         int featureSize,
         float epsilon)
     {
+        // The row kernels write through raw pointers, so every buffer is checked up front.
+        ValidateRowBuffers(batchSize, featureSize, input, nameof(input), output, nameof(output));
+        ValidateRowBuffers(batchSize, featureSize, residual, nameof(residual), output, nameof(output));
+        ValidateParamBuffer(gamma, nameof(gamma), featureSize);
+        ValidateParamBuffer(beta, nameof(beta), featureSize);
+
         if (batchSize >= 4)
         {
             CpuParallelSettings.ParallelForOrSerial(0, batchSize, (long)batchSize * featureSize, b =>
@@ -1339,6 +1340,23 @@ public static class CpuFusedOperations
 
     #region Fused Softmax (Attention)
 
+    private static void ValidateRowBuffers(int rows, int cols, float[] input, string inputName, float[] output, string outputName)
+    {
+        if (input is null) throw new ArgumentNullException(inputName);
+        if (output is null) throw new ArgumentNullException(outputName);
+        if (rows < 0) throw new ArgumentOutOfRangeException(nameof(rows), "Row count must be non-negative.");
+        if (cols < 0) throw new ArgumentOutOfRangeException(nameof(cols), "Row length must be non-negative.");
+        long total = (long)rows * cols;
+        if (input.Length < total) throw new ArgumentException($"{inputName} must hold at least {total} elements.", inputName);
+        if (output.Length < total) throw new ArgumentException($"{outputName} must hold at least {total} elements.", outputName);
+    }
+
+    private static void ValidateParamBuffer(float[] parameter, string name, int featureSize)
+    {
+        if (parameter is null) throw new ArgumentNullException(name);
+        if (parameter.Length < featureSize) throw new ArgumentException($"{name} must hold at least {featureSize} elements.", name);
+    }
+
     /// <summary>
     /// Performs fused scaled softmax for attention: softmax(x / sqrt(d)).
     /// Single pass with numerical stability (max subtraction).
@@ -1355,6 +1373,9 @@ public static class CpuFusedOperations
         int seqLen,
         float scale)
     {
+        // The row kernel writes through raw pointers, so both buffers are checked up front.
+        ValidateRowBuffers(batchSize, seqLen, input, nameof(input), output, nameof(output));
+
         if (batchSize >= 4)
         {
             CpuParallelSettings.ParallelForOrSerial(0, batchSize, (long)batchSize * seqLen * seqLen, b =>
@@ -1408,13 +1429,14 @@ public static class CpuFusedOperations
                     if (val > maxVal) maxVal = val;
                 }
 
-                // Pass 2: Compute exp(x * scale - maxVal) and sum
-                var vNegMax = Vector256.Create(-maxVal);
+                // Pass 2: Compute exp(x * scale - maxVal) and sum. Round x * scale before subtracting, as the max
+                // pass and the scalar tail do; an FMA here shifts every lane by the rounding of x * scale.
+                var vMaxVal = Vector256.Create(maxVal);
                 var vSum = Vector256<float>.Zero;
                 i = 0;
                 for (; i < simdLen; i += 8)
                 {
-                    var shifted = Fma.MultiplyAdd(Avx.LoadVector256(pIn + i), vScale, vNegMax);
+                    var shifted = Avx.Subtract(Avx.Multiply(Avx.LoadVector256(pIn + i), vScale), vMaxVal);
                     var expV = SimdKernels.FastExp256ForSoftmax(shifted);
                     Avx.Store(pOut + i, expV);
                     vSum = Avx.Add(vSum, expV);

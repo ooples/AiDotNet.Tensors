@@ -71,12 +71,9 @@ public static class SmoothQuant
             {
                 float ax = Math.Max(activationAbsMax[j], eps);
                 float wx = Math.Max(weightAbsMax[j], eps);
-                // s_j = sqrt(ax / wx) avoids two Math.Pow calls on the default LLM path.
-#if NET5_0_OR_GREATER
-                float v = MathF.Sqrt(ax / wx);
-#else
+                // s_j = sqrt(ax / wx) avoids two Math.Pow calls on the default LLM path. The ratio stays in double:
+                // a float ax / wx overflows (1e38 / 1e-5) where the clamped result is still finite.
                 float v = (float)Math.Sqrt((double)ax / wx);
-#endif
                 if (float.IsNaN(v) || float.IsInfinity(v)) v = 1f;
                 if (v < eps) v = eps;
                 else if (v > inv) v = inv;
@@ -192,7 +189,7 @@ public static class SmoothQuant
         {
             Span<float> invS = stackalloc float[inC];
             ComputeReciprocals(smoothingFactor, invS);
-            MultiplyRowsInPlace(activations, batch, inC, invS);
+            ScaleRowsInPlace(activations, batch, inC, smoothingFactor, invS);
         }
         else
         {
@@ -201,7 +198,7 @@ public static class SmoothQuant
             {
                 Span<float> invS = rented.AsSpan(0, inC);
                 ComputeReciprocals(smoothingFactor, invS);
-                MultiplyRowsInPlace(activations, batch, inC, invS);
+                ScaleRowsInPlace(activations, batch, inC, smoothingFactor, invS);
             }
             finally
             {
@@ -283,6 +280,24 @@ public static class SmoothQuant
         }
         for (; j < n; j++)
             dst[j] = 1f / src[j];
+    }
+
+    // Multiplies by the precomputed reciprocals when every one is a normal float; a factor whose reciprocal
+    // overflows or goes subnormal (|s| near float.MinValue or float.MaxValue) loses the quotient, so those
+    // batches divide directly, exactly like the single-row path.
+    private static void ScaleRowsInPlace(Span<float> activations, int batch, int inC, ReadOnlySpan<float> smoothingFactor, ReadOnlySpan<float> invS)
+    {
+        for (int j = 0; j < invS.Length; j++)
+        {
+            float r = Math.Abs(invS[j]);
+            if (float.IsNaN(r) || float.IsInfinity(r) || (r != 0f && r < 1.17549435e-38f))
+            {
+                for (int b = 0; b < batch; b++)
+                    DivideRowInPlace(activations.Slice(b * inC, inC), inC, smoothingFactor);
+                return;
+            }
+        }
+        MultiplyRowsInPlace(activations, batch, inC, invS);
     }
 
     private static void DivideRowInPlace(Span<float> row, int cols, ReadOnlySpan<float> denom)

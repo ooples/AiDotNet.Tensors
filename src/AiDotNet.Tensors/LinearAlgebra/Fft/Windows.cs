@@ -198,6 +198,12 @@ public static class Windows
         return result;
     }
 
+    // offset * (1 / width), except when the reciprocal overflows (a subnormal width): then offset / width, so the
+    // zero offset at the center still gives 0 rather than 0 * Inf = NaN.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static double ScaleOffset(double offset, double inverseWidth, double width)
+        => double.IsInfinity(inverseWidth) ? offset / width : offset * inverseWidth;
+
     /// <summary>
     /// Gaussian window: <c>w[n] = exp(−½ · ((n − (M/2)) / std)²)</c>. The
     /// <paramref name="std"/> parameter controls the width; smaller values
@@ -219,7 +225,7 @@ public static class Windows
             var dst = Unsafe.As<T[], float[]>(ref data);
             for (int i = 0; i < length; i++)
             {
-                double d = (i - mid) * invStd;
+                double d = ScaleOffset(i - mid, invStd, std);
                 dst[i] = (float)Math.Exp(-0.5 * d * d);
             }
         }
@@ -228,7 +234,7 @@ public static class Windows
             var dst = Unsafe.As<T[], double[]>(ref data);
             for (int i = 0; i < length; i++)
             {
-                double d = (i - mid) * invStd;
+                double d = ScaleOffset(i - mid, invStd, std);
                 dst[i] = Math.Exp(-0.5 * d * d);
             }
         }
@@ -237,7 +243,7 @@ public static class Windows
             var ops = MathHelper.GetNumericOperations<T>();
             for (int i = 0; i < length; i++)
             {
-                double d = (i - mid) * invStd;
+                double d = ScaleOffset(i - mid, invStd, std);
                 data[i] = ConvertFromDouble(ops, Math.Exp(-0.5 * d * d));
             }
         }
@@ -269,19 +275,19 @@ public static class Windows
         {
             var dst = Unsafe.As<T[], float[]>(ref data);
             for (int i = 0; i < length; i++)
-                dst[i] = (float)Math.Exp(Math.Abs(i - c) * negInvTau);
+                dst[i] = (float)Math.Exp(ScaleOffset(Math.Abs(i - c), negInvTau, -tau));
         }
         else if (typeof(T) == typeof(double))
         {
             var dst = Unsafe.As<T[], double[]>(ref data);
             for (int i = 0; i < length; i++)
-                dst[i] = Math.Exp(Math.Abs(i - c) * negInvTau);
+                dst[i] = Math.Exp(ScaleOffset(Math.Abs(i - c), negInvTau, -tau));
         }
         else
         {
             var ops = MathHelper.GetNumericOperations<T>();
             for (int i = 0; i < length; i++)
-                data[i] = ConvertFromDouble(ops, Math.Exp(Math.Abs(i - c) * negInvTau));
+                data[i] = ConvertFromDouble(ops, Math.Exp(ScaleOffset(Math.Abs(i - c), negInvTau, -tau)));
         }
         return result;
     }

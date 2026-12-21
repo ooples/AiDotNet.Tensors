@@ -157,8 +157,12 @@ public static class FusedDequantMatmulKernels
         float aScale = aVal * scale;
         // Preserve exact aVal * (w * scale) semantics if aVal * scale overflows/underflows
         // (e.g. huge aVal * scale with zero weights must yield 0, not Inf * 0 = NaN).
-        bool safeFusedScale = aScale != 0f && !float.IsInfinity(aScale) && !float.IsNaN(aScale);
-        if (aVal == 0f && !float.IsInfinity(scale) && !float.IsNaN(scale)) return;
+        // Reassociating to (aVal * scale) * w, or skipping a zero activation, is exact-enough only while every
+        // dequantized weight w * scale is finite (|w| <= 128 for int8); otherwise keep aVal * (w * scale), which
+        // yields the Inf/NaN the unfused product does.
+        bool weightScaleFinite = Math.Abs(scale) <= float.MaxValue / 128f;
+        bool safeFusedScale = weightScaleFinite && aScale != 0f && !float.IsInfinity(aScale) && !float.IsNaN(aScale);
+        if (aVal == 0f && weightScaleFinite) return;
         int j = 0;
         if (Avx2.IsSupported && len >= 8)
         {
@@ -338,8 +342,12 @@ public static class FusedDequantMatmulKernels
     {
         if (len <= 0) return;
         float aScale = aVal * scale;
-        bool safeFusedScale = aScale != 0f && !float.IsInfinity(aScale) && !float.IsNaN(aScale);
-        if (aVal == 0f && !float.IsInfinity(scale) && !float.IsNaN(scale)) return;
+        // Reassociating to (aVal * scale) * w, or skipping a zero activation, is exact-enough only while every
+        // dequantized weight w * scale is finite (|w| <= 8 for int4); otherwise keep aVal * (w * scale), which
+        // yields the Inf/NaN the unfused product does.
+        bool weightScaleFinite = Math.Abs(scale) <= float.MaxValue / 8f;
+        bool safeFusedScale = weightScaleFinite && aScale != 0f && !float.IsInfinity(aScale) && !float.IsNaN(aScale);
+        if (aVal == 0f && weightScaleFinite) return;
 
         // Align flatStart to an even nibble boundary so each byte holds two consecutive elements.
         if ((flatStart & 1) != 0)

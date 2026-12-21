@@ -195,8 +195,8 @@ public static class BFloat16Kernels
                 int aRow = i * aRowStride;
                 for (int kk = 0; kk < k; kk++)
                 {
+                    // No zero-activation skip: 0 * NaN/Inf weights must still produce NaN, as the scalar product does.
                     float aVal = (float)a[aRow + kk];
-                    if (aVal == 0f) continue;
                     int bRow = kk * bRowStride;
                     int j = 0;
                     if (useAvx2 && n >= 8)
@@ -313,7 +313,11 @@ public static class BFloat16Kernels
             {
                 var v = Bf16ToFloatX8(ref Unsafe.Add(ref xRef, i));
                 var s = SimdKernels.FastSigmoid256(v);
-                FloatX8ToBf16(Avx.Multiply(v, s), dst.Slice(i, 8));
+                // FastSigmoid256 clamps its exponent at 87, so sigmoid bottoms out near 1.65e-38 instead of 0 and
+                // v * s stays visibly nonzero for huge negative v. Saturate that range to v * 0, the scalar limit.
+                var prod = Avx.BlendVariable(Avx.Multiply(v, s), Avx.Multiply(v, Vector256<float>.Zero),
+                    Avx.CompareLessThan(v, Vector256.Create(-87f)));
+                FloatX8ToBf16(prod, dst.Slice(i, 8));
             }
         }
         for (; i < n; i++)

@@ -98,6 +98,10 @@ public static class EinsumPathOptimizer
 
     private static long ProductOfMaskSizes(ulong mask, ReadOnlySpan<long> bitSizes)
     {
+        // An empty dimension makes the product zero whatever the others are; find it before the checked
+        // multiply, which would otherwise overflow on large sizes visited earlier.
+        for (ulong m = mask; m != 0UL; m &= m - 1UL)
+            if (bitSizes[TrailingZeroCount64(m)] == 0L) return 0L;
         long p = 1L;
         while (mask != 0UL)
         {
