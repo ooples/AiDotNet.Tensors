@@ -1027,7 +1027,7 @@ jobs:
         $failed = @()
         foreach ($dump in $dumps) {
           Write-Output "::group::$($dump.Name)"
-          & "$tools/dotnet-dump" analyze $dump.FullName -c "clrthreads" -c "clrstack -all" -c "exit"
+          & "$tools/dotnet-dump" analyze $dump.FullName -c "clrthreads" -c "syncblk" -c "clrstack -all" -c "exit"
           $code = $LASTEXITCODE
           Write-Output "::endgroup::"
           if ($code -ne 0) { $failed += $dump.Name; Write-Output "::error::dotnet-dump analyze failed ($code) on $($dump.Name)." }
