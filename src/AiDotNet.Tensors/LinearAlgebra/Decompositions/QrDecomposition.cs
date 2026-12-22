@@ -15,6 +15,10 @@ namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
 /// </summary>
 internal static class QrDecomposition
 {
+    // Within these bounds the squares of a column neither underflow nor overflow.
+    private const double SafeMinimum = 1e-140;
+    private const double SafeMaximum = 1e140;
+
     internal static (Tensor<T> Q, Tensor<T> R) Compute<T>(Tensor<T> input, string mode)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
@@ -108,17 +112,32 @@ internal static class QrDecomposition
         {
             int colLen = m - j;
             int vOff = j * m;
-            double norm2 = 0;
+            double largest = 0;
+            bool anyBelow = false;
             for (int i = 0; i < colLen; i++)
             {
                 double val = aD[(j + i) * n + j];
                 vsFlat[vOff + i] = val;
-                norm2 += val * val;
+                largest = Math.Max(largest, Math.Abs(val));
+                anyBelow |= i > 0 && val != 0.0;
             }
+
+            // As LAPACK's ?larfg: a column that is already zero below the diagonal stays as it is, sign included.
+            if (!anyBelow)
+            {
+                betas[j] = 0.0;
+                continue;
+            }
+
+            // Only the direction of v matters, so a column whose squares would underflow or overflow is scaled first.
+            if (largest < SafeMinimum || largest > SafeMaximum)
+                for (int i = 0; i < colLen; i++) vsFlat[vOff + i] /= largest;
+
+            double norm2 = 0;
+            for (int i = 0; i < colLen; i++) norm2 += vsFlat[vOff + i] * vsFlat[vOff + i];
             double norm = Math.Sqrt(norm2);
             double v0 = vsFlat[vOff];
-            double alpha = -Math.Sign(v0) * norm;
-            if (v0 == 0.0 && alpha == 0.0) alpha = norm; // edge case
+            double alpha = v0 >= 0.0 ? -norm : norm;
             vsFlat[vOff] = v0 - alpha;
             double vNorm2 = 0;
             for (int i = 0; i < colLen; i++)

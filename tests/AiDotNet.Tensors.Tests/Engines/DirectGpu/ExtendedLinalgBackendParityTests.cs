@@ -293,7 +293,15 @@ public sealed class ExtendedLinalgBackendParityTests
         foreach (var (m, n) in new[] { (4, 4), (6, 3), (3, 6), (16, 16) })
         {
             int k = Math.Min(m, n);
-            var a = new Tensor<float>(Random(Batch * m * n, 71 + m * 10 + n), new[] { Batch, m, n });
+            float[] values = Random(Batch * m * n, 71 + m * 10 + n);
+
+            // The second matrix is already upper triangular, which leaves it as it is. The third starts with a zero,
+            // and the squares of its entries underflow.
+            for (int i = 0; i < m; i++)
+                for (int j = 0; j < Math.Min(i, n); j++) values[m * n + i * n + j] = 0f;
+            values[2 * m * n] = 0f;
+            for (int i = 0; i < m * n; i++) values[2 * m * n + i] *= 1e-25f;
+            var a = new Tensor<float>(values, new[] { Batch, m, n });
             var (q, r) = QrDecomposition.Compute(a, "reduced");
             using var aBuf = backend.AllocateBuffer(a.GetDataArray());
             using var qBuf = backend.AllocateBuffer(Batch * m * k);

@@ -590,12 +590,26 @@ internal static class GenericLinalg<T>
         {
             int colLen = m - j;
             var v = new Real<T>[colLen];
-            for (int i = 0; i < colLen; i++) v[i] = aD[(j + i) * n + j];
+            bool anyBelow = false;
+            for (int i = 0; i < colLen; i++)
+            {
+                v[i] = aD[(j + i) * n + j];
+                anyBelow |= i > 0 && !v[i].IsZero;
+            }
+
+            // As LAPACK's ?larfg: a column that is already zero below the diagonal stays as it is, sign included.
+            if (!anyBelow)
+            {
+                vs[j] = v;
+                betas[j] = Real<T>.Zero;
+                continue;
+            }
+
             Real<T> norm = Norm2(v);
             // A dimensionless reflector avoids squaring the input scale (overflow in Half/decimal).
             if (!norm.IsZero)
                 for (int i = 0; i < colLen; i++) v[i] /= norm;
-            Real<T> alpha = norm.IsZero ? Real<T>.Zero : v[0] > Real<T>.Zero ? -Real<T>.One : Real<T>.One;
+            Real<T> alpha = norm.IsZero ? Real<T>.Zero : v[0] < Real<T>.Zero ? Real<T>.One : -Real<T>.One;
             v[0] -= alpha;
             Real<T> vNorm2 = Real<T>.Zero;
             for (int i = 0; i < colLen; i++) vNorm2 += v[i] * v[i];
