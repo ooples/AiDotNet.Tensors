@@ -25,7 +25,12 @@ public static partial class Linalg
     /// </summary>
     public static Tensor<T> CholeskySolve<T>(Tensor<T> b, Tensor<T> factor, bool upper = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.CholeskySolve", CholeskySolveCore(Computed(b), Computed(factor), upper), b, factor);
+
+    private static Tensor<T> CholeskySolveCore<T>(Tensor<T> b, Tensor<T> factor, bool upper)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
     {
+        using var noGradient = new NoGradScope<T>();
         if (b == null) throw new ArgumentNullException(nameof(b));
         if (factor == null) throw new ArgumentNullException(nameof(factor));
         var transposed = TransposeMatrices(factor);
@@ -43,7 +48,8 @@ public static partial class Linalg
         // One tape entry for the whole op, whichever path computes it: the device and BLAS paths produce a fresh tensor
         // with no edge to the factor, and the fallback's own ops must not add a second gradient.
         using (new NoGradScope<T>())
-            inverse = CholeskyInverseUnrecorded(factor, upper);
+            inverse = CholeskyInverseUnrecorded(Computed(factor), upper);
+        NoteOutsideTrace("Linalg.CholeskyInverse", inverse, factor);
         DifferentiableOps.RecordUnary("Linalg.CholeskyInverse", inverse, factor, LinalgBackward.CholeskyInverseBackward<T>(),
             savedState: new object[] { upper });
         return inverse;
@@ -218,6 +224,10 @@ public static partial class Linalg
     /// </summary>
     public static (Tensor<T> P, Tensor<T> L, Tensor<T> U) LuUnpack<T>(Tensor<T> lu, Tensor<int> pivots)
         where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.LuUnpack", LuUnpackCore(Computed(lu), Computed(pivots)), lu);
+
+    private static (Tensor<T> P, Tensor<T> L, Tensor<T> U) LuUnpackCore<T>(Tensor<T> lu, Tensor<int> pivots)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (lu == null) throw new ArgumentNullException(nameof(lu));
         if (pivots == null) throw new ArgumentNullException(nameof(pivots));
@@ -295,6 +305,10 @@ public static partial class Linalg
     /// </summary>
     public static (Tensor<T> A, Tensor<T> Tau) Geqrf<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.Geqrf", GeqrfCore(Computed(input)), input);
+
+    private static (Tensor<T> A, Tensor<T> Tau) GeqrfCore<T>(Tensor<T> input)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (input == null) throw new ArgumentNullException(nameof(input));
         int m = input.Shape[input.Rank - 2], n = input.Shape[input.Rank - 1], k = Math.Min(m, n);
@@ -351,6 +365,10 @@ public static partial class Linalg
     /// (<c>torch.ormqr</c>).
     /// </summary>
     public static Tensor<T> Ormqr<T>(Tensor<T> a, Tensor<T> tau, Tensor<T> other, bool left = true, bool transpose = false)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.Ormqr", OrmqrCore(Computed(a), Computed(tau), Computed(other), left, transpose), a, tau, other);
+
+    private static Tensor<T> OrmqrCore<T>(Tensor<T> a, Tensor<T> tau, Tensor<T> other, bool left, bool transpose)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (a == null) throw new ArgumentNullException(nameof(a));

@@ -109,6 +109,9 @@ internal static class LinalgNorms
         int a0 = axes[0] < 0 ? axes[0] + rank : axes[0];
         int a1 = axes[1] < 0 ? axes[1] + rank : axes[1];
 
+        // The loop below reads the matrices from the last two dimensions; this norm needs no such order.
+        if (ordVal is "fro" && Math.Min(a0, a1) != rank - 2) return VectorNorm(input, 2.0, axes, keepDim);
+
         var outShape = BuildReducedShape(input._shape, new[] { a0, a1 }, keepDim);
         var result = new Tensor<T>(outShape);
 
