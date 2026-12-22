@@ -278,44 +278,84 @@ internal sealed class PtxRegisterSolver4x4F32Kernel : IDisposable
         EmitStoreMatrix(ptx, 5, 0);
     }
 
+    /// <summary>
+    /// Householder QR with the sign rule of LAPACK's <c>?larfg</c>, as the managed factorization: column j is reflected
+    /// onto alpha = -sign(x0) |x|, and a column that is already zero below the diagonal stays as it is.
+    /// </summary>
     private static void EmitQr(StringBuilder ptx)
     {
+        // R is formed in f0-f15 and Q, from the identity, in f16-f31; f32-f35 hold the reflector v.
+        const int Reflector = 32, Norm = 36, Alpha = 37, NormSquared = 38, Beta = 39, Dot = 40, Scale = 41;
         EmitMatrixPointer(ptx, 0, 4);
         EmitMatrixPointer(ptx, 1, 5);
         EmitMatrixPointer(ptx, 2, 6);
         EmitLoadMatrix(ptx, 4, 0);
-        for (int i = 16; i < 32; i++) ptx.AppendLine($"    mov.f32 %f{i}, 0f00000000;");
-        for (int col = 0; col < 4; col++)
+        EmitIdentity(ptx, 16);
+        for (int col = 0; col < 3; col++)
         {
-            for (int previous = 0; previous < col; previous++)
+            int diagonal = col * 4 + col;
+            ptx.AppendLine($"    setp.neu.f32 %p0, %f{diagonal + 4}, 0f00000000;");
+            for (int row = col + 2; row < 4; row++)
+                ptx.AppendLine($"    setp.neu.or.f32 %p0, %f{row * 4 + col}, 0f00000000, %p0;");
+            ptx.AppendLine($"    @!%p0 bra QR_NEXT_{col};");
+
+            // The column is divided by its largest entry, so that its squares cannot underflow.
+            ptx.AppendLine($"    abs.f32 %f{Scale}, %f{diagonal};");
+            for (int row = col + 1; row < 4; row++)
             {
-                int r = 16 + previous * 4 + col;
-                ptx.AppendLine($"    mul.rn.f32 %f{r}, %f{previous}, %f{col};");
-                for (int row = 1; row < 4; row++)
-                    ptx.AppendLine($"    fma.rn.f32 %f{r}, %f{row * 4 + previous}, %f{row * 4 + col}, %f{r};");
-                for (int row = 0; row < 4; row++)
-                    PtxSolverArithmetic.EmitSubtractProduct(
-                        ptx, row * 4 + col, r, row * 4 + previous);
+                ptx.AppendLine($"    abs.f32 %f{Dot}, %f{row * 4 + col};");
+                ptx.AppendLine($"    max.f32 %f{Scale}, %f{Scale}, %f{Dot};");
             }
-            int diag = 16 + col * 4 + col;
-            ptx.AppendLine($"    mul.rn.f32 %f{diag}, %f{col}, %f{col};");
-            for (int row = 1; row < 4; row++)
-                ptx.AppendLine($"    fma.rn.f32 %f{diag}, %f{row * 4 + col}, %f{row * 4 + col}, %f{diag};");
-            ptx.AppendLine($"    sqrt.rn.f32 %f{diag}, %f{diag};");
-            ptx.AppendLine($"    setp.gt.f32 %p0, %f{diag}, 0f0da24260;");
-            ptx.AppendLine($"    @!%p0 bra QR_ZERO_{col};");
-            PtxSolverArithmetic.EmitRefinedReciprocal(ptx, diag);
+            for (int row = col; row < 4; row++)
+                ptx.AppendLine($"    div.rn.f32 %f{Reflector + row}, %f{row * 4 + col}, %f{Scale};");
+            EmitSumOfSquares(Norm, col);
+            ptx.AppendLine($"    sqrt.rn.f32 %f{Norm}, %f{Norm};");
+            ptx.AppendLine($"    neg.f32 %f{Alpha}, %f{Norm};");
+            ptx.AppendLine($"    setp.ge.f32 %p1, %f{diagonal}, 0f00000000;");
+            ptx.AppendLine($"    selp.f32 %f{Alpha}, %f{Alpha}, %f{Norm}, %p1;");
+            ptx.AppendLine($"    sub.rn.f32 %f{Reflector + col}, %f{Reflector + col}, %f{Alpha};");
+            EmitSumOfSquares(NormSquared, col);
+
+            ptx.AppendLine($"    mov.f32 %f{Beta}, 0f40000000;");
+            PtxSolverArithmetic.EmitRefinedReciprocal(ptx, NormSquared);
+            PtxSolverArithmetic.EmitMultiplyByReciprocal(ptx, Beta, Beta);
+
+            for (int other = col + 1; other < 4; other++)
+                EmitReflect(col, row => row * 4 + other);
+            ptx.AppendLine($"    mul.rn.f32 %f{diagonal}, %f{Alpha}, %f{Scale};");
             for (int row = 0; row < 4; row++)
-                PtxSolverArithmetic.EmitMultiplyByReciprocal(
-                    ptx, row * 4 + col, row * 4 + col);
-            ptx.AppendLine($"    bra.uni QR_DONE_{col};");
-            ptx.AppendLine($"QR_ZERO_{col}:");
-            for (int row = 0; row < 4; row++)
-                ptx.AppendLine($"    mov.f32 %f{row * 4 + col}, 0f00000000;");
-            ptx.AppendLine($"QR_DONE_{col}:");
+            {
+                int first = 16 + row * 4;
+                EmitReflect(col, entry => first + entry);
+            }
+
+            ptx.AppendLine($"QR_NEXT_{col}:");
         }
-        EmitStoreMatrix(ptx, 5, 0);
-        EmitStoreMatrix(ptx, 6, 16);
+
+        for (int row = 1; row < 4; row++)
+            for (int col = 0; col < row; col++)
+                ptx.AppendLine($"    mov.f32 %f{row * 4 + col}, 0f00000000;");
+        EmitStoreMatrix(ptx, 5, 16);
+        EmitStoreMatrix(ptx, 6, 0);
+
+        void EmitSumOfSquares(int destination, int start)
+        {
+            ptx.AppendLine($"    mul.rn.f32 %f{destination}, %f{Reflector + start}, %f{Reflector + start};");
+            for (int row = start + 1; row < 4; row++)
+                ptx.AppendLine(
+                    $"    fma.rn.f32 %f{destination}, %f{Reflector + row}, %f{Reflector + row}, %f{destination};");
+        }
+
+        // x <- x - beta (v . x) v for the entries x that the registers of register(start..3) hold.
+        void EmitReflect(int start, Func<int, int> register)
+        {
+            ptx.AppendLine($"    mul.rn.f32 %f{Dot}, %f{Reflector + start}, %f{register(start)};");
+            for (int entry = start + 1; entry < 4; entry++)
+                ptx.AppendLine($"    fma.rn.f32 %f{Dot}, %f{Reflector + entry}, %f{register(entry)}, %f{Dot};");
+            ptx.AppendLine($"    mul.rn.f32 %f{Dot}, %f{Dot}, %f{Beta};");
+            for (int entry = start; entry < 4; entry++)
+                PtxSolverArithmetic.EmitSubtractProduct(ptx, register(entry), Dot, Reflector + entry);
+        }
     }
 
     private static void EmitEigh(StringBuilder ptx, bool upper)

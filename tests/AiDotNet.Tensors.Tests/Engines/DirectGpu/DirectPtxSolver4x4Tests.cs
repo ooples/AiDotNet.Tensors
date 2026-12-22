@@ -221,6 +221,20 @@ public class DirectPtxSolver4x4Tests
             2f, 0.25f, 7f, 0.75f,
             0.5f, 1f, 0.75f, 6f
         ]);
+        if (operationName == "qr")
+        {
+            // The identity, a matrix that starts with a zero, one with a zero column, and one whose squares underflow.
+            float[] special =
+            [
+                1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f,
+                0f, 1f, 2f, 1f, 2f, 3f, -1f, 2f, 0f, 2f, 5f, 1f, 1f, 0f, 1f, 3f,
+                0f, 1f, 2f, 1f, 0f, 3f, -1f, 2f, 0f, 2f, 5f, 1f, 0f, 0f, 1f, 3f,
+                3e-25f, 1e-25f, 2e-25f, 1e-25f, 2e-25f, -4e-25f, 1e-25f, 2e-25f,
+                1e-25f, 2e-25f, 5e-25f, 1e-25f, -1e-25f, 0f, 1e-25f, 3e-25f
+            ];
+            special.CopyTo(matrix, 0);
+        }
+
         using var input = runtime.AllocateBytes((nuint)(matrix.Length * sizeof(float)));
         input.Upload<float>(matrix);
 
@@ -319,6 +333,19 @@ public class DirectPtxSolver4x4Tests
                 DirectPtxTensorView.CreateOwned(fourth, solver.Blueprint.Tensors[3]),
                 DirectPtxTensorView.CreateOwned(fifth, solver.Blueprint.Tensors[4]));
             runtime.Synchronize();
+        }
+        if (operation == DirectPtxSolver4x4Operation.QrReduced)
+        {
+            var (q, r) = AiDotNet.Tensors.LinearAlgebra.Decompositions.QrDecomposition.Compute(
+                new Tensor<float>(matrix, new[] { batch, 4, 4 }), "reduced");
+            float[] actualQ = new float[matrix.Length], actualR = new float[matrix.Length];
+            second.Download<float>(actualQ);
+            third.Download<float>(actualR);
+            for (int i = 0; i < matrix.Length; i++)
+            {
+                Assert.True(Math.Abs(q.GetDataArray()[i] - actualQ[i]) <= 1e-5f, $"Q[{i}]");
+                Assert.True(Math.Abs(r.GetDataArray()[i] - actualR[i]) <= 1e-4f, $"R[{i}]");
+            }
         }
         AssertResource(solver.Audit);
     }

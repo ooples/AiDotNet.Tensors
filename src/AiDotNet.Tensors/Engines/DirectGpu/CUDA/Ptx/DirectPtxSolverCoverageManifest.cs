@@ -53,7 +53,7 @@ internal static class DirectPtxSolverCoverageManifest
             DirectPtxSolverCoverageStatus.ExperimentalDirectPtx, "pointer-only register LU solve v1"),
         new("Linalg.QR(reduced)", "CudaBackend la_qr_reduced Householder or managed Householder",
             "reduced Q,R with the managed reference's Householder signs", "FP32 [B,4,4] Q/R",
-            DirectPtxSolverCoverageStatus.ExperimentalDirectPtx, "register modified Gram-Schmidt v1"),
+            DirectPtxSolverCoverageStatus.ExperimentalDirectPtx, "register Householder v2"),
         new("CudaBackend.LinalgQrReduced", "la_qr_reduced NVRTC (shared batch source)",
             "batched reduced QR", "FP32 row-major",
             DirectPtxSolverCoverageStatus.ExperimentalDirectPtx, "exact square 4x4 register QR; other shapes fallback"),
