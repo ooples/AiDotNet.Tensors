@@ -31,6 +31,9 @@ internal static class HouseholderEigen
     // LAPACK allows 30 sweeps per value; two or three are typical.
     private const int MaxSweepsPerValue = 75;
 
+    // Sweeps per value in which an off-diagonal entry is compared with its neighbours only.
+    private const int LocalSweeps = 10;
+
     // Rows per panel of the accumulated rotations: a multiple of twice every vector width up to 512 bits.
     private const int PanelRows = 16;
 
@@ -262,13 +265,23 @@ internal static class HouseholderEigen
     /// <summary>Implicit QL sweeps on the tridiagonal matrix with diagonal d and off-diagonal e.</summary>
     private static void TridiagonalQl(double[] d, double[] e, int n, RotationBatch rotations)
     {
+        double largest = 0.0;
+        for (int i = 0; i < n; i++)
+        {
+            largest = Math.Max(largest, Math.Max(Math.Abs(d[i]), i < n - 1 ? Math.Abs(e[i]) : 0.0));
+        }
+
         for (int l = 0; l < n; l++)
         {
             for (int sweep = 0; ; sweep++)
             {
+                // Rounding noise of a singular matrix can keep an off-diagonal entry above the size of its
+                // neighbours for ever; it is then judged by the size of the matrix, which is as accurate as
+                // the reduction to this form.
+                double negligible = sweep < LocalSweeps ? Negligible : Epsilon * largest;
                 int m = l;
                 while (m < n - 1
-                    && Math.Abs(e[m]) > Negligible + Epsilon * (Math.Abs(d[m]) + Math.Abs(d[m + 1])))
+                    && Math.Abs(e[m]) > negligible + Epsilon * (Math.Abs(d[m]) + Math.Abs(d[m + 1])))
                 {
                     m++;
                 }
