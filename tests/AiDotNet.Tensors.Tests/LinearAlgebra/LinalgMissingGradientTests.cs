@@ -22,26 +22,11 @@ public class LinalgMissingGradientTests
     // x is a symmetric positive definite 4x4 matrix and y a 4x2 matrix; Second: y takes part too.
     private static readonly Case[] Cases =
     {
-        new("Eig", (x, y) => Linalg.Eig(x).EigenvaluesReIm),
-        new("Eig", (x, y) => Linalg.Eig(x).EigenvectorsReIm),
-        new("Eigvals", (x, y) => Linalg.Eigvals(x)),
-        new("LU", (x, y) => Linalg.LU(x).L),
-        new("LU", (x, y) => Linalg.LU(x).U),
-        new("LuFactor", (x, y) => Linalg.LuFactor(x).LU),
-        new("LuSolve", (x, y) => Linalg.LuSolve(x, Pivots(), y), true),
-        new("LuUnpack", (x, y) => Linalg.LuUnpack(x, Pivots()).L),
-        new("LuUnpack", (x, y) => Linalg.LuUnpack(x, Pivots()).U),
         new("LdlFactor", (x, y) => Linalg.LdlFactor(x).LD),
-        new("LdlSolve", (x, y) => Linalg.LdlSolve(x, Pivots(), y), true),
-        new("SvdLowRank", (x, y) => Linalg.SvdLowRank(x, 2).S),
+        new("LdlSolve", (x, y) => Linalg.LdlSolve(x, Pivots(), y)),
         new("Lstsq", (x, y) => Linalg.Lstsq(x, y).SingularValues),
-        new("HouseholderProduct", (x, y) => Linalg.HouseholderProduct(x, Constant(4))),
         new("Geqrf", (x, y) => Linalg.Geqrf(x).A),
         new("Geqrf", (x, y) => Linalg.Geqrf(x).Tau),
-        new("Ormqr", (x, y) => Linalg.Ormqr(x, Constant(4), y), true),
-        new("CG", (x, y) => Linalg.CG(x, Column(y)), true),
-        new("GMRES", (x, y) => Linalg.GMRES(x, Column(y)), true),
-        new("BiCGSTAB", (x, y) => Linalg.BiCGSTAB(x, Column(y)), true),
     };
 
     // Logdet and CholeskyEx pass through Det and Cholesky; MatrixRank returns integers.
@@ -50,7 +35,8 @@ public class LinalgMissingGradientTests
         "Cholesky", "CholeskyEx", "CholeskyInverse", "Solve", "Inv", "Det", "SlogDet", "Logdet", "MatrixPower", "MatrixRank",
         "SolveEx", "SolveTriangular", "CholeskySolve", "InvEx", "QR", "Eigh", "Eigvalsh", "Svd", "SvdVals",
         "Pinv", "Cond", "Norm", "VectorNorm", "MatrixNorm", "MatrixExp", "MultiDot", "Cross", "Vander", "Diagonal", "VecDot",
-        "TensorInv", "TensorSolve",
+        "TensorInv", "TensorSolve", "Eig", "Eigvals", "LU", "LuFactor", "LuSolve", "LuUnpack", "SvdLowRank", "HouseholderProduct",
+        "Ormqr", "CG", "GMRES", "BiCGSTAB",
     };
 
     public static IEnumerable<object[]> Indices => Enumerable.Range(0, Cases.Length).Select(i => new object[] { i });
@@ -211,6 +197,10 @@ public class LinalgMissingGradientTests
         a => Linalg.MatrixExp(a), a => Linalg.MultiDot(new[] { a, a, Constant(4, 2) }), a => Linalg.Cross(Three(a), Three(Spd())),
         a => Linalg.Vander(Column(a)), a => Linalg.Diagonal(a), a => Linalg.VecDot(a, a),
         a => Linalg.TensorInv(AiDotNetEngine.Current.Reshape(a, new[] { 2, 2, 2, 2 })), a => Linalg.TensorSolve(a, Column(Constant(4, 2))),
+        a => Linalg.Eigvals(a), a => Linalg.Eig(a).EigenvaluesReIm, a => Linalg.LU(a).L, a => Linalg.LU(a).U,
+        a => Linalg.LuFactor(a).LU, a => Linalg.LuSolve(a, Pivots(), Constant(4, 2)), a => Linalg.LuUnpack(a, Pivots()).L,
+        a => Linalg.LuUnpack(a, Pivots()).U, a => Linalg.SvdLowRank(a, 2).S, a => Linalg.HouseholderProduct(a, Constant(4)),
+        a => Linalg.Ormqr(a, Constant(4), Constant(4, 2)), a => Linalg.CG(a, Column(Constant(4, 2))),
     };
 
     public static IEnumerable<object[]> DifferentiableIndices

@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Helpers;
+using AiDotNet.Tensors.LinearAlgebra.Decompositions;
 
 namespace AiDotNet.Tensors.LinearAlgebra;
 
@@ -230,7 +231,13 @@ public static partial class Linalg
     /// </summary>
     public static (Tensor<T> P, Tensor<T> L, Tensor<T> U) LuUnpack<T>(Tensor<T> lu, Tensor<int> pivots)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.LuUnpack", LuUnpackCore(Computed(lu), Computed(pivots)), lu);
+    {
+        var (p, l, u) = LuUnpackCore(Computed(lu), Computed(pivots));
+        // The order of the rows stays the same for small changes.
+        RecordWhereItExists("Linalg.LuUnpack", l, lu, LinalgBackward.LuPartBackward<T>(lower: true));
+        RecordWhereItExists("Linalg.LuUnpack", u, lu, LinalgBackward.LuPartBackward<T>(lower: false));
+        return (p, l, u);
+    }
 
     private static (Tensor<T> P, Tensor<T> L, Tensor<T> U) LuUnpackCore<T>(Tensor<T> lu, Tensor<int> pivots)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -372,7 +379,9 @@ public static partial class Linalg
     /// </summary>
     public static Tensor<T> Ormqr<T>(Tensor<T> a, Tensor<T> tau, Tensor<T> other, bool left = true, bool transpose = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.Ormqr", OrmqrCore(Computed(a), Computed(tau), Computed(other), left, transpose), a, tau, other);
+        => WithGradient(
+            "Linalg.Ormqr", OrmqrCore(Computed(a), Computed(tau), Computed(other), left, transpose),
+            LinalgBackward.OrmqrBackward<T>(left, transpose), a, tau, other);
 
     private static Tensor<T> OrmqrCore<T>(Tensor<T> a, Tensor<T> tau, Tensor<T> other, bool left, bool transpose)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -401,39 +410,14 @@ public static partial class Linalg
             ToDoublesInto(a, av);
             ToDoublesInto(tau, tv);
             ToDoublesInto(other, c);
-            bool forward = left == transpose;
             for (int b = 0; b < batch; b++)
             {
-                int ao = b * m * n, co = b * rows * cols;
-                for (int step = 0; step < k; step++)
-                {
-                    int j = forward ? step : k - 1 - step;
-                    double t = tv[b * k + j];
-                    if (t == 0) continue;
-                    if (left)
-                    {
-                        for (int col = 0; col < cols; col++)
-                        {
-                            double dot = c[co + j * cols + col];
-                            for (int i = j + 1; i < rows; i++) dot += av[ao + i * n + j] * c[co + i * cols + col];
-                            dot *= t;
-                            c[co + j * cols + col] -= dot;
-                            for (int i = j + 1; i < rows; i++) c[co + i * cols + col] -= dot * av[ao + i * n + j];
-                        }
-                    }
-                    else
-                    {
-                        for (int row = 0; row < rows; row++)
-                        {
-                            int rOff = co + row * cols;
-                            double dot = c[rOff + j];
-                            for (int i = j + 1; i < cols; i++) dot += c[rOff + i] * av[ao + i * n + j];
-                            dot *= t;
-                            c[rOff + j] -= dot;
-                            for (int i = j + 1; i < cols; i++) c[rOff + i] -= dot * av[ao + i * n + j];
-                        }
-                    }
-                }
+                // C Q is the transposed Qᵀ Cᵀ.
+                var reflectors = new Reflectors(av.AsSpan(b * m * n, m * n), m, n, tv.AsSpan(b * k, k));
+                var block = c.AsSpan(b * rows * cols, rows * cols);
+                double[] work = left ? block.ToArray() : Reflectors.Transpose(block, rows, cols);
+                reflectors.Apply(work, left ? cols : rows, transpose == left);
+                (left ? work : Reflectors.Transpose(work, cols, rows)).AsSpan().CopyTo(block);
             }
             return FromDoublesCount<T>(c, other.Length, (int[])other._shape.Clone());
         }

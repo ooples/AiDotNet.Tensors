@@ -86,8 +86,8 @@ internal static partial class LinalgBackward
             }));
         };
 
-    /// <summary>Gradient of U; saved state: S and Vh.</summary>
-    internal static BackwardFunction<T> SvdLeftBackward<T>() where T : unmanaged, IEquatable<T>, IComparable<T>
+    /// <summary>Gradient of U; saved state: S and Vh. Only the kept first vectors may have a gradient, and only they must be unique.</summary>
+    internal static BackwardFunction<T> SvdLeftBackward<T>(int kept = int.MaxValue) where T : unmanaged, IEquatable<T>, IComparable<T>
         => (gradOutput, inputs, output, savedState, engine, grads) =>
         {
             var size = SvdSize.Of(inputs[0], output, (Tensor<T>)savedState[1]);
@@ -99,7 +99,7 @@ internal static partial class LinalgBackward
                 var u = left.AsSpan(b * m * columns);
                 var gu = gradU.AsSpan(b * m * columns, m * columns);
                 var s = values.AsSpan(b * k, k);
-                RequireDistinct<T>("Linalg.Svd", "singular values", s, b);
+                RequireDistinct<T>("Linalg.Svd", "singular values", s, b, kept);
                 for (int i = 0; i < m; i++)
                     for (int j = k; j < columns; j++)
                         if (gu[i * columns + j] != 0.0) throw UndeterminedVectors(b, "column", j, "U");
@@ -109,16 +109,16 @@ internal static partial class LinalgBackward
                 var sum = new double[m * k];
                 if (m > k)
                 {
-                    RequireNonzero<T>(s, b, "rows than columns", "U");
+                    RequireNonzero<T>(s.Slice(0, Math.Min(k, kept)), b, "rows than columns", "U");
                     Product(u, columns, false, x, k, false, sum, m, k, k);
                     for (int i = 0; i < m; i++)
-                        for (int j = 0; j < k; j++) sum[i * k + j] = (gu[i * columns + j] - sum[i * k + j]) / s[j];
+                        for (int j = 0; j < Math.Min(k, kept); j++) sum[i * k + j] = (gu[i * columns + j] - sum[i * k + j]) / s[j];
                 }
 
                 var inner = new double[k * k];
                 for (int i = 0; i < k; i++)
                     for (int j = 0; j < k; j++)
-                        if (i != j) inner[i * k + j] = (x[i * k + j] - x[j * k + i]) * (s[j] / (s[j] + s[i])) / (s[j] - s[i]);
+                        if (i != j && Math.Min(i, j) < kept) inner[i * k + j] = (x[i * k + j] - x[j * k + i]) * (s[j] / (s[j] + s[i])) / (s[j] - s[i]);
                 var product = new double[m * k];
                 Product(u, columns, false, inner, k, false, product, m, k, k);
                 for (int i = 0; i < sum.Length; i++) sum[i] += product[i];
@@ -126,8 +126,8 @@ internal static partial class LinalgBackward
             }));
         };
 
-    /// <summary>Gradient of Vh; saved state: U and S.</summary>
-    internal static BackwardFunction<T> SvdRightBackward<T>() where T : unmanaged, IEquatable<T>, IComparable<T>
+    /// <summary>Gradient of Vh; saved state: U and S. Only the kept first vectors may have a gradient, and only they must be unique.</summary>
+    internal static BackwardFunction<T> SvdRightBackward<T>(int kept = int.MaxValue) where T : unmanaged, IEquatable<T>, IComparable<T>
         => (gradOutput, inputs, output, savedState, engine, grads) =>
         {
             var size = SvdSize.Of(inputs[0], (Tensor<T>)savedState[0], output);
@@ -139,7 +139,7 @@ internal static partial class LinalgBackward
                 var vh = right.AsSpan(b * rows * n);
                 var gv = gradVh.AsSpan(b * rows * n, rows * n);
                 var s = values.AsSpan(b * k, k);
-                RequireDistinct<T>("Linalg.Svd", "singular values", s, b);
+                RequireDistinct<T>("Linalg.Svd", "singular values", s, b, kept);
                 for (int i = k * n; i < gv.Length; i++)
                     if (gv[i] != 0.0) throw UndeterminedVectors(b, "row", i / n, "Vh");
 
@@ -148,16 +148,17 @@ internal static partial class LinalgBackward
                 var sum = new double[k * n];
                 if (n > k)
                 {
-                    RequireNonzero<T>(s, b, "columns than rows", "Vh");
+                    RequireNonzero<T>(s.Slice(0, Math.Min(k, kept)), b, "columns than rows", "Vh");
                     Product(y, k, true, vh, n, false, sum, k, n, k);
-                    for (int i = 0; i < k; i++)
+                    for (int i = k; i-- > kept;) Array.Clear(sum, i * n, n);
+                    for (int i = 0; i < Math.Min(k, kept); i++)
                         for (int j = 0; j < n; j++) sum[i * n + j] = (gv[i * n + j] - sum[i * n + j]) / s[i];
                 }
 
                 var inner = new double[k * k];
                 for (int i = 0; i < k; i++)
                     for (int j = 0; j < k; j++)
-                        if (i != j) inner[i * k + j] = (y[i * k + j] - y[j * k + i]) * (s[i] / (s[j] + s[i])) / (s[j] - s[i]);
+                        if (i != j && Math.Min(i, j) < kept) inner[i * k + j] = (y[i * k + j] - y[j * k + i]) * (s[i] / (s[j] + s[i])) / (s[j] - s[i]);
                 var product = new double[k * n];
                 Product(inner, k, false, vh, n, false, product, k, n, k);
                 for (int i = 0; i < sum.Length; i++) sum[i] += product[i];
@@ -243,10 +244,10 @@ internal static partial class LinalgBackward
     }
 
     // The values are sorted, so equal ones are neighbours.
-    private static void RequireDistinct<T>(string method, string kind, ReadOnlySpan<double> values, int block)
+    private static void RequireDistinct<T>(string method, string kind, ReadOnlySpan<double> values, int block, int kept = int.MaxValue)
     {
         double tolerance = EqualWithin * Rounding<T>() * Largest(values);
-        for (int i = 1; i < values.Length; i++)
+        for (int i = 1; i < values.Length && i <= kept; i++)
             if (Math.Abs(values[i] - values[i - 1]) <= tolerance)
                 throw new InvalidOperationException(
                     $"The gradient of the vectors of {method} does not exist for matrix {block} of the batch: its {kind} {i - 1} " +

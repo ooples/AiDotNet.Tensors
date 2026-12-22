@@ -1,8 +1,8 @@
 using System;
-using System.Buffers;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Engines.BlasManaged;
+using AiDotNet.Tensors.LinearAlgebra.Decompositions;
 using AiDotNet.Tensors.LinearAlgebra.Solvers;
 using AiDotNet.Tensors.Helpers;
 
@@ -198,65 +198,30 @@ internal static class LinalgStructural
     internal static Tensor<T> HouseholderProduct<T>(Tensor<T> reflectors, Tensor<T> tau)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        // Apply k Householder reflectors (columns of `reflectors`) in order to build Q.
-        // Supports batched input of shape (..., M, K); tau has shape (..., K).
         if (reflectors is null) throw new ArgumentNullException(nameof(reflectors));
         if (tau is null) throw new ArgumentNullException(nameof(tau));
-        if (reflectors.Rank < 2) throw new ArgumentException("HouseholderProduct needs at least 2D input.");
-
         int rank = reflectors.Rank;
-        int m = reflectors.Shape[rank - 2];
-        int k = reflectors.Shape[rank - 1];
-        int batch = 1;
-        for (int i = 0; i < rank - 2; i++) batch *= reflectors._shape[i];
+        if (rank < 2 || tau.Rank != rank - 1)
+            throw new ArgumentException($"HouseholderProduct needs matrices and one vector of factors for each; got {rank} and {tau.Rank} dimensions.");
+        int m = reflectors.Shape[rank - 2], n = reflectors.Shape[rank - 1], k = tau.Shape[rank - 2];
+        if (m < n || n < k)
+            throw new ArgumentException($"HouseholderProduct needs at least as many rows as columns and at most one factor per column; got {m}x{n} and {k}.");
+        for (int i = 0; i < rank - 2; i++)
+            if (reflectors.Shape[i] != tau.Shape[i]) throw new ArgumentException("reflectors and tau must have the same batch dimensions.");
 
-        var outShape = (int[])reflectors._shape.Clone();
-        outShape[rank - 1] = m;
-        var result = new Tensor<T>(outShape);
-
-        using var refDLease = reflectors.LeaseReadMemory();
-        var refD = ReadOnlyKernelArray.Of(refDLease.Memory);
-        using var tauDLease = tau.LeaseReadMemory();
-        var tauD = ReadOnlyKernelArray.Of(tauDLease.Memory);
-        using var rDLease = result.LeaseArray();
-        var rD = rDLease.Array;
-
-        if (m == 0 || batch == 0) return result;
-
-        var pool = ArrayPool<double>.Shared;
-        double[] q = pool.Rent(m * m);
-        double[] v = pool.Rent(m);
-        try
+        var result = new Tensor<T>((int[])reflectors._shape.Clone());
+        if (result.Length == 0) return result;
+        var a = ReadOnlyKernelArray.Of(reflectors.ReadFlattened());
+        var factors = ReadOnlyKernelArray.Of(tau.ReadFlattened());
+        using var lease = result.LeaseArray();
+        double[] block = new double[m * n], blockTau = new double[k];
+        for (int b = 0; b < result.Length / block.Length; b++)
         {
-            for (int b = 0; b < batch; b++)
-            {
-                Array.Clear(q, 0, m * m);
-                for (int i = 0; i < m; i++) q[i * m + i] = 1.0;
-
-                for (int j = k - 1; j >= 0; j--)
-                {
-                    double beta = ToDouble(tauD[b * k + j]);
-                    if (beta == 0) continue;
-                    int colLen = m - j;
-                    v[0] = 1.0;
-                    for (int i = 1; i < colLen; i++) v[i] = ToDouble(refD[b * m * k + (j + i) * k + j]);
-
-                    for (int c = 0; c < m; c++)
-                    {
-                        double dot = 0;
-                        for (int i = 0; i < colLen; i++) dot += v[i] * q[(j + i) * m + c];
-                        double scale = beta * dot;
-                        for (int i = 0; i < colLen; i++) q[(j + i) * m + c] -= scale * v[i];
-                    }
-                }
-
-                for (int i = 0; i < m * m; i++) rD[b * m * m + i] = FromDouble<T>(q[i]);
-            }
-        }
-        finally
-        {
-            pool.Return(q);
-            pool.Return(v);
+            for (int i = 0; i < block.Length; i++) block[i] = ToDouble(a[b * block.Length + i]);
+            for (int i = 0; i < k; i++) blockTau[i] = ToDouble(factors[b * k + i]);
+            double[] q = Reflectors.Identity(m, n);
+            new Reflectors(block, m, n, blockTau).Apply(q, n, false);
+            for (int i = 0; i < q.Length; i++) lease.Array[b * q.Length + i] = FromDouble<T>(q[i]);
         }
 
         return result;

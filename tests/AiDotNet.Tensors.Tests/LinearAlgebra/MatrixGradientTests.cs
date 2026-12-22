@@ -83,6 +83,77 @@ public class MatrixGradientTests
     }
 
     [Fact]
+    public void Lu_OfASingularMatrix_HasNoGradient()
+        => AssertRefused("LU factors", x => Linalg.LuFactor(x).LU, Matrix(2, 2, 1, 2, 2, 4));
+
+    [Fact]
+    public void EigenvectorsThatAreNotDetermined_HaveNoGradient()
+    {
+        var a = Matrix(2, 2, 1, 1, 0, 1);
+        AssertRefused("linearly dependent", x => Linalg.Eigvals(x), a);
+        AssertRefused("equal up to rounding", x => Linalg.Eig(x).EigenvectorsReIm, a);
+        // Conjugate pair: the sum of the entries depends on the phase of the vectors.
+        AssertRefused("phase", x => Linalg.Eig(x).EigenvectorsReIm, Matrix(3, 3, 1, 2, 0.5, -3, 0.5, -0.2, 0.1, 0.7, -2));
+    }
+
+    [Fact]
+    public void Eigenvalues_ThatAreEqualButHaveIndependentVectors_HaveAGradient()
+    {
+        // The sum is the trace.
+        var x = Matrix(2, 2, 3, 0, 0, 3);
+        using var tape = new GradientTape<double>();
+        var loss = Engine.ReduceSum(Linalg.Eigvals(x));
+        AssertClose(new[] { 1.0, 0.0, 0.0, 1.0 }, tape.ComputeGradients(loss, new[] { x })[x].ReadFlattened().ToArray(), 1e-14, "trace");
+    }
+
+    [Fact]
+    public void SvdLowRank_OfAMatrixOfThatRank_HasAGradient()
+    {
+        // The singular values that were cut off are all zero, which does not matter to the first vector.
+        var x = Matrix(3, 3, 1, 2, 2, 2, 4, 4, 2, 4, 4);
+        using var tape = new GradientTape<double>();
+        var u = Linalg.SvdLowRank(x, 1).U;
+        var first = Engine.TensorSlice(Engine.TensorMultiply(u, u), new[] { 0, 0 }, new[] { 1, 1 });
+        // u u' = A A' / |A|^2 at first order: with u = v = (1, 2, 2) / 3 and s = 9, d(u0^2) = 2 u0 (dA v - u u' dA v)0 / s.
+        double[] expected = new double[9];
+        double[] w = { 1 / 3.0, 2 / 3.0, 2 / 3.0 };
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++) expected[i * 3 + j] = 2 * w[0] * ((i == 0 ? 1 : 0) - w[0] * w[i]) * w[j] / 9;
+        AssertClose(expected, tape.ComputeGradients(Engine.ReduceSum(first), new[] { x })[x].ReadFlattened().ToArray(), 1e-13, "rank 1");
+    }
+
+    [Fact]
+    public void LdlSolve_HasAGradientForTheRightSideOnly()
+    {
+        var a = Matrix(3, 3, 4, 1, 2, 1, -3, 0.5, 2, 0.5, 2);
+        var b = Matrix(3, 2, 1, 2, 3, 4, 5, 6);
+        var (ld, pivots) = Linalg.LdlFactor(a);
+        double[] expected;
+        using (var tape = new GradientTape<double>())
+            expected = tape.ComputeGradients(Engine.ReduceSum(Linalg.Solve(a, b)), new[] { b })[b].ReadFlattened().ToArray();
+        using (var tape = new GradientTape<double>())
+        {
+            var loss = Engine.ReduceSum(Linalg.LdlSolve(ld, pivots, b));
+            AssertClose(expected, tape.ComputeGradients(loss, new[] { b })[b].ReadFlattened().ToArray(), 1e-13, "ldl");
+        }
+
+        using (var tape = new GradientTape<double>())
+        {
+            var loss = Engine.ReduceSum(Linalg.LdlSolve(ld, pivots, b));
+            var error = Assert.Throws<NotSupportedException>(() => tape.ComputeGradients(loss, new[] { ld }));
+            Assert.Contains("Linalg.Solve", error.Message, StringComparison.Ordinal);
+        }
+    }
+
+    private static void AssertRefused(string words, Func<Tensor<double>, Tensor<double>> call, Tensor<double> x)
+    {
+        using var tape = new GradientTape<double>();
+        var loss = Engine.ReduceSum(call(x));
+        var error = Assert.Throws<InvalidOperationException>(() => tape.ComputeGradients(loss, new[] { x }));
+        Assert.Contains(words, error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void ConstantWithoutAGradient_LeavesTheOthersAlone()
     {
         var singular = Matrix(2, 2, 1, 2, 2, 4);
@@ -155,8 +226,66 @@ public class MatrixGradientTests
             "vecdot" => Linalg.VecDot(x[0], x[1], Number(1)),
             "tensorinv" => Linalg.TensorInv(x[0], Number(1)),
             "tensorsolve" => Linalg.TensorSolve(x[0], x[1]),
+            "lu" => parts[1] == "L" ? Linalg.LU(x[0]).L : Linalg.LU(x[0]).U,
+            "lufactor" => Linalg.LuFactor(x[0]).LU,
+            "luunpack" => parts[1] == "L" ? Linalg.LuUnpack(x[0], LastRow(x[0])).L : Linalg.LuUnpack(x[0], LastRow(x[0])).U,
+            "lowrank" => LowRank(x[0], Number(1)),
+            "lusolve" => Linalg.LuSolve(x[0], new Tensor<int>(new[] { 2, 3, 2, 3 }, new[] { 4 }), x[1]),
+            "householder" => Linalg.HouseholderProduct(x[0], x[1]),
+            "ormqr" => Linalg.Ormqr(x[0], x[1], x[2], bool.Parse(parts[1]), bool.Parse(parts[2])),
+            "eigenvalues" => OfEigenvalues(parts[1] == "Real" ? Linalg.Eig(x[0]).EigenvaluesReIm : Linalg.Eigvals(x[0])),
+            "eigenvectors" => OfEigenvectors(x[0]),
+            "cg" => Linalg.CG(x[0], x[1], tol: 1e-14),
+            "gmres" => Linalg.GMRES(x[0], x[1], tol: 1e-14),
+            "bicgstab" => Linalg.BiCGSTAB(x[0], x[1], tol: 1e-14),
             _ => throw new ArgumentException(name),
         };
+    }
+
+    // Row exchanges that all name the last row of the square part, 0-based.
+    private static Tensor<int> LastRow<T>(Tensor<T> lu)
+    {
+        int k = Math.Min(lu.Shape[lu.Rank - 2], lu.Shape[lu.Rank - 1]);
+        int[] shape = lu.Shape.ToArray().Take(lu.Rank - 2).Append(k).ToArray();
+        return new Tensor<int>(Enumerable.Repeat(k - 1, shape.Aggregate(1, (a, b) => a * b)).ToArray(), shape);
+    }
+
+    // The vectors are squared, because their signs are free.
+    private static Tensor<T> LowRank<T>(Tensor<T> x, int part) where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        var (u, s, vh) = Linalg.SvdLowRank(x, 2);
+        return part == 1 ? s : part == 0 ? Engine.TensorMultiply(u, u) : Engine.TensorMultiply(vh, vh);
+    }
+
+    private static Tensor<T> Real<T>(Tensor<T> pairs, int part)
+    {
+        int[] shape = pairs.Shape.ToArray(), start = new int[shape.Length], length = (int[])shape.Clone();
+        start[shape.Length - 1] = part;
+        length[shape.Length - 1] = 1;
+        return Engine.Reshape(Engine.TensorSlice(pairs, start, length), shape.Take(shape.Length - 1).ToArray());
+    }
+
+    // Sum of re³ + 0.7 re im² + im⁴, which does not depend on the order.
+    private static Tensor<T> OfEigenvalues<T>(Tensor<T> values) where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        Tensor<T> re = Real(values, 0), im = Real(values, 1), im2 = Engine.TensorMultiply(im, im);
+        var seven = (T)Convert.ChangeType(0.7, typeof(T), CultureInfo.InvariantCulture);
+        var sum = Engine.TensorAdd(
+            Engine.TensorMultiply(re, Engine.TensorAdd(Engine.TensorMultiply(re, re), Engine.TensorMultiplyScalar(im2, seven))),
+            Engine.TensorMultiply(im2, im2));
+        return Engine.Reshape(Engine.ReduceSum(sum, new[] { sum.Rank - 1 }, false), new[] { sum.Length / sum.Shape[sum.Rank - 1] });
+    }
+
+    // Sum over the vectors of |v|² re, which does not depend on their order and phase.
+    private static Tensor<T> OfEigenvectors<T>(Tensor<T> x) where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        var (values, vectors) = Linalg.Eig(x);
+        Tensor<T> re = Real(vectors, 0), im = Real(vectors, 1);
+        var squares = Engine.TensorAdd(Engine.TensorMultiply(re, re), Engine.TensorMultiply(im, im));
+        int[] shape = x.Shape.ToArray();
+        shape[shape.Length - 2] = 1;
+        var factors = Engine.TensorBroadcastTo(Engine.Reshape(Real(values, 0), shape), x.Shape.ToArray());
+        return Engine.ReduceSum(Engine.TensorMultiply(squares, factors), new[] { x.Rank - 1 }, false);
     }
 
     private static object Order(string text) => text switch

@@ -84,6 +84,85 @@ def cases():
     yield "tensorsolve Vector", [BLOCKS.reshape(6, 2, 3), random(6, seed=85)], lambda a, b: LA.tensorsolve(a, b)
 
 
+    yield from factor_cases()
+
+
+def packed(a, tall_orthogonal):
+    """Random reflectors, and factors that make them orthogonal or do not."""
+    m, n = a.shape[-2:]
+    v = np.tril(a, -1) + np.eye(m, n)
+    tau = 2.0 / (v**2).sum(-2)
+    return tau if tall_orthogonal else np.round(0.3 * tau, 3)
+
+
+def ormqr(a, tau, other, left, transpose):
+    # The product of the reflections, because torch.ormqr reads the vectors but has no gradient for them everywhere.
+    m, n = a.shape[-2:]
+    v = torch.tril(a, -1) + torch.eye(m, n, dtype=a.dtype)
+    q = torch.eye(m, dtype=a.dtype)
+    for j in range(tau.shape[-1]):
+        q = q @ (torch.eye(m, dtype=a.dtype) - tau[..., j, None, None] * v[..., :, j, None] * v[..., None, :, j])
+    q = q.mT if transpose else q
+    value = q @ other if left else other @ q
+    assert torch.allclose(value, torch.ormqr(a, tau, other, left, transpose), rtol=1e-11)
+    return value
+
+
+def eigenvalues(x, values):
+    # Does not depend on the order.
+    return (values.real**3 + values.real * values.imag**2 * 0.7 + values.imag**4).sum(-1)
+
+
+def eigenvectors(x):
+    # Does not depend on the order or the phase.
+    values, vectors = LA.eig(x)
+    return (vectors.abs() ** 2 * values.real[..., None, :]).sum(-1)
+
+
+def low_rank(x, rank, part):
+    u, s, vh = LA.svd(x, full_matrices=False)
+    return [u[..., :rank] ** 2, s[..., :rank], vh[..., :rank, :] ** 2][part]
+
+
+def factor_cases():
+    for name, a in {"Square": SQUARE, "Squares": SQUARES, "Tall": TALL, "Wide": WIDE, "Batch": BATCH}.items():
+        yield f"lu L {name}", [a], lambda x: LA.lu(x)[1]
+        yield f"lu U {name}", [a], lambda x: LA.lu(x)[2]
+        yield f"lufactor {name}", [a], lambda x: LA.lu_factor(x)[0]
+        yield f"luunpack L {name}", [a], lambda x: torch.lu_unpack(x, torch.ones(x.shape[:-2] + (min(x.shape[-2:]),), dtype=torch.int32) * min(x.shape[-2:]))[1]
+        yield f"luunpack U {name}", [a], lambda x: torch.lu_unpack(x, torch.ones(x.shape[:-2] + (min(x.shape[-2:]),), dtype=torch.int32) * min(x.shape[-2:]))[2]
+        for part in range(3):
+            yield f"lowrank {part} {name}", [a], lambda x, part=part: low_rank(x, 2, part)
+    pivots = torch.tensor([3, 4, 3, 4], dtype=torch.int32)
+    yield "lusolve", [SQUARE, random(4, 2, seed=86)], lambda lu, b: LA.lu_solve(lu, pivots, b)
+    for orthogonal in (True, False):
+        for name, a in {"Tall": TALL, "Square": SQUARE, "Squares": SQUARES}.items():
+            tau = packed(a, orthogonal)
+            m = a.shape[-1] if name != "Tall" else 4
+            yield f"householder {name} {orthogonal}", [a, tau], LA.householder_product
+            yield f"householder {name} {orthogonal} fewer", [a, tau[..., :2]], LA.householder_product
+            for left in (True, False):
+                for transpose in (True, False):
+                    shape = a.shape[:-2] + ((m, 2) if left else (2, m))
+                    yield (
+                        f"ormqr {left} {transpose} {name} {orthogonal}",
+                        [a, tau, random(*shape, seed=87)],
+                        lambda a, tau, other, left=left, transpose=transpose: ormqr(a, tau, other, left, transpose),
+                    )
+    for name, a in {
+        "Real": np.array([[4.0, 1.0, 0.5], [0.3, 1.0, -0.2], [0.1, 0.7, -2.0]]),
+        "Complex": np.array([[1.0, 2.0, 0.5], [-3.0, 0.5, -0.2], [0.1, 0.7, -2.0]]),
+        "Square": SQUARE,
+        "Squares": SQUARES,
+        "OneByOne": np.array([[-3.0]]),
+    }.items():
+        yield f"eigenvalues {name}", [a], lambda x: eigenvalues(x, LA.eigvals(x)).reshape(-1)
+        yield f"eigenvectors {name}", [a], eigenvectors
+    spd = np.round(SQUARE @ SQUARE.T, 2) + 3 * np.eye(4)
+    for name in ("cg", "gmres", "bicgstab"):
+        yield name, [spd if name == "cg" else SQUARE + 4 * np.eye(4), random(4, seed=88)], LA.solve
+
+
 def literal(values):
     text = []
     for v in np.asarray(values, dtype=float).ravel():
