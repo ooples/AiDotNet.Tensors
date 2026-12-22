@@ -46,7 +46,7 @@ public class JacobiSvdTests
             }
         }
 
-        double[] values = Linalg.Svd(transpose ? FromValues(4, 5, a) : FromValues(5, 4, a), false).S.GetDataArray();
+        double[] values = Linalg.Svd(transpose ? FromValues(4, 5, a) : FromValues(5, 4, a), SvdMethod.Jacobi, false).S.GetDataArray();
 
         for (int k = 0; k < 4; k++)
         {
@@ -75,7 +75,7 @@ public class JacobiSvdTests
         var ordered = expected.OrderByDescending(value => value).ToArray();
         foreach (bool full in new[] { false, true })
         {
-            var (u, s, vh) = Linalg.Svd(FromValues(m, n, a.Select(value => value * scale).ToArray()), full);
+            var (u, s, vh) = Linalg.Svd(FromValues(m, n, a.Select(value => value * scale).ToArray()), SvdMethod.Jacobi, full);
             Check(m, n, a, ordered, u.GetDataArray(), s.GetDataArray().Select(value => value / scale).ToArray(),
                 vh.GetDataArray(), full, 1e-13);
         }
@@ -102,7 +102,7 @@ public class JacobiSvdTests
             }
         }
 
-        var (u, s, vh) = Linalg.Svd(FromValues(n, n, a), false);
+        var (u, s, vh) = Linalg.Svd(FromValues(n, n, a), SvdMethod.Jacobi, false);
         double[] values = s.GetDataArray();
         Check(n, n, a.Select(value => value / values[0]).ToArray(), values.Select(value => value / values[0]).ToArray(),
             u.GetDataArray(), values.Select(value => value / values[0]).ToArray(), vh.GetDataArray(), false, 1e-13);
@@ -119,7 +119,7 @@ public class JacobiSvdTests
         double[] a = Known(m, n, expected);
         foreach (bool full in new[] { false, true })
         {
-            var (u, s, vh) = Linalg.Svd(FromValues(m, n, a.Select(value => (float)value).ToArray()), full);
+            var (u, s, vh) = Linalg.Svd(FromValues(m, n, a.Select(value => (float)value).ToArray()), SvdMethod.Jacobi, full);
             Check(m, n, a, expected, Widen(u), Widen(s), Widen(vh), full, 1e-6);
         }
     }
@@ -129,7 +129,7 @@ public class JacobiSvdTests
     [InlineData(3, 4)]
     public void Double_ZeroMatrix_HasZeroValuesAndOrthonormalVectors(int m, int n)
     {
-        var (u, s, vh) = Linalg.Svd(FromValues(m, n, new double[m * n]), true);
+        var (u, s, vh) = Linalg.Svd(FromValues(m, n, new double[m * n]), SvdMethod.Jacobi, true);
 
         Check(m, n, new double[m * n], new double[3], u.GetDataArray(), s.GetDataArray(), vh.GetDataArray(), true, 1e-15);
     }

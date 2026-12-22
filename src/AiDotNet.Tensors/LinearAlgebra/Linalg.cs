@@ -241,7 +241,7 @@ public static partial class Linalg
         return LdlDecomposition.Solve(ld, pivots, b, upper);
     }
 
-    /// <summary>Singular Value Decomposition — upgraded wrapper around <see cref="SvdDecomposition"/>.</summary>
+    /// <summary>Singular value decomposition with the method <see cref="SvdMethod.Auto"/> takes, on the GPU where available.</summary>
     public static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) Svd<T>(Tensor<T> input, bool fullMatrices = true)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
@@ -254,6 +254,14 @@ public static partial class Linalg
         return SvdWrapper.Full(input, fullMatrices);
     }
 
+    /// <summary>Singular value decomposition A = U diag(S) Vh by the given method, with S in descending order.</summary>
+    /// <param name="input">Matrices of shape (..., M, N).</param>
+    /// <param name="method">The algorithm, computed on the CPU. <see cref="SvdMethod.Jacobi"/> keeps the digits of singular values far below the largest one.</param>
+    /// <param name="fullMatrices">True for square U and Vh, false for min(M, N) vectors in each.</param>
+    public static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) Svd<T>(Tensor<T> input, SvdMethod method, bool fullMatrices = true)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => SvdWrapper.Full(input, fullMatrices, method);
+
     /// <summary>Singular values only.</summary>
     public static Tensor<T> SvdVals<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -265,6 +273,13 @@ public static partial class Linalg
         }
         return SvdWrapper.ValuesOnly(input);
     }
+
+    /// <summary>Singular values only, in descending order, by the given method.</summary>
+    /// <param name="input">Matrices of shape (..., M, N).</param>
+    /// <param name="method">The algorithm, computed on the CPU. <see cref="SvdMethod.Jacobi"/> keeps the digits of singular values far below the largest one.</param>
+    public static Tensor<T> SvdVals<T>(Tensor<T> input, SvdMethod method)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => SvdWrapper.ValuesOnly(input, method);
 
     /// <summary>
     /// Randomized low-rank SVD via <paramref name="q"/> subspace iterations. Cheap
@@ -422,6 +437,14 @@ public static partial class Linalg
         where T : unmanaged, IEquatable<T>, IComparable<T>
         => LinalgInverses.Pinv(input, rcond);
 
+    /// <summary>Moore–Penrose pseudoinverse from the singular value decomposition by the given method.</summary>
+    /// <param name="input">Matrices of shape (..., M, N).</param>
+    /// <param name="method">The algorithm, computed on the CPU. <see cref="SvdMethod.Jacobi"/> keeps the digits of singular values far below the largest one.</param>
+    /// <param name="rcond">Singular values up to this fraction of the largest count as zero; null for max(M, N) times the machine epsilon.</param>
+    public static Tensor<T> Pinv<T>(Tensor<T> input, SvdMethod method, double? rcond = null)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => LinalgInverses.Pinv(input, rcond, method);
+
     // ═══════════════════════════════════════════════════════════════════════
     // SCALAR SUMMARIES
     // ═══════════════════════════════════════════════════════════════════════
@@ -445,33 +468,79 @@ public static partial class Linalg
         return (sign, logAbs);
     }
 
-    /// <summary>Matrix rank via SVD.</summary>
+    /// <summary>The number of singular values above max(atol, rtol times the largest one).</summary>
+    /// <param name="input">Matrices of shape (..., M, N).</param>
+    /// <param name="atol">Absolute tolerance; null for 0.</param>
+    /// <param name="rtol">Relative tolerance; null for max(M, N) times the machine epsilon, or 0 when atol is positive.</param>
+    /// <param name="hermitian">True for symmetric matrices: reads the lower triangle and uses the eigenvalues, which is faster.</param>
     public static Tensor<int> MatrixRank<T>(Tensor<T> input, double? atol = null, double? rtol = null, bool hermitian = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
         => LinalgScalars.MatrixRank(input, atol, rtol, hermitian);
+
+    /// <summary>The number of singular values above max(atol, rtol times the largest one), by the given method.</summary>
+    /// <param name="input">Matrices of shape (..., M, N).</param>
+    /// <param name="method">The algorithm, computed on the CPU. <see cref="SvdMethod.Jacobi"/> keeps the digits of singular values far below the largest one.</param>
+    /// <param name="atol">Absolute tolerance; null for 0.</param>
+    /// <param name="rtol">Relative tolerance; null for max(M, N) times the machine epsilon, or 0 when atol is positive.</param>
+    /// <param name="hermitian">True for symmetric matrices: reads the lower triangle and uses the eigenvalues instead of the method.</param>
+    public static Tensor<int> MatrixRank<T>(
+        Tensor<T> input, SvdMethod method, double? atol = null, double? rtol = null, bool hermitian = false)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => LinalgScalars.MatrixRank(input, atol, rtol, hermitian, method);
 
     /// <summary>Condition number. <paramref name="p"/> ∈ {1, 2, ∞, -1, -2, -∞, "fro", "nuc"}.</summary>
     public static Tensor<T> Cond<T>(Tensor<T> input, object p = null!)
         where T : unmanaged, IEquatable<T>, IComparable<T>
         => LinalgScalars.Cond(input, p);
 
+    /// <summary>Condition number, with the singular values of the orders 2, -2, "fro" and "nuc" by the given method.</summary>
+    /// <param name="input">Matrices of shape (..., M, N).</param>
+    /// <param name="method">The algorithm, computed on the CPU. <see cref="SvdMethod.Jacobi"/> keeps the digits of singular values far below the largest one.</param>
+    /// <param name="p">One of 1, 2, ∞, -1, -2, -∞, "fro" and "nuc"; null for 2.</param>
+    public static Tensor<T> Cond<T>(Tensor<T> input, SvdMethod method, object p = null!)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => LinalgScalars.Cond(input, p, method);
+
     // ═══════════════════════════════════════════════════════════════════════
     // NORMS
     // ═══════════════════════════════════════════════════════════════════════
 
-    /// <summary>Generic norm — dispatches on rank: 1D → vector norm; 2D → matrix norm.</summary>
+    /// <summary>
+    /// Vector norm for one dimension, matrix norm for two; without order and dimensions the 2-norm of all entries.
+    /// </summary>
     public static Tensor<T> Norm<T>(Tensor<T> input, object ord = null!, int[] dim = null!, bool keepDim = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         var result = LinalgNorms.Norm(input, ord, dim, keepDim);
+        RecordNorm(result, input, ord, dim);
+        return result;
+    }
+
+    /// <summary>The norm with the singular values of the matrix orders 2, -2 and "nuc" by the given method.</summary>
+    /// <param name="input">The tensor.</param>
+    /// <param name="method">The algorithm, computed on the CPU. <see cref="SvdMethod.Jacobi"/> keeps the digits of singular values far below the largest one.</param>
+    /// <param name="ord">The order; null for the 2-norm of the entries.</param>
+    /// <param name="dim">One dimension for a vector norm, two for a matrix norm.</param>
+    /// <param name="keepDim">True to keep the reduced dimensions with size 1.</param>
+    public static Tensor<T> Norm<T>(
+        Tensor<T> input, SvdMethod method, object ord = null!, int[] dim = null!, bool keepDim = false)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        var result = LinalgNorms.Norm(input, ord, dim, keepDim, method);
+        RecordNorm(result, input, ord, dim);
+        return result;
+    }
+
+    private static void RecordNorm<T>(Tensor<T> result, Tensor<T> input, object? ord, int[]? dim)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
         // Autodiff recording: only register the closed-form backward when the
         // norm matches a differentiable form we have a backward for. L2 vector
         // norm and Frobenius matrix norm share the a/||a|| rule; other orders
         // (L1, L∞, nuclear, p-norms) require dedicated backwards that aren't
         // wired yet, so we skip recording rather than record a wrong gradient.
-        if (IsL2OrFroNorm(ord, input.Rank))
+        if ((ord is null && dim is null) || IsL2OrFroNorm(ord, input.Rank))
             DifferentiableOps.RecordUnary("Linalg.Norm", result, input, LinalgBackward.VectorNormL2Backward<T>());
-        return result;
     }
 
     /// <summary>Vector norm along specified dimension(s).</summary>
@@ -489,11 +558,32 @@ public static partial class Linalg
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         var result = LinalgNorms.MatrixNorm(input, ord, dim, keepDim);
+        RecordMatrixNorm(result, input, ord);
+        return result;
+    }
+
+    /// <summary>Matrix norm, with the singular values of the orders 2, -2 and "nuc" by the given method.</summary>
+    /// <param name="input">Matrices of shape (..., M, N).</param>
+    /// <param name="method">The algorithm, computed on the CPU. <see cref="SvdMethod.Jacobi"/> keeps the digits of singular values far below the largest one.</param>
+    /// <param name="ord">One of 1, 2, ∞, -1, -2, -∞, "fro" and "nuc"; null for "fro".</param>
+    /// <param name="dim">The two dimensions of the matrices; null for the last two.</param>
+    /// <param name="keepDim">True to keep the reduced dimensions with size 1.</param>
+    public static Tensor<T> MatrixNorm<T>(
+        Tensor<T> input, SvdMethod method, object ord = null!, int[] dim = null!, bool keepDim = false)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        var result = LinalgNorms.MatrixNorm(input, ord, dim, keepDim, method);
+        RecordMatrixNorm(result, input, ord);
+        return result;
+    }
+
+    private static void RecordMatrixNorm<T>(Tensor<T> result, Tensor<T> input, object? ord)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
         // Only the Frobenius norm has a wired closed-form backward. Default
         // `ord == null` is Frobenius per the LinalgNorms.MatrixNorm contract.
         if (ord is null || (ord is string s && s == "fro"))
             DifferentiableOps.RecordUnary("Linalg.MatrixNorm", result, input, LinalgBackward.FroNormBackward<T>());
-        return result;
     }
 
     private static bool IsL2OrFroNorm(object? ord, int rank)

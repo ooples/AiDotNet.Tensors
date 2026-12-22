@@ -11,16 +11,19 @@ namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
 /// approximation; this wrapper provides the full <c>(U, S, Vᵀ)</c> surface that
 /// PyTorch callers expect.
 ///
-/// <para>The managed implementation is a one-sided Jacobi SVD for every element type, so small singular
-/// values keep their relative accuracy. float and double run <see cref="JacobiSvd"/> in double.</para>
+/// <para>float and double run <see cref="JacobiSvd"/> or <see cref="DivideAndConquerSvd"/> in double. The other
+/// element types run a one-sided Jacobi SVD in their own arithmetic.</para>
 /// </summary>
 internal static class SvdWrapper
 {
-    internal static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) Full<T>(Tensor<T> input, bool fullMatrices)
+    /// <summary>Largest smaller dimension for which <see cref="SvdMethod.Auto"/> takes the Jacobi method.</summary>
+    internal const int JacobiLimit = 64;
+
+    internal static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) Full<T>(
+        Tensor<T> input, bool fullMatrices, SvdMethod method = SvdMethod.Auto)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        if (input is null) throw new ArgumentNullException(nameof(input));
-        if (input.Rank < 2) throw new ArgumentException("SVD requires at least a 2D tensor.", nameof(input));
+        method = Resolve(input, method);
 
         int rank = input.Rank;
         int m = input.Shape[rank - 2];
@@ -67,7 +70,7 @@ internal static class SvdWrapper
             for (int b = 0; b < batch; b++)
             {
                 FullSingle(inData, b * inStride, uData, b * uStride,
-                    sData, b * sStride, vhData, b * vhStride, m, n, uCols, vRows);
+                    sData, b * sStride, vhData, b * vhStride, m, n, uCols, vRows, method);
             }
 
             return (U, S, Vh);
@@ -85,19 +88,14 @@ internal static class SvdWrapper
     /// <summary>One float or double matrix, in double precision and rounded once at the end.</summary>
     private static void FullSingle<T>(
         [ReadOnlyOperand] T[] src, int offSrc, T[] u, int offU, T[] s, int offS, T[] vh, int offVh,
-        int m, int n, int uCols, int vRows)
+        int m, int n, int uCols, int vRows, SvdMethod method)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        var a = new double[m * n];
-        for (int i = 0; i < m; i++)
-        {
-            for (int j = 0; j < n; j++)
-            {
-                a[j * m + i] = ToDouble(src[offSrc + i * n + j]);
-            }
-        }
-
-        var (left, values, right) = JacobiSvd.Compute(a, m, n, full: uCols == m && vRows == n);
+        double[] a = ByColumn(src, offSrc, m, n);
+        bool full = uCols == m && vRows == n;
+        var (left, values, right) = method == SvdMethod.Jacobi
+            ? JacobiSvd.Compute(a, m, n, full)
+            : DivideAndConquerSvd.Compute(a, m, n, full);
         for (int i = 0; i < m; i++)
         {
             for (int j = 0; j < uCols; j++)
@@ -130,9 +128,90 @@ internal static class SvdWrapper
         return Unsafe.As<float, T>(ref single);
     }
 
-    internal static Tensor<T> ValuesOnly<T>(Tensor<T> input)
+    /// <summary>Checks the input and turns Auto into the method for its shape.</summary>
+    private static SvdMethod Resolve<T>(Tensor<T> input, SvdMethod method)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => Full(input, fullMatrices: false).S;
+    {
+        if (input is null) throw new ArgumentNullException(nameof(input));
+        if (input.Rank < 2) throw new ArgumentException("SVD requires at least a 2D tensor.", nameof(input));
+        bool native = typeof(T) == typeof(float) || typeof(T) == typeof(double);
+        switch (method)
+        {
+            case SvdMethod.Auto:
+                int smaller = Math.Min(input.Shape[input.Rank - 2], input.Shape[input.Rank - 1]);
+                return smaller <= JacobiLimit || !native ? SvdMethod.Jacobi : SvdMethod.DivideAndConquer;
+            case SvdMethod.Jacobi:
+                return method;
+            case SvdMethod.DivideAndConquer:
+                if (!native)
+                {
+                    throw new NotSupportedException(
+                        $"SvdMethod.DivideAndConquer supports float and double, not {typeof(T).Name}. Use SvdMethod.Jacobi or Auto.");
+                }
+
+                return method;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(method), method, "Unknown SVD method.");
+        }
+    }
+
+    private static double[] ByColumn<T>([ReadOnlyOperand] T[] source, int offset, int m, int n)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        var a = new double[m * n];
+        for (int i = 0; i < m; i++)
+        {
+            for (int j = 0; j < n; j++)
+            {
+                a[j * m + i] = ToDouble(source[offset + i * n + j]);
+            }
+        }
+
+        return a;
+    }
+
+    internal static Tensor<T> ValuesOnly<T>(Tensor<T> input, SvdMethod method = SvdMethod.Auto)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        method = Resolve(input, method);
+        if (method == SvdMethod.Jacobi)
+        {
+            // The rotations need the vectors anyway.
+            return Full(input, fullMatrices: false, method).S;
+        }
+
+        int rank = input.Rank;
+        int m = input.Shape[rank - 2];
+        int n = input.Shape[rank - 1];
+        int k = Math.Min(m, n);
+        var shape = new int[rank - 1];
+        int batch = 1;
+        for (int i = 0; i < rank - 2; i++)
+        {
+            shape[i] = input._shape[i];
+            batch *= input._shape[i];
+        }
+
+        shape[rank - 2] = k;
+        var result = new Tensor<T>(shape);
+        if (batch == 0 || k == 0)
+        {
+            return result;
+        }
+
+        var source = ReadOnlyKernelArray.Of(input.Contiguous().ReadFlattened());
+        using var lease = result.LeaseArray();
+        for (int b = 0; b < batch; b++)
+        {
+            double[] values = DivideAndConquerSvd.Values(ByColumn(source, b * m * n, m, n), m, n);
+            for (int i = 0; i < k; i++)
+            {
+                lease.Array[b * k + i] = FromDouble<T>(values[i]);
+            }
+        }
+
+        return result;
+    }
 
     internal static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) LowRank<T>(Tensor<T> input, int rank, int q)
         where T : unmanaged, IEquatable<T>, IComparable<T>

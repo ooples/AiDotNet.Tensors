@@ -34,16 +34,16 @@ internal static class LinalgInverses
         return LinearSolvers.SolveEx(input, eye);
     }
 
-    internal static Tensor<T> Pinv<T>(Tensor<T> input, double? rcond)
+    internal static Tensor<T> Pinv<T>(Tensor<T> input, double? rcond, SvdMethod method = SvdMethod.Auto)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         // Pinv = V·Σ⁺·Uᵀ, where Σ⁺ is the reciprocal of singular values above threshold.
-        var (U, S, Vh) = SvdWrapper.Full(input, fullMatrices: false);
+        var (U, S, Vh) = SvdWrapper.Full(input, fullMatrices: false, method);
         int rank = input.Rank;
         int m = input.Shape[rank - 2];
         int n = input.Shape[rank - 1];
         int k = Math.Min(m, n);
-        double eps = typeof(T) == typeof(float) ? 1.19e-7 : 2.22e-16;
+        double eps = typeof(T) == typeof(float) ? LinalgScalars.FloatEpsilon : LinalgScalars.DoubleEpsilon;
         double cutoff = rcond ?? (Math.Max(m, n) * eps);
 
         using var sDataLease = S.LeaseReadMemory();

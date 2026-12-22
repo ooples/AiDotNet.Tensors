@@ -11,6 +11,10 @@ namespace AiDotNet.Tensors.LinearAlgebra;
 /// </summary>
 internal static class LinalgScalars
 {
+    // numpy.finfo(dtype).eps
+    internal const double FloatEpsilon = 1.1920928955078125e-07;
+    internal const double DoubleEpsilon = 2.220446049250313e-16;
+
     internal static Tensor<T> Det<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
@@ -121,24 +125,33 @@ internal static class LinalgScalars
         return (sign, logAbs);
     }
 
-    internal static Tensor<int> MatrixRank<T>(Tensor<T> input, double? atol, double? rtol, bool hermitian)
+    internal static Tensor<int> MatrixRank<T>(
+        Tensor<T> input, double? atol, double? rtol, bool hermitian, SvdMethod method = SvdMethod.Auto)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        var svd = SvdWrapper.Full(input, fullMatrices: false);
+        if (input is null) throw new ArgumentNullException(nameof(input));
+        if (input.Rank < 2) throw new ArgumentException("MatrixRank needs a 2D+ tensor.", nameof(input));
         int rank = input.Rank;
         int m = input.Shape[rank - 2];
         int n = input.Shape[rank - 1];
+        if (hermitian && m != n)
+            throw new ArgumentException("MatrixRank with hermitian: true needs a square matrix.", nameof(input));
+
+        // The singular values of a symmetric matrix are the sizes of its eigenvalues.
+        Tensor<T> values = hermitian
+            ? EighDecomposition.Compute(input, upper: false).Eigenvalues
+            : SvdWrapper.ValuesOnly(input, method);
         int k = Math.Min(m, n);
 
-        double eps = typeof(T) == typeof(float) ? 1.19e-7 : 2.22e-16;
+        // An absolute tolerance alone replaces the relative default, as in torch.linalg.matrix_rank.
         double atolEff = atol ?? 0.0;
-        double rtolEff = rtol ?? (Math.Max(m, n) * eps);
+        double rtolEff = rtol ?? (atolEff > 0.0 ? 0.0 : Math.Max(m, n) * (typeof(T) == typeof(float) ? FloatEpsilon : DoubleEpsilon));
 
         var outShape = rank > 2 ? TakePrefix(input._shape, rank - 2) : new[] { 1 };
         var result = new Tensor<int>(outShape);
         using var rDataLease = result.LeaseArray();
         var rData = rDataLease.Array;
-        using var sDataLease = svd.S.LeaseReadMemory();
+        using var sDataLease = values.LeaseReadMemory();
         var sData = ReadOnlyKernelArray.Of(sDataLease.Memory);
 
         int batch = 1;
@@ -147,18 +160,18 @@ internal static class LinalgScalars
         for (int b = 0; b < batch; b++)
         {
             double maxS = 0;
-            for (int i = 0; i < k; i++) maxS = Math.Max(maxS, ToDouble(sData[b * k + i]));
+            for (int i = 0; i < k; i++) maxS = Math.Max(maxS, Math.Abs(ToDouble(sData[b * k + i])));
             double threshold = Math.Max(atolEff, rtolEff * maxS);
             int count = 0;
             for (int i = 0; i < k; i++)
-                if (ToDouble(sData[b * k + i]) > threshold) count++;
+                if (Math.Abs(ToDouble(sData[b * k + i])) > threshold) count++;
             rData[b] = count;
         }
 
         return result;
     }
 
-    internal static Tensor<T> Cond<T>(Tensor<T> input, object? p)
+    internal static Tensor<T> Cond<T>(Tensor<T> input, object? p, SvdMethod method = SvdMethod.Auto)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (input is null) throw new ArgumentNullException(nameof(input));
@@ -178,11 +191,11 @@ internal static class LinalgScalars
 
         if (useSvd)
         {
-            var svd = SvdWrapper.Full(input, fullMatrices: false);
+            var singular = SvdWrapper.ValuesOnly(input, method);
             int m = input.Shape[rank - 2];
             int n = input.Shape[rank - 1];
             int k = Math.Min(m, n);
-            using var sDataLease = svd.S.LeaseReadMemory();
+            using var sDataLease = singular.LeaseReadMemory();
             var sData = ReadOnlyKernelArray.Of(sDataLease.Memory);
             int batch = 1;
             for (int i = 0; i < rank - 2; i++) batch *= input._shape[i];
@@ -208,14 +221,14 @@ internal static class LinalgScalars
                         // A singular, so ||A⁻¹||_F = ∞ — skipping zeros would
                         // incorrectly claim a finite condition number.
                         double inv2 = 0;
-                        bool singular = false;
+                        bool isSingular = false;
                         for (int i = 0; i < k; i++)
                         {
                             double v = ToDouble(sData[b * k + i]);
                             if (v > 0) inv2 += 1.0 / (v * v);
-                            else { singular = true; break; }
+                            else { isSingular = true; break; }
                         }
-                        condVal = singular ? double.PositiveInfinity : Math.Sqrt(fro2 * inv2);
+                        condVal = isSingular ? double.PositiveInfinity : Math.Sqrt(fro2 * inv2);
                     }
                     else // "nuc" — ||A||_nuc · ||A⁻¹||_nuc = (Σσᵢ) · (Σ 1/σᵢ).
                     {
