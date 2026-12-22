@@ -290,6 +290,8 @@ internal static class AutoTensorCache
                 tensor.GradFn = null;
                 // A uniform-fill tag describes the previous owner's contents; the new owner writes its own.
                 tensor.UniformFillValue = null;
+                // A new owner: no derived cache built from the previous owner's values may serve it.
+                Engines.Simd.SimdGemm.NoteArrayReused(tensor.GetBackingArrayForCacheLookupUnsafe());
                 return tensor;
             }
             if (ownWritable)
@@ -369,6 +371,8 @@ internal static class AutoTensorCache
         if (!pools.TryGetValue(key, out var pool))
             pool = pools.GetOrAdd(key, _ => new ConcurrentQueue<object>());
         System.Threading.Interlocked.Add(ref registration.Bytes, bytes);
+        // Its owner is done with it and the next rent hands it to an unrelated op: drop what is keyed by its array.
+        if (backing is not null) PooledArrayRecycling.Notify(backing);
         pool.Enqueue(tensor);
         counts[key] = currentCount + 1;
     }

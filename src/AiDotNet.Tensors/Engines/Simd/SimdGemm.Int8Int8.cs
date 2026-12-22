@@ -212,8 +212,23 @@ internal static partial class SimdGemm
     // Per-weight-row sum cache (Σₖ bInt8[j,k], for the −128·Σb correction).
     // Keyed on the weight array identity: the consumer reuses the same pre-quantized
     // weight buffer across many calls, so this is computed once per weight matrix.
-    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<sbyte[], int[]>
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<sbyte[], BRowSumEntry>
         s_bRowSumCache = new();
+
+    // The sums and the source version and epoch they were computed at (see WeightArrayVersionForCaching).
+    private sealed class BRowSumEntry
+    {
+        internal BRowSumEntry(int[] sums, long sourceVersion, long epoch)
+        {
+            Sums = sums;
+            SourceVersion = sourceVersion;
+            Epoch = epoch;
+        }
+
+        internal readonly int[] Sums;
+        internal readonly long SourceVersion;
+        internal readonly long Epoch;
+    }
 
     /// <summary>
     /// W8A8 fused entry point (#465 Phase 1): C[m,n] = dequant( quant(A) · Bᵀ ).
@@ -290,8 +305,12 @@ internal static partial class SimdGemm
     [MethodImpl(Hot)]
     private static int[] GetOrBuildBRowSum(sbyte[] bInt8, int n, int k)
     {
-        if (s_bRowSumCache.TryGetValue(bInt8, out var cached) && cached.Length == n)
-            return cached;
+        // Captured before bInt8 is read, so a write that lands while the sums are taken leaves the entry stale.
+        long sourceVersion = WeightArrayVersionForCaching(bInt8);
+        long epoch = WeightCacheEpoch;
+        if (s_bRowSumCache.TryGetValue(bInt8, out var cached) && cached.Sums.Length == n
+            && cached.SourceVersion == sourceVersion && cached.Epoch == epoch)
+            return cached.Sums;
         var rowSum = new int[n];
         for (int j = 0; j < n; j++)
         {
@@ -302,7 +321,8 @@ internal static partial class SimdGemm
         // ConditionalWeakTable.AddOrUpdate is not on net471; Remove+Add is fine
         // (single-writer-per-weight-matrix in practice; a benign recompute on race).
         s_bRowSumCache.Remove(bInt8);
-        s_bRowSumCache.Add(bInt8, rowSum);
+        try { s_bRowSumCache.Add(bInt8, new BRowSumEntry(rowSum, sourceVersion, epoch)); }
+        catch (ArgumentException) { /* a concurrent caller added its own (equally correct) entry */ }
         return rowSum;
     }
 
