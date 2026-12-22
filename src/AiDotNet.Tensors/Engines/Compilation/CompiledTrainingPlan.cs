@@ -606,6 +606,10 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         _lossGradDest = lossGradDest;
         if (pinnedHandles is not null)
             _pinnedHandles.AddRange(pinnedHandles);
+        // Outputs and gradients only: a parameter is written by the optimizer, which reports each update.
+        if (forwardSteps is not null)
+            foreach (var step in forwardSteps) CompiledStep<T>.MarkRewrittenEveryExecution(step.OutputBuffer);
+        foreach (var grad in preAllocatedGrads) CompiledStep<T>.MarkRewrittenEveryExecution(grad);
     }
 
     // A plan dropped without Dispose still releases its captured graphs (the step's two and the split step's update
@@ -16366,6 +16370,10 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     cachedB = (float[])(object)inputB._storage.GetDataArray();
                     cachedDestA = (float[])(object)gradA._storage.GetDataArray();
                     cachedDestB = (float[])(object)gradB._storage.GetDataArray();
+                    // Captured on the first step, possibly after the plan marked its buffers; later steps write them
+                    // here without an accessor.
+                    CompiledStep<T>.MarkRewrittenEveryExecution(gradA);
+                    CompiledStep<T>.MarkRewrittenEveryExecution(gradB);
                     dcOff = gradOut._storageOffset;
                     aOff = inputA._storageOffset;
                     bOff = inputB._storageOffset;

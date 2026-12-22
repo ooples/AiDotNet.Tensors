@@ -1,6 +1,7 @@
 using System;
 using System.Reflection;
 using AiDotNet.Tensors.Engines;
+using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Engines.Simd;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -11,7 +12,7 @@ namespace AiDotNet.Tensors.Tests.Engines;
 /// <summary>
 /// Every way of writing a tensor's backing memory must invalidate the forms cached from it (transposed convolution
 /// kernels, packed GEMM panels), which are keyed by the array's identity: raw arrays, spans and memories, writes through
-/// the shared vector, and device downloads.
+/// the shared vector, device downloads, compiled plans that refill captured arrays, and an exported address.
 /// </summary>
 [Collection("EngineCurrentGlobalState")]
 public class RawWriteDerivedCacheTests
@@ -81,6 +82,15 @@ public class RawWriteDerivedCacheTests
             case "RandomUniformInto": new CpuEngine().TensorRandomUniformRangeInto(kernel, -1f, 1f, 5); break;
             case "RandomUniformIntoUnseeded": new CpuEngine().TensorRandomUniformRangeInto(kernel, -1f, 1f); break;
             case "RandomNormalInto": new CpuEngine().TensorRandomNormalInto(kernel, 0f, 1f); break;
+            case "DLPack":
+                {
+                    // Import aliases the exported memory, as a consumer in another library would.
+                    var alias = Tensor<float>.FromDLPack(kernel.ToDLPack());
+                    Im2ColGemm(Pattern(64 * 8 * 8, 1), Backing(kernel)); // derived again after the export
+                    alias.CopyFromArray(values);
+                    alias.Dispose();
+                    break;
+                }
             default: throw new ArgumentOutOfRangeException(nameof(path), path, null);
         }
     }
@@ -105,6 +115,7 @@ public class RawWriteDerivedCacheTests
     [InlineData("RandomUniformInto")]
     [InlineData("RandomUniformIntoUnseeded")]
     [InlineData("RandomNormalInto")]
+    [InlineData("DLPack")]
     public void AWriteThroughAnyPath_IsNotServedStale(string path)
     {
         var input = Pattern(64 * 8 * 8, 1);
@@ -140,5 +151,83 @@ public class RawWriteDerivedCacheTests
             Im2ColGemm(input, array);
         }
         Assert.Equal(builds, SimdGemm.DerivedWeightBuildsOnThisThread);
+    }
+
+    [Fact]
+    public void AnArrayRewrittenByAPlan_IsCachedAgainOnceItHasANewOwner()
+    {
+        var input = Pattern(64 * 8 * 8, 1);
+        var array = Pattern(KernelLength, 2);
+        SimdGemm.MarkRewrittenInPlace(array);
+        Im2ColGemm(input, array);
+        long builds = SimdGemm.DerivedWeightBuildsOnThisThread;
+        Im2ColGemm(input, array);
+        Assert.Equal(builds + 1, SimdGemm.DerivedWeightBuildsOnThisThread);
+
+        PooledArrayRecycling.Notify(array);
+        Im2ColGemm(input, array);
+        builds = SimdGemm.DerivedWeightBuildsOnThisThread;
+        Im2ColGemm(input, array);
+        Assert.Equal(builds, SimdGemm.DerivedWeightBuildsOnThisThread);
+    }
+
+    [Fact]
+    public void CompiledInferencePlan_WithAComputedKernel_FollowsTheWeight()
+    {
+        var engine = new CpuEngine();
+        var prior = AiDotNetEngine.Current;
+        AiDotNetEngine.Current = engine;
+        try
+        {
+            var input = new Tensor<float>(new[] { 1, 64, 8, 8 }, new Vector<float>(Pattern(64 * 8 * 8, 1)));
+            var weight = new Tensor<float>(KernelShape, new Vector<float>(Pattern(KernelLength, 2)));
+            using var cache = new CompiledModelCache<float>();
+            var plan = cache.GetOrCompileInference(input, () =>
+                engine.Conv2D(input, engine.TensorTanh(engine.TensorMultiplyScalar(weight, 0.5f)), 2, 1, 1));
+            for (int seed = 2; seed < 6; seed++)
+            {
+                weight.CopyFromArray(Pattern(KernelLength, seed));
+                var kernel = engine.TensorTanh(engine.TensorMultiplyScalar(weight, 0.5f)).ToArray();
+                var expected = engine.Conv2D(input, new Tensor<float>(KernelShape, new Vector<float>(kernel)), 2, 1, 1).ToArray();
+                Assert.Equal(expected, plan.Execute().ToArray());
+            }
+        }
+        finally { AiDotNetEngine.Current = prior; }
+    }
+
+    [Fact]
+    public void CompiledTrainingPlan_WithAComputedKernel_FollowsTheWeight()
+    {
+        var engine = new CpuEngine();
+        var prior = AiDotNetEngine.Current;
+        AiDotNetEngine.Current = engine;
+        try
+        {
+            var input = new Tensor<float>(new[] { 1, 64, 8, 8 }, new Vector<float>(Pattern(64 * 8 * 8, 1)));
+            var weight = new Tensor<float>(KernelShape, new Vector<float>(Pattern(KernelLength, 2)));
+            float Loss(Tensor<float> w)
+            {
+                var y = engine.Conv2D(input, engine.TensorTanh(engine.TensorMultiplyScalar(w, 0.5f)), 2, 1, 1);
+                return engine.ReduceSum(engine.TensorMultiply(y, y), null)[0];
+            }
+
+            ICompiledTrainingPlan<float> plan;
+            using (var scope = GraphMode.Enable())
+            {
+                var y = engine.Conv2D(input, engine.TensorTanh(engine.TensorMultiplyScalar(weight, 0.5f)), 2, 1, 1);
+                engine.ReduceSum(engine.TensorMultiply(y, y), null);
+                plan = scope.CompileTraining(new[] { weight });
+            }
+            using (plan)
+            {
+                for (int seed = 2; seed < 6; seed++)
+                {
+                    weight.CopyFromArray(Pattern(KernelLength, seed));
+                    float expected = Loss(new Tensor<float>(KernelShape, new Vector<float>(weight.ToArray())));
+                    Assert.Equal(expected, plan.Step()[0], Math.Abs(expected) * 1e-5f);
+                }
+            }
+        }
+        finally { AiDotNetEngine.Current = prior; }
     }
 }

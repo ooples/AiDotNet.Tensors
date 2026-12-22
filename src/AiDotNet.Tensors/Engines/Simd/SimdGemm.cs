@@ -422,6 +422,10 @@ internal static partial class SimdGemm
     internal sealed class WeightArrayVersion
     {
         internal long Version;
+
+        // Something writes the array without going through a tensor accessor (see MarkRewrittenInPlace), so no form
+        // derived from it may be reused.
+        internal volatile bool RewrittenInPlace;
     }
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<System.Array, WeightArrayVersion> _weightArrayVersions = new();
@@ -464,7 +468,7 @@ internal static partial class SimdGemm
     /// 0 until the first <see cref="MarkWeightDirty"/>.</summary>
     internal static long WeightArrayVersionOf([ReadOnlyOperand] System.Array weights)
         => _weightArrayVersions.TryGetValue(weights, out var v)
-            ? System.Threading.Interlocked.Read(ref v.Version)
+            ? v.RewrittenInPlace ? -1L : System.Threading.Interlocked.Read(ref v.Version)
             : 0L;
 
     /// <summary>
@@ -474,7 +478,22 @@ internal static partial class SimdGemm
     /// version 0 would stay valid for whatever the array holds next.
     /// </summary>
     internal static long WeightArrayVersionForCaching([ReadOnlyOperand] System.Array weights)
-        => System.Threading.Interlocked.Read(ref _weightArrayVersions.GetValue(weights, s_createVersion).Version);
+    {
+        var entry = _weightArrayVersions.GetValue(weights, s_createVersion);
+        // A version nobody saw before: every lookup misses and derives from the live contents.
+        return entry.RewrittenInPlace
+            ? System.Threading.Interlocked.Increment(ref entry.Version)
+            : System.Threading.Interlocked.Read(ref entry.Version);
+    }
+
+    /// <summary>
+    /// <paramref name="array"/> is written through a reference no tensor accessor sees: a compiled plan's closures
+    /// capture their output and gradient arrays once and refill them every step, and a DLPack consumer holds the
+    /// address. No derived form of it is reused from here on, until the array changes owner
+    /// (<see cref="NoteArrayReused"/>).
+    /// </summary>
+    internal static void MarkRewrittenInPlace(System.Array array)
+        => _weightArrayVersions.GetValue(array, s_createVersion).RewrittenInPlace = true;
 
     /// <summary>
     /// Invalidate the cached derived forms of ONE weight array (packed
@@ -503,7 +522,11 @@ internal static partial class SimdGemm
     private static void NoteArrayReusedSlow(System.Array array)
     {
         if (_weightArrayVersions.TryGetValue(array, out var box))
+        {
+            // The version moves before the flag drops, so no reader pairs the old contents with a reusable version.
             System.Threading.Interlocked.Increment(ref box.Version);
+            box.RewrittenInPlace = false;
+        }
     }
 
     // The last array this thread wrote and its version entry (null: none), valid while no entry was created since.
