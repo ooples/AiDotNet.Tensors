@@ -376,8 +376,10 @@ internal static class LinalgBackward
             for (int i = 0; i < k; i++)
                 if (rD[i * n + i] == 0.0)
                     throw new InvalidOperationException(
-                        "QR has no gradient here: the first min(rows, columns) columns of the input are linearly " +
-                        $"dependent (R[{i}, {i}] is zero).");
+                        $"The gradient of Linalg.QR does not exist for matrix {b} of the batch: column {i} is a linear " +
+                        $"combination of the columns before it (R[{i}, {i}] is zero). Remove or reorder dependent " +
+                        "columns before calling Linalg.QR, or train through Linalg.Solve on a regularized system " +
+                        "instead.");
 
             // Entries of gradR below the diagonal belong to constant zeros of R.
             var gR = gradR is null ? new double[k * n] : ReadBlock(gradR, b, k, n);

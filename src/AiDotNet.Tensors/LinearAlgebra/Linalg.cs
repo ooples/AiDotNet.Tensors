@@ -85,7 +85,9 @@ public static partial class Linalg
     /// <remarks>
     /// The signs are LAPACK's, as in numpy.linalg.qr and torch.linalg.qr. Gradients flow through Q and R. Going
     /// backwards throws when the first min(rows, columns) columns are linearly dependent, and in mode "complete"
-    /// when there are more rows than columns, because no gradient exists there.
+    /// when there are more rows than columns, because no gradient exists there. When a column is only nearly
+    /// dependent on the ones before it, the gradient exists but grows with the inverse of that column's
+    /// diagonal entry in R, so it can be very large, as in PyTorch.
     /// </remarks>
     public static (Tensor<T> Q, Tensor<T> R) QR<T>(Tensor<T> input, string mode = "reduced")
         where T : unmanaged, IEquatable<T>, IComparable<T>
