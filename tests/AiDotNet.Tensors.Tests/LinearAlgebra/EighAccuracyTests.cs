@@ -63,6 +63,19 @@ public class EighAccuracyTests
         Check(n, a, expected, a, upper: false, 1.0, value => value, value => value, 1e-13);
     }
 
+    /// <summary>
+    /// The orders at which the matrix is divided once, twice and three times, all with distinct values,
+    /// so that every part of the secular equation is used.
+    /// </summary>
+    [Theory]
+    [InlineData(47)]
+    [InlineData(48)]
+    [InlineData(65)]
+    [InlineData(130)]
+    [InlineData(200)]
+    public void Double_DividedMatrix_MatchesClosedForm(int n)
+        => CheckPath<double>(n, 1.0, upper: false, value => value, value => value, 1e-13);
+
     [Fact]
     public void Double_OnlyTheSelectedTriangleIsRead()
     {

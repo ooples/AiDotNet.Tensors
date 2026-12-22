@@ -1,20 +1,19 @@
 using System;
 using AiDotNet.Tensors.Helpers;
 using VectorD = System.Numerics.Vector<double>;
+using static AiDotNet.Tensors.LinearAlgebra.Decompositions.DenseKernels;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
 
 /// <summary>
 /// Eigendecomposition of a dense symmetric double matrix by Householder reduction to tridiagonal form
-/// and implicitly shifted QL sweeps.
+/// and divide and conquer.
 /// </summary>
 /// <remarks>
 /// <para>
-/// The method of LAPACK's syev (Golub and Van Loan, Matrix Computations, 8.3). The plane rotations of
-/// the sweeps are recorded and applied in batches to panels of rows, which keeps the rows in cache and
-/// lets panels run in parallel (Van Zee, van de Geijn and Quintana-Orti, "Restructuring the tridiagonal
-/// and bidiagonal QR algorithms for performance", ACM TOMS 40(3), 2014). Every row sees the same
-/// operations in the same order, so the result does not depend on the number of threads.
+/// The method of LAPACK's syevd (Golub and Van Loan, Matrix Computations, 8.3 and 8.5). Small matrices and
+/// the smallest parts of large ones are solved by implicitly shifted QL sweeps. Every step has a fixed
+/// order of operations, so the result does not depend on the number of threads.
 /// </para>
 /// <para>
 /// Matrices are stored by column. The input is divided by its largest absolute value first, so the
@@ -23,13 +22,14 @@ namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
 /// </remarks>
 internal static class HouseholderEigen
 {
-    private const double Epsilon = 2.220446049250313e-16;
-
     // Far below Epsilon times the scaled entries (at most 1): absorbs denormal leftovers only.
     private const double Negligible = 1e-290;
 
     // LAPACK allows 30 sweeps per value; two or three are typical.
     private const int MaxSweepsPerValue = 75;
+
+    // Order from which divide and conquer is faster than QL sweeps.
+    private const int DivideOrder = 48;
 
     // Rows per panel of the accumulated rotations: a multiple of twice every vector width up to 512 bits.
     private const int PanelRows = 16;
@@ -65,27 +65,41 @@ internal static class HouseholderEigen
         var tau = new double[n];
         Tridiagonalize(a, n, d, e, tau);
 
-        var z = new RotationBatch(n);
-        TridiagonalQl(d, e, n, z);
+        double[] vectors;
+        if (n >= DivideOrder)
+        {
+            vectors = TridiagonalDivideAndConquer.Solve(d, e, n, SolveByQl);
+        }
+        else
+        {
+            vectors = new double[n * n];
+            SolveByQl(d, e, n, vectors, 0, n);
+        }
 
-        var order = AscendingOrder(d);
-        var values = new double[n];
-        var vectors = new double[n * n];
         for (int j = 0; j < n; j++)
         {
-            values[j] = d[order[j]] * scale;
-            z.CopyColumn(order[j], vectors, j * n);
+            d[j] *= scale;
         }
 
         // Reflector k acts on rows k+1..n-1 and is stored below the subdiagonal of column k.
-        ForEach(n, (long)n * n, j =>
+        ApplyReflectors(a, n, 1, tau, n - 2, vectors, n, n);
+        return (d, vectors);
+    }
+
+    /// <summary>
+    /// Replaces d by the ascending eigenvalues of a tridiagonal matrix and writes the eigenvectors by column.
+    /// </summary>
+    private static void SolveByQl(double[] d, double[] e, int n, double[] vectors, int offset, int stride)
+    {
+        var z = new RotationBatch(n);
+        TridiagonalQl(d, e, n, z);
+        var order = AscendingOrder(d);
+        var values = (double[])d.Clone();
+        for (int j = 0; j < n; j++)
         {
-            for (int k = n - 3; k >= 0; k--)
-            {
-                Reflect(a, k * n + k + 1, tau[k], vectors, j * n + k + 1, n - k - 1);
-            }
-        });
-        return (values, vectors);
+            d[j] = values[order[j]];
+            z.CopyColumn(order[j], vectors, offset + j * stride);
+        }
     }
 
     /// <summary>
@@ -110,16 +124,19 @@ internal static class HouseholderEigen
             }
 
             var w = new double[n * ReductionBlock];
+            var left = new double[2 * n * ReductionBlock];
+            var right = new double[2 * n * ReductionBlock];
             for (; n - k > BlockedOrder; k += ReductionBlock)
             {
-                TridiagonalizeBlock(a, n, k, d, e, tau, w);
+                TridiagonalizeBlock(a, n, k, d, e, tau, w, left, right);
             }
         }
 
         TridiagonalizeRest(a, n, k, d, e, tau);
     }
 
-    private static void TridiagonalizeBlock(double[] a, int n, int first, double[] d, double[] e, double[] tau, double[] w)
+    private static void TridiagonalizeBlock(double[] a, int n, int first, double[] d, double[] e, double[] tau, double[] w,
+        double[] left, double[] right)
     {
         for (int i = 0; i < ReductionBlock; i++)
         {
@@ -145,7 +162,7 @@ internal static class HouseholderEigen
             }
 
             // w = tau (A - V W^T - W V^T) v, then w loses its component along v.
-            ForEach(length, length, j => w[target + j] = Dot(a, (start + j) * n + start, a, v, length));
+            TransposeTimesVector(a, start * n + start, n, length, length, a, v, w, target);
             for (int p = 0; p < i; p++)
             {
                 double alongW = Dot(w, p * n + start, a, v, length);
@@ -162,17 +179,18 @@ internal static class HouseholderEigen
             AddScaled(-0.5 * tau[k] * Dot(w, target, a, v, length), a, v, w, target, length);
         }
 
+        // A - V W^T - W V^T as one product [V W] [W V]^T.
         int next = first + ReductionBlock;
-        ForEach(n - next, (long)ReductionBlock * (n - next), j =>
+        int rest = n - next;
+        for (int p = 0; p < ReductionBlock; p++)
         {
-            int column = (next + j) * n + next;
-            for (int p = 0; p < ReductionBlock; p++)
-            {
-                AddTwoScaled(
-                    -w[p * n + next + j], a, (first + p) * n + next,
-                    -a[(first + p) * n + next + j], w, p * n + next, a, column, n - next);
-            }
-        });
+            Array.Copy(a, (first + p) * n + next, left, p * rest, rest);
+            Array.Copy(w, p * n + next, left, (ReductionBlock + p) * rest, rest);
+            Array.Copy(w, p * n + next, right, p * rest, rest);
+            Array.Copy(a, (first + p) * n + next, right, (ReductionBlock + p) * rest, rest);
+        }
+
+        SubtractProduct(rest, rest, 2 * ReductionBlock, left, 0, rest, right, 0, rest, true, a, next * n + next, n);
     }
 
     private static void TridiagonalizeRest(double[] a, int n, int first, double[] d, double[] e, double[] tau)
@@ -219,44 +237,6 @@ internal static class HouseholderEigen
         }
 
         d[n - 1] = a[(n - 1) * n + n - 1];
-    }
-
-    /// <summary>
-    /// Replaces x by the vector v of H = I - tau v v^T, v[0] = 1, with H x = (beta, 0, ..., 0).
-    /// </summary>
-    private static (double Beta, double Tau) MakeReflector(double[] x, int offset, int length)
-    {
-        double alpha = x[offset];
-        double largest = 0.0;
-        for (int i = 1; i < length; i++)
-        {
-            largest = Math.Max(largest, Math.Abs(x[offset + i]));
-        }
-
-        if (largest == 0.0)
-        {
-            x[offset] = 1.0;
-            return (alpha, 0.0);
-        }
-
-        largest = Math.Max(largest, Math.Abs(alpha));
-        double sum = 0.0;
-        for (int i = 0; i < length; i++)
-        {
-            double ratio = x[offset + i] / largest;
-            sum += ratio * ratio;
-        }
-
-        double norm = largest * Math.Sqrt(sum);
-        double beta = alpha >= 0.0 ? -norm : norm;
-        double head = alpha - beta;
-        for (int i = 1; i < length; i++)
-        {
-            x[offset + i] /= head;
-        }
-
-        x[offset] = 1.0;
-        return (beta, (beta - alpha) / beta);
     }
 
     /// <summary>Implicit QL sweeps on the tridiagonal matrix with diagonal d and off-diagonal e.</summary>
@@ -331,21 +311,6 @@ internal static class HouseholderEigen
         }
 
         rotations.Flush();
-    }
-
-    private static double Hypot(double a, double b)
-    {
-        double x = Math.Abs(a);
-        double y = Math.Abs(b);
-        double large = Math.Max(x, y);
-        double small = Math.Min(x, y);
-        if (small == 0.0)
-        {
-            return large;
-        }
-
-        double ratio = small / large;
-        return large * Math.Sqrt(1.0 + ratio * ratio);
     }
 
     /// <summary>
@@ -465,110 +430,6 @@ internal static class HouseholderEigen
         }
     }
 
-    /// <summary>
-    /// Runs the body for 0..count-1; pieces write to separate memory, so the order does not matter.
-    /// </summary>
-    private static void ForEach(int count, long workPerItem, Action<int> body)
-        => CpuParallelSettings.ParallelForOrSerial(0, count, count * workPerItem, body, deterministicSafe: true);
-
-    /// <summary>x becomes x - tau (v . x) v.</summary>
-    private static void Reflect(double[] v, int vOffset, double tau, double[] x, int xOffset, int length)
-    {
-        if (tau == 0.0)
-        {
-            return;
-        }
-
-        double dot = Dot(v, vOffset, x, xOffset, length);
-        if (dot != 0.0)
-        {
-            AddScaled(-tau * dot, v, vOffset, x, xOffset, length);
-        }
-    }
-
-    private static double Dot(double[] x, int xOffset, double[] y, int yOffset, int length)
-    {
-        int width = VectorD.Count;
-        var sum = VectorD.Zero;
-        var sum2 = VectorD.Zero;
-        int i = 0;
-        for (; i <= length - 2 * width; i += 2 * width)
-        {
-            sum += new VectorD(x, xOffset + i) * new VectorD(y, yOffset + i);
-            sum2 += new VectorD(x, xOffset + i + width) * new VectorD(y, yOffset + i + width);
-        }
-
-        double dot = System.Numerics.Vector.Dot(sum + sum2, VectorD.One);
-        for (; i < length; i++)
-        {
-            dot += x[xOffset + i] * y[yOffset + i];
-        }
-
-        return dot;
-    }
-
-    /// <summary>y becomes y + factor x.</summary>
-    private static void AddScaled(double factor, double[] x, int xOffset, double[] y, int yOffset, int length)
-    {
-        int width = VectorD.Count;
-        var scale = new VectorD(factor);
-        int i = 0;
-        for (; i <= length - width; i += width)
-        {
-            (new VectorD(y, yOffset + i) + scale * new VectorD(x, xOffset + i)).CopyTo(y, yOffset + i);
-        }
-
-        for (; i < length; i++)
-        {
-            y[yOffset + i] += factor * x[xOffset + i];
-        }
-    }
-
-    /// <summary>y becomes y + factor x, and the result is x . z.</summary>
-    private static double AddScaledAndDot(
-        double factor, double[] x, int xOffset, double[] y, int yOffset, double[] z, int zOffset, int length)
-    {
-        int width = VectorD.Count;
-        var scale = new VectorD(factor);
-        var sum = VectorD.Zero;
-        int i = 0;
-        for (; i <= length - width; i += width)
-        {
-            var column = new VectorD(x, xOffset + i);
-            (new VectorD(y, yOffset + i) + scale * column).CopyTo(y, yOffset + i);
-            sum += column * new VectorD(z, zOffset + i);
-        }
-
-        double dot = System.Numerics.Vector.Dot(sum, VectorD.One);
-        for (; i < length; i++)
-        {
-            y[yOffset + i] += factor * x[xOffset + i];
-            dot += x[xOffset + i] * z[zOffset + i];
-        }
-
-        return dot;
-    }
-
-    /// <summary>y becomes y + a x + b z.</summary>
-    private static void AddTwoScaled(
-        double a, double[] x, int xOffset, double b, double[] z, int zOffset, double[] y, int yOffset, int length)
-    {
-        int width = VectorD.Count;
-        var first = new VectorD(a);
-        var second = new VectorD(b);
-        int i = 0;
-        for (; i <= length - width; i += width)
-        {
-            (new VectorD(y, yOffset + i) + first * new VectorD(x, xOffset + i) + second * new VectorD(z, zOffset + i))
-                .CopyTo(y, yOffset + i);
-        }
-
-        for (; i < length; i++)
-        {
-            y[yOffset + i] += a * x[xOffset + i] + b * z[zOffset + i];
-        }
-    }
-
     private static double LargestLower(double[] a, int n)
     {
         double largest = 0.0;
@@ -614,17 +475,6 @@ internal static class HouseholderEigen
         for (int i = 0; i < n; i++)
         {
             result[i * n + i] = 1.0;
-        }
-
-        return result;
-    }
-
-    private static double[] Filled(int length, double value)
-    {
-        var result = new double[length];
-        for (int i = 0; i < length; i++)
-        {
-            result[i] = value;
         }
 
         return result;

@@ -1,6 +1,7 @@
 using System;
 using AiDotNet.Tensors.Helpers;
 using VectorD = System.Numerics.Vector<double>;
+using static AiDotNet.Tensors.LinearAlgebra.Decompositions.DenseKernels;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
 
@@ -23,16 +24,14 @@ namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
 /// </remarks>
 internal static class JacobiSvd
 {
-    private const double Epsilon = 2.220446049250313e-16;
     private const int MaxSweeps = 60;
     private const int ColumnBlock = 24;
 
     // Order from which an approximate set of right singular vectors pays for itself.
     private const int PreconditionedOrder = 32;
 
-    // Outside this range the square of an entry may leave the range of double.
-    private const double SafeSmall = 1e-120;
-    private const double SafeLarge = 1e120;
+    // Ratio of the last to the first pivot above which the second factorization is skipped.
+    private const double DirectCondition = 1e-5;
 
     /// <summary>The decomposition A = U diag(S) V^T with S in descending order.</summary>
     /// <param name="a">The m x n matrix by column. Overwritten.</param>
@@ -62,7 +61,7 @@ internal static class JacobiSvd
 
         if (double.IsNaN(largest) || double.IsInfinity(largest))
         {
-            return (Filled(m * uColumns), Filled(n), Filled(n * n));
+            return (Filled(m * uColumns, double.NaN), Filled(n, double.NaN), Filled(n * n, double.NaN));
         }
 
         // A power of two, so scaling is exact; only used when squares could overflow or all vanish.
@@ -96,17 +95,22 @@ internal static class JacobiSvd
             }
         }
 
+        // Unless R is badly conditioned the rotations finish as quickly on R^T itself.
+        bool direct = rank == n && Math.Abs(a[(n - 1) * m + n - 1]) > DirectCondition * Math.Abs(a[0]);
         var tauL = new double[rank];
-        PlainQr(rows, n, rank, tauL);
+        if (!direct)
+        {
+            PlainQr(rows, n, rank, tauL);
+        }
 
-        // Each column of work holds a column of L above the matching column of the accumulated V.
+        // Each column of work holds a column of L (or R^T) above the matching column of the accumulated V.
         int height = 2 * rank;
         var work = new double[height * rank];
         for (int j = 0; j < rank; j++)
         {
             for (int i = j; i < rank; i++)
             {
-                work[j * height + i] = rows[i * n + j];
+                work[j * height + i] = direct ? rows[j * n + i] : rows[i * n + j];
             }
 
             work[j * height + rank + j] = 1.0;
@@ -137,10 +141,14 @@ internal static class JacobiSvd
             int source = order[j] * height;
             double norm = norms[order[j]];
             s[j] = norm * scale;
+            double[] left = direct ? v : u;
+            double[] right = direct ? u : v;
+            int leftColumn = j * (direct ? n : m);
+            int rightColumn = j * (direct ? m : n);
             for (int i = 0; i < rank; i++)
             {
-                u[j * m + i] = work[source + i] / norm;
-                v[j * n + i] = work[source + rank + i];
+                left[leftColumn + i] = work[source + i] / norm;
+                right[rightColumn + i] = work[source + rank + i];
             }
         }
 
@@ -154,8 +162,12 @@ internal static class JacobiSvd
             v[j * n + j] = 1.0;
         }
 
-        ForEach(uColumns, 2L * m * rank, j => ApplyReflectors(a, m, tauQ, rank, u, j * m));
-        ForEach(n, 2L * n * rank, j => ApplyReflectors(rows, n, tauL, rank, v, j * n));
+        ApplyReflectors(a, m, 0, tauQ, rank, u, m, uColumns);
+        if (!direct)
+        {
+            ApplyReflectors(rows, n, 0, tauL, rank, v, n, n);
+        }
+
 
         var ordered = new double[m * uColumns];
         for (int j = 0; j < uColumns; j++)
@@ -210,7 +222,13 @@ internal static class JacobiSvd
         return order;
     }
 
-    /// <summary>Householder QR with column pivoting (LAPACK's geqp3); returns the number of nonzero rows of R.</summary>
+    /// <summary>
+    /// Householder QR with column pivoting (LAPACK's geqp3); returns the number of nonzero rows of R.
+    /// </summary>
+    /// <remarks>
+    /// Within a block only the pivot column and pivot row are updated; f collects the products with the
+    /// reflectors, so the rest of the matrix is updated once per block.
+    /// </remarks>
     private static int PivotedQr(double[] a, int m, int n, double[] tau, int[] permutation)
     {
         var norms = new double[n];
@@ -221,62 +239,143 @@ internal static class JacobiSvd
             norms[j] = reference[j] = Norm(a, j * m, m);
         }
 
-        for (int k = 0; k < n; k++)
+        var f = new double[n * ReflectorBlock];
+        var alongV = new double[ReflectorBlock];
+        var diagonal = new double[ReflectorBlock];
+        var stale = new bool[n];
+        int first = 0;
+        while (first < n)
         {
-            int pivot = k;
-            for (int j = k + 1; j < n; j++)
+            int size = Math.Min(ReflectorBlock, n - first);
+            int done = 0;
+            bool anyStale = false;
+            for (; done < size && !anyStale; done++)
             {
-                if (norms[j] > norms[pivot])
+                int k = first + done;
+                int pivot = k;
+                for (int j = k + 1; j < n; j++)
                 {
-                    pivot = j;
-                }
-            }
-
-            if (norms[pivot] == 0.0)
-            {
-                return k;
-            }
-
-            if (pivot != k)
-            {
-                for (int i = 0; i < m; i++)
-                {
-                    (a[k * m + i], a[pivot * m + i]) = (a[pivot * m + i], a[k * m + i]);
+                    if (norms[j] > norms[pivot])
+                    {
+                        pivot = j;
+                    }
                 }
 
-                (permutation[k], permutation[pivot]) = (permutation[pivot], permutation[k]);
-                norms[pivot] = norms[k];
-                reference[pivot] = reference[k];
-            }
-
-            double beta;
-            (beta, tau[k]) = MakeReflector(a, k * m + k, m - k);
-            int row = k;
-            ForEach(n - k - 1, 4L * (m - k), offset =>
-            {
-                int j = row + 1 + offset;
-                Reflect(a, row * m + row, tau[row], a, j * m + row, m - row);
-                if (norms[j] == 0.0)
+                if (norms[pivot] == 0.0)
                 {
-                    return;
+                    for (int p = 0; p < done; p++)
+                    {
+                        a[(first + p) * m + first + p] = diagonal[p];
+                    }
+
+                    return k;
                 }
 
-                // The norm of what is left of column j, recomputed when the update would lose digits.
-                double ratio = Math.Abs(a[j * m + row]) / norms[j];
-                double rest = Math.Max(0.0, (1.0 + ratio) * (1.0 - ratio));
-                double relative = norms[j] / reference[j];
-                if (rest * relative * relative <= 1.5e-8)
+                if (pivot != k)
                 {
-                    norms[j] = reference[j] = Norm(a, j * m + row + 1, m - row - 1);
+                    for (int i = 0; i < m; i++)
+                    {
+                        (a[k * m + i], a[pivot * m + i]) = (a[pivot * m + i], a[k * m + i]);
+                    }
+
+                    for (int p = 0; p < done; p++)
+                    {
+                        (f[p * n + k], f[p * n + pivot]) = (f[p * n + pivot], f[p * n + k]);
+                    }
+
+                    (permutation[k], permutation[pivot]) = (permutation[pivot], permutation[k]);
+                    norms[pivot] = norms[k];
+                    reference[pivot] = reference[k];
+                }
+
+                // Bring the pivot column up to date and take its reflector.
+                for (int p = 0; p < done; p++)
+                {
+                    AddScaled(-f[p * n + k], a, (first + p) * m + k, a, k * m + k, m - k);
+                }
+
+                double beta;
+                (beta, tau[k]) = MakeReflector(a, k * m + k, m - k);
+
+                // f_k = tau (A - V F^T)^T v for the columns that are left.
+                int rest = n - k - 1;
+                int target = done * n + k + 1;
+                if (tau[k] == 0.0)
+                {
+                    Array.Clear(f, target, rest);
                 }
                 else
                 {
-                    norms[j] *= Math.Sqrt(rest);
-                }
-            });
+                    TransposeTimesVector(a, (k + 1) * m + k, m, m - k, rest, a, k * m + k, f, target);
+                    for (int p = 0; p < done; p++)
+                    {
+                        alongV[p] = Dot(a, (first + p) * m + k, a, k * m + k, m - k);
+                    }
 
-            // The diagonal of R replaces the leading 1 of the reflector, which ApplyReflectors implies.
-            a[k * m + k] = beta;
+                    for (int p = 0; p < done; p++)
+                    {
+                        AddScaled(-alongV[p], f, p * n + k + 1, f, target, rest);
+                    }
+
+                    for (int j = 0; j < rest; j++)
+                    {
+                        f[target + j] *= tau[k];
+                    }
+                }
+
+                for (int j = k + 1; j < n; j++)
+                {
+                    double entry = a[j * m + k];
+                    for (int p = 0; p <= done; p++)
+                    {
+                        entry -= a[(first + p) * m + k] * f[p * n + j];
+                    }
+
+                    a[j * m + k] = entry;
+                    if (norms[j] == 0.0)
+                    {
+                        continue;
+                    }
+
+                    // The norm of what is left of column j; recomputed after the block, which then ends,
+                    // when the update would lose digits.
+                    double ratio = Math.Abs(entry) / norms[j];
+                    double remaining = Math.Max(0.0, (1.0 + ratio) * (1.0 - ratio));
+                    double relative = norms[j] / reference[j];
+                    if (remaining * relative * relative <= 1.5e-8)
+                    {
+                        stale[j] = true;
+                        anyStale = true;
+                    }
+                    else
+                    {
+                        norms[j] *= Math.Sqrt(remaining);
+                    }
+                }
+
+                // The diagonal of R replaces the leading 1 of the reflector, which is implied from here on;
+                // the rows of the block are finished, so the updates below do not read it.
+                diagonal[done] = beta;
+            }
+
+            int next = first + done;
+            SubtractProduct(
+                m - next, n - next, done, a, first * m + next, m, f, next, n, true, a, next * m + next, m);
+            for (int p = 0; p < done; p++)
+            {
+                a[(first + p) * m + first + p] = diagonal[p];
+            }
+
+            for (int j = next; anyStale && j < n; j++)
+            {
+                if (stale[j])
+                {
+                    norms[j] = reference[j] = Norm(a, j * m + next, m - next);
+                    stale[j] = false;
+                }
+            }
+
+            first = next;
         }
 
         return n;
@@ -284,31 +383,22 @@ internal static class JacobiSvd
 
     private static void PlainQr(double[] a, int m, int n, double[] tau)
     {
-        for (int k = 0; k < n; k++)
+        for (int first = 0; first < n; first += ReflectorBlock)
         {
-            double beta;
-            (beta, tau[k]) = MakeReflector(a, k * m + k, m - k);
-            int row = k;
-            ForEach(n - k - 1, 4L * (m - k), offset =>
-                Reflect(a, row * m + row, tau[row], a, (row + 1 + offset) * m + row, m - row));
-            a[k * m + k] = beta;
-        }
-    }
-
-    /// <summary>One column becomes H_0 H_1 ... H_(count-1) times itself.</summary>
-    private static void ApplyReflectors(double[] a, int m, double[] tau, int count, double[] x, int offset)
-    {
-        for (int k = count - 1; k >= 0; k--)
-        {
-            if (tau[k] == 0.0)
+            int end = Math.Min(n, first + ReflectorBlock);
+            for (int k = first; k < end; k++)
             {
-                continue;
+                double beta;
+                (beta, tau[k]) = MakeReflector(a, k * m + k, m - k);
+                for (int j = k + 1; j < end; j++)
+                {
+                    Reflect(a, k * m + k, tau[k], a, j * m + k, m - k);
+                }
+
+                a[k * m + k] = beta;
             }
 
-            int below = m - k - 1;
-            double dot = x[offset + k] + Dot(a, k * m + k + 1, x, offset + k + 1, below);
-            x[offset + k] -= tau[k] * dot;
-            AddScaled(-tau[k] * dot, a, k * m + k + 1, x, offset + k + 1, below);
+            ApplyBlockTransposed(a, m, first, end - first, tau, a, end, n - end);
         }
     }
 
@@ -330,9 +420,8 @@ internal static class JacobiSvd
             Array.Copy(work, j * height, lower, j * n, n);
         }
 
-        var transposed = Transpose(lower, n, n);
         var gram = new double[n * n];
-        Multiply(transposed, lower, n, gram, 0, n);
+        Multiply(n, n, n, lower, 0, n, true, lower, 0, n, false, gram, 0, n);
         var (_, ascending) = HouseholderEigen.Eigh(gram, n);
 
         var vectors = new double[n * n];
@@ -342,65 +431,13 @@ internal static class JacobiSvd
         }
 
         var result = new double[height * n];
-        Multiply(lower, vectors, n, result, 0, height);
+        Multiply(n, n, n, lower, 0, n, false, vectors, 0, n, false, result, 0, height);
         for (int j = 0; j < n; j++)
         {
             Array.Copy(vectors, j * n, result, j * height + n, n);
         }
 
         return result;
-    }
-
-    /// <summary>The n x n product of a and b, added to the columns of the result.</summary>
-    private static void Multiply(double[] a, double[] b, int n, double[] result, int offset, int stride)
-    {
-        const int rowBlock = 128;
-        ForEach((n + rowBlock - 1) / rowBlock, 2L * rowBlock * n * n, block =>
-        {
-            int row = block * rowBlock;
-            int count = Math.Min(rowBlock, n - row);
-            for (int j = 0; j < n; j++)
-            {
-                int target = offset + j * stride + row;
-                int k = 0;
-                for (; k <= n - 4; k += 4)
-                {
-                    AddFourScaled(b, j * n + k, a, k * n + row, n, result, target, count);
-                }
-
-                for (; k < n; k++)
-                {
-                    AddScaled(b[j * n + k], a, k * n + row, result, target, count);
-                }
-            }
-        });
-    }
-
-    /// <summary>y becomes y plus four neighbouring columns of a times four neighbouring factors.</summary>
-    private static void AddFourScaled(
-        double[] factors, int factor, double[] a, int column, int stride, double[] y, int yOffset, int length)
-    {
-        int width = VectorD.Count;
-        double f0 = factors[factor], f1 = factors[factor + 1], f2 = factors[factor + 2], f3 = factors[factor + 3];
-        var v0 = new VectorD(f0);
-        var v1 = new VectorD(f1);
-        var v2 = new VectorD(f2);
-        var v3 = new VectorD(f3);
-        int i = 0;
-        for (; i <= length - width; i += width)
-        {
-            (new VectorD(y, yOffset + i)
-                + v0 * new VectorD(a, column + i)
-                + v1 * new VectorD(a, column + stride + i)
-                + v2 * new VectorD(a, column + 2 * stride + i)
-                + v3 * new VectorD(a, column + 3 * stride + i)).CopyTo(y, yOffset + i);
-        }
-
-        for (; i < length; i++)
-        {
-            y[yOffset + i] += f0 * a[column + i] + f1 * a[column + stride + i]
-                + f2 * a[column + 2 * stride + i] + f3 * a[column + 3 * stride + i];
-        }
     }
 
     /// <summary>Makes the first n rows of the columns orthogonal; each column has 2 n rows.</summary>
@@ -412,8 +449,23 @@ internal static class JacobiSvd
         int players = blocks + blocks % 2;
         var norms = new double[n];
         var rotated = new bool[Math.Max(1, players)];
+        Refinement? refinement = n >= PreconditionedOrder ? new Refinement(n) : null;
         for (int sweep = 0; sweep < MaxSweeps; sweep++)
         {
+            if (refinement is not null)
+            {
+                Progress progress = refinement.Apply(work, tolerance);
+                if (progress == Progress.Finished)
+                {
+                    return;
+                }
+
+                if (progress == Progress.Improved)
+                {
+                    continue;
+                }
+            }
+
             ForEach(n, n, j => norms[j] = Norm(work, j * height, n));
             Array.Clear(rotated, 0, rotated.Length);
 
@@ -467,6 +519,153 @@ internal static class JacobiSvd
             $"Svd: the Jacobi rotations did not converge in {MaxSweeps} sweeps (LAPACK info > 0).");
     }
 
+    private enum Progress
+    {
+        /// <summary>All columns are orthogonal.</summary>
+        Finished,
+
+        /// <summary>The columns were updated and have to be tested again.</summary>
+        Improved,
+
+        /// <summary>The angles are too large for a joint update.</summary>
+        NeedsRotations,
+    }
+
+    /// <summary>
+    /// Tests all pairs of columns with one matrix product and, once every angle is small, applies all
+    /// rotations of a sweep together.
+    /// </summary>
+    /// <remarks>
+    /// With E the antisymmetric matrix of the rotation angles, I + E + E^2 / 2 is orthogonal up to
+    /// |E|^4 / 4, which the limit on |E| puts below rounding. An entry of E is the cosine of the pair times
+    /// the ratio of the smaller to the larger norm, so the update of a short column is small relative to
+    /// that column and the accuracy of the small singular values is kept.
+    /// </remarks>
+    private sealed class Refinement
+    {
+        private const double LargestAngle = 1e-4;
+
+        private readonly int _n;
+        private readonly double[] _norms;
+        private readonly double[] _unit;
+        private readonly double[] _cosines;
+        private readonly double[] _angles;
+        private readonly double[] _update;
+
+        internal Refinement(int n)
+        {
+            _n = n;
+            _norms = new double[n];
+            _unit = new double[n * n];
+            _cosines = new double[n * n];
+            _angles = new double[n * n];
+            _update = new double[2 * n * n];
+        }
+
+        internal Progress Apply(double[] work, double tolerance)
+        {
+            int n = _n;
+            int height = 2 * n;
+            ForEach(n, 4L * n, j =>
+            {
+                double norm = Norm(work, j * height, n);
+                _norms[j] = norm;
+                if (norm == 0.0)
+                {
+                    Array.Clear(_unit, j * n, n);
+                    return;
+                }
+
+                for (int i = 0; i < n; i++)
+                {
+                    _unit[j * n + i] = work[j * height + i] / norm;
+                }
+            });
+            Multiply(n, n, n, _unit, 0, n, true, _unit, 0, n, false, _cosines, 0, n);
+
+            // _update holds the sums of squares of the angles and of the cosines per column here.
+            ForEach(n, 8L * n, j =>
+            {
+                double sum = 0.0;
+                double cosines = 0.0;
+                for (int i = 0; i < n; i++)
+                {
+                    double cosine = _cosines[j * n + i];
+                    double angle = 0.0;
+                    if (i != j && Math.Abs(cosine) > tolerance)
+                    {
+                        cosines += cosine * cosine;
+                        angle = i < j ? Tangent(cosine, _norms[i], _norms[j]) : -Tangent(cosine, _norms[j], _norms[i]);
+                    }
+
+                    _angles[j * n + i] = angle;
+                    sum += angle * angle;
+                }
+
+                _update[2 * j] = sum;
+                _update[2 * j + 1] = cosines;
+            });
+
+            double total = 0.0;
+            double cosineTotal = 0.0;
+            for (int j = 0; j < n; j++)
+            {
+                total += _update[2 * j];
+                cosineTotal += _update[2 * j + 1];
+            }
+
+            if (cosineTotal == 0.0)
+            {
+                return Progress.Finished;
+            }
+
+            if (!(total <= LargestAngle * LargestAngle))
+            {
+                return Progress.NeedsRotations;
+            }
+
+            // Below 1e-8 the square is below rounding.
+            if (total > 1e-16)
+            {
+                Multiply(n, n, n, _angles, 0, n, false, _angles, 0, n, false, _cosines, 0, n);
+                ForEach(n, n, j => AddScaled(0.5, _cosines, j * n, _angles, j * n, n));
+            }
+
+            Multiply(height, n, n, work, 0, height, false, _angles, 0, n, false, _update, 0, height);
+            ForEach(n, height, j => AddScaled(1.0, _update, j * height, work, j * height, height));
+
+            // What is left is of second order; no new test is needed when its bound is below the tolerance.
+            return Math.Sqrt(total * cosineTotal) + total <= 0.1 * tolerance ? Progress.Finished : Progress.Improved;
+        }
+    }
+
+    /// <summary>
+    /// The tangent of the angle that makes columns x (norm np) and y (norm nq) orthogonal when they become
+    /// c x - s y and s x + c y.
+    /// </summary>
+    private static double Tangent(double cosine, double np, double nq)
+    {
+        // zeta = (nq^2 - np^2) / (2 x.y) and t = sign(zeta) / (|zeta| + sqrt(1 + zeta^2)), written with the
+        // ratio of the norms, which lies in (0, 1] and cannot overflow.
+        double ratio = np <= nq ? np / nq : nq / np;
+        double t;
+        if (ratio < 1e-8)
+        {
+            t = cosine * ratio;
+        }
+        else
+        {
+            double zeta = (1.0 / ratio - ratio) / (2.0 * Math.Abs(cosine));
+            t = 1.0 / (zeta + Math.Sqrt(1.0 + zeta * zeta));
+            if (cosine < 0.0)
+            {
+                t = -t;
+            }
+        }
+
+        return np > nq ? -t : t;
+    }
+
     private static bool RotatePair(double[] work, int n, int p, int q, double[] norms, double tolerance)
     {
         int height = 2 * n;
@@ -487,29 +686,7 @@ internal static class JacobiSvd
             return false;
         }
 
-        // zeta = (nq^2 - np^2) / (2 x.y) and t = sign(zeta) / (|zeta| + sqrt(1 + zeta^2)), written with the
-        // ratio of the norms, which lies in (0, 1] and cannot overflow.
-        double ratio = np <= nq ? np / nq : nq / np;
-        double t;
-        if (ratio < 1e-8)
-        {
-            t = cosine * ratio;
-        }
-        else
-        {
-            double zeta = (1.0 / ratio - ratio) / (2.0 * Math.Abs(cosine));
-            t = 1.0 / (zeta + Math.Sqrt(1.0 + zeta * zeta));
-            if (cosine < 0.0)
-            {
-                t = -t;
-            }
-        }
-
-        if (np > nq)
-        {
-            t = -t;
-        }
-
+        double t = Tangent(cosine, np, nq);
         double c = 1.0 / Math.Sqrt(1.0 + t * t);
         ApplyRotation(work, x, y, c, c * t, height);
 
@@ -559,124 +736,6 @@ internal static class JacobiSvd
         }
     }
 
-    /// <summary>
-    /// Replaces x by the vector v of H = I - tau v v^T, v[0] = 1, with H x = (beta, 0, ..., 0).
-    /// </summary>
-    private static (double Beta, double Tau) MakeReflector(double[] x, int offset, int length)
-    {
-        double alpha = x[offset];
-        double below = Norm(x, offset + 1, length - 1);
-        x[offset] = 1.0;
-        if (below == 0.0)
-        {
-            return (alpha, 0.0);
-        }
-
-        double norm = Hypot(alpha, below);
-        double beta = alpha >= 0.0 ? -norm : norm;
-        double head = alpha - beta;
-        for (int i = 1; i < length; i++)
-        {
-            x[offset + i] /= head;
-        }
-
-        return (beta, (beta - alpha) / beta);
-    }
-
-    /// <summary>x becomes x - tau (v . x) v.</summary>
-    private static void Reflect(double[] v, int vOffset, double tau, double[] x, int xOffset, int length)
-    {
-        if (tau == 0.0)
-        {
-            return;
-        }
-
-        double dot = Dot(v, vOffset, x, xOffset, length);
-        if (dot != 0.0)
-        {
-            AddScaled(-tau * dot, v, vOffset, x, xOffset, length);
-        }
-    }
-
-    private static double Norm(double[] x, int offset, int length)
-    {
-        double sum = Dot(x, offset, x, offset, length);
-        if (sum > SafeSmall && sum < SafeLarge)
-        {
-            return Math.Sqrt(sum);
-        }
-
-        double largest = 0.0;
-        for (int i = 0; i < length; i++)
-        {
-            largest = Math.Max(largest, Math.Abs(x[offset + i]));
-        }
-
-        if (largest == 0.0)
-        {
-            return 0.0;
-        }
-
-        sum = 0.0;
-        for (int i = 0; i < length; i++)
-        {
-            double ratio = x[offset + i] / largest;
-            sum += ratio * ratio;
-        }
-
-        return largest * Math.Sqrt(sum);
-    }
-
-    private static double Hypot(double a, double b)
-    {
-        double large = Math.Max(Math.Abs(a), Math.Abs(b));
-        double small = Math.Min(Math.Abs(a), Math.Abs(b));
-        double ratio = large == 0.0 ? 0.0 : small / large;
-        return large * Math.Sqrt(1.0 + ratio * ratio);
-    }
-
-    private static double Dot(double[] x, int xOffset, double[] y, int yOffset, int length)
-    {
-        int width = VectorD.Count;
-        var sum = VectorD.Zero;
-        var sum2 = VectorD.Zero;
-        int i = 0;
-        for (; i <= length - 2 * width; i += 2 * width)
-        {
-            sum += new VectorD(x, xOffset + i) * new VectorD(y, yOffset + i);
-            sum2 += new VectorD(x, xOffset + i + width) * new VectorD(y, yOffset + i + width);
-        }
-
-        double dot = System.Numerics.Vector.Dot(sum + sum2, VectorD.One);
-        for (; i < length; i++)
-        {
-            dot += x[xOffset + i] * y[yOffset + i];
-        }
-
-        return dot;
-    }
-
-    /// <summary>y becomes y + factor x.</summary>
-    private static void AddScaled(double factor, double[] x, int xOffset, double[] y, int yOffset, int length)
-    {
-        int width = VectorD.Count;
-        var scale = new VectorD(factor);
-        int i = 0;
-        for (; i <= length - width; i += width)
-        {
-            (new VectorD(y, yOffset + i) + scale * new VectorD(x, xOffset + i)).CopyTo(y, yOffset + i);
-        }
-
-        for (; i < length; i++)
-        {
-            y[yOffset + i] += factor * x[xOffset + i];
-        }
-    }
-
-    /// <summary>Runs the body for 0..count-1; pieces write to separate memory.</summary>
-    private static void ForEach(int count, long workPerItem, Action<int> body)
-        => CpuParallelSettings.ParallelForOrSerial(0, count, count * workPerItem, body, deterministicSafe: true);
-
     private static double[] Transpose(double[] a, int m, int n)
     {
         var result = new double[a.Length];
@@ -686,17 +745,6 @@ internal static class JacobiSvd
             {
                 result[i * n + j] = a[j * m + i];
             }
-        }
-
-        return result;
-    }
-
-    private static double[] Filled(int length)
-    {
-        var result = new double[length];
-        for (int i = 0; i < length; i++)
-        {
-            result[i] = double.NaN;
         }
 
         return result;
