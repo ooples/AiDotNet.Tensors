@@ -363,11 +363,17 @@ public class ProgramPackagePlanTests : IDisposable
         var stored = new Dictionary<int, object> { [0] = new UnboundTensor(typeof(float), new[] { 1 << 15, 1 << 15 }) };
         var bytes = ProgramSerializer.WriteTensors(stored);
         Assert.True(bytes.Length < 64);
-        long before = GC.GetTotalMemory(false);
-        var unbound = new HashSet<int>();
-        var read = ProgramSerializer.ReadTensors(bytes, unbound, long.MaxValue);
-        Assert.True(GC.GetTotalMemory(false) - before < 1 << 20);
-        Assert.IsType<UnboundTensor>(read[0]);
+        // The heap size is process-wide and other tests allocate meanwhile. Allocations of the read itself show in every
+        // attempt, so the smallest growth is what it needs.
+        long growth = long.MaxValue;
+        for (int attempt = 0; attempt < 20 && growth >= 1 << 20; attempt++)
+        {
+            long before = GC.GetTotalMemory(false);
+            var read = ProgramSerializer.ReadTensors(bytes, new HashSet<int>(), long.MaxValue);
+            growth = Math.Min(growth, GC.GetTotalMemory(false) - before);
+            Assert.IsType<UnboundTensor>(read[0]);
+        }
+        Assert.True(growth < 1 << 20, $"reading a shape-only parameter grew the heap by {growth} bytes");
 
         Assert.Throws<ProgramFormatException>(() => ProgramSerializer.ReadTensors(bytes, new HashSet<int>(), maxUnboundElements: 1 << 20));
         var overflow = ProgramSerializer.WriteTensors(new Dictionary<int, object> { [0] = new UnboundTensor(typeof(float), new[] { int.MaxValue, int.MaxValue, int.MaxValue }) });
