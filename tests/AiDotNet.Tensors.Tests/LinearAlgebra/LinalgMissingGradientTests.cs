@@ -22,9 +22,6 @@ public class LinalgMissingGradientTests
     // x is a symmetric positive definite 4x4 matrix and y a 4x2 matrix; Second: y takes part too.
     private static readonly Case[] Cases =
     {
-        new("Eigh", (x, y) => Linalg.Eigh(x).Eigenvalues),
-        new("Eigh", (x, y) => Linalg.Eigh(x).Eigenvectors),
-        new("Eigvalsh", (x, y) => Linalg.Eigvalsh(x)),
         new("Eig", (x, y) => Linalg.Eig(x).EigenvaluesReIm),
         new("Eig", (x, y) => Linalg.Eig(x).EigenvectorsReIm),
         new("Eigvals", (x, y) => Linalg.Eigvals(x)),
@@ -36,12 +33,6 @@ public class LinalgMissingGradientTests
         new("LuUnpack", (x, y) => Linalg.LuUnpack(x, Pivots()).U),
         new("LdlFactor", (x, y) => Linalg.LdlFactor(x).LD),
         new("LdlSolve", (x, y) => Linalg.LdlSolve(x, Pivots(), y), true),
-        new("Svd", (x, y) => Linalg.Svd(x).U),
-        new("Svd", (x, y) => Linalg.Svd(x).S),
-        new("Svd", (x, y) => Linalg.Svd(x).Vh),
-        new("SvdVals", (x, y) => Linalg.SvdVals(x)),
-        new("Svd", (x, y) => Linalg.Svd(x, SvdMethod.Jacobi).S),
-        new("SvdVals", (x, y) => Linalg.SvdVals(x, SvdMethod.Jacobi)),
         new("SvdLowRank", (x, y) => Linalg.SvdLowRank(x, 2).S),
         new("Lstsq", (x, y) => Linalg.Lstsq(x, y).Solution, true),
         new("Pinv", (x, y) => Linalg.Pinv(x)),
@@ -77,7 +68,7 @@ public class LinalgMissingGradientTests
     private static readonly string[] WithGradient =
     {
         "Cholesky", "CholeskyEx", "CholeskyInverse", "Solve", "Inv", "Det", "SlogDet", "Logdet", "MatrixPower", "MatrixRank",
-        "SolveEx", "SolveTriangular", "CholeskySolve", "InvEx", "QR",
+        "SolveEx", "SolveTriangular", "CholeskySolve", "InvEx", "QR", "Eigh", "Eigvalsh", "Svd", "SvdVals",
     };
 
     public static IEnumerable<object[]> Indices => Enumerable.Range(0, Cases.Length).Select(i => new object[] { i });
@@ -155,7 +146,7 @@ public class LinalgMissingGradientTests
         var x = Spd();
         AiDotNetEngine.Current.RegisterPersistentTensor(x, PersistentTensorRole.Weights);
         using var tape = new GradientTape<double>();
-        var loss = Sum(Linalg.SvdVals(AiDotNetEngine.Current.TensorMultiplyScalar(x, 2.0)));
+        var loss = Sum(Linalg.Pinv(AiDotNetEngine.Current.TensorMultiplyScalar(x, 2.0)));
         Assert.Throws<NotSupportedException>(() => tape.ComputeGradients(loss));
     }
 
@@ -164,12 +155,12 @@ public class LinalgMissingGradientTests
     {
         // The same step often enough for the tape's backward compiler to take over.
         var x = Spd();
-        var weight = Tensor<double>.CreateDefault(new[] { 4 }, 1.5);
-        double[] expected = Linalg.SvdVals(x).ReadFlattened().ToArray();
+        var weight = Tensor<double>.CreateDefault(new[] { 4, 4 }, 1.5);
+        double[] expected = Linalg.Pinv(x).ReadFlattened().ToArray();
         for (int step = 0; step < 8; step++)
         {
             using var tape = new GradientTape<double>(new GradientTapeOptions { Persistent = true });
-            var loss = Sum(AiDotNetEngine.Current.TensorMultiply(weight, Linalg.SvdVals(x)));
+            var loss = Sum(AiDotNetEngine.Current.TensorMultiply(weight, Linalg.Pinv(x)));
             for (int pass = 0; pass < 4; pass++)
                 Assert.Equal(expected, tape.ComputeGradients(loss, new[] { weight })[weight].ReadFlattened().ToArray());
             Assert.Throws<NotSupportedException>(() => tape.ComputeGradients(loss, new[] { x }));
@@ -214,6 +205,7 @@ public class LinalgMissingGradientTests
             a => Linalg.Cholesky(a), a => Linalg.CholeskyInverse(a), a => Linalg.Solve(a, Constant(4, 2)), a => Linalg.Inv(a),
             a => Linalg.Det(a), a => Linalg.SlogDet(a).LogAbsDet, a => Linalg.MatrixPower(a, 2), a => Linalg.Norm(a),
             a => Linalg.VectorNorm(a), a => Linalg.MatrixNorm(a), a => Linalg.QR(a).Q, a => Linalg.QR(a).R,
+            a => Linalg.Eigh(a).Eigenvectors, a => Linalg.Svd(a).U, a => Linalg.SvdVals(a),
         })
         {
             using var scope = GraphMode.EnableTraining(trained);
@@ -229,6 +221,8 @@ public class LinalgMissingGradientTests
         a => Linalg.VectorNorm(a), a => Linalg.MatrixNorm(a), a => Linalg.SolveTriangular(a, Constant(4, 2), false),
         a => Linalg.CholeskySolve(Constant(4, 2), a), a => Linalg.SolveEx(a, Constant(4, 2)).Solution, a => Linalg.InvEx(a).Inverse,
         a => Linalg.QR(a).Q, a => Linalg.QR(a).R, a => Linalg.QR(a, "r").R,
+        a => Linalg.Eigh(a).Eigenvalues, a => Linalg.Eigh(a).Eigenvectors, a => Linalg.Eigvalsh(a),
+        a => Linalg.Svd(a).U, a => Linalg.Svd(a).S, a => Linalg.Svd(a).Vh, a => Linalg.SvdVals(a),
     };
 
     public static IEnumerable<object[]> DifferentiableIndices

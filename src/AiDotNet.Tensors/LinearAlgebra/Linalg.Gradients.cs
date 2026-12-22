@@ -42,6 +42,17 @@ public static partial class Linalg
         => (WithoutGradient(method, results.First, inputs), WithoutGradient(method, results.Second, inputs), results.Third,
             WithoutGradient(method, results.Fourth, inputs));
 
+    // For a method whose gradient does not exist for every input, and which has no second derivative.
+    private static void RecordWhereItExists<T>(
+        string method, Tensor<T> result, Tensor<T> input, BackwardFunction<T> backward, params object[] saved)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        NoteOutsideTrace(method, result, input);
+        if (DifferentiableOps.IsRecording<T>())
+            DifferentiableOps.RecordUnary(
+                method, result, input, LinalgBackward.WhereItExists(method, GradientTape<T>.Current, backward), saved);
+    }
+
     // These methods run at once, also while a training step is traced for compilation, which then has no node for them.
     private static void NoteOutsideTrace<T>(string method, Tensor<T> result, params Tensor<T>[] inputs)
         where T : unmanaged, IEquatable<T>, IComparable<T>

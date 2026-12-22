@@ -47,9 +47,20 @@ public static partial class Linalg
     /// <param name="input">Batched symmetric matrix of shape <c>(..., N, N)</c>.</param>
     /// <param name="upper">When true, read the upper triangle; otherwise the lower.</param>
     /// <returns>Tuple (eigenvalues <c>(..., N)</c>, eigenvectors <c>(..., N, N)</c>).</returns>
+    /// <remarks>
+    /// Gradients flow through both results and are symmetric, as in torch.linalg.eigh. Going backwards through the
+    /// eigenvectors throws when two eigenvalues are equal up to rounding, because their vectors are then not determined
+    /// by the input; for close eigenvalues the gradient grows with the inverse of their distance. The eigenvalues alone
+    /// always have a gradient.
+    /// </remarks>
     public static (Tensor<T> Eigenvalues, Tensor<T> Eigenvectors) Eigh<T>(Tensor<T> input, bool upper = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.Eigh", EighCore(Computed(input), upper), input);
+    {
+        var (w, v) = EighCore(Computed(input), upper);
+        RecordWhereItExists("Linalg.Eigh", w, input, LinalgBackward.EighValuesBackward<T>(), v);
+        RecordWhereItExists("Linalg.Eigh", v, input, LinalgBackward.EighVectorsBackward<T>(), w);
+        return (w, v);
+    }
 
     private static (Tensor<T> Eigenvalues, Tensor<T> Eigenvectors) EighCore<T>(Tensor<T> input, bool upper)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -69,7 +80,11 @@ public static partial class Linalg
     /// <summary>Eigenvalues only of a symmetric/Hermitian matrix.</summary>
     public static Tensor<T> Eigvalsh<T>(Tensor<T> input, bool upper = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.Eigvalsh", EighCore(Computed(input), upper).Eigenvalues, input);
+    {
+        var (w, v) = EighCore(Computed(input), upper);
+        RecordWhereItExists("Linalg.Eigvalsh", w, input, LinalgBackward.EighValuesBackward<T>(), v);
+        return w;
+    }
 
     /// <summary>
     /// General (non-symmetric) eigendecomposition. Returns complex eigenvalues
@@ -105,26 +120,19 @@ public static partial class Linalg
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         var (q, r) = QrFactors(Computed(input), mode);
-        NoteOutsideTrace("Linalg.QR", q, input);
-        NoteOutsideTrace("Linalg.QR", r, input);
-        if (!DifferentiableOps.IsRecording<T>()) return (q, r);
-        var tape = GradientTape<T>.Current;
         if (mode == "complete" && input.Shape[input.Rank - 2] > input.Shape[input.Rank - 1])
         {
-            DifferentiableOps.RecordUnary("Linalg.QR.Q", q, input, LinalgBackward.QrBackward(tape, LinalgBackward.QrBackwardComplete<T>()));
-            DifferentiableOps.RecordUnary("Linalg.QR.R", r, input, LinalgBackward.QrBackward(tape, LinalgBackward.QrBackwardComplete<T>()));
+            RecordWhereItExists("Linalg.QR", q, input, LinalgBackward.QrBackwardComplete<T>());
+            RecordWhereItExists("Linalg.QR", r, input, LinalgBackward.QrBackwardComplete<T>());
         }
         else if (mode == "r")
         {
-            DifferentiableOps.RecordUnary(
-                "Linalg.QR.R", r, input, LinalgBackward.QrBackward(tape, LinalgBackward.QrBackwardFromR<T>()), Array.Empty<object>());
+            RecordWhereItExists("Linalg.QR", r, input, LinalgBackward.QrBackwardFromR<T>());
         }
         else
         {
-            DifferentiableOps.RecordUnary(
-                "Linalg.QR.Q", q, input, LinalgBackward.QrBackward(tape, LinalgBackward.QrBackwardFromQ<T>()), new object[] { r });
-            DifferentiableOps.RecordUnary(
-                "Linalg.QR.R", r, input, LinalgBackward.QrBackward(tape, LinalgBackward.QrBackwardFromR<T>()), new object[] { q });
+            RecordWhereItExists("Linalg.QR", q, input, LinalgBackward.QrBackwardFromQ<T>(), r);
+            RecordWhereItExists("Linalg.QR", r, input, LinalgBackward.QrBackwardFromR<T>(), q);
         }
 
         return (q, r);
@@ -282,9 +290,14 @@ public static partial class Linalg
     }
 
     /// <summary>Singular value decomposition with the method <see cref="SvdMethod.Auto"/> takes, on the GPU where available.</summary>
+    /// <remarks>
+    /// Gradients flow through U, S and Vh. Going backwards through U or Vh throws where the input does not determine the
+    /// vectors: for singular values that are equal up to rounding, for one that is zero when the vectors on the longer
+    /// side of the matrix are used, and for the vectors that <paramref name="fullMatrices"/> adds. S always has a gradient.
+    /// </remarks>
     public static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) Svd<T>(Tensor<T> input, bool fullMatrices = true)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.Svd", SvdCore(Computed(input), fullMatrices), input);
+        => RecordSvd(SvdCore(Computed(input), fullMatrices), input);
 
     private static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) SvdCore<T>(Tensor<T> input, bool fullMatrices)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -302,14 +315,34 @@ public static partial class Linalg
     /// <param name="input">Matrices of shape (..., M, N).</param>
     /// <param name="method">The algorithm, computed on the CPU. <see cref="SvdMethod.Jacobi"/> keeps the digits of singular values far below the largest one.</param>
     /// <param name="fullMatrices">True for square U and Vh, false for min(M, N) vectors in each.</param>
+    /// <remarks>
+    /// Gradients flow through U, S and Vh. Going backwards through U or Vh throws where the input does not determine the
+    /// vectors: for singular values that are equal up to rounding, for one that is zero when the vectors on the longer
+    /// side of the matrix are used, and for the vectors that <paramref name="fullMatrices"/> adds. S always has a gradient.
+    /// </remarks>
     public static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) Svd<T>(Tensor<T> input, SvdMethod method, bool fullMatrices = true)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.Svd", SvdWrapper.Full(Computed(input), fullMatrices, method), input);
+        => RecordSvd(SvdWrapper.Full(Computed(input), fullMatrices, method), input);
+
+    private static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) RecordSvd<T>(
+        (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) result, Tensor<T> input)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        var (u, s, vh) = result;
+        RecordWhereItExists("Linalg.Svd", u, input, LinalgBackward.SvdLeftBackward<T>(), s, vh);
+        RecordWhereItExists("Linalg.Svd", s, input, LinalgBackward.SvdValuesBackward<T>(), u, vh);
+        RecordWhereItExists("Linalg.Svd", vh, input, LinalgBackward.SvdRightBackward<T>(), u, s);
+        return result;
+    }
 
     /// <summary>Singular values only.</summary>
     public static Tensor<T> SvdVals<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.SvdVals", SvdValsCore(Computed(input)), input);
+    {
+        var s = SvdValsCore(Computed(input));
+        RecordWhereItExists("Linalg.SvdVals", s, input, LinalgBackward.SvdValuesBackward<T>());
+        return s;
+    }
 
     private static Tensor<T> SvdValsCore<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -327,7 +360,11 @@ public static partial class Linalg
     /// <param name="method">The algorithm, computed on the CPU. <see cref="SvdMethod.Jacobi"/> keeps the digits of singular values far below the largest one.</param>
     public static Tensor<T> SvdVals<T>(Tensor<T> input, SvdMethod method)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.SvdVals", SvdWrapper.ValuesOnly(Computed(input), method), input);
+    {
+        var s = SvdWrapper.ValuesOnly(Computed(input), method);
+        RecordWhereItExists("Linalg.SvdVals", s, input, LinalgBackward.SvdValuesBackward<T>(method));
+        return s;
+    }
 
     /// <summary>
     /// Randomized low-rank SVD via <paramref name="q"/> subspace iterations. Cheap

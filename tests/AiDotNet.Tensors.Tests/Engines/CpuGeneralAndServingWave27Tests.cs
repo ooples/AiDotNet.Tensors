@@ -81,7 +81,7 @@ public class CpuGeneralAndServingWave27Tests
             }
         }
 
-        // EighBackward direct call (batched 2 x 4x4 float)
+        // Eigh backwards called directly (batched 2 x 4x4 float)
         var symF = new Tensor<float>(new[] { 2, 4, 4 });
         for (int b = 0; b < 2; b++)
         for (int i = 0; i < 4; i++)
@@ -94,7 +94,8 @@ public class CpuGeneralAndServingWave27Tests
         var gradV = new Tensor<float>(new[] { 2, 4, 4 });
         for (int i = 0; i < gradV.Length; i++) gradV.Data.Span[i] = 0.1f * (i % 5);
         var gradsDict = new System.Collections.Generic.Dictionary<Tensor<float>, Tensor<float>>();
-        LinalgBackward.EighBackward<float>()(gradV, new[] { symF }, vEig, new object[] { wEig, gradW }, engine, gradsDict);
+        LinalgBackward.EighValuesBackward<float>()(gradW, new[] { symF }, wEig, new object[] { vEig }, engine, gradsDict);
+        LinalgBackward.EighVectorsBackward<float>()(gradV, new[] { symF }, vEig, new object[] { wEig }, engine, gradsDict);
         Assert.True(gradsDict.ContainsKey(symF));
         var gSym = gradsDict[symF];
         for (int b = 0; b < 2; b++)
