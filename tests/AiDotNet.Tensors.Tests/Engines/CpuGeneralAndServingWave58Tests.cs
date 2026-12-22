@@ -1,5 +1,7 @@
 using System;
+#if NET8_0_OR_GREATER
 using System.Runtime.Intrinsics;
+#endif
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Export;
 using AiDotNet.Tensors.Helpers.Autotune;
@@ -11,6 +13,7 @@ namespace AiDotNet.Tensors.Tests.Engines;
 
 public class CpuGeneralAndServingWave58Tests
 {
+#if NET8_0_OR_GREATER
     [Fact]
     public void AbsOperator_SimdFloatAndDouble_MatchesScalarAcrossWidthsAndEdgeCases()
     {
@@ -102,6 +105,7 @@ public class CpuGeneralAndServingWave58Tests
         var rsb256 = divSB.Invoke(Vector256.Create(sbx, 0), Vector256.Create(sby, 0));
         for (int i = 0; i < 32; i++) Assert.Equal((sbyte)(sbx[i] / sby[i]), rsb256.GetElement(i));
     }
+#endif
 
     [Fact]
     public void KernelTuningPairedEvidence_PooledStatsMatchReference()
@@ -110,8 +114,8 @@ public class CpuGeneralAndServingWave58Tests
         for (int i = 0; i < samples.Length; i++)
         {
             samples[i] = new KernelTuningPairedSample(
-                TimeSpan.FromMilliseconds(1.0 + i * 0.1),
-                TimeSpan.FromMilliseconds(2.0 + i * 0.25));
+                TimeSpan.FromTicks((long)((1.0 + i * 0.1) * TimeSpan.TicksPerMillisecond)),
+                TimeSpan.FromTicks((long)((2.0 + i * 0.25) * TimeSpan.TicksPerMillisecond)));
         }
         var ev = new KernelTuningPairedEvidence(samples, 1.05);
         Assert.Equal(15, ev.Samples.Count);

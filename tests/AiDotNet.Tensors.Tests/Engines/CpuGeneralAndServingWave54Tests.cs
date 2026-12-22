@@ -1,3 +1,4 @@
+#if NET8_0_OR_GREATER
 using System;
 using System.Runtime.Intrinsics;
 using AiDotNet.Tensors.Operators;
@@ -404,3 +405,4 @@ public class CpuGeneralAndServingWave54Tests
         Assert.Equal(0.0, edgeDR.GetElement(3));
     }
 }
+#endif

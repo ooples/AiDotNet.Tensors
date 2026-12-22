@@ -1,3 +1,4 @@
+#if NET8_0_OR_GREATER
 using System;
 using System.Runtime.Intrinsics;
 using AiDotNet.Tensors.Operators;
@@ -191,3 +192,4 @@ public class CpuGeneralAndServingWave56Tests
         }
     }
 }
+#endif
