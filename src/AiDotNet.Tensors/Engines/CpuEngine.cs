@@ -47355,16 +47355,18 @@ public partial class CpuEngine : ITensorLevelEngine
     {
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
         TensorArena.Current?.PinExistingTensor(tensor);
+        tensor._isTrainedParameter = role is PersistentTensorRole.Weights or PersistentTensorRole.Biases
+            or PersistentTensorRole.NormalizationParams or PersistentTensorRole.Embeddings;
     }
 
     /// <inheritdoc/>
     /// <remarks>
-    /// On CPU, this is a no-op. See <see cref="RegisterPersistentTensor{T}"/>.
+    /// On CPU, the tensor only stops counting as a trained parameter. See <see cref="RegisterPersistentTensor{T}"/>.
     /// </remarks>
     public virtual void UnregisterPersistentTensor<T>(Tensor<T> tensor)
     {
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
-        // No-op on CPU
+        tensor._isTrainedParameter = false;
     }
 
     /// <inheritdoc/>

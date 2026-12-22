@@ -53,14 +53,10 @@ public sealed partial class CudaBackend
     // episode's call count is the stack's depth; a call beyond the previous episode's count means the length stayed.
     private readonly Dictionary<DeclaredKey, (int SeqK, int Episode, int Calls, int PrevCalls)> _attentionLastSeqK = new();
 
-    // Whether a key's program may be built now (#1529). A geometry's first length is built at once, so the first call of
-    // a shape and every later one take the same route: building only from the second sighting made two identical calls
-    // differ in their last bits (the first ran the hand-written kernel, the second the program). Once the geometry has
-    // come back with another length (decoding: seqK one longer every token), a length is built only when it comes back
-    // in a later episode or is called more often than the previous episode was. Every layer of a decoder stack calls
-    // a new length once per token, so decoding still compiles nothing per token, however many layers share a geometry.
-    // The caller holds _directPtxLock.
-    private bool AttentionShapeRecurs(DeclaredKey key)
+    // Counts one call of a key in its geometry's episode. Calls served by an already built program count too: left out,
+    // a first token of two layers counted as one call, and the second layer of the next token then looked like a length
+    // that stayed, so a decode loop compiled a program for it. The caller holds _directPtxLock.
+    private (int SeqK, int Episode, int Calls, int PrevCalls) CountAttentionCall(DeclaredKey key)
     {
         var geometry = new DeclaredKey(key.Family, key.D0, key.D1, key.D2, 0, key.Epsilon, key.Momentum, key.Name,
             key.D4, key.D5);
@@ -70,6 +66,19 @@ public sealed partial class CudaBackend
         state.Calls++;
         if (_attentionLastSeqK.Count >= AttentionSeenOnceCapacity) _attentionLastSeqK.Clear();
         _attentionLastSeqK[geometry] = state;
+        return state;
+    }
+
+    // Whether a key's program may be built now (#1529). A geometry's first length is built at once, so the first call of
+    // a shape and every later one take the same route: building only from the second sighting made two identical calls
+    // differ in their last bits (the first ran the hand-written kernel, the second the program). Once the geometry has
+    // come back with another length (decoding: seqK one longer every token), a length is built only when it comes back
+    // in a later episode or is called more often than the previous episode was. Every layer of a decoder stack calls
+    // a new length once per token, so decoding still compiles nothing per token, however many layers share a geometry.
+    // The caller holds _directPtxLock.
+    private bool AttentionShapeRecurs(DeclaredKey key)
+    {
+        var state = CountAttentionCall(key);
         // A length declined in an earlier episode has come back: it recurs.
         if (_attentionSeenOnce.TryGetValue(key, out int declinedIn) && declinedIn != state.Episode) return true;
         // The geometry's first length, until it changes, is built at once.
@@ -158,6 +167,7 @@ public sealed partial class CudaBackend
                 program = BuildAttentionProgram(declaredKey, s_buildFlashBackward, s_flashBackwardNames);
                 _declaredPrograms[declaredKey] = program;
             }
+            else CountAttentionCall(declaredKey);
             if (program is not null && causal &&
                 (causalBias = CausalBiasBuffer(seqQ, seqK, out string? biasDecline)) is null)
             {
@@ -206,6 +216,7 @@ public sealed partial class CudaBackend
                 program = BuildAttentionProgram(declaredKey, s_buildGroupedAttentionBackward, s_attentionBackwardNames);
                 _declaredPrograms[declaredKey] = program;
             }
+            else CountAttentionCall(declaredKey);
         }
         if (program is null) return false;
         var bound = new DeclaredBindings(gradOutput, query, key, value, weights, gradQuery, gradKey, gradValue);
@@ -241,6 +252,7 @@ public sealed partial class CudaBackend
                 program = BuildAttentionProgram(declaredKey, s_buildAttentionBackward, s_attentionBackwardNames);
                 _declaredPrograms[declaredKey] = program;
             }
+            else CountAttentionCall(declaredKey);
         }
         if (program is null) return false;
         var bound = new DeclaredBindings(gradOutput, query, key, value, weights, gradQuery, gradKey, gradValue);
@@ -288,6 +300,7 @@ public sealed partial class CudaBackend
                 program = BuildAttentionProgram(declaredKey, _buildAttention ??= BuildAttention, names);
                 _declaredPrograms[declaredKey] = program;
             }
+            else CountAttentionCall(declaredKey);
             if (program is not null && causal &&
                 (causalBias = CausalBiasBuffer(seqQ, seqK, out string? biasDecline)) is null)
             {

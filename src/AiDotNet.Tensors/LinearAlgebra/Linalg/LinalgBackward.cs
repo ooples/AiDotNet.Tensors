@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.LinearAlgebra.Decompositions;
+using AiDotNet.Tensors.LinearAlgebra.Solvers;
 using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra;
@@ -29,6 +30,88 @@ namespace AiDotNet.Tensors.LinearAlgebra;
 /// </summary>
 internal static class LinalgBackward
 {
+    /// <summary>
+    /// The backward of a method without a gradient. It throws when the gradient would go on to a tensor that is trained,
+    /// and does nothing for constants. <paramref name="tape"/> is the tape the method was recorded on.
+    /// </summary>
+    internal static BackwardFunction<T> NoGradient<T>(string method, GradientTape<T>? tape, string missing = "gradient")
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => (gradOutput, inputs, output, savedState, engine, grads) =>
+        {
+            if (!DependsOnTrainedTensor(inputs, tape)) return;
+            throw new NotSupportedException(
+                $"{method} has no {missing}, so the tensors its input is computed from cannot be trained through it. " +
+                "If its input is meant to be constant, call it inside a NoGradScope, or pass only the tensors you train " +
+                "as the sources of ComputeGradients.");
+        };
+
+    /// <summary>
+    /// <paramref name="backward"/> for a method without a second derivative. When the backward pass is itself recorded
+    /// (createGraph), its results are recorded too, with a backward that throws like <see cref="NoGradient{T}"/>.
+    /// </summary>
+    internal static BackwardFunction<T> FirstOrder<T>(string method, BackwardFunction<T> backward)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => (gradOutput, inputs, output, savedState, engine, grads) =>
+        {
+            if (!DifferentiableOps.IsRecording<T>())
+            {
+                backward(gradOutput, inputs, output, savedState, engine, grads);
+                return;
+            }
+
+            var own = new Dictionary<Tensor<T>, Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
+            using (new NoGradScope<T>()) backward(gradOutput, inputs, output, savedState, engine, own);
+            var sources = new Tensor<T>[inputs.Length + 1];
+            Array.Copy(inputs, sources, inputs.Length);
+            sources[inputs.Length] = gradOutput;
+            var refuse = NoGradient(method, GradientTape<T>.Current, "second derivative");
+            foreach (var pair in own)
+            {
+                DifferentiableOps.RecordIfActive(method, pair.Value, sources, refuse);
+                grads[pair.Key] = grads.TryGetValue(pair.Key, out var existing) ? engine.TensorAdd(existing, pair.Value) : pair.Value;
+            }
+        };
+
+    private static bool DependsOnTrainedTensor<T>(Tensor<T>[] inputs, GradientTape<T>? tape)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        // The caller named its sources: the tape knows what leads to them.
+        if (DifferentiableOps.CurrentGradientRelevance<T>() is not null || DifferentiableOps.CurrentGradientLeafSources<T>() is not null)
+        {
+            foreach (var input in inputs)
+                if (DifferentiableOps.IsGradientRequired(input)) return true;
+            return false;
+        }
+
+        // It did not, so every tensor gets a gradient. A model that registered its parameters means those.
+        if (tape is null) return true;
+        var trained = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
+        for (int i = 0; i < tape.Entries.Count; i++)
+        {
+            var entry = tape.Entries[i];
+            if (entry.Output is null) continue;
+            bool depends = false;
+            if (entry.InputsOverflow is not null)
+            {
+                foreach (var input in entry.InputsOverflow) depends |= IsTrained(input);
+            }
+            else
+            {
+                depends = IsTrained(entry.Input0) || (entry.InputCount >= 2 && IsTrained(entry.Input1))
+                    || (entry.InputCount >= 3 && IsTrained(entry.Input2));
+            }
+
+            if (depends) trained.Add(entry.Output);
+        }
+
+        if (trained.Count == 0) return true;
+        foreach (var input in inputs)
+            if (IsTrained(input)) return true;
+        return false;
+
+        bool IsTrained(Tensor<T>? tensor) => tensor is not null && (tensor._isTrainedParameter || trained.Contains(tensor));
+    }
+
     // ═══════════════════════════════════════════════════════════════════════
     // Det / SlogDet — Jacobi's formula: d det(A) = det(A) · tr(A⁻¹·dA)
     //                                 = det(A) · A⁻ᵀ
@@ -145,6 +228,78 @@ internal static class LinalgBackward
             Accumulate(grads, A, gradA);
             Accumulate(grads, B, gradB);
         };
+    }
+
+    /// <summary>X = A⁻¹·B for a triangular A: gradB = A⁻ᵀ·gradX, and gradA = -gradB·Xᵀ in the triangle that is read.</summary>
+    internal static BackwardFunction<T> SolveTriangularBackward<T>(bool upper, bool unitDiagonal)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => (gradOutput, inputs, output, savedState, engine, grads) =>
+        {
+            var gradB = LinearSolvers.SolveTriangularInternal(inputs[0], gradOutput, upper, transpose: true, unitDiagonal);
+            if (DifferentiableOps.IsGradientRequired(inputs[0]))
+            {
+                var gradA = MatMul(Columns(gradB, inputs[0]), Transpose(Columns(output, inputs[0])));
+                Negate(gradA);
+                KeepTriangle(gradA, upper, unitDiagonal);
+                Accumulate(grads, inputs[0], gradA);
+            }
+
+            Accumulate(grads, inputs[1], gradB);
+        };
+
+    /// <summary>
+    /// X = (L·Lᵀ)⁻¹·B: gradB = (L·Lᵀ)⁻¹·gradX, and gradL = -(gradB·Xᵀ + X·gradBᵀ)·L in the lower triangle. With an upper
+    /// factor U, gradU = -U·(gradB·Xᵀ + X·gradBᵀ) in the upper one.
+    /// </summary>
+    internal static BackwardFunction<T> CholeskySolveBackward<T>(bool upper) where T : unmanaged, IEquatable<T>, IComparable<T>
+        => (gradOutput, inputs, output, savedState, engine, grads) =>
+        {
+            var factor = inputs[1];
+            var half = LinearSolvers.SolveTriangularInternal(factor, gradOutput, upper, transpose: upper, unitDiagonal: false);
+            var gradB = LinearSolvers.SolveTriangularInternal(factor, half, upper, transpose: !upper, unitDiagonal: false);
+            if (DifferentiableOps.IsGradientRequired(factor))
+            {
+                var outer = MatMul(Columns(gradB, factor), Transpose(Columns(output, factor)));
+                var sum = ElementwiseAdd(outer, Transpose(outer));
+                // The solve ignored whatever the other triangle holds, so the product must too.
+                var triangle = ElementwiseAdd(factor, new Tensor<T>((int[])factor._shape.Clone()));
+                KeepTriangle(triangle, upper, unitDiagonal: false);
+                var gradFactor = upper ? MatMul(triangle, sum) : MatMul(sum, triangle);
+                Negate(gradFactor);
+                KeepTriangle(gradFactor, upper, unitDiagonal: false);
+                Accumulate(grads, factor, gradFactor);
+            }
+
+            Accumulate(grads, inputs[0], gradB);
+        };
+
+    // A right-hand side that is a vector, as a matrix of one column.
+    private static Tensor<T> Columns<T>(Tensor<T> side, Tensor<T> matrix) where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        if (side.Rank != matrix.Rank - 1) return side;
+        var shape = new int[matrix.Rank];
+        Array.Copy(side._shape, shape, side.Rank);
+        shape[side.Rank] = 1;
+        var columns = new Tensor<T>(shape);
+        side.ReadFlattened().Span.CopyTo(columns.AsWritableSpan());
+        return columns;
+    }
+
+    // Clears the triangle that is not read, and the diagonal when it counts as ones.
+    private static void KeepTriangle<T>(Tensor<T> matrices, bool upper, bool unitDiagonal)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        int n = matrices._shape[matrices.Rank - 1];
+        var values = matrices.AsWritableSpan();
+        for (int start = 0; start < values.Length; start += n * n)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                var row = values.Slice(start + i * n, n);
+                if (upper) row.Slice(0, unitDiagonal ? i + 1 : i).Clear();
+                else row.Slice(unitDiagonal ? i : i + 1).Clear();
+            }
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -350,6 +505,25 @@ internal static class LinalgBackward
                 : QrDecomposition.Compute(inputs[0], "reduced");
             Accumulate(grads, inputs[0], QrGradient(q, r, null, gradOutput));
         };
+
+    /// <summary>
+    /// <paramref name="backward"/> without a second derivative. Where the gradient of a QR factorization does not exist
+    /// it throws, but a constant input then only goes without one.
+    /// </summary>
+    internal static BackwardFunction<T> QrBackward<T>(GradientTape<T>? tape, BackwardFunction<T> backward)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => FirstOrder<T>("Linalg.QR", (gradOutput, inputs, output, savedState, engine, grads) =>
+        {
+            try
+            {
+                backward(gradOutput, inputs, output, savedState, engine, grads);
+            }
+            catch (Exception error) when (
+                error is NotSupportedException or InvalidOperationException && !DependsOnTrainedTensor(inputs, tape))
+            {
+                // Nothing that is trained lies behind this input.
+            }
+        });
 
     /// <summary>Refuses the complete factors of a tall matrix: the added columns of Q are not a function of the input.</summary>
     internal static BackwardFunction<T> QrBackwardComplete<T>() where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -557,31 +731,55 @@ internal static class LinalgBackward
     //   fro (matrix): grad = A / ||A||_fro
     // ═══════════════════════════════════════════════════════════════════════
 
-    internal static BackwardFunction<T> VectorNormL2Backward<T>() where T : unmanaged, IEquatable<T>, IComparable<T>
+    /// <summary>Gradient of the root of the sum of squares over dimensions (null for all): x / norm, and 0 where the norm is 0.</summary>
+    internal static BackwardFunction<T> RootOfSquaresBackward<T>(int[]? dim) where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         return (gradOutput, inputs, output, savedState, engine, grads) =>
         {
             var a = inputs[0];
-            var norm = output; // scalar tensor
-            double normVal = ToD(ReadOnlyKernelArray.Of(norm.ReadFlattened())[0]);
-            if (normVal == 0) return;
-            double gradVal = ToD(ReadOnlyKernelArray.Of(gradOutput.ReadFlattened())[0]);
-            double scale = gradVal / normVal;
+            int rank = a.Rank;
+            var reduced = new bool[rank];
+            if (dim is null)
+            {
+                for (int i = 0; i < rank; i++) reduced[i] = true;
+            }
+            else
+            {
+                foreach (int axis in dim) reduced[axis < 0 ? axis + rank : axis] = true;
+            }
 
+            // The step in the flattened norms for one step along each dimension of the input.
+            var steps = new int[rank];
+            for (int i = rank - 1, step = 1; i >= 0; i--)
+            {
+                if (reduced[i]) continue;
+                steps[i] = step;
+                step *= a._shape[i];
+            }
+
+            var norms = ReadOnlyKernelArray.Of(output.ReadFlattened());
+            var incoming = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
+            var values = ReadOnlyKernelArray.Of(a.ReadFlattened());
             var gradA = new Tensor<T>((int[])a._shape.Clone());
-            using var aDataLease = a.LeaseReadMemory();
-            var aData = ReadOnlyKernelArray.Of(aDataLease.Memory);
-            using var gDataLease = gradA.LeaseArray();
-            var gData = gDataLease.Array;
-            for (int i = 0; i < a.Length; i++) gData[i] = FromD<T>(scale * ToD(aData[i]));
+            using var lease = gradA.LeaseArray();
+            var target = lease.Array;
+            var position = new int[rank];
+            int group = 0;
+            for (int i = 0; i < a.Length; i++)
+            {
+                double norm = ToD(norms[group]);
+                if (norm != 0.0) target[i] = FromD<T>(ToD(incoming[group]) / norm * ToD(values[i]));
+                for (int axis = rank - 1; axis >= 0; axis--)
+                {
+                    group += steps[axis];
+                    if (++position[axis] < a._shape[axis]) break;
+                    group -= steps[axis] * position[axis];
+                    position[axis] = 0;
+                }
+            }
+
             Accumulate(grads, a, gradA);
         };
-    }
-
-    internal static BackwardFunction<T> FroNormBackward<T>() where T : unmanaged, IEquatable<T>, IComparable<T>
-    {
-        // Same functional form as L2 vector norm — matrix treated as a flat vector.
-        return VectorNormL2Backward<T>();
     }
 
     // ═══════════════════════════════════════════════════════════════════════

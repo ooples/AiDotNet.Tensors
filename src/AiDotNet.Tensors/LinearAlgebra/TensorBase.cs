@@ -153,6 +153,10 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
         }
     }
 
+    // Registered with the engine as a weight, bias, normalization parameter or embedding: a backward pass that names no
+    // sources tells trained tensors from constants by it.
+    internal bool _isTrainedParameter;
+
     void ITensorStorageLeaseSource.SetTapePinned(bool pinned)
         => _pinnedByTape = pinned;
 

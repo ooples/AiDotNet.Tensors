@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
@@ -167,6 +168,25 @@ public class QrReferenceTests
             () => Gradient(ToTensor(dependent, x => x), null, new double[,] { { 1, 1 }, { 1, 1 } }));
         Assert.Throws<NotSupportedException>(
             () => Gradient(ToTensor(QrReferenceData.Gradients["Tall"].A, x => x), new double[5, 5], null, "complete"));
+    }
+
+    [Theory]
+    [InlineData("reduced", false)]
+    [InlineData("reduced", true)]
+    [InlineData("complete", false)]
+    [InlineData("complete", true)]
+    public void ConstantInput_WithoutAGradient_LeavesOtherGradientsAlone(string mode, bool nameSources)
+    {
+        var dependent = ToTensor(new double[,] { { 0, 1 }, { 0, 2 }, { 0, 3 } }, x => x);
+        double[] expected = Linalg.QR(dependent, mode).R.ReadFlattened().ToArray();
+        var engine = AiDotNetEngine.Current;
+        using var tape = new GradientTape<double>();
+        var r = Linalg.QR(dependent, mode).R;
+        var weight = Tensor<double>.CreateDefault(r.Shape.ToArray(), 1.5);
+        if (!nameSources) engine.RegisterPersistentTensor(weight, PersistentTensorRole.Weights);
+        var loss = engine.ReduceSum(engine.TensorMultiply(weight, r), null);
+        var gradients = tape.ComputeGradients(loss, nameSources ? new[] { weight } : null);
+        Assert.Equal(expected, gradients[weight].ReadFlattened().ToArray());
     }
 
     private static double Loss(double[,] a, double[,] wq, double[,] wr)

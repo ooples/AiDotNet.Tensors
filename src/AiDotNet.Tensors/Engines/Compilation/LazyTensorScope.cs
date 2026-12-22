@@ -978,6 +978,7 @@ internal sealed class LazyTensorScope : IDisposable
         EnsureTrainingParametersPrepared(parameters);
         // Signed before compilation, which may rewrite the node list (fusion, DCE).
         ClosureObjectiveGuard<T>.OnCompileTraining(this, parameters, explicitLoss: null);
+        ThrowIfLossNeedsUntracedOp(parameters, explicitLoss: null);
         return CompilePlan(
             () => CompiledTrainingPlan<T>.Compile(this, _engine, parameters, explicitLoss: null));
     }
@@ -991,6 +992,7 @@ internal sealed class LazyTensorScope : IDisposable
         EnsureTrainingParametersPrepared(parameters);
         // Signed before compilation, which may rewrite the node list (fusion, DCE).
         ClosureObjectiveGuard<T>.OnCompileTraining(this, parameters, explicitLoss);
+        ThrowIfLossNeedsUntracedOp(parameters, explicitLoss);
         return CompilePlan(
             () => CompiledTrainingPlan<T>.Compile(this, _engine, parameters, explicitLoss));
     }
@@ -1022,6 +1024,80 @@ internal sealed class LazyTensorScope : IDisposable
     /// optimizer retains their live backing arrays. Lazy/off-loss-path parameters are included:
     /// they are valid registered parameters even when this trace does not produce a gradient.
     /// </summary>
+    // Results computed while tracing without a node in the trace, by tensor and by storage (a view shares it).
+    private Dictionary<object, (string Method, object[] Inputs)>? _untracedResults;
+
+    /// <summary>Records that <paramref name="output"/> was computed from <paramref name="inputs"/> outside the trace.</summary>
+    internal void NoteUntracedResult(string method, object output, object[] inputs)
+    {
+        _untracedResults ??= new Dictionary<object, (string, object[])>(Autodiff.ReferenceEqualityComparer<object>.Instance);
+        _untracedResults[output] = (method, inputs);
+        if (output is ISignatureTensor signature) _untracedResults[signature.SignatureStorageIdentity] = (method, inputs);
+    }
+
+    // A plan would keep such a result as it was while tracing, and no gradient would pass through it. That is right for a
+    // constant and wrong when the result depends on a parameter and the loss on the result.
+    private void ThrowIfLossNeedsUntracedOp<T>(Tensor<T>[] parameters, Tensor<T>? explicitLoss)
+    {
+        if (_untracedResults is null) return;
+        var comparer = Autodiff.ReferenceEqualityComparer<object>.Instance;
+        var trained = new HashSet<object>(comparer);
+        foreach (var parameter in parameters)
+        {
+            trained.Add(parameter);
+            if (parameter is ISignatureTensor signature) trained.Add(signature.SignatureStorageIdentity);
+        }
+
+        var producers = new Dictionary<object, List<ISignableLazyNode>>(comparer);
+        object? loss = explicitLoss;
+        foreach (var node in _nodes)
+        {
+            if (node is not ISignableLazyNode signable) continue;
+            if (!producers.TryGetValue(signable.OutputTensor, out var writers))
+                producers[signable.OutputTensor] = writers = new List<ISignableLazyNode>(1);
+            writers.Add(signable);
+            if (explicitLoss is null) loss = signable.OutputTensor;
+        }
+
+        // Backwards from the loss; Method names the untraced result nearest to the loss on the way.
+        var visited = new HashSet<(IdentityKey Tensor, bool Untraced)>();
+        var pending = new Stack<(object Tensor, string? Method)>();
+        if (loss is not null) pending.Push((loss, null));
+        while (pending.Count > 0)
+        {
+            var (tensor, method) = pending.Pop();
+            object storage = tensor is ISignatureTensor signature ? signature.SignatureStorageIdentity : tensor;
+            if (!visited.Add((new IdentityKey(tensor), method is not null))) continue;
+            if (method is not null && (trained.Contains(tensor) || trained.Contains(storage)))
+                throw new NotSupportedException(
+                    $"{method} cannot be part of a compiled training step when its input depends on a trained parameter: " +
+                    "the step would keep the result from the time it was compiled, and no gradient would pass through it. " +
+                    "Train without compilation, on a GradientTape.");
+            if (producers.TryGetValue(tensor, out var writers))
+            {
+                foreach (var producer in writers)
+                    for (int i = 0; i < producer.SignatureInputCount; i++)
+                        if (producer.GetSignatureInput(i) is { } input) pending.Push((input, method));
+            }
+
+            if (_untracedResults.TryGetValue(tensor, out var untraced) || _untracedResults.TryGetValue(storage, out untraced))
+                foreach (object input in untraced.Inputs) pending.Push((input, method ?? untraced.Method));
+        }
+    }
+
+    private readonly struct IdentityKey : IEquatable<IdentityKey>
+    {
+        private readonly object _value;
+
+        internal IdentityKey(object value) => _value = value;
+
+        public bool Equals(IdentityKey other) => ReferenceEquals(_value, other._value);
+
+        public override bool Equals(object? obj) => obj is IdentityKey other && Equals(other);
+
+        public override int GetHashCode() => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(_value);
+    }
+
     private void EnsureTrainingParametersPrepared<T>(Tensor<T>[] parameters)
     {
         if (parameters is null) throw new ArgumentNullException(nameof(parameters));
