@@ -335,7 +335,55 @@ public abstract class MatrixBase<T> : Helpers.IHostSyncOwner
             throw new ArgumentNullException(nameof(values), "Values collection cannot be null.");
         }
 
-        var valuesList = values.Select(v => v?.ToArray() ?? throw new ArgumentException("Row cannot be null.", nameof(values))).ToList();
+        // Fast path: avoid cloning each row array when the caller passed T[][] / List<T[]> / IReadOnlyList<T[]>.
+        if (values is IReadOnlyList<T[]> rowArrays)
+        {
+            if (rowArrays.Count == 0)
+            {
+                throw new ArgumentException("Values collection cannot be empty.", nameof(values));
+            }
+            var firstRow = rowArrays[0] ?? throw new ArgumentException("Row cannot be null.", nameof(values));
+            this._rows = rowArrays.Count;
+            this._cols = firstRow.Length;
+            if (_cols == 0)
+            {
+                throw new ArgumentException("All rows must have at least one column.", nameof(values));
+            }
+            var fastArr = new T[_rows * _cols];
+            this._memory = fastArr;
+            this._cachedArray = fastArr;
+            for (int i = 0; i < _rows; i++)
+            {
+                var row = rowArrays[i] ?? throw new ArgumentException("Row cannot be null.", nameof(values));
+                if (row.Length != _cols)
+                {
+                    throw new ArgumentException("All rows must have the same number of columns.", nameof(values));
+                }
+                var destRow = _memory.Span.Slice(i * _cols, _cols);
+                _numOps.Copy(new ReadOnlySpan<T>(row), destRow);
+            }
+            return;
+        }
+
+        var valuesList = new List<T[]>();
+        foreach (var v in values)
+        {
+            if (v is null) throw new ArgumentException("Row cannot be null.", nameof(values));
+            if (v is T[] existingArr)
+            {
+                valuesList.Add(existingArr);
+            }
+            else if (v is ICollection<T> col)
+            {
+                var rowCopy = new T[col.Count];
+                col.CopyTo(rowCopy, 0);
+                valuesList.Add(rowCopy);
+            }
+            else
+            {
+                valuesList.Add(v.ToArray());
+            }
+        }
 
         if (valuesList.Count == 0)
         {
@@ -744,9 +792,13 @@ public abstract class MatrixBase<T> : Helpers.IHostSyncOwner
             throw new ArgumentException("Invalid row indices");
         }
 
-        if (columnIndices.Any(i => i < 0 || i >= Columns))
+        for (int ci = 0; ci < columnIndices.Count; ci++)
         {
-            throw new ArgumentException("Invalid column indices");
+            int colIdx = columnIndices[ci];
+            if (colIdx < 0 || colIdx >= Columns)
+            {
+                throw new ArgumentException("Invalid column indices");
+            }
         }
 
         int numRows = endRow - startRow;
