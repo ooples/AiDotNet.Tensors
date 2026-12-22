@@ -89,4 +89,16 @@ internal sealed class CompiledStep<T>
         BackwardFn = backwardFn;
         SavedState = savedState;
     }
+
+    /// <summary>
+    /// Tells the derived-weight caches that a plan rewrites <paramref name="buffer"/> on every execution. A replay
+    /// closure captures its array when the plan is built and writes it directly, so a computed kernel or matrix
+    /// operand would otherwise keep the packed or transposed form of the previous execution. A buffer with no array
+    /// yet cannot have been captured; it is written through the tensor accessors, which report each write themselves.
+    /// </summary>
+    internal static void MarkRewrittenEveryExecution(Tensor<T> buffer)
+    {
+        if (buffer.GetBackingArrayForCacheLookupUnsafe() is { } array)
+            Simd.SimdGemm.MarkRewrittenInPlace(array);
+    }
 }

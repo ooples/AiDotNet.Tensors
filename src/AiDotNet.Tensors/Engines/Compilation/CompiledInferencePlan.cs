@@ -256,6 +256,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         _storageLeases = storageLeases;
         if (handles is not null)
             _pinnedHandles.AddRange(handles);
+        foreach (var step in steps) CompiledStep<T>.MarkRewrittenEveryExecution(step.OutputBuffer);
     }
 
     /// <summary>Number of compiled steps.</summary>

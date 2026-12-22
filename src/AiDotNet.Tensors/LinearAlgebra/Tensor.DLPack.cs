@@ -93,6 +93,9 @@ public partial class Tensor<T>
             // A read-only mapping is exported flagged read-only, pinned through the mapping itself; AsMemory marks a
             // writable array escaped, so the result recycler never reuses it.
             pin = readOnly ? view._storage.PinReadOnlyMapping() : view._storage.AsMemory().Pin();
+            // The consumer writes through the address, so no form derived from the array may be reused from now on.
+            if (!readOnly && view._storage.TryGetBackingArrayIdentity(out var exportedArray, out _) && exportedArray is not null)
+                Engines.Simd.SimdGemm.MarkRewrittenInPlace(exportedArray);
             var data = (IntPtr)((byte*)pin.Pointer + (long)_storageOffset * Unsafe.SizeOf<T>());
             return DLPack.CreateExport(
                 versioned, data, DLPackNative.DeviceCpu, 0, dtype, view._shape, view._strides, readOnly, pin, view);
