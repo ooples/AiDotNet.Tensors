@@ -36,7 +36,7 @@ void main() {
 layout(local_size_x = 256) in;
 layout(std430, set = 0, binding = 0) readonly buffer B0 { uint w_fp8[]; };
 layout(std430, set = 0, binding = 1) readonly buffer B1 { float scales[]; };
-layout(std430, set = 0, binding = 2) buffer B2 { float out_buf[]; };
+layout(std430, set = 0, binding = 2) buffer B2 { uint out_buf[]; };
 layout(push_constant) uniform Params { int rows; int cols; int blockRows; int blockCols; } pm;
 
 float decode_ocp_fp8_e4m3_exact(uint r) {
@@ -71,7 +71,11 @@ void main() {
         uint raw = (word >> ((idx & 3u) << 3u)) & 0xFFu;
         uint sr = r / br;
         uint sc = c / bc;
-        out_buf[idx] = decode_ocp_fp8_e4m3_exact(raw) * scales[sr * scaleCols + sc];
+        // NaN is written as bits: without shaderSignedZeroInfNanPreserveFloat32 a driver may assume no NaN reaches a
+        // multiply, and one folded NaN * scale to 0.
+        out_buf[idx] = (raw & 0x7Fu) == 0x7Fu
+            ? 0x7FC00000u
+            : floatBitsToUint(decode_ocp_fp8_e4m3_exact(raw) * scales[sr * scaleCols + sc]);
     }
 }
 ";
