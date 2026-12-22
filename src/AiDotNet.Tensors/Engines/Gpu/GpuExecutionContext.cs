@@ -148,6 +148,7 @@ public sealed class GpuExecutionContext : IDisposable
     public Tensor<T> Upload<T>(Tensor<T> tensor, GpuTensorRole role = GpuTensorRole.General)
     {
         ThrowIfDisposed();
+        DirectGpuTensorEngine.ThrowIfDoubleHasNoCpuVersion<T>(nameof(Upload));
         var floatData = DirectGpu.DirectGpuEngine.ToFloatArray(tensor.GetDataArray());
         var buffer = _backend.AllocateBuffer(floatData);
         Registry.RegisterBuffer(buffer, role);
@@ -161,6 +162,7 @@ public sealed class GpuExecutionContext : IDisposable
     public Tensor<T> Upload<T>(T[] data, int[] shape, GpuTensorRole role = GpuTensorRole.General)
     {
         ThrowIfDisposed();
+        DirectGpuTensorEngine.ThrowIfDoubleHasNoCpuVersion<T>(nameof(Upload));
         var floatData = DirectGpu.DirectGpuEngine.ToFloatArray(data);
         var buffer = _backend.AllocateBuffer(floatData);
         Registry.RegisterBuffer(buffer, role);

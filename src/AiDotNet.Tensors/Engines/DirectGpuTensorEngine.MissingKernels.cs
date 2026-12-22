@@ -7975,6 +7975,9 @@ public partial class DirectGpuTensorEngine
     /// <inheritdoc/>
     public override Tensor<T> TimeStretch<T>(Tensor<T> waveform, double rate, int nFft = 512, int hopLength = 128)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.TimeStretch(waveform, rate, nFft, hopLength);
         using var __gpuOp = EnterGpuOp();
         if (waveform is null) throw new ArgumentNullException(nameof(waveform));
         if (rate <= 0) throw new ArgumentException("rate must be positive.");
