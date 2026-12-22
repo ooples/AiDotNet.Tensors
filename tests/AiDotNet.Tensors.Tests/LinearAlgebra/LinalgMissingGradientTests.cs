@@ -43,11 +43,7 @@ public class LinalgMissingGradientTests
         new("Svd", (x, y) => Linalg.Svd(x).Vh),
         new("SvdVals", (x, y) => Linalg.SvdVals(x)),
         new("SvdLowRank", (x, y) => Linalg.SvdLowRank(x, 2).S),
-        new("SolveEx", (x, y) => Linalg.SolveEx(x, y).Solution, true),
-        new("SolveTriangular", (x, y) => Linalg.SolveTriangular(x, y, false), true),
-        new("CholeskySolve", (x, y) => Linalg.CholeskySolve(y, x), true),
         new("Lstsq", (x, y) => Linalg.Lstsq(x, y).Solution, true),
-        new("InvEx", (x, y) => Linalg.InvEx(x).Inverse),
         new("Pinv", (x, y) => Linalg.Pinv(x)),
         new("Cond", (x, y) => Linalg.Cond(x)),
         new("Norm", (x, y) => Linalg.Norm(x, "nuc")),
@@ -77,6 +73,7 @@ public class LinalgMissingGradientTests
     private static readonly string[] WithGradient =
     {
         "Cholesky", "CholeskyEx", "CholeskyInverse", "Solve", "Inv", "Det", "SlogDet", "Logdet", "MatrixPower", "MatrixRank",
+        "SolveEx", "SolveTriangular", "CholeskySolve", "InvEx",
     };
 
     public static IEnumerable<object[]> Indices => Enumerable.Range(0, Cases.Length).Select(i => new object[] { i });

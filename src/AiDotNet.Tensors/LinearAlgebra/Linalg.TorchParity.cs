@@ -25,7 +25,13 @@ public static partial class Linalg
     /// </summary>
     public static Tensor<T> CholeskySolve<T>(Tensor<T> b, Tensor<T> factor, bool upper = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.CholeskySolve", CholeskySolveCore(Computed(b), Computed(factor), upper), b, factor);
+    {
+        var solution = CholeskySolveCore(Computed(b), Computed(factor), upper);
+        NoteOutsideTrace("Linalg.CholeskySolve", solution, b, factor);
+        if (DifferentiableOps.IsRecording<T>())
+            DifferentiableOps.RecordBinary("Linalg.CholeskySolve", solution, b, factor, LinalgBackward.CholeskySolveBackward<T>(upper));
+        return solution;
+    }
 
     private static Tensor<T> CholeskySolveCore<T>(Tensor<T> b, Tensor<T> factor, bool upper)
         where T : unmanaged, IEquatable<T>, IComparable<T>

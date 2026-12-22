@@ -368,7 +368,12 @@ public static partial class Linalg
     /// <summary>Solve, returning the solution and an <c>info</c> flag per batch element.</summary>
     public static (Tensor<T> Solution, Tensor<int> Info) SolveEx<T>(Tensor<T> a, Tensor<T> b)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.SolveEx", SolveExCore(Computed(a), Computed(b)), a, b);
+    {
+        var (solution, info) = SolveExCore(Computed(a), Computed(b));
+        NoteOutsideTrace("Linalg.SolveEx", solution, a, b);
+        DifferentiableOps.RecordBinary("Linalg.SolveEx", solution, a, b, LinalgBackward.SolveBackward<T>());
+        return (solution, info);
+    }
 
     private static (Tensor<T> Solution, Tensor<int> Info) SolveExCore<T>(Tensor<T> a, Tensor<T> b)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -385,7 +390,14 @@ public static partial class Linalg
     /// <summary>Solve a triangular system. <paramref name="upper"/> selects U or L.</summary>
     public static Tensor<T> SolveTriangular<T>(Tensor<T> a, Tensor<T> b, bool upper, bool unitDiagonal = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.SolveTriangular", SolveTriangularCore(Computed(a), Computed(b), upper, unitDiagonal), a, b);
+    {
+        var solution = SolveTriangularCore(Computed(a), Computed(b), upper, unitDiagonal);
+        NoteOutsideTrace("Linalg.SolveTriangular", solution, a, b);
+        if (DifferentiableOps.IsRecording<T>())
+            DifferentiableOps.RecordBinary(
+                "Linalg.SolveTriangular", solution, a, b, LinalgBackward.SolveTriangularBackward<T>(upper, unitDiagonal));
+        return solution;
+    }
 
     private static Tensor<T> SolveTriangularCore<T>(Tensor<T> a, Tensor<T> b, bool upper, bool unitDiagonal)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -452,7 +464,12 @@ public static partial class Linalg
     /// <summary>Inverse with <c>info</c> per batch element (no throw on singular).</summary>
     public static (Tensor<T> Inverse, Tensor<int> Info) InvEx<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.InvEx", InvExCore(Computed(input)), input);
+    {
+        var (inverse, info) = InvExCore(Computed(input));
+        NoteOutsideTrace("Linalg.InvEx", inverse, input);
+        DifferentiableOps.RecordUnary("Linalg.InvEx", inverse, input, LinalgBackward.InvBackward<T>());
+        return (inverse, info);
+    }
 
     private static (Tensor<T> Inverse, Tensor<int> Info) InvExCore<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>

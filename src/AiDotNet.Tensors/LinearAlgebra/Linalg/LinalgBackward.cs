@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.LinearAlgebra.Decompositions;
+using AiDotNet.Tensors.LinearAlgebra.Solvers;
 using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra;
@@ -200,6 +201,78 @@ internal static class LinalgBackward
             Accumulate(grads, A, gradA);
             Accumulate(grads, B, gradB);
         };
+    }
+
+    /// <summary>X = A⁻¹·B for a triangular A: gradB = A⁻ᵀ·gradX, and gradA = -gradB·Xᵀ in the triangle that is read.</summary>
+    internal static BackwardFunction<T> SolveTriangularBackward<T>(bool upper, bool unitDiagonal)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => (gradOutput, inputs, output, savedState, engine, grads) =>
+        {
+            var gradB = LinearSolvers.SolveTriangularInternal(inputs[0], gradOutput, upper, transpose: true, unitDiagonal);
+            if (DifferentiableOps.IsGradientRequired(inputs[0]))
+            {
+                var gradA = MatMul(Columns(gradB, inputs[0]), Transpose(Columns(output, inputs[0])));
+                Negate(gradA);
+                KeepTriangle(gradA, upper, unitDiagonal);
+                Accumulate(grads, inputs[0], gradA);
+            }
+
+            Accumulate(grads, inputs[1], gradB);
+        };
+
+    /// <summary>
+    /// X = (L·Lᵀ)⁻¹·B: gradB = (L·Lᵀ)⁻¹·gradX, and gradL = -(gradB·Xᵀ + X·gradBᵀ)·L in the lower triangle. With an upper
+    /// factor U, gradU = -U·(gradB·Xᵀ + X·gradBᵀ) in the upper one.
+    /// </summary>
+    internal static BackwardFunction<T> CholeskySolveBackward<T>(bool upper) where T : unmanaged, IEquatable<T>, IComparable<T>
+        => (gradOutput, inputs, output, savedState, engine, grads) =>
+        {
+            var factor = inputs[1];
+            var half = LinearSolvers.SolveTriangularInternal(factor, gradOutput, upper, transpose: upper, unitDiagonal: false);
+            var gradB = LinearSolvers.SolveTriangularInternal(factor, half, upper, transpose: !upper, unitDiagonal: false);
+            if (DifferentiableOps.IsGradientRequired(factor))
+            {
+                var outer = MatMul(Columns(gradB, factor), Transpose(Columns(output, factor)));
+                var sum = ElementwiseAdd(outer, Transpose(outer));
+                // The solve ignored whatever the other triangle holds, so the product must too.
+                var triangle = ElementwiseAdd(factor, new Tensor<T>((int[])factor._shape.Clone()));
+                KeepTriangle(triangle, upper, unitDiagonal: false);
+                var gradFactor = upper ? MatMul(triangle, sum) : MatMul(sum, triangle);
+                Negate(gradFactor);
+                KeepTriangle(gradFactor, upper, unitDiagonal: false);
+                Accumulate(grads, factor, gradFactor);
+            }
+
+            Accumulate(grads, inputs[0], gradB);
+        };
+
+    // A right-hand side that is a vector, as a matrix of one column.
+    private static Tensor<T> Columns<T>(Tensor<T> side, Tensor<T> matrix) where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        if (side.Rank != matrix.Rank - 1) return side;
+        var shape = new int[matrix.Rank];
+        Array.Copy(side._shape, shape, side.Rank);
+        shape[side.Rank] = 1;
+        var columns = new Tensor<T>(shape);
+        side.ReadFlattened().Span.CopyTo(columns.AsWritableSpan());
+        return columns;
+    }
+
+    // Clears the triangle that is not read, and the diagonal when it counts as ones.
+    private static void KeepTriangle<T>(Tensor<T> matrices, bool upper, bool unitDiagonal)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        int n = matrices._shape[matrices.Rank - 1];
+        var values = matrices.AsWritableSpan();
+        for (int start = 0; start < values.Length; start += n * n)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                var row = values.Slice(start + i * n, n);
+                if (upper) row.Slice(0, unitDiagonal ? i + 1 : i).Clear();
+                else row.Slice(unitDiagonal ? i : i + 1).Clear();
+            }
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════════════
