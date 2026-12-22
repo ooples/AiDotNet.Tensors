@@ -56,7 +56,7 @@ public partial class CpuEngine
         var codebookContig = codebook.IsContiguous ? codebook : codebook.Contiguous();
         var scalesContig = rowScales.IsContiguous ? rowScales : rowScales.Contiguous();
 
-        var outArr = output.GetDataArray();
+        var outArr = output.GetDataArrayForWrite();
         if (outArr is float[] outFloat && inputContig is Tensor<float> inputF
             && codebookContig is Tensor<float> codebookF && scalesContig is Tensor<float> scalesF)
         {

@@ -41,7 +41,7 @@ public partial class CpuEngine
 
             using var srcLease = source.Lease();
             var srcSpan = srcLease.Span;
-            var dstArr = output.GetDataArray();
+            var dstArr = output.GetDataArrayForWrite();
             var dstSpan = dstArr.AsSpan();
             srcSpan.CopyTo(dstSpan);
 

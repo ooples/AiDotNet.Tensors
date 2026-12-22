@@ -144,7 +144,7 @@ public partial class CpuEngine
                 (double[])(object)rProj.GetDataArray()!, (double[])(object)kappa.GetDataArray()!,
                 (double[])(object)kTilde.GetDataArray()!, (double[])(object)vProj.GetDataArray()!,
                 (double[])(object)decayLogit.GetDataArray()!, (double[])(object)iclRate.GetDataArray()!,
-                (double[])(object)output.GetDataArray()!,
+                (double[])(object)output.GetDataArrayForWrite(),
                 batch, seqLen, modelDim, numHeads, headDim);
         }
         else
@@ -152,7 +152,7 @@ public partial class CpuEngine
             Rwkv7ForwardGeneric<T>(
                 rProj.GetDataArray()!, kappa.GetDataArray()!, kTilde.GetDataArray()!,
                 vProj.GetDataArray()!, decayLogit.GetDataArray()!, iclRate.GetDataArray()!,
-                output.GetDataArray()!,
+                output.GetDataArrayForWrite(),
                 batch, seqLen, modelDim, numHeads, headDim);
         }
 

@@ -162,7 +162,7 @@ internal sealed class SparseLinearFusionPattern : IFusionPattern
                 {
                     // The weight was rewritten and is no longer sparse: dense GEMM on its current values, without the
                     // packed-B cache (that would be another snapshot of a tensor that changes).
-                    var (inArr, outArr) = (DenseArray(capturedInput), output.GetDataArray() as float[]
+                    var (inArr, outArr) = (DenseArray(capturedInput), output.GetDataArrayForWrite() as float[]
                         ?? throw new InvalidOperationException("output data array missing."));
                     CpuFusedOperations.FusedGemmBiasActivationUnchecked(
                         inArr, state.Dense!, capturedBias is null ? null : DenseArray(capturedBias), outArr,

@@ -180,7 +180,7 @@ public partial class CpuEngine
                 : FusedCeLossIndexGeneric<T>(logitData, ids, n, vocab);
 
         var output = new Tensor<T>(new[] { 1 }); // scalar loss (length-1)
-        output.GetDataArray()[0] = MathHelper.GetNumericOperations<T>().FromDouble(lossValue);
+        output.GetDataArrayForWrite()[0] = MathHelper.GetNumericOperations<T>().FromDouble(lossValue);
 
         // target ids are supervision (no gradient): carry them in savedState rather than as a
         // differentiable tape input. Save a COPY so the backward is tied to the forward's labels —
@@ -298,7 +298,7 @@ public partial class CpuEngine
         }
 
         var output = new Tensor<T>(new[] { 1 }); // scalar loss (length-1)
-        output.GetDataArray()[0] = MathHelper.GetNumericOperations<T>().FromDouble(lossValue);
+        output.GetDataArrayForWrite()[0] = MathHelper.GetNumericOperations<T>().FromDouble(lossValue);
 
         if (DifferentiableOps.IsRecording<T>())
         {
@@ -639,7 +639,7 @@ public partial class CpuEngine
                         {
                             dwcScratch ??= PrefaultedTensor(d, vocab);
                             MatMulInto(dwcScratch, TensorTranspose(hc), dLogits);
-                            AddInPlaceFloat(dWeight.GetDataArray(), dwcScratch.GetDataArray());
+                            AddInPlaceFloat(dWeight.GetDataArrayForWrite(), dwcScratch.GetDataArray());
                         }
                         ColumnSumsFloat(data, dBias!, rows, vocab);
                     }
@@ -652,7 +652,7 @@ public partial class CpuEngine
         double total = 0.0;
         for (int r = 0; r < n; r++) total += rowLoss[r];
         var output = new Tensor<T>(new[] { 1 });
-        output.GetDataArray()[0] = MathHelper.GetNumericOperations<T>().FromDouble(total / n);
+        output.GetDataArrayForWrite()[0] = MathHelper.GetNumericOperations<T>().FromDouble(total / n);
 
         var precomputed = new FusedCePrecomputedGradients
         {
@@ -1228,7 +1228,7 @@ public partial class CpuEngine
     {
         var result = new Tensor<T>(new[] { vocab });
         var dl = dLogits.GetDataArray();
-        var res = result.GetDataArray();
+        var res = result.GetDataArrayForWrite();
         if (typeof(T) == typeof(float))
         {
             ColumnSumsFloat(Reinterpret<float[]>(dl), Reinterpret<float[]>(res), n, vocab);

@@ -7121,7 +7121,7 @@ internal static partial class BackwardFunctions<T>
 
             // Step 1: Fused ReLU mask — pool the masked gradient buffer
             var maskedTensor = Helpers.AutoTensorCache.RentOrAllocate<float>(new[] { M, N });
-            var maskedArr = maskedTensor.GetDataArray();
+            var maskedArr = maskedTensor.GetDataArrayForWrite();
             fixed (float* pG = gArr, pPA = paArr, pM = maskedArr)
             {
                 SimdKernels.ReluBackwardUnsafe(pG, pPA, pM, M * N);
@@ -7129,16 +7129,16 @@ internal static partial class BackwardFunctions<T>
 
             // Step 2 + 3: gradInput[M,K] = masked·Wᵀ and gradWeight[K,N] = inputᵀ·masked, routed as MatMulBackward's.
             var gradInput = Helpers.AutoTensorCache.RentOrAllocate<T>(inputs[0]._shape);
-            var gradInputArr = (float[])(object)gradInput.GetDataArray();
+            var gradInputArr = (float[])(object)gradInput.GetDataArrayForWrite();
             var gradWeight = Helpers.AutoTensorCache.RentOrAllocate<T>(inputs[1]._shape);
-            var gradWeightArr = (float[])(object)gradWeight.GetDataArray();
+            var gradWeightArr = (float[])(object)gradWeight.GetDataArrayForWrite();
 
             BackwardGemmInputGradient(maskedArr, wArr, gradInputArr, M, K, N);
             BackwardGemmWeightGradient(inArr, maskedArr, gradWeightArr, M, K, N);
 
             // Step 4: gradBias = sum(maskedGrad, axis=0) — single SIMD pass, pooled buffer
             var gradBias = Helpers.AutoTensorCache.RentOrAllocate<T>(inputs[2]._shape);
-            var biasArr = (float[])(object)gradBias.GetDataArray();
+            var biasArr = (float[])(object)gradBias.GetDataArrayForWrite();
             Array.Clear(biasArr, 0, N);
             fixed (float* pM = maskedArr, pB = biasArr)
             {
@@ -7259,7 +7259,7 @@ internal static partial class BackwardFunctions<T>
             && (long)inputs[0]._shape[0] * inputs[0]._shape[1] * inputs[1]._shape[1] >= FusedLinearActivationFastPathMinWork)
         {
             FusedLinearActivationBackwardCore(
-                (float[])(object)maskedGrad.GetDataArray(),
+                (float[])(object)maskedGrad.GetDataArrayForWrite(),
                 inputs[0]._shape[0], inputs[0]._shape[1], inputs[1]._shape[1],
                 inputs, grads, engine);
             return;
@@ -7281,7 +7281,7 @@ internal static partial class BackwardFunctions<T>
             && (long)inputs[0]._shape[0] * inputs[0]._shape[1] * inputs[1]._shape[1] >= FusedLinearActivationFastPathMinWork)
         {
             FusedLinearActivationBackwardCore(
-                (float[])(object)maskedGrad.GetDataArray(),
+                (float[])(object)maskedGrad.GetDataArrayForWrite(),
                 inputs[0]._shape[0], inputs[0]._shape[1], inputs[1]._shape[1],
                 inputs, grads, engine);
             return;
@@ -7304,7 +7304,7 @@ internal static partial class BackwardFunctions<T>
             && (long)inputs[0]._shape[0] * inputs[0]._shape[1] * inputs[1]._shape[1] >= FusedLinearActivationFastPathMinWork)
         {
             FusedLinearActivationBackwardCore(
-                (float[])(object)maskedGrad.GetDataArray(),
+                (float[])(object)maskedGrad.GetDataArrayForWrite(),
                 inputs[0]._shape[0], inputs[0]._shape[1], inputs[1]._shape[1],
                 inputs, grads, engine);
             return;
@@ -7327,7 +7327,7 @@ internal static partial class BackwardFunctions<T>
             && (long)inputs[0]._shape[0] * inputs[0]._shape[1] * inputs[1]._shape[1] >= FusedLinearActivationFastPathMinWork)
         {
             FusedLinearActivationBackwardCore(
-                (float[])(object)maskedGrad.GetDataArray(),
+                (float[])(object)maskedGrad.GetDataArrayForWrite(),
                 inputs[0]._shape[0], inputs[0]._shape[1], inputs[1]._shape[1],
                 inputs, grads, engine);
             return;

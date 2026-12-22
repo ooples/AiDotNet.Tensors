@@ -2217,7 +2217,7 @@ public static class CpuFusedOperations
             ?? throw new InvalidOperationException("loraA data array missing.");
         var bArr = loraB.GetDataArray() as float[]
             ?? throw new InvalidOperationException("loraB data array missing.");
-        var outArr = output.GetDataArray() as float[]
+        var outArr = output.GetDataArrayForWrite() as float[]
             ?? throw new InvalidOperationException("output data array missing.");
 
         bool stackallocOk = rank <= StackallocRankCap;
@@ -2570,7 +2570,7 @@ public static class CpuFusedOperations
         var valArr = sparseValues.GetDataArray() as float[]
             ?? throw new InvalidOperationException("sparseValues data array missing.");
         var biasArr = bias?.GetDataArray() as float[];
-        var outArr = output.GetDataArray() as float[]
+        var outArr = output.GetDataArrayForWrite() as float[]
             ?? throw new InvalidOperationException("output data array missing.");
 
         // Validate column indices once up front. Per-element validation in

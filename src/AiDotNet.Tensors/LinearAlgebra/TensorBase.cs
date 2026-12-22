@@ -3474,6 +3474,17 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     }
 
     /// <summary>
+    /// <see cref="GetDataArray"/> for a caller that writes the array: also invalidates the packed and transposed forms
+    /// cached from it. <see cref="GetDataArray"/> itself does not, because inference reads a layer's weights through it
+    /// on every call and would re-derive them each time.
+    /// </summary>
+    internal T[] GetDataArrayForWrite()
+    {
+        NoteDerivedCacheWrite();
+        return GetDataArray();
+    }
+
+    /// <summary>
     /// <see cref="GetDataArray"/> without the escape mark, for an op that keeps this tensor alive while it uses the
     /// array (its own result, or an input held with a <see cref="KeepAliveScope"/>).
     /// </summary>
@@ -3484,6 +3495,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
         // every normal tensor. Stage 1 conservatively treats this as a write-intent accessor; the
         // read/write split that avoids privatizing on engine reads is Stage 2.
         EnsureOwnedForWrite();
+        NoteDerivedCacheWrite();
         // Eager simple-layout CPU tensors: hand back the backing array
         // directly. Specializations (TryBuildSpecializedForward) capture
         // this reference at compile time and need later writes — notably

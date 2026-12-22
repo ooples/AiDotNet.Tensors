@@ -107,7 +107,7 @@ public partial class CpuEngine
         int count = (int)ElementCountOf(shape ?? throw new ArgumentNullException(nameof(shape)));
         var values = DrawFromSampler(generator, sampler, count);
         var result = new Tensor<T>((int[])shape.Clone());
-        StoreDoubles(values, result.GetDataArray());
+        StoreDoubles(values, result.GetDataArrayForWrite());
         return result;
     }
 
@@ -160,7 +160,7 @@ public partial class CpuEngine
         if (count == 0) return result;
         var pairs = DrawBoxMullerUniforms(generator, variant, count);
         StoreDoubles(TransformBoxMullerPairs(pairs, variant.Branch, variant.ScaleOrder, mean, stdDev, low, high),
-            result.GetDataArray());
+            result.GetDataArrayForWrite());
         return result;
     }
 
@@ -209,7 +209,7 @@ public partial class CpuEngine
         ValidateGammaScales(scales);
         var values = DrawGammas(generator, null, shape, scales, normal);
         var result = new Tensor<T>((int[])scale._shape.Clone());
-        StoreDoubles(values, result.GetDataArray());
+        StoreDoubles(values, result.GetDataArrayForWrite());
         return result;
     }
 
@@ -229,7 +229,7 @@ public partial class CpuEngine
         ValidateGammaScales(scales);
         var values = DrawGammas(generator, shapes, 0.0, scales, normal);
         var result = new Tensor<T>((int[])scale._shape.Clone());
-        StoreDoubles(values, result.GetDataArray());
+        StoreDoubles(values, result.GetDataArrayForWrite());
         return result;
     }
 
@@ -310,7 +310,7 @@ public partial class CpuEngine
         var thresholds = RoIAlignPlan.ToDoubles(probabilities);
         var draws = DrawUniforms(generator, thresholds.Length);
         var result = new Tensor<T>((int[])probabilities._shape.Clone());
-        StoreDoubles(CompareDraws(draws, thresholds, 0.0, successWhen, 1.0, 0.0), result.GetDataArray());
+        StoreDoubles(CompareDraws(draws, thresholds, 0.0, successWhen, 1.0, 0.0), result.GetDataArrayForWrite());
         return result;
     }
 
@@ -360,7 +360,7 @@ public partial class CpuEngine
         ValidateComparison(comparison);
         var draws = DrawUniforms(generator, count);
         var result = new Tensor<T>((int[])shape.Clone());
-        StoreDoubles(CompareDraws(draws, null, threshold, comparison, onSuccess, otherwise), result.GetDataArray());
+        StoreDoubles(CompareDraws(draws, null, threshold, comparison, onSuccess, otherwise), result.GetDataArrayForWrite());
         return result;
     }
 

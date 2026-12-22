@@ -458,7 +458,7 @@ public static class CpuVsaOperations
             ?? throw new InvalidOperationException("store data array missing — non-blittable storage.");
         var queryArr = ReadOnlyKernelArray.Of(query.ReadFlattened()) as float[]
             ?? throw new InvalidOperationException("query data array missing.");
-        var alphaArr = alphasOut.GetDataArray() as float[]
+        var alphaArr = alphasOut.GetDataArrayForWrite() as float[]
             ?? throw new InvalidOperationException("alphasOut data array missing.");
 
         // Stage 1 — score sweep: per row, dot(store[i], query) · scale,
@@ -637,7 +637,7 @@ public static class CpuVsaOperations
             ?? throw new InvalidOperationException("first operand data array missing.");
         var yArr = y.GetDataArray() as float[]
             ?? throw new InvalidOperationException("second operand data array missing.");
-        var outArr = outR.GetDataArray() as float[]
+        var outArr = outR.GetDataArrayForWrite() as float[]
             ?? throw new InvalidOperationException("output data array missing.");
 
         // Fast path for power-of-2 lengths on CPU: batch-vectorized radix-2 float FFT
