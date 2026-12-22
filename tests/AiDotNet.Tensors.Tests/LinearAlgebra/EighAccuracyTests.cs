@@ -43,6 +43,51 @@ public class EighAccuracyTests
         }
     }
 
+    /// <summary>
+    /// A^T A for A[i, j] = (7 i + 3 (j / step)) mod modulus, which has only a few nonzero eigenvalues. The sweeps used
+    /// to run for ever on the rounding noise of the others.
+    /// </summary>
+    [Theory]
+    [InlineData(80, 11, 1)]
+    [InlineData(96, 13, 1)]
+    [InlineData(96, 17, 2)]
+    [InlineData(100, 13, 1)]
+    [InlineData(300, 11, 1)]
+    public void Double_SingularMatrix_Converges(int n, int modulus, int step)
+    {
+        double Entry(int i, int j) => (7 * i + j / step * 3) % modulus;
+        var a = new double[n * n];
+        for (int x = 0; x < n; x++)
+        {
+            for (int y = 0; y < n; y++)
+            {
+                a[x * n + y] = Enumerable.Range(0, n).Sum(i => Entry(i, x) * Entry(i, y));
+            }
+        }
+
+        var input = new Tensor<double>(new[] { n, n });
+        a.CopyTo(input.GetDataArray(), 0);
+        var (values, vectors) = Linalg.Eigh(input);
+        double[] w = values.GetDataArray();
+        double[] v = vectors.GetDataArray();
+        for (int x = 0; x < n; x++)
+        {
+            for (int y = 0; y <= x; y++)
+            {
+                double product = 0.0;
+                double dot = 0.0;
+                for (int k = 0; k < n; k++)
+                {
+                    product += v[x * n + k] * w[k] * v[y * n + k];
+                    dot += v[x * n + k] * v[y * n + k];
+                }
+
+                Assert.True(Math.Abs(product - a[x * n + y]) <= 1e-12 * w[n - 1], $"V diag(w) V^T differs from A at [{x}, {y}]");
+                Assert.True(Math.Abs(dot - (x == y ? 1.0 : 0.0)) <= 1e-12, $"rows {x} and {y} of V are not orthonormal");
+            }
+        }
+    }
+
     /// <summary>I - 2 q q^T for a unit vector q is dense, with eigenvalue -1 once and 1 n-1 times.</summary>
     [Theory]
     [InlineData(5)]
