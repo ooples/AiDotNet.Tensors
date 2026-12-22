@@ -45,7 +45,9 @@ public sealed class StreamingTensorPool : IDisposable
     private int _schedulePos;
     private long _residentBytes;
     private long _residentBytesPeak;
-    private long _nextHandleId = 1;
+    // Process-wide, not per pool: a device copy of a weight is validated by its handle, and a new pool (after a reset)
+    // counting from 1 again would give a re-registered weight the handle its old copy was made under.
+    private static long s_lastHandleId;
     // Pre-allocated headroom the pool has promised to outstanding
     // AllocateStreaming callers but that hasn't yet landed in
     // _residentBytes (the caller is still initializing the GC byte[]
@@ -248,7 +250,7 @@ public sealed class StreamingTensorPool : IDisposable
             if (reservedBytes < 0 || reservedBytes > _reservedBytes)
                 throw new ArgumentOutOfRangeException(nameof(reservedBytes));
 
-            long id = _nextHandleId++;
+            long id = Interlocked.Increment(ref s_lastHandleId);
             var entry = new Entry { Data = data, DataLength = data.Length, ResidentBytes = data.Length };
             LinkedListNode<long>? node = null;
             bool entryAdded = false;

@@ -220,7 +220,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
 
         private sealed class WinogradFilterEntry
         {
-            internal WinogradFilterEntry(OpenClBackend owner, IGpuBuffer u, int version, int outC, int inC, long bytes,
+            internal WinogradFilterEntry(OpenClBackend owner, IGpuBuffer u, long version, int outC, int inC, long bytes,
                 string layout)
             {
                 Owner = owner; U = u; Version = version; OutC = outC; InC = inC; Bytes = bytes; Layout = layout;
@@ -232,7 +232,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
 
             internal OpenClBackend Owner { get; }
             internal IGpuBuffer U { get; }
-            internal int Version { get; }
+            internal long Version { get; }
             internal int OutC { get; }
             internal int InC { get; }
             internal long Bytes { get; }
@@ -247,7 +247,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
 
         private IGpuBuffer? GetCachedWinogradFilter(int points, int outC, int inC, string layout = "")
         {
-            if (!ConvWeightIdentity.TryGet(out var key, out int version)) return null;
+            if (!ConvWeightIdentity.TryGet(out var key, out long version)) return null;
             lock (_winogradFilterLock)
             {
                 DrainRetiredWinogradFilters();
@@ -284,7 +284,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         // True when the cache took ownership of u.
         private bool StoreWinogradFilter(IGpuBuffer u, int points, int outC, int inC, string layout = "")
         {
-            if (!ConvWeightIdentity.TryGet(out var key, out int version)) return false;
+            if (!ConvWeightIdentity.TryGet(out var key, out long version)) return false;
             long bytes = (long)points * outC * inC * sizeof(float);
             var table = WinogradFilterTable(points);
             lock (_winogradFilterLock)
