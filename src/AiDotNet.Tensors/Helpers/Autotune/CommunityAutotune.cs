@@ -130,14 +130,22 @@ public static class CommunityAutotune
             return result;
 
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (AutotuneCandidate c in local) seen.Add(c.Variant);
+        for (int i = 0; i < local.Count; i++) seen.Add(local[i].Variant);
+
+        var filtered = new List<GpuTuningProfile>(community.Count);
+        for (int i = 0; i < community.Count; i++)
+        {
+            var p = community[i];
+            if (p is not null && !string.IsNullOrWhiteSpace(p.Variant))
+                filtered.Add(p);
+        }
+        filtered.Sort(static (a, b) => b.MeasuredGflops.CompareTo(a.MeasuredGflops));
 
         int added = 0;
-        foreach (GpuTuningProfile profile in community
-                     .Where(p => p is not null && !string.IsNullOrWhiteSpace(p.Variant))
-                     .OrderByDescending(p => p.MeasuredGflops))
+        for (int i = 0; i < filtered.Count; i++)
         {
             if (added >= maxCommunity) break;
+            var profile = filtered[i];
             AutotuneCandidate candidate;
             bool allowed;
             try
