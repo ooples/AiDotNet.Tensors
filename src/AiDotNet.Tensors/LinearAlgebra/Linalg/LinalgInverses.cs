@@ -1,7 +1,7 @@
 using System;
-using System.Buffers;
 using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.LinearAlgebra.Decompositions;
+using AiDotNet.Tensors.Engines.BlasManaged;
 using AiDotNet.Tensors.LinearAlgebra.Solvers;
 using AiDotNet.Tensors.Helpers;
 
@@ -70,64 +70,24 @@ internal static class LinalgInverses
 
         if (batch > 0 && k > 0)
         {
-            var invSigma = ArrayPool<double>.Shared.Rent(k);
-            try
+            double[] left = new double[n * k], right = new double[m * k], product = new double[n * m];
+            for (int b = 0; b < batch; b++)
             {
-                for (int b = 0; b < batch; b++)
+                double threshold = cutoff * ToDouble(sData[b * sStride]);
+                int active = 0;
+                while (active < k && ToDouble(sData[b * sStride + active]) > threshold) active++;
+
+                // V·Σ⁺ and U. A subnormal sigma has no finite reciprocal, so a part of it moves over to U.
+                for (int r = 0; r < active; r++)
                 {
-                    int sBase = b * sStride;
-                    int uBase = b * uStride;
-                    int vhBase = b * vhStride;
-                    int pBase = b * pStride;
-
-                    // Find max singular value for relative threshold.
-                    double maxS = 0;
-                    for (int i = 0; i < k; i++) maxS = Math.Max(maxS, ToDouble(sData[sBase + i]));
-                    double threshold = cutoff * maxS;
-
-                    // Precompute reciprocal singular values once per batch instead of m * n times.
-                    int activeK = 0;
-                    for (int r = 0; r < k; r++)
-                    {
-                        double sigma = ToDouble(sData[sBase + r]);
-                        if (sigma > threshold)
-                        {
-                            invSigma[r] = 1.0 / sigma;
-                            activeK = r + 1;
-                        }
-                        else
-                        {
-                            invSigma[r] = 0.0;
-                        }
-                    }
-
-                    // Compute V·Σ⁺·Uᵀ.
-                    for (int i = 0; i < n; i++)
-                    {
-                        int pRow = pBase + i * m;
-                        for (int j = 0; j < m; j++)
-                        {
-                            int uRow = uBase + j * k;
-                            double val = 0;
-                            for (int r = 0; r < activeK; r++)
-                            {
-                                double invS = invSigma[r];
-                                if (invS == 0.0) continue;
-                                double vri = ToDouble(vhData[vhBase + r * n + i]);  // Vh[r,i] = V[i,r]
-                                double urj = ToDouble(uData[uRow + r]);              // U[j,r]
-                                // A subnormal sigma has no finite reciprocal; divide directly then.
-                                val += double.IsInfinity(invS)
-                                    ? vri * urj / ToDouble(sData[sBase + r])
-                                    : vri * urj * invS;
-                            }
-                            pData[pRow + j] = FromDouble<T>(val);
-                        }
-                    }
+                    double sigma = ToDouble(sData[b * sStride + r]), lift = sigma < 1e-300 ? 1e30 : 1.0;
+                    for (int i = 0; i < n; i++) left[i * k + r] = ToDouble(vhData[b * vhStride + r * n + i]) / (sigma * lift);
+                    for (int j = 0; j < m; j++) right[j * k + r] = ToDouble(uData[b * uStride + j * k + r]) * lift;
                 }
-            }
-            finally
-            {
-                ArrayPool<double>.Shared.Return(invSigma);
+
+                if (active == 0) continue; // The pseudoinverse of a zero matrix is zero.
+                BlasManaged.Gemm<double>(left, k, false, right, k, true, product, m, n, m, active);
+                for (int i = 0; i < product.Length; i++) pData[b * pStride + i] = FromDouble<T>(product[i]);
             }
         }
 
