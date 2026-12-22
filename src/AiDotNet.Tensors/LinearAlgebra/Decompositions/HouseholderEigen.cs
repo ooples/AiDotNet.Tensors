@@ -114,21 +114,13 @@ internal static class HouseholderEigen
         int k = 0;
         if (n > BlockedOrder)
         {
-            // The blocked part multiplies with whole columns, so it needs both triangles.
-            for (int j = 1; j < n; j++)
-            {
-                for (int i = 0; i < j; i++)
-                {
-                    a[j * n + i] = a[i * n + j];
-                }
-            }
-
             var w = new double[n * ReductionBlock];
             var left = new double[2 * n * ReductionBlock];
             var right = new double[2 * n * ReductionBlock];
+            var partial = new double[n * SymmetricParts];
             for (; n - k > BlockedOrder; k += ReductionBlock)
             {
-                TridiagonalizeBlock(a, n, k, d, e, tau, w, left, right);
+                TridiagonalizeBlock(a, n, k, d, e, tau, w, left, right, partial);
             }
         }
 
@@ -136,7 +128,7 @@ internal static class HouseholderEigen
     }
 
     private static void TridiagonalizeBlock(double[] a, int n, int first, double[] d, double[] e, double[] tau, double[] w,
-        double[] left, double[] right)
+        double[] left, double[] right, double[] partial)
     {
         for (int i = 0; i < ReductionBlock; i++)
         {
@@ -162,7 +154,7 @@ internal static class HouseholderEigen
             }
 
             // w = tau (A - V W^T - W V^T) v, then w loses its component along v.
-            TransposeTimesVector(a, start * n + start, n, length, length, a, v, w, target);
+            SymmetricTimesVector(a, start * n + start, n, length, a, v, w, target, partial);
             for (int p = 0; p < i; p++)
             {
                 double alongW = Dot(w, p * n + start, a, v, length);
@@ -190,7 +182,7 @@ internal static class HouseholderEigen
             Array.Copy(a, (first + p) * n + next, right, (ReductionBlock + p) * rest, rest);
         }
 
-        SubtractProduct(rest, rest, 2 * ReductionBlock, left, 0, rest, right, 0, rest, true, a, next * n + next, n);
+        SubtractSymmetricProduct(rest, 2 * ReductionBlock, left, rest, right, rest, a, next * n + next, n);
     }
 
     private static void TridiagonalizeRest(double[] a, int n, int first, double[] d, double[] e, double[] tau)

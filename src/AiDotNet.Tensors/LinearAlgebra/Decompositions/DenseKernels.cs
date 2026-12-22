@@ -22,8 +22,8 @@ internal static class DenseKernels
     /// <summary>Reflectors that are collected into one matrix product.</summary>
     internal const int ReflectorBlock = 32;
 
-    // Columns updated together: a tile of a matrix of order 1000 fits in the second-level cache.
-    private const int TileColumns = 48;
+    // Entries of a group of columns that is updated together: it fits in the second-level cache.
+    private const int TileEntries = 48_000;
 
     // Entries touched below which a loop runs on the calling thread.
     private const long ParallelWork = 1_000_000;
@@ -94,7 +94,7 @@ internal static class DenseKernels
             return;
         }
 
-        ForEachTile(n, 2L * m * k, m * TileColumns, (first, columns, scratch) => SubtractTile(
+        ForEachTile(m, n, 2L * m * k, m, (first, columns, scratch) => SubtractTile(
             m, columns, k, a, aOffset, lda, b, bOffset + (transposeB ? first : first * ldb), ldb, transposeB,
             c, cOffset + first * ldc, ldc, scratch));
     }
@@ -115,20 +115,24 @@ internal static class DenseKernels
     /// <summary>
     /// Runs the body on neighbouring groups of columns, which stay in cache, with a scratch array each.
     /// </summary>
-    private static void ForEachTile(int columns, long workPerColumn, int scratchLength, Action<int, int, double[]> body)
-        => ForEach((columns + TileColumns - 1) / TileColumns, workPerColumn * TileColumns, tile =>
+    private static void ForEachTile(
+        int rows, int columns, long workPerColumn, int scratchPerColumn, Action<int, int, double[]> body)
+    {
+        int width = Math.Min(columns, Math.Max(32, Math.Min(192, TileEntries / Math.Max(1, rows) / 8 * 8)));
+        ForEach((columns + width - 1) / width, workPerColumn * width, tile =>
         {
-            int first = tile * TileColumns;
-            double[] scratch = ArrayPool<double>.Shared.Rent(scratchLength);
+            int first = tile * width;
+            double[] scratch = ArrayPool<double>.Shared.Rent(scratchPerColumn * width);
             try
             {
-                body(first, Math.Min(TileColumns, columns - first), scratch);
+                body(first, Math.Min(width, columns - first), scratch);
             }
             finally
             {
                 ArrayPool<double>.Shared.Return(scratch);
             }
         });
+    }
 
     /// <summary>
     /// The columns of X become H_0 H_1 ... H_(count-1) times themselves.
@@ -184,7 +188,7 @@ internal static class DenseKernels
             BuildBlock(a, lda, first, shift, size, m - first - shift, tau, v[block], t[block]);
         });
 
-        ForEachTile(columns, 4L * m * count, (m + 2 * b) * TileColumns, (column, width, scratch) =>
+        ForEachTile(m, columns, 4L * m * count, m + 2 * b, (column, width, scratch) =>
         {
             for (int block = blocks - 1; block >= 0; block--)
             {
@@ -225,7 +229,7 @@ internal static class DenseKernels
         var v = new double[rows * size];
         var t = new double[size * size];
         BuildBlock(a, m, first, 0, size, rows, tau, v, t);
-        ForEachTile(columns, 4L * rows * size, (rows + 2 * size) * TileColumns, (offset, width, scratch) =>
+        ForEachTile(rows, columns, 4L * rows * size, rows + 2 * size, (offset, width, scratch) =>
             ApplyTile(v, t, true, rows, size, x, (column + offset) * m + first, m, width, scratch));
     }
 
@@ -349,10 +353,15 @@ internal static class DenseKernels
         var sum = VectorD.Zero;
         var sum2 = VectorD.Zero;
         int i = 0;
-        for (; i <= length - 2 * width; i += 2 * width)
+        if (length >= width)
         {
-            sum = MultiplyAdd(new VectorD(x, xOffset + i), new VectorD(y, yOffset + i), sum);
-            sum2 = MultiplyAdd(new VectorD(x, xOffset + i + width), new VectorD(y, yOffset + i + width), sum2);
+            ref double xStart = ref x.AsSpan(xOffset, length)[0];
+            ref double yStart = ref y.AsSpan(yOffset, length)[0];
+            for (; i <= length - 2 * width; i += 2 * width)
+            {
+                sum = MultiplyAdd(Load(ref xStart, i), Load(ref yStart, i), sum);
+                sum2 = MultiplyAdd(Load(ref xStart, i + width), Load(ref yStart, i + width), sum2);
+            }
         }
 
         double dot = System.Numerics.Vector.Dot(sum + sum2, VectorD.One);
@@ -372,13 +381,21 @@ internal static class DenseKernels
         VectorD s0 = VectorD.Zero, s1 = VectorD.Zero, s2 = VectorD.Zero, s3 = VectorD.Zero;
         int c1 = column + lda, c2 = c1 + lda, c3 = c2 + lda;
         int i = 0;
-        for (; i <= length - width; i += width)
+        if (length >= width)
         {
-            var v = new VectorD(y, yOffset + i);
-            s0 = MultiplyAdd(v, new VectorD(a, column + i), s0);
-            s1 = MultiplyAdd(v, new VectorD(a, c1 + i), s1);
-            s2 = MultiplyAdd(v, new VectorD(a, c2 + i), s2);
-            s3 = MultiplyAdd(v, new VectorD(a, c3 + i), s3);
+            ref double yStart = ref y.AsSpan(yOffset, length)[0];
+            ref double start0 = ref a.AsSpan(column, length)[0];
+            ref double start1 = ref a.AsSpan(c1, length)[0];
+            ref double start2 = ref a.AsSpan(c2, length)[0];
+            ref double start3 = ref a.AsSpan(c3, length)[0];
+            for (; i <= length - width; i += width)
+            {
+                var v = Load(ref yStart, i);
+                s0 = MultiplyAdd(v, Load(ref start0, i), s0);
+                s1 = MultiplyAdd(v, Load(ref start1, i), s1);
+                s2 = MultiplyAdd(v, Load(ref start2, i), s2);
+                s3 = MultiplyAdd(v, Load(ref start3, i), s3);
+            }
         }
 
         double d0 = System.Numerics.Vector.Dot(s0, VectorD.One), d1 = System.Numerics.Vector.Dot(s1, VectorD.One);
@@ -397,6 +414,132 @@ internal static class DenseKernels
         result[target + 2] = d2;
         result[target + 3] = d3;
     }
+
+    /// <summary>result = A y for a symmetric matrix A of which only the lower triangle is read.</summary>
+    /// <remarks>
+    /// Every entry is used for its own row and for the mirrored one, so half as much memory is read as by a
+    /// plain product. The columns are split at fixed places, so the sum does not depend on the threads.
+    /// </remarks>
+    internal static void SymmetricTimesVector(
+        double[] a, int aOffset, int lda, int n, double[] y, int yOffset, double[] result, int target, double[] partial)
+    {
+        Array.Clear(result, target, n);
+        if ((long)n * n / 2 < ParallelWork)
+        {
+            SymmetricColumns(a, aOffset, lda, n, 0, n, y, yOffset, result, target);
+            return;
+        }
+
+        // Equal areas of the triangle.
+        const int parts = SymmetricParts;
+        int Start(int part) => part == parts ? n : (int)(n * (1.0 - Math.Sqrt(1.0 - (double)part / parts))) / 4 * 4;
+        ForEach(parts, (long)n * n / 2 / parts, part =>
+        {
+            Array.Clear(partial, part * n, n);
+            SymmetricColumns(a, aOffset, lda, n, Start(part), Start(part + 1), y, yOffset, partial, part * n);
+        });
+        for (int part = 0; part < parts; part++)
+        {
+            AddScaled(1.0, partial, part * n, result, target, n);
+        }
+    }
+
+    /// <summary>Partial sums of <see cref="SymmetricTimesVector"/>.</summary>
+    internal const int SymmetricParts = 8;
+
+    private static void SymmetricColumns(
+        double[] a, int aOffset, int lda, int n, int from, int to, double[] y, int yOffset, double[] result, int target)
+    {
+        int j = from;
+        for (; j <= to - 4; j += 4)
+        {
+            // The 4 x 4 block on the diagonal, then the four columns below it together.
+            for (int q = 0; q < 4; q++)
+            {
+                int column = aOffset + (j + q) * lda;
+                result[target + j + q] += a[column + j + q] * y[yOffset + j + q];
+                for (int p = q + 1; p < 4; p++)
+                {
+                    double entry = a[column + j + p];
+                    result[target + j + p] += entry * y[yOffset + j + q];
+                    result[target + j + q] += entry * y[yOffset + j + p];
+                }
+            }
+
+            FourColumns(a, aOffset + j * lda + j + 4, lda, n - j - 4, y, yOffset + j, result, target + j);
+        }
+
+        for (; j < to; j++)
+        {
+            int diagonal = aOffset + j * lda + j;
+            result[target + j] += a[diagonal] * y[yOffset + j] + AddScaledAndDot(
+                y[yOffset + j], a, diagonal + 1, result, target + j + 1, y, yOffset + j + 1, n - j - 1);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static VectorD Load(ref double start, int index)
+        => Unsafe.ReadUnaligned<VectorD>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref start, index)));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Store(ref double start, int index, VectorD value)
+        => Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref start, index)), value);
+
+    private static void FourColumns(
+        double[] a, int c0, int lda, int length, double[] y, int yOffset, double[] result, int target)
+    {
+        int width = VectorD.Count;
+        int c1 = c0 + lda, c2 = c1 + lda, c3 = c2 + lda;
+        double y0 = y[yOffset], y1 = y[yOffset + 1], y2 = y[yOffset + 2], y3 = y[yOffset + 3];
+        VectorD v0 = new(y0), v1 = new(y1), v2 = new(y2), v3 = new(y3);
+        VectorD s0 = VectorD.Zero, s1 = VectorD.Zero, s2 = VectorD.Zero, s3 = VectorD.Zero;
+        int i = 0;
+        if (length >= width)
+        {
+            // The spans check the ranges once; the loop then runs without a check per load.
+            ref double p0 = ref a.AsSpan(c0, length)[0];
+            ref double p1 = ref a.AsSpan(c1, length)[0];
+            ref double p2 = ref a.AsSpan(c2, length)[0];
+            ref double p3 = ref a.AsSpan(c3, length)[0];
+            ref double x0 = ref y.AsSpan(yOffset + 4, length)[0];
+            ref double r0 = ref result.AsSpan(target + 4, length)[0];
+            for (; i <= length - width; i += width)
+            {
+                VectorD a0 = Load(ref p0, i), a1 = Load(ref p1, i), a2 = Load(ref p2, i), a3 = Load(ref p3, i);
+                VectorD x = Load(ref x0, i);
+                VectorD sum = MultiplyAdd(v3, a3, MultiplyAdd(v2, a2, MultiplyAdd(v1, a1, MultiplyAdd(v0, a0, Load(ref r0, i)))));
+                Store(ref r0, i, sum);
+                s0 = MultiplyAdd(a0, x, s0);
+                s1 = MultiplyAdd(a1, x, s1);
+                s2 = MultiplyAdd(a2, x, s2);
+                s3 = MultiplyAdd(a3, x, s3);
+            }
+        }
+
+        double d0 = System.Numerics.Vector.Dot(s0, VectorD.One), d1 = System.Numerics.Vector.Dot(s1, VectorD.One);
+        double d2 = System.Numerics.Vector.Dot(s2, VectorD.One), d3 = System.Numerics.Vector.Dot(s3, VectorD.One);
+        for (; i < length; i++)
+        {
+            double a0 = a[c0 + i], a1 = a[c1 + i], a2 = a[c2 + i], a3 = a[c3 + i];
+            double x = y[yOffset + 4 + i];
+            result[target + 4 + i] += y0 * a0 + y1 * a1 + y2 * a2 + y3 * a3;
+            d0 += a0 * x;
+            d1 += a1 * x;
+            d2 += a2 * x;
+            d3 += a3 * x;
+        }
+
+        result[target] += d0;
+        result[target + 1] += d1;
+        result[target + 2] += d2;
+        result[target + 3] += d3;
+    }
+
+    /// <summary>The lower triangle of C becomes that of C - A B^T for a symmetric result.</summary>
+    internal static void SubtractSymmetricProduct(
+        int n, int k, double[] a, int lda, double[] b, int ldb, double[] c, int cOffset, int ldc)
+        => ForEachTile(n, n, (long)n * k, n, (first, columns, scratch) => SubtractTile(
+            n - first, columns, k, a, first, lda, b, first, ldb, true, c, cOffset + first * ldc + first, ldc, scratch));
 
     /// <summary>result = A^T y for a rows x columns matrix A.</summary>
     internal static void TransposeTimesVector(
@@ -425,9 +568,14 @@ internal static class DenseKernels
         int width = VectorD.Count;
         var scale = new VectorD(factor);
         int i = 0;
-        for (; i <= length - width; i += width)
+        if (length >= width)
         {
-            MultiplyAdd(scale, new VectorD(x, xOffset + i), new VectorD(y, yOffset + i)).CopyTo(y, yOffset + i);
+            ref double xStart = ref x.AsSpan(xOffset, length)[0];
+            ref double yStart = ref y.AsSpan(yOffset, length)[0];
+            for (; i <= length - width; i += width)
+            {
+                Store(ref yStart, i, MultiplyAdd(scale, Load(ref xStart, i), Load(ref yStart, i)));
+            }
         }
 
         for (; i < length; i++)
@@ -444,11 +592,17 @@ internal static class DenseKernels
         var scale = new VectorD(factor);
         var sum = VectorD.Zero;
         int i = 0;
-        for (; i <= length - width; i += width)
+        if (length >= width)
         {
-            var column = new VectorD(x, xOffset + i);
-            MultiplyAdd(scale, column, new VectorD(y, yOffset + i)).CopyTo(y, yOffset + i);
-            sum = MultiplyAdd(column, new VectorD(z, zOffset + i), sum);
+            ref double xStart = ref x.AsSpan(xOffset, length)[0];
+            ref double yStart = ref y.AsSpan(yOffset, length)[0];
+            ref double zStart = ref z.AsSpan(zOffset, length)[0];
+            for (; i <= length - width; i += width)
+            {
+                var column = Load(ref xStart, i);
+                Store(ref yStart, i, MultiplyAdd(scale, column, Load(ref yStart, i)));
+                sum = MultiplyAdd(column, Load(ref zStart, i), sum);
+            }
         }
 
         double dot = System.Numerics.Vector.Dot(sum, VectorD.One);
@@ -469,10 +623,16 @@ internal static class DenseKernels
         var first = new VectorD(a);
         var second = new VectorD(b);
         int i = 0;
-        for (; i <= length - width; i += width)
+        if (length >= width)
         {
-            var partial = MultiplyAdd(first, new VectorD(x, xOffset + i), new VectorD(y, yOffset + i));
-            MultiplyAdd(second, new VectorD(z, zOffset + i), partial).CopyTo(y, yOffset + i);
+            ref double xStart = ref x.AsSpan(xOffset, length)[0];
+            ref double zStart = ref z.AsSpan(zOffset, length)[0];
+            ref double yStart = ref y.AsSpan(yOffset, length)[0];
+            for (; i <= length - width; i += width)
+            {
+                var partial = MultiplyAdd(first, Load(ref xStart, i), Load(ref yStart, i));
+                Store(ref yStart, i, MultiplyAdd(second, Load(ref zStart, i), partial));
+            }
         }
 
         for (; i < length; i++)

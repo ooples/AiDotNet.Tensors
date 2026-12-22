@@ -64,6 +64,17 @@ internal static class TridiagonalDivideAndConquer
             Array.Copy(diagonal, 0, d, start, size);
         });
 
+        // Values and vectors stay where a merge puts them; rank lists the columns of each part in
+        // ascending order of their values.
+        var rank = new int[n];
+        for (int part = 0; part < parts; part++)
+        {
+            for (int i = Start(part); i < Start(part + 1); i++)
+            {
+                rank[i] = i - Start(part);
+            }
+        }
+
         var work = new double[n * n];
         for (int width = 2; width <= parts; width *= 2)
         {
@@ -74,7 +85,7 @@ internal static class TridiagonalDivideAndConquer
                 int start = Start(merge * span);
                 int middle = Start(merge * span + span / 2);
                 int end = Start((merge + 1) * span);
-                Merge(d, q, work, n, start, middle - start, end - start, e[middle - 1]);
+                Merge(d, rank, q, work, n, start, middle - start, end - start, e[middle - 1]);
             }
 
             if (merges >= 4)
@@ -93,7 +104,18 @@ internal static class TridiagonalDivideAndConquer
             (q, work) = (work, q);
         }
 
-        return q;
+        if (parts == 1)
+        {
+            return q;
+        }
+
+        var values = (double[])d.Clone();
+        ForEach(n, n, j =>
+        {
+            d[j] = values[rank[j]];
+            Array.Copy(q, rank[j] * n, work, j * n, n);
+        });
+        return work;
     }
 
     /// <summary>
@@ -101,7 +123,7 @@ internal static class TridiagonalDivideAndConquer
     /// target; both are blocks on the diagonal of n x n matrices.
     /// </summary>
     private static void Merge(
-        double[] allValues, double[] q, double[] target, int stride, int start, int firstSize, int size, double coupling)
+        double[] allValues, int[] rank, double[] q, double[] target, int stride, int start, int firstSize, int size, double coupling)
     {
         int origin = start * stride + start;
         var d = new double[size];
@@ -118,11 +140,16 @@ internal static class TridiagonalDivideAndConquer
 
         double rho = 2.0 * Math.Abs(coupling);
 
-        // Both halves are in ascending order: merge them.
+        // Merge the two ascending orders.
         var order = new int[size];
         for (int i = 0, x = 0, y = firstSize; i < size; i++)
         {
-            order[i] = y == size || (x < firstSize && d[x] <= d[y]) ? x++ : y++;
+            int nextFirst = x < firstSize ? rank[start + x] : -1;
+            int nextSecond = y < size ? firstSize + rank[start + y] : -1;
+            bool first = nextSecond < 0 || (nextFirst >= 0 && d[nextFirst] <= d[nextSecond]);
+            order[i] = first ? nextFirst : nextSecond;
+            x += first ? 1 : 0;
+            y += first ? 0 : 1;
         }
 
         double largest = 0.0;
@@ -198,56 +225,53 @@ internal static class TridiagonalDivideAndConquer
         }
 
         Array.Sort(position, (x, y) => values[x] != values[y] ? values[x].CompareTo(values[y]) : x.CompareTo(y));
-        var place = new int[size];
         for (int i = 0; i < size; i++)
         {
-            place[position[i]] = i;
-            allValues[start + i] = values[position[i]];
+            rank[start + i] = position[i];
+            allValues[start + i] = values[i];
         }
 
-        // New vectors = old vectors times small. An old vector is zero in the other half unless it was
-        // mixed by a rotation, so each half is one product with only the columns that reach it.
-        var product = new double[size * count];
-        MultiplyHalf(true, 0, firstSize);
-        MultiplyHalf(false, firstSize, size - firstSize);
-        for (int j = 0; j < count; j++)
+        // New vectors = old vectors times small, followed by the vectors that did not change. An old vector
+        // is zero in the other half unless a rotation mixed it, so each half is a product of its own.
+        var row = new int[size];
+        for (int i = 0; i < size; i++)
         {
-            Array.Copy(product, j * size, target, origin + place[j] * stride, size);
+            row[i] = -1;
         }
 
+        bool anyMixed = false;
+        for (int i = 0; i < count; i++)
+        {
+            row[kept[i]] = i;
+            anyMixed |= mixed[kept[i]];
+        }
+
+        MultiplyHalf(0, firstSize);
+        MultiplyHalf(firstSize, size - firstSize);
         for (int i = 0; i < finals; i++)
         {
-            Array.Copy(q, origin + final[i] * stride, target, origin + place[count + i] * stride, size);
+            Array.Copy(q, origin + final[i] * stride, target, origin + (count + i) * stride, size);
         }
 
-        void MultiplyHalf(bool top, int firstRow, int rows)
+        void MultiplyHalf(int firstRow, int rows)
         {
-            int columns = 0;
-            for (int i = 0; i < count; i++)
-            {
-                columns += Reaches(kept[i], top) ? 1 : 0;
-            }
-
-            var left = new double[rows * columns];
+            // Without mixed vectors the block of this half is used in place; a vector that did not change
+            // gets a row of zeros.
+            int from = anyMixed ? 0 : firstRow;
+            int columns = anyMixed ? size : rows;
             var right = new double[columns * count];
-            int column = 0;
-            for (int i = 0; i < count; i++)
+            for (int j = 0; j < count; j++)
             {
-                if (!Reaches(kept[i], top))
+                for (int i = 0; i < columns; i++)
                 {
-                    continue;
+                    int source = row[from + i];
+                    right[j * columns + i] = source < 0 ? 0.0 : small[j * count + source];
                 }
-
-                Array.Copy(q, origin + kept[i] * stride + firstRow, left, column * rows, rows);
-                for (int j = 0; j < count; j++)
-                {
-                    right[j * columns + column] = small[j * count + i];
-                }
-
-                column++;
             }
 
-            Multiply(rows, count, columns, left, 0, rows, false, right, 0, columns, false, product, firstRow, size);
+            Multiply(
+                rows, count, columns, q, origin + from * stride + firstRow, stride, false,
+                right, 0, columns, false, target, origin + firstRow, stride);
         }
     }
 
