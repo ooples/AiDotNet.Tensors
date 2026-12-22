@@ -256,6 +256,17 @@ jobs:
           'NuGet packages' = Join-Path $env:USERPROFILE '.nuget\packages'
           'NuGet http-cache' = Join-Path $env:LOCALAPPDATA 'NuGet\v3-cache'
           'runner temp' = $env:RUNNER_TEMP
+          'runner actions' = Join-Path (Split-Path $env:RUNNER_TEMP) '_actions'
+          'runner tools' = $env:RUNNER_TOOL_CACHE
+          'runner logs' = Join-Path (Split-Path (Split-Path $env:RUNNER_TEMP)) '_diag'
+          'account temp' = [IO.Path]::GetTempPath()
+          'crash dumps' = Join-Path $env:LOCALAPPDATA 'CrashDumps'
+        }
+        # Windows changes the size of these by itself. gtx1660ti-cuda lost ~11-15 GB overnight (2026-12-16 to 12-17)
+        # while every folder above kept its size.
+        foreach ($name in 'pagefile.sys', 'swapfile.sys', 'hiberfil.sys') {
+          $file = Get-Item -LiteralPath "$drive\$name" -Force -ErrorAction SilentlyContinue
+          if ($file) { "  ${name}: $([math]::Round($file.Length / 1GB, 2)) GB" | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY }
         }
         Get-ChildItem -LiteralPath $env:GITHUB_WORKSPACE -Directory -Force -ErrorAction SilentlyContinue |
           ForEach-Object { $caches["workspace\$($_.Name)"] = $_.FullName }
@@ -269,6 +280,10 @@ jobs:
           Where-Object Name -ne $current | ForEach-Object { Write-Output "Removing stale $($_.Name)"; Remove-Item -LiteralPath $_.FullName -Recurse -Force }
         Get-ChildItem -LiteralPath $env:GITHUB_WORKSPACE -Directory -Filter 'cuda-headers-*' -ErrorAction SilentlyContinue |
           Where-Object Name -ne 'cuda-headers-13.2.86' | ForEach-Object { Write-Output "Removing stale $($_.Name)"; Remove-Item -LiteralPath $_.FullName -Recurse -Force }
+
+        # No job of this workflow uses workspace\tensors, yet gtx1660ti-cuda keeps one (0.8 GB).
+        $leftover = Join-Path $env:GITHUB_WORKSPACE 'tensors'
+        if (Test-Path -LiteralPath $leftover) { Write-Output 'Removing the unused checkout tensors'; Remove-Item -LiteralPath $leftover -Recurse -Force }
 
         if ((Free-Gb) -lt $minFreeGb) {
           # Regenerable, in order of cost to rebuild: the torch compile cache and NuGet's HTTP cache.
