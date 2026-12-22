@@ -118,28 +118,31 @@ internal static class FftSimdKernels
             }
 
             // Scalar tail.
-            curWRe.Store(wReTail);
-            curWIm.Store(wImTail);
-            double wReScalar = wReTail[0];
-            double wImScalar = wImTail[0];
-            double wStepRe = Math.Cos(theta);
-            double wStepIm = Math.Sin(theta);
-            for (; k < half; k++)
+            if (k < half)
             {
-                int eIdx = 2 * (start + k);
-                int oIdx = 2 * (start + k + half);
-                double eRe = buf[eIdx], eIm = buf[eIdx + 1];
-                double oRe = buf[oIdx], oIm = buf[oIdx + 1];
-                double tRe = wReScalar * oRe - wImScalar * oIm;
-                double tIm = wReScalar * oIm + wImScalar * oRe;
-                buf[eIdx] = eRe + tRe;
-                buf[eIdx + 1] = eIm + tIm;
-                buf[oIdx] = eRe - tRe;
-                buf[oIdx + 1] = eIm - tIm;
-                double nwRe2 = wReScalar * wStepRe - wImScalar * wStepIm;
-                double nwIm2 = wReScalar * wStepIm + wImScalar * wStepRe;
-                wReScalar = nwRe2;
-                wImScalar = nwIm2;
+                curWRe.Store(wReTail);
+                curWIm.Store(wImTail);
+                double wReScalar = wReTail[0];
+                double wImScalar = wImTail[0];
+                double wStepRe = Math.Cos(theta);
+                double wStepIm = Math.Sin(theta);
+                for (; k < half; k++)
+                {
+                    int eIdx = 2 * (start + k);
+                    int oIdx = 2 * (start + k + half);
+                    double eRe = buf[eIdx], eIm = buf[eIdx + 1];
+                    double oRe = buf[oIdx], oIm = buf[oIdx + 1];
+                    double tRe = wReScalar * oRe - wImScalar * oIm;
+                    double tIm = wReScalar * oIm + wImScalar * oRe;
+                    buf[eIdx] = eRe + tRe;
+                    buf[eIdx + 1] = eIm + tIm;
+                    buf[oIdx] = eRe - tRe;
+                    buf[oIdx + 1] = eIm - tIm;
+                    double nwRe2 = wReScalar * wStepRe - wImScalar * wStepIm;
+                    double nwIm2 = wReScalar * wStepIm + wImScalar * wStepRe;
+                    wReScalar = nwRe2;
+                    wImScalar = nwIm2;
+                }
             }
         }
     }
@@ -165,6 +168,8 @@ internal static class FftSimdKernels
         var step4Re = Vector256.Create(Math.Cos(4.0 * theta));
         var step4Im = Vector256.Create(Math.Sin(4.0 * theta));
 
+        bool useAvx2 = Avx2.IsSupported;
+        bool useFma = Fma.IsSupported;
         for (int start = 0; start < n; start += stageSize)
         {
             var wRe = wReInit;
@@ -172,60 +177,96 @@ internal static class FftSimdKernels
             int k = 0;
             for (; k + 4 <= half; k += 4)
             {
-                int evenBase = 2 * (start + k);
-                int oddBase = 2 * (start + k + half);
+                double* pEven = buf + 2 * (start + k);
+                double* pOdd = buf + 2 * (start + k + half);
 
-                var evenRe = Vector256.Create(
-                    buf[evenBase + 0], buf[evenBase + 2], buf[evenBase + 4], buf[evenBase + 6]);
-                var evenIm = Vector256.Create(
-                    buf[evenBase + 1], buf[evenBase + 3], buf[evenBase + 5], buf[evenBase + 7]);
-                var oddRe = Vector256.Create(
-                    buf[oddBase + 0], buf[oddBase + 2], buf[oddBase + 4], buf[oddBase + 6]);
-                var oddIm = Vector256.Create(
-                    buf[oddBase + 1], buf[oddBase + 3], buf[oddBase + 5], buf[oddBase + 7]);
+                Vector256<double> evenRe, evenIm, oddRe, oddIm;
+                if (useAvx2)
+                {
+                    var ev0 = Avx.LoadVector256(pEven);
+                    var ev1 = Avx.LoadVector256(pEven + 4);
+                    evenRe = Avx2.Permute4x64(Avx.UnpackLow(ev0, ev1), 0b11_01_10_00);
+                    evenIm = Avx2.Permute4x64(Avx.UnpackHigh(ev0, ev1), 0b11_01_10_00);
 
-                var tRe = Avx.Subtract(Avx.Multiply(wRe, oddRe), Avx.Multiply(wIm, oddIm));
-                var tIm = Avx.Add(Avx.Multiply(wRe, oddIm), Avx.Multiply(wIm, oddRe));
+                    var od0 = Avx.LoadVector256(pOdd);
+                    var od1 = Avx.LoadVector256(pOdd + 4);
+                    oddRe = Avx2.Permute4x64(Avx.UnpackLow(od0, od1), 0b11_01_10_00);
+                    oddIm = Avx2.Permute4x64(Avx.UnpackHigh(od0, od1), 0b11_01_10_00);
+                }
+                else
+                {
+                    evenRe = Vector256.Create(pEven[0], pEven[2], pEven[4], pEven[6]);
+                    evenIm = Vector256.Create(pEven[1], pEven[3], pEven[5], pEven[7]);
+                    oddRe = Vector256.Create(pOdd[0], pOdd[2], pOdd[4], pOdd[6]);
+                    oddIm = Vector256.Create(pOdd[1], pOdd[3], pOdd[5], pOdd[7]);
+                }
+
+                Vector256<double> tRe, tIm;
+                if (useFma)
+                {
+                    tRe = Fma.MultiplySubtract(wRe, oddRe, Avx.Multiply(wIm, oddIm));
+                    tIm = Fma.MultiplyAdd(wRe, oddIm, Avx.Multiply(wIm, oddRe));
+                }
+                else
+                {
+                    tRe = Avx.Subtract(Avx.Multiply(wRe, oddRe), Avx.Multiply(wIm, oddIm));
+                    tIm = Avx.Add(Avx.Multiply(wRe, oddIm), Avx.Multiply(wIm, oddRe));
+                }
 
                 var newEvenRe = Avx.Add(evenRe, tRe);
                 var newEvenIm = Avx.Add(evenIm, tIm);
                 var newOddRe = Avx.Subtract(evenRe, tRe);
                 var newOddIm = Avx.Subtract(evenIm, tIm);
 
-                for (int lane = 0; lane < 4; lane++)
-                {
-                    buf[evenBase + 2 * lane] = newEvenRe.GetElement(lane);
-                    buf[evenBase + 2 * lane + 1] = newEvenIm.GetElement(lane);
-                    buf[oddBase + 2 * lane] = newOddRe.GetElement(lane);
-                    buf[oddBase + 2 * lane + 1] = newOddIm.GetElement(lane);
-                }
+                var eLo = Avx.UnpackLow(newEvenRe, newEvenIm);
+                var eHi = Avx.UnpackHigh(newEvenRe, newEvenIm);
+                Avx.Store(pEven, Avx.Permute2x128(eLo, eHi, 0x20));
+                Avx.Store(pEven + 4, Avx.Permute2x128(eLo, eHi, 0x31));
 
-                var newWRe = Avx.Subtract(Avx.Multiply(wRe, step4Re), Avx.Multiply(wIm, step4Im));
-                var newWIm = Avx.Add(Avx.Multiply(wRe, step4Im), Avx.Multiply(wIm, step4Re));
-                wRe = newWRe;
-                wIm = newWIm;
+                var oLo = Avx.UnpackLow(newOddRe, newOddIm);
+                var oHi = Avx.UnpackHigh(newOddRe, newOddIm);
+                Avx.Store(pOdd, Avx.Permute2x128(oLo, oHi, 0x20));
+                Avx.Store(pOdd + 4, Avx.Permute2x128(oLo, oHi, 0x31));
+
+                if (useFma)
+                {
+                    var newWRe = Fma.MultiplySubtract(wRe, step4Re, Avx.Multiply(wIm, step4Im));
+                    var newWIm = Fma.MultiplyAdd(wRe, step4Im, Avx.Multiply(wIm, step4Re));
+                    wRe = newWRe;
+                    wIm = newWIm;
+                }
+                else
+                {
+                    var newWRe = Avx.Subtract(Avx.Multiply(wRe, step4Re), Avx.Multiply(wIm, step4Im));
+                    var newWIm = Avx.Add(Avx.Multiply(wRe, step4Im), Avx.Multiply(wIm, step4Re));
+                    wRe = newWRe;
+                    wIm = newWIm;
+                }
             }
 
-            double wReScalar = wRe.GetElement(0);
-            double wImScalar = wIm.GetElement(0);
-            double wStepReal = Math.Cos(theta);
-            double wStepImag = Math.Sin(theta);
-            for (; k < half; k++)
+            if (k < half)
             {
-                int eIdx = 2 * (start + k);
-                int oIdx = 2 * (start + k + half);
-                double eRe = buf[eIdx], eIm = buf[eIdx + 1];
-                double oRe = buf[oIdx], oIm = buf[oIdx + 1];
-                double tRe = wReScalar * oRe - wImScalar * oIm;
-                double tIm = wReScalar * oIm + wImScalar * oRe;
-                buf[eIdx] = eRe + tRe;
-                buf[eIdx + 1] = eIm + tIm;
-                buf[oIdx] = eRe - tRe;
-                buf[oIdx + 1] = eIm - tIm;
-                double nwRe = wReScalar * wStepReal - wImScalar * wStepImag;
-                double nwIm = wReScalar * wStepImag + wImScalar * wStepReal;
-                wReScalar = nwRe;
-                wImScalar = nwIm;
+                double wReScalar = wRe.GetElement(0);
+                double wImScalar = wIm.GetElement(0);
+                double wStepReal = Math.Cos(theta);
+                double wStepImag = Math.Sin(theta);
+                for (; k < half; k++)
+                {
+                    int eIdx = 2 * (start + k);
+                    int oIdx = 2 * (start + k + half);
+                    double eRe = buf[eIdx], eIm = buf[eIdx + 1];
+                    double oRe = buf[oIdx], oIm = buf[oIdx + 1];
+                    double tRe = wReScalar * oRe - wImScalar * oIm;
+                    double tIm = wReScalar * oIm + wImScalar * oRe;
+                    buf[eIdx] = eRe + tRe;
+                    buf[eIdx + 1] = eIm + tIm;
+                    buf[oIdx] = eRe - tRe;
+                    buf[oIdx + 1] = eIm - tIm;
+                    double nwRe = wReScalar * wStepReal - wImScalar * wStepImag;
+                    double nwIm = wReScalar * wStepImag + wImScalar * wStepReal;
+                    wReScalar = nwRe;
+                    wImScalar = nwIm;
+                }
             }
         }
     }
@@ -253,13 +294,18 @@ internal static class FftSimdKernels
             int k = 0;
             for (; k + 2 <= half; k += 2)
             {
-                int evenBase = 2 * (start + k);
-                int oddBase = 2 * (start + k + half);
+                double* pEven = buf + 2 * (start + k);
+                double* pOdd = buf + 2 * (start + k + half);
 
-                var evenRe = Vector128.Create(buf[evenBase + 0], buf[evenBase + 2]);
-                var evenIm = Vector128.Create(buf[evenBase + 1], buf[evenBase + 3]);
-                var oddRe = Vector128.Create(buf[oddBase + 0], buf[oddBase + 2]);
-                var oddIm = Vector128.Create(buf[oddBase + 1], buf[oddBase + 3]);
+                var ev0 = Sse2.LoadVector128(pEven);
+                var ev1 = Sse2.LoadVector128(pEven + 2);
+                var evenRe = Sse2.UnpackLow(ev0, ev1);
+                var evenIm = Sse2.UnpackHigh(ev0, ev1);
+
+                var od0 = Sse2.LoadVector128(pOdd);
+                var od1 = Sse2.LoadVector128(pOdd + 2);
+                var oddRe = Sse2.UnpackLow(od0, od1);
+                var oddIm = Sse2.UnpackHigh(od0, od1);
 
                 var tRe = Sse2.Subtract(Sse2.Multiply(wRe, oddRe), Sse2.Multiply(wIm, oddIm));
                 var tIm = Sse2.Add(Sse2.Multiply(wRe, oddIm), Sse2.Multiply(wIm, oddRe));
@@ -269,14 +315,10 @@ internal static class FftSimdKernels
                 var newOddRe = Sse2.Subtract(evenRe, tRe);
                 var newOddIm = Sse2.Subtract(evenIm, tIm);
 
-                buf[evenBase + 0] = newEvenRe.GetElement(0);
-                buf[evenBase + 1] = newEvenIm.GetElement(0);
-                buf[evenBase + 2] = newEvenRe.GetElement(1);
-                buf[evenBase + 3] = newEvenIm.GetElement(1);
-                buf[oddBase + 0] = newOddRe.GetElement(0);
-                buf[oddBase + 1] = newOddIm.GetElement(0);
-                buf[oddBase + 2] = newOddRe.GetElement(1);
-                buf[oddBase + 3] = newOddIm.GetElement(1);
+                Sse2.Store(pEven, Sse2.UnpackLow(newEvenRe, newEvenIm));
+                Sse2.Store(pEven + 2, Sse2.UnpackHigh(newEvenRe, newEvenIm));
+                Sse2.Store(pOdd, Sse2.UnpackLow(newOddRe, newOddIm));
+                Sse2.Store(pOdd + 2, Sse2.UnpackHigh(newOddRe, newOddIm));
 
                 var newWRe = Sse2.Subtract(Sse2.Multiply(wRe, step2Re), Sse2.Multiply(wIm, step2Im));
                 var newWIm = Sse2.Add(Sse2.Multiply(wRe, step2Im), Sse2.Multiply(wIm, step2Re));
@@ -284,26 +326,29 @@ internal static class FftSimdKernels
                 wIm = newWIm;
             }
 
-            double wReScalar = wRe.GetElement(0);
-            double wImScalar = wIm.GetElement(0);
-            double wStepReal = Math.Cos(theta);
-            double wStepImag = Math.Sin(theta);
-            for (; k < half; k++)
+            if (k < half)
             {
-                int eIdx = 2 * (start + k);
-                int oIdx = 2 * (start + k + half);
-                double eRe = buf[eIdx], eIm = buf[eIdx + 1];
-                double oRe = buf[oIdx], oIm = buf[oIdx + 1];
-                double tRe = wReScalar * oRe - wImScalar * oIm;
-                double tIm = wReScalar * oIm + wImScalar * oRe;
-                buf[eIdx] = eRe + tRe;
-                buf[eIdx + 1] = eIm + tIm;
-                buf[oIdx] = eRe - tRe;
-                buf[oIdx + 1] = eIm - tIm;
-                double nwRe = wReScalar * wStepReal - wImScalar * wStepImag;
-                double nwIm = wReScalar * wStepImag + wImScalar * wStepReal;
-                wReScalar = nwRe;
-                wImScalar = nwIm;
+                double wReScalar = wRe.GetElement(0);
+                double wImScalar = wIm.GetElement(0);
+                double wStepReal = Math.Cos(theta);
+                double wStepImag = Math.Sin(theta);
+                for (; k < half; k++)
+                {
+                    int eIdx = 2 * (start + k);
+                    int oIdx = 2 * (start + k + half);
+                    double eRe = buf[eIdx], eIm = buf[eIdx + 1];
+                    double oRe = buf[oIdx], oIm = buf[oIdx + 1];
+                    double tRe = wReScalar * oRe - wImScalar * oIm;
+                    double tIm = wReScalar * oIm + wImScalar * oRe;
+                    buf[eIdx] = eRe + tRe;
+                    buf[eIdx + 1] = eIm + tIm;
+                    buf[oIdx] = eRe - tRe;
+                    buf[oIdx + 1] = eIm - tIm;
+                    double nwRe = wReScalar * wStepReal - wImScalar * wStepImag;
+                    double nwIm = wReScalar * wStepImag + wImScalar * wStepReal;
+                    wReScalar = nwRe;
+                    wImScalar = nwIm;
+                }
             }
         }
     }

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace AiDotNet.Tensors.Engines.Compilation;
@@ -74,18 +76,41 @@ internal static class DynamicQuantizationCodebook
         }
     }
 
+    private static readonly string?[] _preludeCache = new string?[5];
+
     /// <summary>Encodes a value already divided by its block scale as the nearest codebook index.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static byte Encode(float normalized, float[] code)
     {
-        if (!(normalized > code[0])) return 0;                           // also maps NaN to the lowest entry
-        if (normalized >= code[code.Length - 1]) return (byte)(code.Length - 1);
-        int lo = 0, hi = code.Length - 1;                                // code[lo] <= normalized < code[hi]
-        while (hi - lo > 1)
+        int len = code.Length;
+        if (len == 256)
         {
-            int mid = (lo + hi) >> 1;
-            if (code[mid] <= normalized) lo = mid; else hi = mid;
+            ref float c = ref MemoryMarshal.GetReference(code.AsSpan());
+            if (!(normalized > c)) return 0;                             // also maps NaN to the lowest entry
+            if (normalized >= Unsafe.Add(ref c, 255)) return 255;
+            // Unrolled 8-step branchless binary search over [0, 255]:
+            // invariant after all 8 steps: code[lo] <= normalized < code[lo + 1]
+            int lo = 0;
+            if (Unsafe.Add(ref c, lo + 128) <= normalized) lo += 128;
+            if (Unsafe.Add(ref c, lo + 64) <= normalized) lo += 64;
+            if (Unsafe.Add(ref c, lo + 32) <= normalized) lo += 32;
+            if (Unsafe.Add(ref c, lo + 16) <= normalized) lo += 16;
+            if (Unsafe.Add(ref c, lo + 8) <= normalized) lo += 8;
+            if (Unsafe.Add(ref c, lo + 4) <= normalized) lo += 4;
+            if (Unsafe.Add(ref c, lo + 2) <= normalized) lo += 2;
+            if (Unsafe.Add(ref c, lo + 1) <= normalized) lo += 1;
+            return (byte)(normalized - Unsafe.Add(ref c, lo) <= Unsafe.Add(ref c, lo + 1) - normalized ? lo : lo + 1);
         }
-        return (byte)(normalized - code[lo] <= code[hi] - normalized ? lo : hi);
+
+        if (!(normalized > code[0])) return 0;                           // also maps NaN to the lowest entry
+        if (normalized >= code[len - 1]) return (byte)(len - 1);
+        int low = 0, high = len - 1;                                     // code[low] <= normalized < code[high]
+        while (high - low > 1)
+        {
+            int mid = (low + high) >> 1;
+            if (code[mid] <= normalized) low = mid; else high = mid;
+        }
+        return (byte)(normalized - code[low] <= code[high] - normalized ? low : high);
     }
 
     /// <summary>The GPU shading languages a <see cref="KernelPrelude"/> can be emitted in.</summary>
@@ -110,6 +135,20 @@ internal static class DynamicQuantizationCodebook
     /// the same float values, so every device produces the same bytes as the CPU.
     /// </summary>
     internal static string KernelPrelude(KernelLanguage language)
+    {
+        int langIdx = (int)language;
+        if ((uint)langIdx < (uint)_preludeCache.Length)
+        {
+            var cached = _preludeCache[langIdx];
+            if (cached is not null) return cached;
+        }
+        string built = BuildKernelPrelude(language);
+        if ((uint)langIdx < (uint)_preludeCache.Length)
+            _preludeCache[langIdx] = built;
+        return built;
+    }
+
+    private static string BuildKernelPrelude(KernelLanguage language)
     {
         string table, fn, u32, f32, arrS, arrU;
         switch (language)

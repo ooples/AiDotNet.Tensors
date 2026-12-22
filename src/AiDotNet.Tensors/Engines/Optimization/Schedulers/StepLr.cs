@@ -57,7 +57,11 @@ public sealed class MultiStepLr : LrScheduler
     protected override IReadOnlyList<double> GetLr()
     {
         int drops = 0;
-        for (int i = 0; i < Milestones.Count; i++) if (LastEpoch >= Milestones[i]) drops++;
+        for (int i = 0; i < Milestones.Count; i++)
+        {
+            if (LastEpoch >= Milestones[i]) drops++;
+            else break;
+        }
         double factor = Math.Pow(Gamma, drops);
         var lrs = new double[BaseLrs.Length];
         for (int i = 0; i < BaseLrs.Length; i++) lrs[i] = BaseLrs[i] * factor;
@@ -148,9 +152,10 @@ public sealed class CosineAnnealingLr : LrScheduler
     protected override IReadOnlyList<double> GetLr()
     {
         var lrs = new double[BaseLrs.Length];
+        double cosFactor = 0.5 * (1.0 + Math.Cos(Math.PI * LastEpoch / TMax));
         for (int i = 0; i < BaseLrs.Length; i++)
         {
-            lrs[i] = EtaMin + 0.5 * (BaseLrs[i] - EtaMin) * (1.0 + Math.Cos(Math.PI * LastEpoch / TMax));
+            lrs[i] = EtaMin + (BaseLrs[i] - EtaMin) * cosFactor;
         }
         return lrs;
     }
@@ -195,8 +200,9 @@ public sealed class CosineAnnealingWarmRestarts : LrScheduler
     protected override IReadOnlyList<double> GetLr()
     {
         var lrs = new double[BaseLrs.Length];
+        double cosFactor = 0.5 * (1.0 + Math.Cos(Math.PI * _tCur / _ti));
         for (int i = 0; i < BaseLrs.Length; i++)
-            lrs[i] = EtaMin + 0.5 * (BaseLrs[i] - EtaMin) * (1.0 + Math.Cos(Math.PI * _tCur / _ti));
+            lrs[i] = EtaMin + (BaseLrs[i] - EtaMin) * cosFactor;
         return lrs;
     }
 
@@ -222,8 +228,9 @@ public sealed class CosineAnnealingWarmRestarts : LrScheduler
             else
             {
                 int n = (int)Math.Floor(Math.Log(e * (TMult - 1) / (double)T0 + 1, TMult));
-                _tCur = e - T0 * (int)((Math.Pow(TMult, n) - 1) / (TMult - 1));
-                _ti = T0 * (int)Math.Pow(TMult, n);
+                int tMultPowN = (int)Math.Pow(TMult, n);
+                _tCur = e - T0 * ((tMultPowN - 1) / (TMult - 1));
+                _ti = T0 * tMultPowN;
             }
             LastEpoch = e;
         }

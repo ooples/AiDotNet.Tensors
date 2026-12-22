@@ -78,8 +78,8 @@ public sealed class ShardedSafetensorsReader : IDisposable
         // own EnforceBeforeLoad via InternalOperation since this
         // sharded reader's Open already counted one operation.
         var distinctShards = new HashSet<string>(weightMap.Values, StringComparer.Ordinal);
-        _shards = new Dictionary<string, SafetensorsReader>(StringComparer.Ordinal);
-        var aggregateEntries = new Dictionary<string, SafetensorsTensorEntry>(StringComparer.Ordinal);
+        _shards = new Dictionary<string, SafetensorsReader>(distinctShards.Count, StringComparer.Ordinal);
+        var aggregateEntries = new Dictionary<string, SafetensorsTensorEntry>(weightMap.Count, StringComparer.Ordinal);
 
         // Resolve indexDir to a canonical absolute path so the
         // path-traversal check below operates on normalised input.
@@ -202,12 +202,11 @@ public sealed class ShardedSafetensorsReader : IDisposable
 
     private static (Dictionary<string, string> WeightMap, Dictionary<string, string> Metadata) ParseIndex(string indexPath)
     {
-        string json = File.ReadAllText(indexPath);
         var weightMap = new Dictionary<string, string>(StringComparer.Ordinal);
         var metadata = new Dictionary<string, string>(StringComparer.Ordinal);
         try
         {
-            using var doc = JsonDocument.Parse(json);
+            using var doc = AiDotNet.Tensors.Serialization.HuggingFace.HfConfig.ParseJsonFile(indexPath);
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
                 throw new InvalidDataException("Sharded index root must be a JSON object.");

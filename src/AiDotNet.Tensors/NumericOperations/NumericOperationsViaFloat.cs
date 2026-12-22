@@ -131,19 +131,17 @@ public abstract class NumericOperationsViaFloat<T> : INumericOperations<T>
         int len = x.Length;
         float[] xf = ArrayPool<float>.Shared.Rent(len);
         float[] yf = ArrayPool<float>.Shared.Rent(len);
-        float[] df = ArrayPool<float>.Shared.Rent(len);
         try
         {
             ToFloatSpanImpl(x, xf.AsSpan(0, len));
             ToFloatSpanImpl(y, yf.AsSpan(0, len));
-            kernel(xf.AsSpan(0, len), yf.AsSpan(0, len), df.AsSpan(0, len));
-            FromFloatSpanImpl(df.AsSpan(0, len), destination);
+            kernel(xf.AsSpan(0, len), yf.AsSpan(0, len), xf.AsSpan(0, len));
+            FromFloatSpanImpl(xf.AsSpan(0, len), destination);
         }
         finally
         {
             ArrayPool<float>.Shared.Return(xf);
             ArrayPool<float>.Shared.Return(yf);
-            ArrayPool<float>.Shared.Return(df);
         }
     }
 
@@ -248,17 +246,15 @@ public abstract class NumericOperationsViaFloat<T> : INumericOperations<T>
 
         int len = x.Length;
         float[] xf = ArrayPool<float>.Shared.Rent(len);
-        float[] df = ArrayPool<float>.Shared.Rent(len);
         try
         {
             ToFloatSpanImpl(x, xf.AsSpan(0, len));
-            for (int i = 0; i < len; i++) df[i] = fn(xf[i]);
-            FromFloatSpanImpl(df.AsSpan(0, len), destination);
+            for (int i = 0; i < len; i++) xf[i] = fn(xf[i]);
+            FromFloatSpanImpl(xf.AsSpan(0, len), destination);
         }
         finally
         {
             ArrayPool<float>.Shared.Return(xf);
-            ArrayPool<float>.Shared.Return(df);
         }
     }
 

@@ -13,8 +13,11 @@
 
 using System;
 using System.Buffers;
+using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
+using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 using AiDotNet.Tensors.LinearAlgebra.Fft;
@@ -61,9 +64,17 @@ public static class CpuVsaOperations
         var dst = dstLease.Span;
         if (ReferenceEquals(ReadOnlyKernelArray.Of(input.ReadFlattened()), ReadOnlyKernelArray.Of(output.ReadFlattened())))
         {
-            var tmp = new T[dst.Length];
-            ShiftSlotsCore(src, slotShift, identity, tmp, slotCount, slotWidth);
-            tmp.CopyTo(dst);
+            T[] rented = ArrayPool<T>.Shared.Rent(dst.Length);
+            try
+            {
+                Span<T> tmp = rented.AsSpan(0, dst.Length);
+                ShiftSlotsCore(src, slotShift, identity, tmp, slotCount, slotWidth);
+                tmp.CopyTo(dst);
+            }
+            finally
+            {
+                ArrayPool<T>.Shared.Return(rented);
+            }
             return;
         }
 
@@ -95,9 +106,17 @@ public static class CpuVsaOperations
         if (ReferenceEquals(ReadOnlyKernelArray.Of(seqA.ReadFlattened()), ReadOnlyKernelArray.Of(output.ReadFlattened()))
             || ReferenceEquals(ReadOnlyKernelArray.Of(seqB.ReadFlattened()), ReadOnlyKernelArray.Of(output.ReadFlattened())))
         {
-            var tmp = new double[dst.Length];
-            HrrBindShiftedCoreDouble(a, b, slotOffset, tmp, slotCount, codeDim);
-            tmp.CopyTo(dst);
+            double[] rented = ArrayPool<double>.Shared.Rent(dst.Length);
+            try
+            {
+                Span<double> tmp = rented.AsSpan(0, dst.Length);
+                HrrBindShiftedCoreDouble(a, b, slotOffset, tmp, slotCount, codeDim);
+                tmp.CopyTo(dst);
+            }
+            finally
+            {
+                ArrayPool<double>.Shared.Return(rented);
+            }
             return;
         }
 
@@ -124,9 +143,17 @@ public static class CpuVsaOperations
         if (ReferenceEquals(ReadOnlyKernelArray.Of(seqA.ReadFlattened()), ReadOnlyKernelArray.Of(output.ReadFlattened()))
             || ReferenceEquals(ReadOnlyKernelArray.Of(seqB.ReadFlattened()), ReadOnlyKernelArray.Of(output.ReadFlattened())))
         {
-            var tmp = new float[dst.Length];
-            HrrBindShiftedCoreFloat(a, b, slotOffset, tmp, slotCount, codeDim);
-            tmp.CopyTo(dst);
+            float[] rented = ArrayPool<float>.Shared.Rent(dst.Length);
+            try
+            {
+                Span<float> tmp = rented.AsSpan(0, dst.Length);
+                HrrBindShiftedCoreFloat(a, b, slotOffset, tmp, slotCount, codeDim);
+                tmp.CopyTo(dst);
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(rented);
+            }
             return;
         }
 
@@ -252,49 +279,56 @@ public static class CpuVsaOperations
         int codeDim)
     {
         int stateDim = 2 * codeDim;
-        double[] tmpRR = ArrayPool<double>.Shared.Rent(codeDim);
-        double[] tmpII = ArrayPool<double>.Shared.Rent(codeDim);
-        double[] tmpRI = ArrayPool<double>.Shared.Rent(codeDim);
-        double[] tmpIR = ArrayPool<double>.Shared.Rent(codeDim);
-        try
+        int vecWidth = System.Numerics.Vector<double>.Count;
+        int simdEnd = codeDim - (codeDim % vecWidth);
+        ref double aRef = ref MemoryMarshal.GetReference(a);
+        ref double bRef = ref MemoryMarshal.GetReference(b);
+        ref double dstRef = ref MemoryMarshal.GetReference(dst);
+
+        for (int t = 0; t < slotCount; t++)
         {
-            var rr = tmpRR.AsSpan(0, codeDim);
-            var ii = tmpII.AsSpan(0, codeDim);
-            var ri = tmpRI.AsSpan(0, codeDim);
-            var ir = tmpIR.AsSpan(0, codeDim);
-            for (int t = 0; t < slotCount; t++)
+            int aOff = t * stateDim;
+            int bSlot = t - slotOffset;
+            if ((uint)bSlot >= (uint)slotCount)
             {
-                int aOff = t * stateDim;
-                int bSlot = t - slotOffset;
-                var outSlot = dst.Slice(aOff, stateDim);
-                if ((uint)bSlot >= (uint)slotCount)
-                {
-                    a.Slice(aOff, stateDim).CopyTo(outSlot);
-                    continue;
-                }
-
-                int bOff = bSlot * stateDim;
-                var aR = a.Slice(aOff, codeDim);
-                var aI = a.Slice(aOff + codeDim, codeDim);
-                var bR = b.Slice(bOff, codeDim);
-                var bI = b.Slice(bOff + codeDim, codeDim);
-                var rR = outSlot.Slice(0, codeDim);
-                var rI = outSlot.Slice(codeDim, codeDim);
-
-                TensorPrimitivesCore.InvokeSpanSpanIntoSpan<MultiplyOperatorDouble>(aR, bR, rr);
-                TensorPrimitivesCore.InvokeSpanSpanIntoSpan<MultiplyOperatorDouble>(aI, bI, ii);
-                TensorPrimitivesCore.InvokeSpanSpanIntoSpan<MultiplyOperatorDouble>(aR, bI, ri);
-                TensorPrimitivesCore.InvokeSpanSpanIntoSpan<MultiplyOperatorDouble>(aI, bR, ir);
-                TensorPrimitivesCore.InvokeSpanSpanIntoSpan<SubtractOperatorDouble>(rr, ii, rR);
-                TensorPrimitivesCore.InvokeSpanSpanIntoSpan<AddOperatorDouble>(ri, ir, rI);
+                a.Slice(aOff, stateDim).CopyTo(dst.Slice(aOff, stateDim));
+                continue;
             }
-        }
-        finally
-        {
-            ArrayPool<double>.Shared.Return(tmpRR);
-            ArrayPool<double>.Shared.Return(tmpII);
-            ArrayPool<double>.Shared.Return(tmpRI);
-            ArrayPool<double>.Shared.Return(tmpIR);
+
+            int bOff = bSlot * stateDim;
+            int aIOff = aOff + codeDim;
+            int bIOff = bOff + codeDim;
+            int k = 0;
+            if (System.Numerics.Vector.IsHardwareAccelerated && simdEnd > 0)
+            {
+                for (; k < simdEnd; k += vecWidth)
+                {
+                    var vaR = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(
+                        ref Unsafe.As<double, byte>(ref Unsafe.Add(ref aRef, aOff + k)));
+                    var vaI = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(
+                        ref Unsafe.As<double, byte>(ref Unsafe.Add(ref aRef, aIOff + k)));
+                    var vbR = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(
+                        ref Unsafe.As<double, byte>(ref Unsafe.Add(ref bRef, bOff + k)));
+                    var vbI = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(
+                        ref Unsafe.As<double, byte>(ref Unsafe.Add(ref bRef, bIOff + k)));
+
+                    Unsafe.WriteUnaligned(
+                        ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dstRef, aOff + k)),
+                        vaR * vbR - vaI * vbI);
+                    Unsafe.WriteUnaligned(
+                        ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dstRef, aIOff + k)),
+                        vaR * vbI + vaI * vbR);
+                }
+            }
+            for (; k < codeDim; k++)
+            {
+                double ar = Unsafe.Add(ref aRef, aOff + k);
+                double ai = Unsafe.Add(ref aRef, aIOff + k);
+                double br = Unsafe.Add(ref bRef, bOff + k);
+                double bi = Unsafe.Add(ref bRef, bIOff + k);
+                Unsafe.Add(ref dstRef, aOff + k) = ar * br - ai * bi;
+                Unsafe.Add(ref dstRef, aIOff + k) = ar * bi + ai * br;
+            }
         }
     }
 
@@ -307,49 +341,56 @@ public static class CpuVsaOperations
         int codeDim)
     {
         int stateDim = 2 * codeDim;
-        float[] tmpRR = ArrayPool<float>.Shared.Rent(codeDim);
-        float[] tmpII = ArrayPool<float>.Shared.Rent(codeDim);
-        float[] tmpRI = ArrayPool<float>.Shared.Rent(codeDim);
-        float[] tmpIR = ArrayPool<float>.Shared.Rent(codeDim);
-        try
+        int vecWidth = System.Numerics.Vector<float>.Count;
+        int simdEnd = codeDim - (codeDim % vecWidth);
+        ref float aRef = ref MemoryMarshal.GetReference(a);
+        ref float bRef = ref MemoryMarshal.GetReference(b);
+        ref float dstRef = ref MemoryMarshal.GetReference(dst);
+
+        for (int t = 0; t < slotCount; t++)
         {
-            var rr = tmpRR.AsSpan(0, codeDim);
-            var ii = tmpII.AsSpan(0, codeDim);
-            var ri = tmpRI.AsSpan(0, codeDim);
-            var ir = tmpIR.AsSpan(0, codeDim);
-            for (int t = 0; t < slotCount; t++)
+            int aOff = t * stateDim;
+            int bSlot = t - slotOffset;
+            if ((uint)bSlot >= (uint)slotCount)
             {
-                int aOff = t * stateDim;
-                int bSlot = t - slotOffset;
-                var outSlot = dst.Slice(aOff, stateDim);
-                if ((uint)bSlot >= (uint)slotCount)
-                {
-                    a.Slice(aOff, stateDim).CopyTo(outSlot);
-                    continue;
-                }
-
-                int bOff = bSlot * stateDim;
-                var aR = a.Slice(aOff, codeDim);
-                var aI = a.Slice(aOff + codeDim, codeDim);
-                var bR = b.Slice(bOff, codeDim);
-                var bI = b.Slice(bOff + codeDim, codeDim);
-                var rR = outSlot.Slice(0, codeDim);
-                var rI = outSlot.Slice(codeDim, codeDim);
-
-                TensorPrimitivesCore.InvokeSpanSpanIntoSpan<MultiplyOperatorFloat>(aR, bR, rr);
-                TensorPrimitivesCore.InvokeSpanSpanIntoSpan<MultiplyOperatorFloat>(aI, bI, ii);
-                TensorPrimitivesCore.InvokeSpanSpanIntoSpan<MultiplyOperatorFloat>(aR, bI, ri);
-                TensorPrimitivesCore.InvokeSpanSpanIntoSpan<MultiplyOperatorFloat>(aI, bR, ir);
-                TensorPrimitivesCore.InvokeSpanSpanIntoSpan<SubtractOperatorFloat>(rr, ii, rR);
-                TensorPrimitivesCore.InvokeSpanSpanIntoSpan<AddOperatorFloat>(ri, ir, rI);
+                a.Slice(aOff, stateDim).CopyTo(dst.Slice(aOff, stateDim));
+                continue;
             }
-        }
-        finally
-        {
-            ArrayPool<float>.Shared.Return(tmpRR);
-            ArrayPool<float>.Shared.Return(tmpII);
-            ArrayPool<float>.Shared.Return(tmpRI);
-            ArrayPool<float>.Shared.Return(tmpIR);
+
+            int bOff = bSlot * stateDim;
+            int aIOff = aOff + codeDim;
+            int bIOff = bOff + codeDim;
+            int k = 0;
+            if (System.Numerics.Vector.IsHardwareAccelerated && simdEnd > 0)
+            {
+                for (; k < simdEnd; k += vecWidth)
+                {
+                    var vaR = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(
+                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref aRef, aOff + k)));
+                    var vaI = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(
+                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref aRef, aIOff + k)));
+                    var vbR = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(
+                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref bRef, bOff + k)));
+                    var vbI = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(
+                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref bRef, bIOff + k)));
+
+                    Unsafe.WriteUnaligned(
+                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, aOff + k)),
+                        vaR * vbR - vaI * vbI);
+                    Unsafe.WriteUnaligned(
+                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, aIOff + k)),
+                        vaR * vbI + vaI * vbR);
+                }
+            }
+            for (; k < codeDim; k++)
+            {
+                float ar = Unsafe.Add(ref aRef, aOff + k);
+                float ai = Unsafe.Add(ref aRef, aIOff + k);
+                float br = Unsafe.Add(ref bRef, bOff + k);
+                float bi = Unsafe.Add(ref bRef, bIOff + k);
+                Unsafe.Add(ref dstRef, aOff + k) = ar * br - ai * bi;
+                Unsafe.Add(ref dstRef, aIOff + k) = ar * bi + ai * br;
+            }
         }
     }
 
@@ -599,15 +640,59 @@ public static class CpuVsaOperations
         var outArr = outR.GetDataArray() as float[]
             ?? throw new InvalidOperationException("output data array missing.");
 
-        // Per-row FFT-multiply-IFFT. Row work is independent so we can
-        // parallelise; the per-row FFT has its own internal SIMD.
-        //
-        // We allocate three [2N]-float scratch buffers per row from
-        // ArrayPool to avoid heap pressure across the batch:
-        //   - aComplex: interleaved real/imag for x[b]
-        //   - bComplex: interleaved real/imag for y[b]
-        // The product (and its IFFT) is also written into aComplex
-        // in place to save one allocation.
+        // Fast path for power-of-2 lengths on CPU: batch-vectorized radix-2 float FFT
+        // directly on pooled buffers — zero per-row Tensor<float> / int[] allocations.
+        // DirectGpuTensorEngine derives from CpuEngine; it keeps the per-row path, whose Fft1/IFft1 dispatch to the GPU.
+        var currentEngine = AiDotNetEngine.Current;
+        if (FftBatchFloat.IsPowerOfTwo(N) && currentEngine.Is<CpuEngine>() && !currentEngine.Is<DirectGpuTensorEngine>())
+        {
+            int complexStride = 2 * N;
+            int chunkB = Math.Min(B, Math.Max(1, (256 * 1024) / complexStride));
+            int bufSize = chunkB * complexStride;
+            float[] aBuf = ArrayPool<float>.Shared.Rent(bufSize);
+            float[] bBuf = ArrayPool<float>.Shared.Rent(bufSize);
+            try
+            {
+                for (int b0 = 0; b0 < B; b0 += chunkB)
+                {
+                    int curB = Math.Min(chunkB, B - b0);
+                    int curComplexLen = curB * complexStride;
+                    for (int r = 0; r < curB; r++)
+                    {
+                        int srcOff = (b0 + r) * N;
+                        int dstOff = r * complexStride;
+                        for (int i = 0; i < N; i++)
+                        {
+                            aBuf[dstOff + 2 * i] = xArr[srcOff + i];
+                            aBuf[dstOff + 2 * i + 1] = 0f;
+                            bBuf[dstOff + 2 * i] = yArr[srcOff + i];
+                            bBuf[dstOff + 2 * i + 1] = 0f;
+                        }
+                    }
+
+                    FftBatchFloat.TryTransform(aBuf, complexStride, aBuf, complexStride, curB, N, N, inverse: false, FftNorm.Backward);
+                    FftBatchFloat.TryTransform(bBuf, complexStride, bBuf, complexStride, curB, N, N, inverse: false, FftNorm.Backward);
+                    HrrSpectralMultiplyInPlace(aBuf.AsSpan(0, curComplexLen), bBuf.AsSpan(0, curComplexLen), conjugate);
+                    FftBatchFloat.TryTransform(aBuf, complexStride, aBuf, complexStride, curB, N, N, inverse: true, FftNorm.Backward);
+
+                    for (int r = 0; r < curB; r++)
+                    {
+                        int outOff = (b0 + r) * N;
+                        int srcOff = r * complexStride;
+                        for (int i = 0; i < N; i++)
+                            outArr[outOff + i] = aBuf[srcOff + 2 * i];
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(aBuf);
+                ArrayPool<float>.Shared.Return(bBuf);
+            }
+            return;
+        }
+
+        // Per-row FFT-multiply-IFFT fallback (non-power-of-2 or GPU engine).
         if (B >= 4)
         {
             CpuParallelSettings.ParallelForOrSerial(0, B, (long)B * N * (long)Math.Log(Math.Max(N, 2), 2), b =>

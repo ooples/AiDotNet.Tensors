@@ -128,23 +128,30 @@ public readonly struct Float8E4M3 : IEquatable<Float8E4M3>, IComparable<Float8E4
         return new Float8E4M3(raw);
     }
 
-    /// <summary>Converts this FP8 E4M3 value back to fp32.</summary>
-    public float ToFloat()
+    private static readonly float[] DecodeTable = BuildDecodeTable();
+
+    private static float[] BuildDecodeTable()
     {
-        if (IsNaN) return float.NaN;
-        if ((_raw & 0x7F) == 0) return (_raw & SignMask) != 0 ? -0f : 0f;
-
-        uint sign = (uint)((_raw & SignMask) >> 7);
-        uint exp4 = (uint)((_raw & ExponentMask) >> 3);
-        uint m3   = (uint)(_raw & MantissaMask);
-
-        // Exponent field 0 is subnormal (OCP FP8): m3 * 2^-9, not an implicit-1 normal with a wrapped exponent.
-        if (exp4 == 0) { float sub = m3 * 0.001953125f; return sign != 0 ? -sub : sub; }
-
-        int exp32 = (int)exp4 - ExponentBias + 127;
-        uint bits = (sign << 31) | ((uint)(exp32 & 0xFF) << 23) | (m3 << 20);
-        return FloatBits.UInt32BitsToSingle(bits);
+        var table = new float[256];
+        for (int raw = 0; raw < 256; raw++)
+        {
+            if ((raw & 0x7F) == NaNRawPos) { table[raw] = float.NaN; continue; }
+            if ((raw & 0x7F) == 0) { table[raw] = (raw & SignMask) != 0 ? -0f : 0f; continue; }
+            uint sign = (uint)((raw & SignMask) >> 7);
+            uint exp4 = (uint)((raw & ExponentMask) >> 3);
+            uint m3   = (uint)(raw & MantissaMask);
+            // Exponent field 0 is subnormal (OCP FP8): m3 * 2^-9, not an implicit-1 normal with a wrapped exponent.
+            if (exp4 == 0) { float sub = m3 * 0.001953125f; table[raw] = sign != 0 ? -sub : sub; continue; }
+            int exp32 = (int)exp4 - ExponentBias + 127;
+            uint bits = (sign << 31) | ((uint)(exp32 & 0xFF) << 23) | (m3 << 20);
+            table[raw] = FloatBits.UInt32BitsToSingle(bits);
+        }
+        return table;
     }
+
+    /// <summary>Converts this FP8 E4M3 value back to fp32.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public float ToFloat() => DecodeTable[_raw];
 
     public bool Equals(Float8E4M3 other) => _raw == other._raw;
     public override bool Equals(object? obj) => obj is Float8E4M3 o && Equals(o);
@@ -261,23 +268,30 @@ public readonly struct Float8E5M2 : IEquatable<Float8E5M2>, IComparable<Float8E5
         return new Float8E5M2(raw);
     }
 
-    public float ToFloat()
+    private static readonly float[] DecodeTable = BuildDecodeTable();
+
+    private static float[] BuildDecodeTable()
     {
-        if (IsNaN) return float.NaN;
-        if (IsInfinity) return (_raw & SignMask) != 0 ? float.NegativeInfinity : float.PositiveInfinity;
-        if ((_raw & 0x7F) == 0) return (_raw & SignMask) != 0 ? -0f : 0f;
-
-        uint sign = (uint)((_raw & SignMask) >> 7);
-        uint exp5 = (uint)((_raw & ExponentMask) >> 2);
-        uint m2   = (uint)(_raw & MantissaMask);
-
-        // Exponent field 0 is subnormal (OCP FP8): m2 * 2^-16, not an implicit-1 normal with a wrapped exponent.
-        if (exp5 == 0) { float sub = m2 * 1.52587890625e-5f; return sign != 0 ? -sub : sub; }
-
-        int exp32 = (int)exp5 - ExponentBias + 127;
-        uint bits = (sign << 31) | ((uint)(exp32 & 0xFF) << 23) | (m2 << 21);
-        return FloatBits.UInt32BitsToSingle(bits);
+        var table = new float[256];
+        for (int raw = 0; raw < 256; raw++)
+        {
+            if (((raw & 0x7C) == 0x7C) && ((raw & 0x03) != 0)) { table[raw] = float.NaN; continue; }
+            if (((raw & 0x7C) == 0x7C) && ((raw & 0x03) == 0)) { table[raw] = (raw & SignMask) != 0 ? float.NegativeInfinity : float.PositiveInfinity; continue; }
+            if ((raw & 0x7F) == 0) { table[raw] = (raw & SignMask) != 0 ? -0f : 0f; continue; }
+            uint sign = (uint)((raw & SignMask) >> 7);
+            uint exp5 = (uint)((raw & ExponentMask) >> 2);
+            uint m2   = (uint)(raw & MantissaMask);
+            // Exponent field 0 is subnormal (OCP FP8): m2 * 2^-16, not an implicit-1 normal with a wrapped exponent.
+            if (exp5 == 0) { float sub = m2 * 1.52587890625e-5f; table[raw] = sign != 0 ? -sub : sub; continue; }
+            int exp32 = (int)exp5 - ExponentBias + 127;
+            uint bits = (sign << 31) | ((uint)(exp32 & 0xFF) << 23) | (m2 << 21);
+            table[raw] = FloatBits.UInt32BitsToSingle(bits);
+        }
+        return table;
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public float ToFloat() => DecodeTable[_raw];
 
     public bool Equals(Float8E5M2 other) => _raw == other._raw;
     public override bool Equals(object? obj) => obj is Float8E5M2 o && Equals(o);

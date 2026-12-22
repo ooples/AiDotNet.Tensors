@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO;
 using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
@@ -181,7 +182,8 @@ internal static class TensorTableWriter
     }
 
     /// <summary>
-    /// Writes the raw element data of a tensor as a contiguous byte block.
+    /// Writes the raw element data of a tensor as a contiguous byte block
+    /// without allocating an intermediate full-tensor byte array.
     /// </summary>
     private static void WriteRawElements<T>(BinaryWriter writer, Tensor<T> tensor)
     {
@@ -190,11 +192,56 @@ internal static class TensorTableWriter
             ? tensor
             : tensor.Contiguous();
 
+        int elementCount = contiguous.Length;
+        int byteCount = checked(elementCount * Marshal.SizeOf<T>());
+        if (byteCount == 0) return;
+
         using var dataLease = contiguous.LeaseReadMemory();
         var data = ReadOnlyKernelArray.Of(dataLease.Memory);
-        int byteCount = contiguous.Length * Marshal.SizeOf<T>();
-        var bytes = new byte[byteCount];
-        Buffer.BlockCopy(data, 0, bytes, 0, byteCount);
-        writer.Write(bytes);
+
+#if NET5_0_OR_GREATER
+        if (TryAsReadOnlyBytes(data, elementCount, out var srcBytes))
+        {
+            writer.Write(srcBytes);
+            return;
+        }
+#endif
+
+        int chunkLen = Math.Min(byteCount, 65536);
+        byte[] chunk = ArrayPool<byte>.Shared.Rent(chunkLen);
+        try
+        {
+            int off = 0;
+            while (off < byteCount)
+            {
+                int n = Math.Min(chunkLen, byteCount - off);
+                Buffer.BlockCopy(data, off, chunk, 0, n);
+                writer.Write(chunk, 0, n);
+                off += n;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk);
+        }
     }
+
+#if NET5_0_OR_GREATER
+    private static bool TryAsReadOnlyBytes<T>([ReadOnlyOperand] T[] data, int elementCount, out ReadOnlySpan<byte> bytes)
+    {
+        if (typeof(T) == typeof(float))  { bytes = MemoryMarshal.AsBytes(new ReadOnlySpan<float>((float[])(object)data, 0, elementCount)); return true; }
+        if (typeof(T) == typeof(double)) { bytes = MemoryMarshal.AsBytes(new ReadOnlySpan<double>((double[])(object)data, 0, elementCount)); return true; }
+        if (typeof(T) == typeof(int))    { bytes = MemoryMarshal.AsBytes(new ReadOnlySpan<int>((int[])(object)data, 0, elementCount)); return true; }
+        if (typeof(T) == typeof(long))   { bytes = MemoryMarshal.AsBytes(new ReadOnlySpan<long>((long[])(object)data, 0, elementCount)); return true; }
+        if (typeof(T) == typeof(short))  { bytes = MemoryMarshal.AsBytes(new ReadOnlySpan<short>((short[])(object)data, 0, elementCount)); return true; }
+        if (typeof(T) == typeof(byte))   { bytes = new ReadOnlySpan<byte>((byte[])(object)data, 0, elementCount); return true; }
+        if (typeof(T) == typeof(sbyte))  { bytes = MemoryMarshal.AsBytes(new ReadOnlySpan<sbyte>((sbyte[])(object)data, 0, elementCount)); return true; }
+        if (typeof(T) == typeof(uint))   { bytes = MemoryMarshal.AsBytes(new ReadOnlySpan<uint>((uint[])(object)data, 0, elementCount)); return true; }
+        if (typeof(T) == typeof(ulong))  { bytes = MemoryMarshal.AsBytes(new ReadOnlySpan<ulong>((ulong[])(object)data, 0, elementCount)); return true; }
+        if (typeof(T) == typeof(ushort)) { bytes = MemoryMarshal.AsBytes(new ReadOnlySpan<ushort>((ushort[])(object)data, 0, elementCount)); return true; }
+        if (typeof(T) == typeof(bool))   { bytes = MemoryMarshal.AsBytes(new ReadOnlySpan<bool>((bool[])(object)data, 0, elementCount)); return true; }
+        bytes = default;
+        return false;
+    }
+#endif
 }

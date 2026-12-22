@@ -44,9 +44,17 @@ public sealed class ExpandingDistribution : DistributionBase
     {
         int baseLen = perBaseBatch.Length;
         int rep = RepeatFactor;
-        var dst = new float[baseLen * rep];
-        for (int r = 0; r < rep; r++)
-            Array.Copy(perBaseBatch, 0, dst, r * baseLen, baseLen);
+        int total = baseLen * rep;
+        var dst = new float[total];
+        if (total == 0) return dst;
+        Array.Copy(perBaseBatch, 0, dst, 0, baseLen);
+        int filled = baseLen;
+        while (filled < total)
+        {
+            int copy = Math.Min(filled, total - filled);
+            Array.Copy(dst, 0, dst, filled, copy);
+            filled += copy;
+        }
         return dst;
     }
 
@@ -82,23 +90,18 @@ public sealed class ExpandingDistribution : DistributionBase
     public override float[] LogProb(float[] value)
     {
         EnsureValueShape(value);
-        // Reduce the expanded value back to base shape by summing matching slices? No — log_prob
-        // is per batch element. We pull the first base.BatchSize·EventSize entries to evaluate,
-        // then replicate. This matches PyTorch's expand semantics where the parameters are shared.
-        int baseLen = Base.BatchSize * Base.EventSize;
-        var slice = new float[baseLen];
-        Array.Copy(value, 0, slice, 0, baseLen);
-        var lpBase = Base.LogProb(slice);
-        var lp = new float[BatchSize];
         int rep = RepeatFactor;
+        if (rep == 1) return Base.LogProb(value);
+
+        int baseBatch = Base.BatchSize;
+        int baseLen = baseBatch * Base.EventSize;
+        var slice = new float[baseLen];
+        var lp = new float[BatchSize];
         for (int r = 0; r < rep; r++)
-            Array.Copy(lpBase, 0, lp, r * Base.BatchSize, Base.BatchSize);
-        // For repeats r > 0, recompute against the corresponding value slice for correctness.
-        for (int r = 1; r < rep; r++)
         {
             Array.Copy(value, r * baseLen, slice, 0, baseLen);
             var lpr = Base.LogProb(slice);
-            Array.Copy(lpr, 0, lp, r * Base.BatchSize, Base.BatchSize);
+            Array.Copy(lpr, 0, lp, r * baseBatch, baseBatch);
         }
         return lp;
     }

@@ -38,6 +38,80 @@ public static class EinsumPathOptimizer
     /// </summary>
     internal const char EllipsisMarker = '@';
 
+    private const int BitTableSize = 53;
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static int TryLabelToBit(char c)
+    {
+        if (c >= 'a' && c <= 'z') return c - 'a';
+        if (c >= 'A' && c <= 'Z') return 26 + (c - 'A');
+        if (c == EllipsisMarker) return 52;
+        return -1;
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static char BitToLabel(int bit)
+    {
+        if (bit < 26) return (char)('a' + bit);
+        if (bit < 52) return (char)('A' + (bit - 26));
+        return EllipsisMarker;
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static int PopCount64(ulong v)
+    {
+#if NET5_0_OR_GREATER
+        return System.Numerics.BitOperations.PopCount(v);
+#else
+        v -= (v >> 1) & 0x5555555555555555UL;
+        v = (v & 0x3333333333333333UL) + ((v >> 2) & 0x3333333333333333UL);
+        return (int)((((v + (v >> 4)) & 0x0F0F0F0F0F0F0F0FUL) * 0x0101010101010101UL) >> 56);
+#endif
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static int TrailingZeroCount64(ulong v)
+    {
+#if NET5_0_OR_GREATER
+        return System.Numerics.BitOperations.TrailingZeroCount(v);
+#else
+        int count = 0;
+        while ((v & 1UL) == 0UL) { v >>= 1; count++; }
+        return count;
+#endif
+    }
+
+    private static char[] MaskToLabels(ulong mask)
+    {
+        int count = PopCount64(mask);
+        if (count == 0) return Array.Empty<char>();
+        var arr = new char[count];
+        int idx = 0;
+        while (mask != 0UL)
+        {
+            int bit = TrailingZeroCount64(mask);
+            arr[idx++] = BitToLabel(bit);
+            mask &= mask - 1UL;
+        }
+        return arr;
+    }
+
+    private static long ProductOfMaskSizes(ulong mask, ReadOnlySpan<long> bitSizes)
+    {
+        // An empty dimension makes the product zero whatever the others are; find it before the checked
+        // multiply, which would otherwise overflow on large sizes visited earlier.
+        for (ulong m = mask; m != 0UL; m &= m - 1UL)
+            if (bitSizes[TrailingZeroCount64(m)] == 0L) return 0L;
+        long p = 1L;
+        while (mask != 0UL)
+        {
+            int bit = TrailingZeroCount64(mask);
+            p = checked(p * bitSizes[bit]);
+            mask &= mask - 1UL;
+        }
+        return p;
+    }
+
     /// <summary>
     /// Greedy contraction order: at each step, pick the pair whose combined
     /// intermediate has the smallest size, with ties broken by "most labels
@@ -47,18 +121,146 @@ public static class EinsumPathOptimizer
     {
         if (binding is null) throw new ArgumentNullException(nameof(binding));
         var eq = binding.Equation;
+        int opCount = eq.Operands.Count;
 
-        // Build per-label size table, including the ellipsis marker.
+        // Zero- or one-operand case: no pairwise contractions needed.
+        if (opCount <= 1)
+            return new EinsumPath(
+                Array.Empty<EinsumPathStep>(),
+                0,
+                new EinsumContractionOrder(Array.Empty<EinsumContractionPair>()),
+                EinsumPathStrategy.Greedy);
+
+        // Bitmask fast path: all ASCII-letter labels + '@' fit in 53 bits of a single ulong,
+        // eliminating O(n^3) HashSet<char> and Dictionary<char, long> allocations.
+        Span<long> bitSizes = stackalloc long[BitTableSize];
+        bool canUseBitmask = true;
+        foreach (var kv in binding.LabelSizes)
+        {
+            int bit = TryLabelToBit(kv.Key);
+            if (bit < 0) { canUseBitmask = false; break; }
+            bitSizes[bit] = kv.Value;
+        }
+        if (canUseBitmask && eq.HasEllipsis)
+        {
+            long batchProduct = 1L;
+            foreach (var d in binding.BatchDims) batchProduct = checked(batchProduct * d);
+            bitSizes[52] = batchProduct;
+        }
+
+        if (canUseBitmask)
+        {
+            Span<ulong> liveMasks = opCount <= 64 ? stackalloc ulong[opCount] : new ulong[opCount];
+            for (int i = 0; i < opCount; i++)
+            {
+                var op = eq.Operands[i];
+                ulong m = 0UL;
+                var labels = op.Labels;
+                for (int c = 0; c < labels.Count; c++)
+                {
+                    int bit = TryLabelToBit(labels[c]);
+                    if (bit < 0) { canUseBitmask = false; break; }
+                    m |= 1UL << bit;
+                }
+                if (!canUseBitmask) break;
+                if (op.HasEllipsis) m |= 1UL << 52;
+                liveMasks[i] = m;
+            }
+
+            ulong outputMask = 0UL;
+            if (canUseBitmask)
+            {
+                var outLabels = eq.Output.Labels;
+                for (int c = 0; c < outLabels.Count; c++)
+                {
+                    int bit = TryLabelToBit(outLabels[c]);
+                    if (bit < 0) { canUseBitmask = false; break; }
+                    outputMask |= 1UL << bit;
+                }
+                if (eq.Output.HasEllipsis) outputMask |= 1UL << 52;
+            }
+
+            if (canUseBitmask)
+            {
+                int liveCount = opCount;
+                var stepsArr = new EinsumPathStep[opCount - 1];
+                var choicesArr = new EinsumContractionPair[opCount - 1];
+                long totalFlops = 0L;
+
+                for (int stepIdx = 0; stepIdx < opCount - 1; stepIdx++)
+                {
+                    int bestI = -1;
+                    int bestJ = -1;
+                    ulong bestResultMask = 0UL;
+                    long bestCost = long.MaxValue;
+                    int bestRemoved = -1;
+
+                    for (int i = 0; i < liveCount - 1; i++)
+                    {
+                        ulong maskI = liveMasks[i];
+                        for (int j = i + 1; j < liveCount; j++)
+                        {
+                            ulong combined = maskI | liveMasks[j];
+                            ulong needed = outputMask;
+                            for (int k = 0; k < liveCount; k++)
+                            {
+                                if (k == i || k == j) continue;
+                                needed |= liveMasks[k];
+                            }
+
+                            ulong resultMask = combined & needed;
+                            int removed = PopCount64(combined ^ resultMask);
+                            long cost = checked(2L * ProductOfMaskSizes(combined, bitSizes));
+
+                            if (cost < bestCost || (cost == bestCost && removed > bestRemoved))
+                            {
+                                bestI = i;
+                                bestJ = j;
+                                bestResultMask = resultMask;
+                                bestCost = cost;
+                                bestRemoved = removed;
+                            }
+                        }
+                    }
+
+                    if (bestI < 0)
+                        throw new InvalidOperationException(
+                            "Greedy einsum planning failed to select a contraction pair.");
+
+                    ulong contractedMask = (liveMasks[bestI] | liveMasks[bestJ]) & ~bestResultMask;
+                    stepsArr[stepIdx] = new EinsumPathStep(
+                        leftIndex: bestI,
+                        rightIndex: bestJ,
+                        resultLabels: MaskToLabels(bestResultMask),
+                        contractedLabels: MaskToLabels(contractedMask),
+                        estimatedFlops: bestCost);
+                    choicesArr[stepIdx] = new EinsumContractionPair(bestI, bestJ);
+                    totalFlops = checked(totalFlops + bestCost);
+
+                    // Remove bestJ then bestI, then append bestResultMask.
+                    for (int k = bestJ; k < liveCount - 1; k++) liveMasks[k] = liveMasks[k + 1];
+                    liveCount--;
+                    for (int k = bestI; k < liveCount - 1; k++) liveMasks[k] = liveMasks[k + 1];
+                    liveMasks[liveCount - 1] = bestResultMask;
+                }
+
+                return new EinsumPath(
+                    stepsArr,
+                    totalFlops,
+                    new EinsumContractionOrder(choicesArr),
+                    EinsumPathStrategy.Greedy);
+            }
+        }
+
+        // General fallback for non-ASCII labels (unreachable under standard parser).
         var sizes = new Dictionary<char, long>(binding.LabelSizes.Count + 1);
         foreach (var kv in binding.LabelSizes) sizes[kv.Key] = kv.Value;
-        long batchProduct = 1L;
-        foreach (var d in binding.BatchDims) batchProduct = checked(batchProduct * d);
-        if (eq.HasEllipsis) sizes[EllipsisMarker] = batchProduct;
+        long fbBatchProduct = 1L;
+        foreach (var d in binding.BatchDims) fbBatchProduct = checked(fbBatchProduct * d);
+        if (eq.HasEllipsis) sizes[EllipsisMarker] = fbBatchProduct;
 
-        // Build the starting "live" operand-label sets. Each live entry is
-        // the set of labels currently represented by that tensor.
-        var live = new List<HashSet<char>>(eq.Operands.Count);
-        for (int i = 0; i < eq.Operands.Count; i++)
+        var live = new List<HashSet<char>>(opCount);
+        for (int i = 0; i < opCount; i++)
         {
             var op = eq.Operands[i];
             var set = new HashSet<char>(op.Labels);
@@ -66,17 +268,8 @@ public static class EinsumPathOptimizer
             live.Add(set);
         }
 
-        // Labels that must survive to the output.
         var outputSet = new HashSet<char>(eq.Output.Labels);
         if (eq.Output.HasEllipsis) outputSet.Add(EllipsisMarker);
-
-        // Zero- or one-operand case: no pairwise contractions needed.
-        if (live.Count <= 1)
-            return new EinsumPath(
-                Array.Empty<EinsumPathStep>(),
-                0,
-                new EinsumContractionOrder(Array.Empty<EinsumContractionPair>()),
-                EinsumPathStrategy.Greedy);
 
         var steps = new List<EinsumPathStep>(live.Count - 1);
         var choices = new List<EinsumContractionPair>(live.Count - 1);
@@ -93,12 +286,9 @@ public static class EinsumPathOptimizer
             for (int i = 0; i < live.Count - 1; i++)
                 for (int j = i + 1; j < live.Count; j++)
                 {
-                    // Combined labels of the pair.
                     var combined = new HashSet<char>(live[i]);
                     combined.UnionWith(live[j]);
 
-                    // Labels still needed downstream (present in any other live
-                    // operand or in the output).
                     var needed = new HashSet<char>(outputSet);
                     for (int k = 0; k < live.Count; k++)
                     {
@@ -106,17 +296,12 @@ public static class EinsumPathOptimizer
                         needed.UnionWith(live[k]);
                     }
 
-                    // Result labels = combined ∩ needed. Labels removed by this
-                    // step = combined − result.
                     var resultLabels = new HashSet<char>(combined);
                     resultLabels.IntersectWith(needed);
 
                     int removed = combined.Count - resultLabels.Count;
                     long cost = checked(2L * ProductOfSizes(combined, sizes));
 
-                    // Greedy objective (opt_einsum-style):
-                    //   primary: minimise cost
-                    //   tiebreak: maximise 'removed'
                     if (cost < bestCost || (cost == bestCost && removed > bestRemoved))
                     {
                         bestI = i;
@@ -130,7 +315,6 @@ public static class EinsumPathOptimizer
             HashSet<char> selectedResult = bestResult ?? throw new InvalidOperationException(
                 "Greedy einsum planning failed to select a contraction pair.");
 
-            // Labels contracted (summed) by this step = combined − result.
             var contracted = new HashSet<char>(live[bestI]);
             contracted.UnionWith(live[bestJ]);
             contracted.ExceptWith(selectedResult);
@@ -145,8 +329,6 @@ public static class EinsumPathOptimizer
             choices.Add(new EinsumContractionPair(bestI, bestJ));
             total = checked(total + bestCost);
 
-            // Replace the pair with the intermediate.
-            // Remove higher index first so lower-index removal does not shift.
             live.RemoveAt(bestJ);
             live.RemoveAt(bestI);
             live.Add(selectedResult);

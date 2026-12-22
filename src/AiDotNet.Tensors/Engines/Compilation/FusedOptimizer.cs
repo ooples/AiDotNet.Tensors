@@ -1640,7 +1640,31 @@ internal static class FusedOptimizer
         float* param, float* grad, float* v, float* gradAvg, int length,
         float lr, float rho, float eps)
     {
-        for (int i = 0; i < length; i++)
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (Fma.IsSupported && length >= 8)
+        {
+            var vRho = Vector256.Create(rho);
+            var v1mRho = Vector256.Create(1f - rho);
+            var vNegLr = Vector256.Create(-lr);
+            var vEps = Vector256.Create(eps);
+            var vZero = Vector256<float>.Zero;
+            int simdLen = length & ~7;
+            for (; i < simdLen; i += 8)
+            {
+                var g = Avx.LoadVector256(grad + i);
+                // ((1-rho)*g)*g, the scalar tail's order: squaring g first overflows a decade sooner.
+                var vNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(v + i), Avx.Multiply(Avx.Multiply(v1mRho, g), g));
+                Avx.Store(v + i, vNew);
+                var gAvgNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(gradAvg + i), Avx.Multiply(v1mRho, g));
+                Avx.Store(gradAvg + i, gAvgNew);
+                var variance = Avx.Max(Fma.MultiplyAddNegated(gAvgNew, gAvgNew, vNew), vZero);
+                var update = Avx.Divide(g, Avx.Add(Avx.Sqrt(variance), vEps));
+                Avx.Store(param + i, Fma.MultiplyAdd(vNegLr, update, Avx.LoadVector256(param + i)));
+            }
+        }
+#endif
+        for (; i < length; i++)
         {
             v[i] = rho * v[i] + (1f - rho) * grad[i] * grad[i];
             gradAvg[i] = rho * gradAvg[i] + (1f - rho) * grad[i];
@@ -2941,7 +2965,51 @@ internal static class FusedOptimizer
         float* param, float* grad, float* prevGrad, float* stepSize, int length,
         float etaPlus, float etaMinus, float stepMin, float stepMax)
     {
-        for (int i = 0; i < length; i++)
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (Avx.IsSupported && length >= 8)
+        {
+            var vZero = Vector256<float>.Zero;
+            var vOne = Vector256.Create(1f);
+            var vNegOne = Vector256.Create(-1f);
+            var vEtaPlus = Vector256.Create(etaPlus);
+            var vEtaMinus = Vector256.Create(etaMinus);
+            var vStepMin = Vector256.Create(stepMin);
+            var vStepMax = Vector256.Create(stepMax);
+            int simdLen = length & ~7;
+            for (; i < simdLen; i += 8)
+            {
+                var gPrev = Avx.LoadVector256(prevGrad + i);
+                var g = Avx.LoadVector256(grad + i);
+                var step = Avx.LoadVector256(stepSize + i);
+                var prod = Avx.Multiply(gPrev, g);
+
+                var posMask = Avx.Compare(prod, vZero, FloatComparisonMode.OrderedGreaterThanNonSignaling);
+                var negMask = Avx.Compare(prod, vZero, FloatComparisonMode.OrderedLessThanNonSignaling);
+
+                var stepInc = Avx.Min(Avx.Multiply(step, vEtaPlus), vStepMax);
+                var stepDec = Avx.Max(Avx.Multiply(step, vEtaMinus), vStepMin);
+                var newStep = Avx.BlendVariable(step, stepInc, posMask);
+                newStep = Avx.BlendVariable(newStep, stepDec, negMask);
+                Avx.Store(stepSize + i, newStep);
+
+                // sign(g): +1 where g>0, -1 where g<0, 0 where g==0
+                var gPos = Avx.Compare(g, vZero, FloatComparisonMode.OrderedGreaterThanNonSignaling);
+                var gNeg = Avx.Compare(g, vZero, FloatComparisonMode.OrderedLessThanNonSignaling);
+                var signG = Avx.BlendVariable(vZero, vOne, gPos);
+                signG = Avx.BlendVariable(signG, vNegOne, gNeg);
+
+                // Update param where prod >= 0 (i.e. not negMask); skip where negMask
+                var p = Avx.LoadVector256(param + i);
+                var pUpdated = Avx.Subtract(p, Avx.Multiply(signG, newStep));
+                Avx.Store(param + i, Avx.BlendVariable(pUpdated, p, negMask));
+
+                // Reset prevGrad to 0 where negMask, else g
+                Avx.Store(prevGrad + i, Avx.BlendVariable(g, vZero, negMask));
+            }
+        }
+#endif
+        for (; i < length; i++)
         {
             float gPrev = prevGrad[i];
             float g = grad[i];
@@ -2970,8 +3038,8 @@ internal static class FusedOptimizer
     }
 
     /// <summary>AVX2 FTRL: Follow The Regularized Leader.
-    /// Partial vectorization: n accumulation and z update use FMA,
-    /// soft-thresholding uses SIMD compare+blend for branchless L1 proximal.</summary>
+    /// Full SIMD vectorization via Avx.Sqrt when lrPower == -0.5f (the standard FTRL default);
+    /// deduplicated MathF.Pow for general lrPower.</summary>
     [MethodImpl(HotInline)]
     internal static unsafe void FTRLUpdateSimd(
         float* param, float* grad, float* z, float* n, int length,
@@ -2988,55 +3056,90 @@ internal static class FusedOptimizer
             var absMask = Vector256.Create(0x7FFFFFFFu).AsSingle();
             int simdLen = length & ~7;
 
-            // Scratch buffers outside the loop to avoid stackalloc-in-loop warning
-            var sigmaArr = stackalloc float[8];
-            var nNewArr = stackalloc float[8];
-            var nOldArr = stackalloc float[8];
-            var denomArr = stackalloc float[8];
-
-            for (; i < simdLen; i += 8)
+            if (lrPower == -0.5f)
             {
-                var g = Avx.LoadVector256(grad + i);
-                var nOld = Avx.LoadVector256(n + i);
-                var nNew = Fma.MultiplyAdd(g, g, nOld);
-                Avx.Store(n + i, nNew);
+                // Standard FTRL default (-lrPower == 0.5f -> sqrt): 100% pure AVX2+FMA, zero scalar Pow calls
+                var vInvLr = Vector256.Create(1f / lr);
+                var vBeta = Vector256.Create(beta);
+                var vL2 = Vector256.Create(l2Reg);
+                for (; i < simdLen; i += 8)
+                {
+                    var g = Avx.LoadVector256(grad + i);
+                    var nOld = Avx.LoadVector256(n + i);
+                    var nNew = Fma.MultiplyAdd(g, g, nOld);
+                    Avx.Store(n + i, nNew);
 
-                // sigma = (pow(nNew, -lrPower) - pow(nOld, -lrPower)) / lr
-                // General case: compute per-element (pow has no SIMD intrinsic)
-                Avx.Store(nNewArr, nNew);
-                Avx.Store(nOldArr, nOld);
-                for (int j = 0; j < 8; j++)
-                    sigmaArr[j] = (MathF.Pow(nNewArr[j], -lrPower) - MathF.Pow(nOldArr[j], -lrPower)) / lr;
-                var sigma = Avx.LoadVector256(sigmaArr);
+                    var sqrtNew = Avx.Sqrt(nNew);
+                    var sqrtOld = Avx.Sqrt(nOld);
+                    var sigma = Avx.Multiply(Avx.Subtract(sqrtNew, sqrtOld), vInvLr);
 
-                // z += g - sigma * param
-                var p = Avx.LoadVector256(param + i);
-                var zOld = Avx.LoadVector256(z + i);
-                var zNew = Avx.Add(zOld, Avx.Subtract(g, Avx.Multiply(sigma, p)));
-                Avx.Store(z + i, zNew);
+                    var p = Avx.LoadVector256(param + i);
+                    var zOld = Avx.LoadVector256(z + i);
+                    var zNew = Avx.Add(zOld, Fma.MultiplyAddNegated(sigma, p, g));
+                    Avx.Store(z + i, zNew);
 
-                // Soft-thresholding: branchless via SIMD compare+blend
-                var absZ = Avx.And(zNew, absMask);
-                var belowThreshold = Avx.Compare(absZ, vL1, FloatComparisonMode.OrderedLessThanOrEqualSignaling);
+                    var absZ = Avx.And(zNew, absMask);
+                    var belowThreshold = Avx.Compare(absZ, vL1, FloatComparisonMode.OrderedLessThanOrEqualSignaling);
 
-                // sign(z): +1 where z>0, -1 where z<0
-                var posM = Avx.Compare(zNew, vZero, FloatComparisonMode.OrderedGreaterThanSignaling);
-                var negM = Avx.Compare(zNew, vZero, FloatComparisonMode.OrderedLessThanSignaling);
-                var signZ = Avx.BlendVariable(vZero, vOne, posM);
-                signZ = Avx.BlendVariable(signZ, vNegOne, negM);
+                    var posM = Avx.Compare(zNew, vZero, FloatComparisonMode.OrderedGreaterThanSignaling);
+                    var negM = Avx.Compare(zNew, vZero, FloatComparisonMode.OrderedLessThanSignaling);
+                    var signZ = Avx.BlendVariable(vZero, vOne, posM);
+                    signZ = Avx.BlendVariable(signZ, vNegOne, negM);
 
-                // denom = pow(nNew, -lrPower)/lr + l2Reg
-                for (int j = 0; j < 8; j++)
-                    denomArr[j] = (beta + MathF.Pow(nNewArr[j], -lrPower)) / lr + l2Reg;
-                var denom = Avx.LoadVector256(denomArr);
+                    var denom = Fma.MultiplyAdd(Avx.Add(vBeta, sqrtNew), vInvLr, vL2);
+                    var numerator = Fma.MultiplyAddNegated(signZ, vL1, zNew);
+                    var result = Avx.Subtract(vZero, Avx.Divide(numerator, denom));
+                    result = Avx.BlendVariable(result, vZero, belowThreshold);
+                    Avx.Store(param + i, result);
+                }
+            }
+            else
+            {
+                // General lrPower: cache pow(nNew, -lrPower) once per element instead of computing twice
+                var sigmaArr = stackalloc float[8];
+                var nNewArr = stackalloc float[8];
+                var nOldArr = stackalloc float[8];
+                var denomArr = stackalloc float[8];
+                float negPower = -lrPower;
+                float invLr = 1f / lr;
 
-                // result = -(z - sign*l1Reg) / denom
-                var numerator = Avx.Subtract(zNew, Avx.Multiply(signZ, vL1));
-                var result = Avx.Subtract(vZero, Avx.Divide(numerator, denom));
+                for (; i < simdLen; i += 8)
+                {
+                    var g = Avx.LoadVector256(grad + i);
+                    var nOld = Avx.LoadVector256(n + i);
+                    var nNew = Fma.MultiplyAdd(g, g, nOld);
+                    Avx.Store(n + i, nNew);
 
-                // Blend: zero where |z| <= l1Reg, result otherwise
-                result = Avx.BlendVariable(result, vZero, belowThreshold);
-                Avx.Store(param + i, result);
+                    Avx.Store(nNewArr, nNew);
+                    Avx.Store(nOldArr, nOld);
+                    for (int j = 0; j < 8; j++)
+                    {
+                        float powNew = MathF.Pow(nNewArr[j], negPower);
+                        float powOld = MathF.Pow(nOldArr[j], negPower);
+                        sigmaArr[j] = (powNew - powOld) * invLr;
+                        denomArr[j] = (beta + powNew) * invLr + l2Reg;
+                    }
+                    var sigma = Avx.LoadVector256(sigmaArr);
+                    var denom = Avx.LoadVector256(denomArr);
+
+                    var p = Avx.LoadVector256(param + i);
+                    var zOld = Avx.LoadVector256(z + i);
+                    var zNew = Avx.Add(zOld, Fma.MultiplyAddNegated(sigma, p, g));
+                    Avx.Store(z + i, zNew);
+
+                    var absZ = Avx.And(zNew, absMask);
+                    var belowThreshold = Avx.Compare(absZ, vL1, FloatComparisonMode.OrderedLessThanOrEqualSignaling);
+
+                    var posM = Avx.Compare(zNew, vZero, FloatComparisonMode.OrderedGreaterThanSignaling);
+                    var negM = Avx.Compare(zNew, vZero, FloatComparisonMode.OrderedLessThanSignaling);
+                    var signZ = Avx.BlendVariable(vZero, vOne, posM);
+                    signZ = Avx.BlendVariable(signZ, vNegOne, negM);
+
+                    var numerator = Fma.MultiplyAddNegated(signZ, vL1, zNew);
+                    var result = Avx.Subtract(vZero, Avx.Divide(numerator, denom));
+                    result = Avx.BlendVariable(result, vZero, belowThreshold);
+                    Avx.Store(param + i, result);
+                }
             }
         }
 #endif
@@ -3045,7 +3148,9 @@ internal static class FusedOptimizer
             float g = grad[i];
             float nOld = n[i];
             n[i] += g * g;
-            float sigma = (MathF.Pow(n[i], -lrPower) - MathF.Pow(nOld, -lrPower)) / lr;
+            float powNew = lrPower == -0.5f ? MathF.Sqrt(n[i]) : MathF.Pow(n[i], -lrPower);
+            float powOld = lrPower == -0.5f ? MathF.Sqrt(nOld) : MathF.Pow(nOld, -lrPower);
+            float sigma = (powNew - powOld) / lr;
             z[i] += g - sigma * param[i];
 
             // Soft-thresholding with L1
@@ -3054,7 +3159,7 @@ internal static class FusedOptimizer
             else
             {
                 float sign = z[i] > 0f ? 1f : -1f;
-                param[i] = -(z[i] - sign * l1Reg) / ((beta + MathF.Pow(n[i], -lrPower)) / lr + l2Reg);
+                param[i] = -(z[i] - sign * l1Reg) / ((beta + powNew) / lr + l2Reg);
             }
         }
     }

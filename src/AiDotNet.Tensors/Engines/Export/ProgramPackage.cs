@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -60,10 +62,22 @@ public sealed class CompiledTarget
     /// <summary>Size of the stored plan in bytes.</summary>
     public int SizeInBytes => Payload.Length;
 
-    internal bool Matches(string device, string fingerprint, string elementType, int[][] shapes, ulong programHash) =>
-        Device == device && HardwareFingerprint == fingerprint && ElementType == elementType && ProgramHash == programHash
-        && PlanFormatVersion == PlanFormatConstants.CurrentFormatVersion && CodecVersion == PlanFormatConstants.TensorCodecVersion
-        && InputShapes.Count == shapes.Length && InputShapes.Zip(shapes, (a, b) => a.SequenceEqual(b)).All(x => x);
+    internal bool Matches(string device, string fingerprint, string elementType, int[][] shapes, ulong programHash)
+    {
+        if (Device != device || HardwareFingerprint != fingerprint || ElementType != elementType || ProgramHash != programHash
+            || PlanFormatVersion != PlanFormatConstants.CurrentFormatVersion || CodecVersion != PlanFormatConstants.TensorCodecVersion
+            || InputShapes.Count != shapes.Length)
+            return false;
+        for (int i = 0; i < shapes.Length; i++)
+        {
+            var a = InputShapes[i];
+            var b = shapes[i];
+            if (a.Length != b.Length) return false;
+            for (int j = 0; j < a.Length; j++)
+                if (a[j] != b[j]) return false;
+        }
+        return true;
+    }
 }
 
 /// <summary>Options for <see cref="ProgramPackage.Load(Stream, ProgramLoadOptions?)"/>.</summary>
@@ -192,8 +206,8 @@ public sealed class ProgramPackage
             foreach (var d in shape) w.Write(d);
         }
         w.Flush();
-        var bytes = ms.ToArray();
-        return XXHash64.Compute(bytes, 0, bytes.Length);
+        int len = (int)ms.Length;
+        return len > 0 ? XXHash64.Compute(ms.GetBuffer(), 0, len) : XXHash64.Compute(Array.Empty<byte>(), 0, 0);
     }
 
     /// <summary>
@@ -777,9 +791,8 @@ public sealed class ProgramPackage
     public void Save(Stream stream, bool includeParameterValues)
     {
         if (stream is null) throw new ArgumentNullException(nameof(stream));
-        byte[] body;
-        using (var ms = new MemoryStream())
-        using (var w = new BinaryWriter(ms, Encoding.UTF8))
+        using var ms = new MemoryStream(4096);
+        using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
         {
             w.Write(ProgramSerializer.Magic);
             w.Write(ProgramSerializer.Version);
@@ -788,13 +801,21 @@ public sealed class ProgramPackage
             WriteSection(w, ProgramSerializer.SectionTensors, ProgramSerializer.WriteTensors(
                 includeParameterValues ? Program.StoredForSave() : Program.Stored,
                 includeParameterValues ? null : new HashSet<int>(Program.ParameterIds)));
-            foreach (var t in Targets) WriteSection(w, ProgramSerializer.SectionCompiled, WriteTarget(t));
+            foreach (var t in Targets) WriteTargetSection(w, t);
             w.Flush();
-            body = ms.ToArray();
         }
-        ulong hash = XXHash64.Compute(body, 0, body.Length);
-        stream.Write(body, 0, body.Length);
-        stream.Write(BitConverter.GetBytes(hash), 0, 8);
+        int bodyLen = (int)ms.Length;
+        ulong hash = bodyLen > 0 ? XXHash64.Compute(ms.GetBuffer(), 0, bodyLen) : XXHash64.Compute(Array.Empty<byte>(), 0, 0);
+        ms.WriteTo(stream);
+#if NET5_0_OR_GREATER
+        Span<byte> hashBuf = stackalloc byte[8];
+        BinaryPrimitives.WriteUInt64LittleEndian(hashBuf, hash);
+        stream.Write(hashBuf);
+#else
+        var hashBuf = new byte[8];
+        BinaryPrimitives.WriteUInt64LittleEndian(hashBuf, hash);
+        stream.Write(hashBuf, 0, 8);
+#endif
         IsDirty = false;
     }
 
@@ -833,21 +854,63 @@ public sealed class ProgramPackage
     {
         if (stream is null) throw new ArgumentNullException(nameof(stream));
         options ??= new ProgramLoadOptions();
+
         byte[] all;
-        using (var ms = new MemoryStream())
+        int baseOffset = 0;
+        int totalLength;
+        byte[]? rented = null;
+        MemoryStream? fallbackMs = null;
+
+        if (stream is MemoryStream existingMs && existingMs.TryGetBuffer(out var seg) && seg.Array is not null)
         {
-            var buffer = new byte[81920];
-            int n;
-            while ((n = stream.Read(buffer, 0, buffer.Length)) > 0)
-            {
-                if (ms.Length + n > options.MaxBytes) throw new ProgramFormatException($"The program file exceeds {options.MaxBytes} bytes.");
-                ms.Write(buffer, 0, n);
-            }
-            all = ms.ToArray();
+            long rem = existingMs.Length - existingMs.Position;
+            if (rem > options.MaxBytes) throw new ProgramFormatException($"The program file exceeds {options.MaxBytes} bytes.");
+            totalLength = (int)rem;
+            all = seg.Array;
+            baseOffset = seg.Offset + (int)existingMs.Position;
+            existingMs.Position = existingMs.Length;
         }
+        else if (stream.CanSeek)
+        {
+            long rem = stream.Length - stream.Position;
+            if (rem > options.MaxBytes) throw new ProgramFormatException($"The program file exceeds {options.MaxBytes} bytes.");
+            if (rem < 0 || rem > int.MaxValue) throw new ProgramFormatException($"The program file size {rem} is invalid.");
+            totalLength = (int)rem;
+            rented = ArrayPool<byte>.Shared.Rent(Math.Max(1, totalLength));
+            int off = 0;
+            while (off < totalLength)
+            {
+                int n = stream.Read(rented, off, totalLength - off);
+                if (n == 0) break;
+                off += n;
+            }
+            totalLength = off;
+            all = rented;
+        }
+        else
+        {
+            fallbackMs = new MemoryStream();
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(81920);
+            try
+            {
+                int n;
+                while ((n = stream.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    if (fallbackMs.Length + n > options.MaxBytes) throw new ProgramFormatException($"The program file exceeds {options.MaxBytes} bytes.");
+                    fallbackMs.Write(buffer, 0, n);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+            totalLength = (int)fallbackMs.Length;
+            all = totalLength > 0 ? fallbackMs.GetBuffer() : Array.Empty<byte>();
+        }
+
         try
         {
-            return Parse(all, options);
+            return Parse(all, baseOffset, totalLength, options);
         }
         catch (ProgramFormatException)
         {
@@ -859,16 +922,22 @@ public sealed class ProgramPackage
             // reported the same way, so callers handle one exception for every malformed input.
             throw new ProgramFormatException($"The program file is malformed: {ex.Message}", ex);
         }
+        finally
+        {
+            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+            fallbackMs?.Dispose();
+        }
     }
 
-    private static ProgramPackage Parse(byte[] all, ProgramLoadOptions options)
+    private static ProgramPackage Parse(byte[] all, int baseOffset, int totalLength, ProgramLoadOptions options)
     {
-        if (all.Length < 18) throw new ProgramFormatException("The file is too short to be a program package.");
-        ulong expected = BitConverter.ToUInt64(all, all.Length - 8);
-        if (XXHash64.Compute(all, 0, all.Length - 8) != expected) throw new ProgramFormatException("The program file checksum does not match (corrupt or modified).");
+        if (totalLength < 18) throw new ProgramFormatException("The file is too short to be a program package.");
+        ulong expected = BitConverter.ToUInt64(all, baseOffset + totalLength - 8);
+        int bodyLen = totalLength - 8;
+        if (XXHash64.Compute(all, baseOffset, bodyLen) != expected) throw new ProgramFormatException("The program file checksum does not match (corrupt or modified).");
 
-        var body = new byte[all.Length - 8];
-        Buffer.BlockCopy(all, 0, body, 0, body.Length);
+        var body = new byte[bodyLen];
+        Buffer.BlockCopy(all, baseOffset, body, 0, bodyLen);
         var r = new ProgramSerializer.Reader(body);
         if ((uint)r.Int() != ProgramSerializer.Magic) throw new ProgramFormatException("Not a program package (bad magic).");
         int containerVersion = (ushort)(r.Byte() | (r.Byte() << 8));
@@ -933,26 +1002,31 @@ public sealed class ProgramPackage
         w.Write(payload);
     }
 
-    private static byte[] WriteTarget(CompiledTarget t)
+    private static void WriteTargetSection(BinaryWriter dst, CompiledTarget t)
     {
-        using var ms = new MemoryStream();
-        using var w = new BinaryWriter(ms, Encoding.UTF8);
-        w.Write(t.Device);
-        w.Write(t.HardwareFingerprint);
-        w.Write(t.ElementType);
-        w.Write(t.InputShapes.Count);
-        foreach (var s in t.InputShapes)
+        using var ms = new MemoryStream(Math.Max(128, t.Payload.Length + 96));
+        using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
         {
-            w.Write(s.Length);
-            foreach (var d in s) w.Write(d);
+            w.Write(t.Device);
+            w.Write(t.HardwareFingerprint);
+            w.Write(t.ElementType);
+            w.Write(t.InputShapes.Count);
+            foreach (var s in t.InputShapes)
+            {
+                w.Write(s.Length);
+                foreach (var d in s) w.Write(d);
+            }
+            w.Write(t.PlanFormatVersion);
+            w.Write(t.CodecVersion);
+            w.Write(t.ProgramHash);
+            w.Write(t.Payload.Length);
+            w.Write(t.Payload);
+            w.Flush();
         }
-        w.Write(t.PlanFormatVersion);
-        w.Write(t.CodecVersion);
-        w.Write(t.ProgramHash);
-        w.Write(t.Payload.Length);
-        w.Write(t.Payload);
-        w.Flush();
-        return ms.ToArray();
+        int len = (int)ms.Length;
+        dst.Write(ProgramSerializer.SectionCompiled);
+        dst.Write(len);
+        dst.Write(ms.GetBuffer(), 0, len);
     }
 
     private static CompiledTarget ReadTarget(byte[] data)

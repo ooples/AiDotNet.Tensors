@@ -11,6 +11,9 @@ using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Interfaces;
 using AiDotNet.Tensors.LinearAlgebra;
 using AiDotNet.Tensors.NumericOperations;
+#if NET5_0_OR_GREATER
+using System.Runtime.Intrinsics;
+#endif
 
 namespace AiDotNet.Tensors.Engines;
 
@@ -639,7 +642,13 @@ public partial class CpuEngine
                 source.CopyTo(destination);
                 return;
             }
-            for (int i = 0; i < source.Length; i++) destination[i] = Round(source[i]);
+            if (format == ReducedPrecisionFormat.BFloat16)
+            {
+                RoundToBFloat16InFloat32(source, destination);
+                return;
+            }
+            for (int i = 0; i < source.Length; i++)
+                destination[i] = ReducedPrecisionGemm.HalfBitsToSingle(ReducedPrecisionGemm.ToHalfBits(source[i]));
             return;
         }
         for (int i = 0; i < input.Length; i++)
@@ -648,6 +657,47 @@ public partial class CpuEngine
         float Round(float value) => format == ReducedPrecisionFormat.BFloat16
             ? ReducedPrecisionGemm.BFloat16BitsToSingle(ReducedPrecisionGemm.ToBFloat16Bits(value))
             : ReducedPrecisionGemm.HalfBitsToSingle(ReducedPrecisionGemm.ToHalfBits(value));
+    }
+
+    private static void RoundToBFloat16InFloat32(ReadOnlySpan<float> source, Span<float> destination)
+    {
+        int len = source.Length;
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (System.Runtime.Intrinsics.X86.Avx2.IsSupported && len >= 8)
+        {
+            var v7FFF = System.Runtime.Intrinsics.Vector256.Create(0x7FFFu);
+            var vOne = System.Runtime.Intrinsics.Vector256.Create(1u);
+            var vUpperMask = System.Runtime.Intrinsics.Vector256.Create(0xFFFF0000u);
+            var vExpMask = System.Runtime.Intrinsics.Vector256.Create(0x7F800000u);
+            var vMantMask = System.Runtime.Intrinsics.Vector256.Create(0x007FFFFFu);
+            var vQuietBit = System.Runtime.Intrinsics.Vector256.Create(0x00400000u);
+            var vZero = System.Runtime.Intrinsics.Vector256<uint>.Zero;
+            ref float srcRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(source);
+            ref float dstRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(destination);
+            int simdLen = len & ~7;
+            for (; i < simdLen; i += 8)
+            {
+                var u = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref srcRef, (nuint)i).AsUInt32();
+                var lsb = System.Runtime.Intrinsics.X86.Avx2.And(System.Runtime.Intrinsics.X86.Avx2.ShiftRightLogical(u, 16), vOne);
+                var rounded = System.Runtime.Intrinsics.X86.Avx2.And(
+                    System.Runtime.Intrinsics.X86.Avx2.Add(u, System.Runtime.Intrinsics.X86.Avx2.Add(v7FFF, lsb)),
+                    vUpperMask);
+                // NaN check: exp == 0x7F800000 and mantissa != 0 -> preserve quiet NaN payload
+                var isExpAllOnes = System.Runtime.Intrinsics.X86.Avx2.CompareEqual(
+                    System.Runtime.Intrinsics.X86.Avx2.And(u, vExpMask), vExpMask);
+                var isMantZero = System.Runtime.Intrinsics.X86.Avx2.CompareEqual(
+                    System.Runtime.Intrinsics.X86.Avx2.And(u, vMantMask), vZero);
+                var isNan = System.Runtime.Intrinsics.X86.Avx2.AndNot(isMantZero, isExpAllOnes);
+                var nanVal = System.Runtime.Intrinsics.X86.Avx2.And(
+                    System.Runtime.Intrinsics.X86.Avx2.Or(u, vQuietBit), vUpperMask);
+                var result = System.Runtime.Intrinsics.X86.Avx2.BlendVariable(rounded.AsByte(), nanVal.AsByte(), isNan.AsByte()).AsSingle();
+                System.Runtime.Intrinsics.Vector256.StoreUnsafe(result, ref dstRef, (nuint)i);
+            }
+        }
+#endif
+        for (; i < len; i++)
+            destination[i] = ReducedPrecisionGemm.BFloat16BitsToSingle(ReducedPrecisionGemm.ToBFloat16Bits(source[i]));
     }
 
     private static void PassGradient(Tensor<float> grad, Tensor<float>[] inputs, Tensor<float> output,

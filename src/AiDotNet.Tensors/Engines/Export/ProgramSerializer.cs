@@ -54,8 +54,8 @@ internal static class ProgramSerializer
             WriteInts(w, v.Shape);
             w.Write(v.Name ?? "");
         }
-        WriteInts(w, p.Inputs.ToArray());
-        WriteInts(w, p.Outputs.ToArray());
+        WriteInts(w, p.Inputs);
+        WriteInts(w, p.Outputs);
         w.Write(p.Symbols.Count);
         foreach (var s in p.Symbols) w.Write(s);
         w.Write(p.InputDimensions.Count);
@@ -77,16 +77,17 @@ internal static class ProgramSerializer
                 w.Write((byte)a.Kind);
                 switch (a.Kind)
                 {
-                    case ProgramArgKind.Value or ProgramArgKind.ValueList: WriteInts(w, a.Values.ToArray()); break;
+                    case ProgramArgKind.Value or ProgramArgKind.ValueList: WriteInts(w, a.Values); break;
                     case ProgramArgKind.Literal: WriteLiteral(w, a.Literal); break;
                     case ProgramArgKind.Symbolic:
                         w.Write((byte)((a.SymbolicIsArray ? SymbolicArrayFlag : 0) | (a.SymbolicIsWide ? SymbolicWideFlag : 0)));
-                        w.Write(a.Symbolic!.Count);
-                        foreach (var s in a.Symbolic) WriteSym(w, s);
+                        var symList = a.Symbolic ?? throw new InvalidOperationException("Symbolic argument is missing its symbolic list.");
+                        w.Write(symList.Count);
+                        foreach (var s in symList) WriteSym(w, s);
                         break;
                 }
             }
-            WriteInts(w, n.Outputs.ToArray());
+            WriteInts(w, n.Outputs);
             w.Write(n.InPlaceInput);
         }
         w.Write(p.Diagnostics.Count);
@@ -119,8 +120,15 @@ internal static class ProgramSerializer
         }
         int Id(int id) => id >= 0 && id < valueCount ? id : throw new ProgramFormatException($"Value id {id} is out of range.");
 
-        var inputs = r.Ints().Select(Id).ToArray();
-        var outputs = r.Ints().Select(Id).ToArray();
+        int[] ReadValidatedIds()
+        {
+            var ids = r.Ints();
+            for (int k = 0; k < ids.Length; k++) Id(ids[k]);
+            return ids;
+        }
+
+        var inputs = ReadValidatedIds();
+        var outputs = ReadValidatedIds();
         int symbolCount = r.Count(1);
         var symbols = new string[symbolCount];
         for (int i = 0; i < symbolCount; i++) symbols[i] = r.String();
@@ -161,15 +169,15 @@ internal static class ProgramSerializer
                 var kind = (ProgramArgKind)r.Byte();
                 args[i] = kind switch
                 {
-                    ProgramArgKind.Value => new ProgramArg(name, kind, OneValue(r.Ints().Select(Id).ToArray(), n)),
-                    ProgramArgKind.ValueList => new ProgramArg(name, kind, r.Ints().Select(Id).ToArray()),
+                    ProgramArgKind.Value => new ProgramArg(name, kind, OneValue(ReadValidatedIds(), n)),
+                    ProgramArgKind.ValueList => new ProgramArg(name, kind, ReadValidatedIds()),
                     ProgramArgKind.Literal => new ProgramArg(name, kind, literal: r.Literal(0)),
                     ProgramArgKind.Symbolic => ReadSymbolicArg(r, name, symbolCount),
                     ProgramArgKind.Null or ProgramArgKind.Out => new ProgramArg(name, kind),
                     _ => throw new ProgramFormatException($"Node {n} ({op.Name}) argument '{name}' has an unknown kind."),
                 };
             }
-            var outs = r.Ints().Select(Id).ToArray();
+            var outs = ReadValidatedIds();
             int inPlace = r.Int();
             if (inPlace != -1) Id(inPlace);
             nodes.Add(new ProgramNode(op, typeArgs, args, outs, inPlace));
@@ -179,8 +187,10 @@ internal static class ProgramSerializer
         for (int i = 0; i < diagCount; i++) diagnostics.Add(r.String());
 
         var traced = ElementTypes.TypeOf(elementType)!;
-        foreach (var v in values.Where(v => v.Role is ProgramValueRole.Constant or ProgramValueRole.Parameter))
+        for (int vi = 0; vi < values.Count; vi++)
         {
+            var v = values[vi];
+            if (v.Role is not (ProgramValueRole.Constant or ProgramValueRole.Parameter)) continue;
             if (!stored.TryGetValue(v.Id, out var tensor)) throw new ProgramFormatException($"Value %{v.Id} ({v.Role}) has no stored tensor.");
             var (storedElement, storedShape) = tensor is UnboundTensor u ? (u.Element, u.Shape) : StoredTypeAndShape(tensor);
             var expectedElement = v.ElementType == "$T" ? traced : ElementTypes.TypeOf(v.ElementType)!;
@@ -282,10 +292,11 @@ internal static class ProgramSerializer
         w.Write(s.Offset);
     }
 
-    private static void WriteInts(BinaryWriter w, int[] values)
+    private static void WriteInts(BinaryWriter w, IReadOnlyList<int> values)
     {
-        w.Write(values.Length);
-        foreach (var v in values) w.Write(v);
+        int count = values.Count;
+        w.Write(count);
+        for (int i = 0; i < count; i++) w.Write(values[i]);
     }
 
     private static void WriteLiteral(BinaryWriter w, object? v)
@@ -422,6 +433,14 @@ internal static class ProgramSerializer
 
     private static Tensor<T> TensorFromBytes<T>(byte[] bytes, int[] shape)
     {
+        if (typeof(T) == typeof(float))
+            return new Tensor<T>((T[])(object)StructsOf<float>(bytes), shape);
+        if (typeof(T) == typeof(double))
+            return new Tensor<T>((T[])(object)StructsOf<double>(bytes), shape);
+        if (typeof(T) == typeof(int))
+            return new Tensor<T>((T[])(object)StructsOf<int>(bytes), shape);
+        if (typeof(T) == typeof(long))
+            return new Tensor<T>((T[])(object)StructsOf<long>(bytes), shape);
         if (typeof(T) == typeof(Half))
         {
             var floats = MemoryMarshal.Cast<byte, float>(bytes.AsSpan());
@@ -429,7 +448,9 @@ internal static class ProgramSerializer
             for (int i = 0; i < halves.Length; i++) halves[i] = (Half)floats[i];
             return new Tensor<T>((T[])(object)halves, shape);
         }
-        var data = (T[])Generic(nameof(StructsOf), typeof(T)).Invoke(null, new object[] { bytes })!;
+        var dataObj = Generic(nameof(StructsOf), typeof(T)).Invoke(null, new object[] { bytes });
+        if (dataObj is not T[] data)
+            throw new ProgramFormatException($"Failed to materialize tensor data for element type '{typeof(T).Name}'.");
         return new Tensor<T>(data, shape);
     }
 
@@ -492,6 +513,13 @@ internal static class ProgramSerializer
         {
             int n = Count(4);
             var a = new int[n];
+            if (n > 0 && BitConverter.IsLittleEndian)
+            {
+                int byteCount = n * sizeof(int);
+                Buffer.BlockCopy(_data, _pos, a, 0, byteCount);
+                _pos += byteCount;
+                return a;
+            }
             for (int i = 0; i < n; i++) a[i] = Int();
             return a;
         }

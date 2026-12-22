@@ -11,8 +11,15 @@ namespace AiDotNet.Tensors.Helpers;
 internal static class SpecialFunctions
 {
     private const double SqrtPi = 1.7724538509055160273;
+    private const double TwoOverSqrtPi = 2.0 / SqrtPi;
     private const double Sqrt2 = 1.4142135623730950488;
     private const double EulerGamma = 0.57721566490153286061;
+    private static readonly double ErfcAt2_5 = ErfcLarge(2.5);
+
+    private static readonly double[] NdtriA = { -3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02, 1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00 };
+    private static readonly double[] NdtriB = { -5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02, 6.680131188771972e+01, -1.328068155288572e+01 };
+    private static readonly double[] NdtriC = { -7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00, -2.549732539343734e+00, 4.374664141464968e+00, 2.938163982698783e+00 };
+    private static readonly double[] NdtriD = { 7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00, 3.754408661907416e+00 };
 
     // ---- error function family -------------------------------------------------------------------------------
 
@@ -42,7 +49,18 @@ internal static class SpecialFunctions
     // nothing cancels as erfc(x) gets small (1 - erf lost ~3 digits by x ≈ 2.5); 32-node Gauss–Legendre on an
     // interval of length ≤ 2 integrates the Gaussian to double precision.
     private static double ErfcMid(double x)
-        => ErfcLarge(2.5) + 2.0 / SqrtPi * GaussLegendre(x, 2.5, 32, t => Math.Exp(-t * t));
+    {
+        var (nodes, weights) = GaussLegendreRule(32);
+        double mid = 0.5 * (x + 2.5);
+        double half = 0.5 * (2.5 - x);
+        double sum = 0.0;
+        for (int i = 0; i < nodes.Length; i++)
+        {
+            double t = mid + half * nodes[i];
+            sum += weights[i] * Math.Exp(-t * t);
+        }
+        return ErfcAt2_5 + TwoOverSqrtPi * (half * sum);
+    }
 
     /// <summary>The scaled complementary error function erfcx(x) = exp(x²)·erfc(x).</summary>
     public static double Erfcx(double x)
@@ -140,10 +158,10 @@ internal static class SpecialFunctions
         if (double.IsNaN(p) || p < 0 || p > 1) return double.NaN;
         if (p == 0) return double.NegativeInfinity;
         if (p == 1) return double.PositiveInfinity;
-        double[] a = { -3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02, 1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00 };
-        double[] b = { -5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02, 6.680131188771972e+01, -1.328068155288572e+01 };
-        double[] c = { -7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00, -2.549732539343734e+00, 4.374664141464968e+00, 2.938163982698783e+00 };
-        double[] d = { 7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00, 3.754408661907416e+00 };
+        double[] a = NdtriA;
+        double[] b = NdtriB;
+        double[] c = NdtriC;
+        double[] d = NdtriD;
         double x;
         if (p < 0.02425)
         {

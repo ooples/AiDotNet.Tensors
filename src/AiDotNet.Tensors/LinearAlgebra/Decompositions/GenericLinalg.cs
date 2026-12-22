@@ -171,6 +171,13 @@ internal static class GenericLinalg<T>
     internal static int CholeskyFactor(T[] a, int off, int n, bool upper)
     {
         EnsureSupported("Cholesky");
+        if (typeof(T) == typeof(double))
+            return CholeskyFactorDouble((double[])(object)a, off, n, upper);
+        if (typeof(T) == typeof(float))
+            return CholeskyFactorFloat((float[])(object)a, off, n, upper);
+        if (typeof(T) == typeof(decimal))
+            return CholeskyFactorDecimal((decimal[])(object)a, off, n, upper);
+
         for (int j = 0; j < n; j++)
         {
             Real<T> diag = a[off + j * n + j];
@@ -199,12 +206,160 @@ internal static class GenericLinalg<T>
         return 0;
     }
 
+    private static int CholeskyFactorDouble(double[] a, int off, int n, bool upper)
+    {
+        for (int j = 0; j < n; j++)
+        {
+            double diag = a[off + j * n + j];
+            for (int k = 0; k < j; k++)
+            {
+                double e = upper ? a[off + k * n + j] : a[off + j * n + k];
+                diag -= e * e;
+            }
+            if (!(diag > 0.0)) return j + 1;
+            double sqrtDiag = Math.Sqrt(diag);
+            double invSqrt = 1.0 / sqrtDiag;
+            a[off + j * n + j] = sqrtDiag;
+            if (upper)
+            {
+                int rowJ = off + j * n;
+                for (int i = j + 1; i < n; i++)
+                {
+                    double sum = a[rowJ + i];
+                    for (int k = 0; k < j; k++)
+                        sum -= a[off + k * n + i] * a[off + k * n + j];
+                    a[rowJ + i] = sum * invSqrt;
+                }
+            }
+            else
+            {
+                int rowJ = off + j * n;
+                for (int i = j + 1; i < n; i++)
+                {
+                    int rowI = off + i * n;
+                    double sum = a[rowI + j];
+                    for (int k = 0; k < j; k++)
+                        sum -= a[rowI + k] * a[rowJ + k];
+                    a[rowI + j] = sum * invSqrt;
+                }
+            }
+        }
+        return 0;
+    }
+
+    private static int CholeskyFactorFloat(float[] a, int off, int n, bool upper)
+    {
+        for (int j = 0; j < n; j++)
+        {
+            float diag = a[off + j * n + j];
+            for (int k = 0; k < j; k++)
+            {
+                float e = upper ? a[off + k * n + j] : a[off + j * n + k];
+                diag -= e * e;
+            }
+            if (!(diag > 0f)) return j + 1;
+            float sqrtDiag = (float)Math.Sqrt(diag);
+            float invSqrt = 1f / sqrtDiag;
+            a[off + j * n + j] = sqrtDiag;
+            if (upper)
+            {
+                int rowJ = off + j * n;
+                for (int i = j + 1; i < n; i++)
+                {
+                    float sum = a[rowJ + i];
+                    for (int k = 0; k < j; k++)
+                        sum -= a[off + k * n + i] * a[off + k * n + j];
+                    a[rowJ + i] = sum * invSqrt;
+                }
+            }
+            else
+            {
+                int rowJ = off + j * n;
+                for (int i = j + 1; i < n; i++)
+                {
+                    int rowI = off + i * n;
+                    float sum = a[rowI + j];
+                    for (int k = 0; k < j; k++)
+                        sum -= a[rowI + k] * a[rowJ + k];
+                    a[rowI + j] = sum * invSqrt;
+                }
+            }
+        }
+        return 0;
+    }
+
+    private static int CholeskyFactorDecimal(decimal[] a, int off, int n, bool upper)
+    {
+        for (int j = 0; j < n; j++)
+        {
+            decimal diag = a[off + j * n + j];
+            for (int k = 0; k < j; k++)
+            {
+                decimal e = upper ? a[off + k * n + j] : a[off + j * n + k];
+                diag -= e * e;
+            }
+            if (!(diag > 0m)) return j + 1;
+            decimal sqrtDiag = DecimalSqrt(diag);
+            a[off + j * n + j] = sqrtDiag;
+            if (upper)
+            {
+                int rowJ = off + j * n;
+                for (int i = j + 1; i < n; i++)
+                {
+                    decimal sum = a[rowJ + i];
+                    for (int k = 0; k < j; k++)
+                        sum -= a[off + k * n + i] * a[off + k * n + j];
+                    a[rowJ + i] = sum / sqrtDiag;
+                }
+            }
+            else
+            {
+                int rowJ = off + j * n;
+                for (int i = j + 1; i < n; i++)
+                {
+                    int rowI = off + i * n;
+                    decimal sum = a[rowI + j];
+                    for (int k = 0; k < j; k++)
+                        sum -= a[rowI + k] * a[rowJ + k];
+                    a[rowI + j] = sum / sqrtDiag;
+                }
+            }
+        }
+        return 0;
+    }
+
+    private static decimal DecimalSqrt(decimal x)
+    {
+        if (x <= 0m) return 0m;
+        decimal r = (decimal)Math.Sqrt((double)x);
+        if (r == 0m) return 0m;
+        r = 0.5m * (r + x / r);
+        r = 0.5m * (r + x / r);
+        return r;
+    }
+
     // ── LU ─────────────────────────────────────────────────────────────────
 
     /// <summary>In-place partial-pivot LU (<c>getrf</c>) of the m×n block; 0-based pivots.</summary>
     internal static void LuFactor(T[] a, int offA, int[] piv, int offPiv, int m, int n)
     {
         EnsureSupported("LU");
+        if (typeof(T) == typeof(double))
+        {
+            LuFactorDouble((double[])(object)a, offA, piv, offPiv, m, n);
+            return;
+        }
+        if (typeof(T) == typeof(float))
+        {
+            LuFactorFloat((float[])(object)a, offA, piv, offPiv, m, n);
+            return;
+        }
+        if (typeof(T) == typeof(decimal))
+        {
+            LuFactorDecimal((decimal[])(object)a, offA, piv, offPiv, m, n);
+            return;
+        }
+
         int k = Math.Min(m, n);
         for (int j = 0; j < k; j++)
         {
@@ -230,6 +385,110 @@ internal static class GenericLinalg<T>
                 a[offA + i * n + j] = factor.V;
                 for (int c = j + 1; c < n; c++)
                     a[offA + i * n + c] = ((Real<T>)a[offA + i * n + c] - factor * a[offA + j * n + c]).V;
+            }
+        }
+    }
+
+    private static void LuFactorDouble(double[] a, int offA, int[] piv, int offPiv, int m, int n)
+    {
+        int k = Math.Min(m, n);
+        for (int j = 0; j < k; j++)
+        {
+            int pivRow = j;
+            double maxAbs = Math.Abs(a[offA + j * n + j]);
+            for (int i = j + 1; i < m; i++)
+            {
+                double v = Math.Abs(a[offA + i * n + j]);
+                if (v > maxAbs) { maxAbs = v; pivRow = i; }
+            }
+            piv[offPiv + j] = pivRow;
+            int rowJ = offA + j * n;
+            if (pivRow != j)
+            {
+                int rowP = offA + pivRow * n;
+                for (int c = 0; c < n; c++)
+                    (a[rowP + c], a[rowJ + c]) = (a[rowJ + c], a[rowP + c]);
+            }
+
+            double pivVal = a[rowJ + j];
+            if (pivVal == 0.0) continue;
+            double invPiv = 1.0 / pivVal;
+            for (int i = j + 1; i < m; i++)
+            {
+                int rowI = offA + i * n;
+                double factor = a[rowI + j] * invPiv;
+                a[rowI + j] = factor;
+                for (int c = j + 1; c < n; c++)
+                    a[rowI + c] -= factor * a[rowJ + c];
+            }
+        }
+    }
+
+    private static void LuFactorFloat(float[] a, int offA, int[] piv, int offPiv, int m, int n)
+    {
+        int k = Math.Min(m, n);
+        for (int j = 0; j < k; j++)
+        {
+            int pivRow = j;
+            float maxAbs = Math.Abs(a[offA + j * n + j]);
+            for (int i = j + 1; i < m; i++)
+            {
+                float v = Math.Abs(a[offA + i * n + j]);
+                if (v > maxAbs) { maxAbs = v; pivRow = i; }
+            }
+            piv[offPiv + j] = pivRow;
+            int rowJ = offA + j * n;
+            if (pivRow != j)
+            {
+                int rowP = offA + pivRow * n;
+                for (int c = 0; c < n; c++)
+                    (a[rowP + c], a[rowJ + c]) = (a[rowJ + c], a[rowP + c]);
+            }
+
+            float pivVal = a[rowJ + j];
+            if (pivVal == 0f) continue;
+            float invPiv = 1f / pivVal;
+            for (int i = j + 1; i < m; i++)
+            {
+                int rowI = offA + i * n;
+                float factor = a[rowI + j] * invPiv;
+                a[rowI + j] = factor;
+                for (int c = j + 1; c < n; c++)
+                    a[rowI + c] -= factor * a[rowJ + c];
+            }
+        }
+    }
+
+    private static void LuFactorDecimal(decimal[] a, int offA, int[] piv, int offPiv, int m, int n)
+    {
+        int k = Math.Min(m, n);
+        for (int j = 0; j < k; j++)
+        {
+            int pivRow = j;
+            decimal maxAbs = Math.Abs(a[offA + j * n + j]);
+            for (int i = j + 1; i < m; i++)
+            {
+                decimal v = Math.Abs(a[offA + i * n + j]);
+                if (v > maxAbs) { maxAbs = v; pivRow = i; }
+            }
+            piv[offPiv + j] = pivRow;
+            int rowJ = offA + j * n;
+            if (pivRow != j)
+            {
+                int rowP = offA + pivRow * n;
+                for (int c = 0; c < n; c++)
+                    (a[rowP + c], a[rowJ + c]) = (a[rowJ + c], a[rowP + c]);
+            }
+
+            decimal pivVal = a[rowJ + j];
+            if (pivVal == 0m) continue;
+            for (int i = j + 1; i < m; i++)
+            {
+                int rowI = offA + i * n;
+                decimal factor = a[rowI + j] / pivVal;
+                a[rowI + j] = factor;
+                for (int c = j + 1; c < n; c++)
+                    a[rowI + c] -= factor * a[rowJ + c];
             }
         }
     }

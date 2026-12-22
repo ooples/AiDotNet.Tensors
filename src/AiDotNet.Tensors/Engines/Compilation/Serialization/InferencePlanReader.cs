@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO;
 using System.Text;
 using AiDotNet.Tensors.Helpers.Autotune;
@@ -22,38 +23,74 @@ internal static class InferencePlanReader
     internal static ICompiledPlan<T>? Read<T>(Stream stream, IEngine engine,
         IReadOnlyList<Tensor<T>?>? externals = null, long maxElements = PlanFormatConstants.DefaultMaxTableElements)
     {
-        // Read the entire stream for checksum validation.
+        // Acquire contiguous payload bytes for checksum validation without
+        // double-allocating (MemoryStream zero-copy fast path, pooled buffer
+        // for seekable streams, GetBuffer() for non-seekable streams).
         byte[] allBytes;
-        using (var ms = new MemoryStream())
+        int baseOffset = 0;
+        int totalLength;
+        byte[]? rentedBuffer = null;
+        MemoryStream? fallbackMs = null;
+
+        if (stream is MemoryStream existingMs && existingMs.TryGetBuffer(out var seg) && seg.Array is not null)
         {
-            stream.CopyTo(ms);
-            allBytes = ms.ToArray();
+            int pos = (int)existingMs.Position;
+            totalLength = (int)existingMs.Length - pos;
+            allBytes = seg.Array;
+            baseOffset = seg.Offset + pos;
+            existingMs.Position = existingMs.Length;
+        }
+        else if (stream.CanSeek)
+        {
+            long rem = stream.Length - stream.Position;
+            if (rem < 0 || rem > int.MaxValue)
+                throw new InvalidDataException($"Plan file size {rem} is out of valid range.");
+            totalLength = (int)rem;
+            rentedBuffer = ArrayPool<byte>.Shared.Rent(Math.Max(1, totalLength));
+            int off = 0;
+            while (off < totalLength)
+            {
+                int n = stream.Read(rentedBuffer, off, totalLength - off);
+                if (n == 0) break;
+                off += n;
+            }
+            totalLength = off;
+            allBytes = rentedBuffer;
+        }
+        else
+        {
+            fallbackMs = new MemoryStream();
+            stream.CopyTo(fallbackMs);
+            totalLength = (int)fallbackMs.Length;
+            allBytes = totalLength > 0 ? fallbackMs.GetBuffer() : Array.Empty<byte>();
         }
 
-        if (allBytes.Length < 16) // minimum: some header + footer
+        try
+        {
+        if (totalLength < 16) // minimum: some header + footer
             throw new InvalidDataException("Plan file is too short to be valid.");
 
         // ── Footer validation ───────────────────────────────────────────
-        long storedSize = BitConverter.ToInt64(allBytes, allBytes.Length - 16);
+        long storedSize = BitConverter.ToInt64(allBytes, baseOffset + totalLength - 16);
         // Checksum is written as a ulong (XXHash64 returns unsigned). Reading
         // it as ToUInt64 keeps the types symmetrical between reader and writer
         // and avoids the need for a signed reinterpret cast on the comparison.
-        ulong storedChecksum = BitConverter.ToUInt64(allBytes, allBytes.Length - 8);
-        int bodyLength = allBytes.Length - 16;
+        ulong storedChecksum = BitConverter.ToUInt64(allBytes, baseOffset + totalLength - 8);
+        int bodyLength = totalLength - 16;
 
         if (storedSize != bodyLength)
             throw new InvalidDataException(
                 $"Plan file size mismatch: footer says {storedSize} bytes, " +
                 $"actual body is {bodyLength}. File may be corrupt or truncated.");
 
-        ulong computed = XXHash64.Compute(allBytes, 0, bodyLength);
+        ulong computed = XXHash64.Compute(allBytes, baseOffset, bodyLength);
         if (computed != storedChecksum)
             throw new InvalidDataException(
                 "Plan file checksum mismatch — the file is corrupt. " +
                 "Delete and recompile.");
 
         // ── Header ──────────────────────────────────────────────────────
-        using var bodyStream = new MemoryStream(allBytes, 0, bodyLength);
+        using var bodyStream = new MemoryStream(allBytes, baseOffset, bodyLength, writable: false);
         using var reader = new BinaryReader(bodyStream, Encoding.UTF8, leaveOpen: true);
 
         uint magic = reader.ReadUInt32();
@@ -85,11 +122,7 @@ internal static class InferencePlanReader
         int fpLen = reader.ReadInt32();
         RequireNonNegative(fpLen, nameof(fpLen));
         RequireWithinStream(bodyStream, fpLen, nameof(fpLen));
-        var fpBytes = reader.ReadBytes(fpLen);
-        if (fpBytes.Length != fpLen)
-            throw new InvalidDataException(
-                $"Inference plan hardware fingerprint was truncated: expected {fpLen} bytes, got {fpBytes.Length}.");
-        string hwFingerprint = Encoding.UTF8.GetString(fpBytes);
+        string hwFingerprint = ReadUtf8StringPooled(reader, fpLen, "Inference plan hardware fingerprint");
 
         // ── Compatibility check ─────────────────────────────────────────
         var compat = new PlanCompatibilityInfo
@@ -159,6 +192,36 @@ internal static class InferencePlanReader
         // ── Construct plan ──────────────────────────────────────────────
         return CompiledInferencePlan<T>.CreateFromDeserialized(
             steps, finalOutput, engine, inputShape, compiledInputTensors);
+        }
+        finally
+        {
+            if (rentedBuffer is not null)
+                ArrayPool<byte>.Shared.Return(rentedBuffer);
+            fallbackMs?.Dispose();
+        }
+    }
+
+    private static string ReadUtf8StringPooled(BinaryReader reader, int byteLen, string label)
+    {
+        if (byteLen == 0) return string.Empty;
+        byte[] buf = ArrayPool<byte>.Shared.Rent(byteLen);
+        try
+        {
+            int off = 0;
+            while (off < byteLen)
+            {
+                int n = reader.Read(buf, off, byteLen - off);
+                if (n == 0)
+                    throw new InvalidDataException(
+                        $"{label} was truncated: expected {byteLen} bytes, got {off}.");
+                off += n;
+            }
+            return Encoding.UTF8.GetString(buf, 0, byteLen);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+        }
     }
 
     private static CompiledStep<T> ReadStep<T>(BinaryReader reader, Tensor<T>[] tensorTable, IEngine engine, Stream bodyStream)
@@ -171,11 +234,7 @@ internal static class InferencePlanReader
         int nameLen = reader.ReadInt32();
         RequireNonNegative(nameLen, nameof(nameLen));
         RequireWithinStream(bodyStream, nameLen, nameof(nameLen));
-        var nameBytes = reader.ReadBytes(nameLen);
-        if (nameBytes.Length != nameLen)
-            throw new InvalidDataException(
-                $"Inference plan op name was truncated: expected {nameLen} bytes, got {nameBytes.Length}.");
-        string opName = Encoding.UTF8.GetString(nameBytes);
+        string opName = ReadUtf8StringPooled(reader, nameLen, "Inference plan op name");
 
         // Input tensor IDs
         int inputCount = reader.ReadInt32();

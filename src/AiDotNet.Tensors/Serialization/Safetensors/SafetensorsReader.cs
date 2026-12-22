@@ -1,5 +1,6 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -161,13 +162,54 @@ public sealed class SafetensorsReader : IDisposable
                 $"element size {elementSize} = {elementCount * elementSize}. File may be truncated " +
                 $"or the header is inconsistent with the data block.");
 
-        var raw = ReadRawBytes(name);
-        // Reinterpret the byte payload as T[] without copying — same
-        // pattern Span<byte>.Cast<T>() uses, just materialised to an
-        // array because Tensor<T> currently stores T[].
+        if (byteLen > int.MaxValue)
+            throw new InvalidOperationException(
+                $"Tensor '{name}' is {byteLen} bytes — exceeds the {int.MaxValue}-byte single-array limit.");
+
+        // Read directly into the Tensor<T> backing array — avoids allocating
+        // a duplicate byte[] buffer and performing an extra full-tensor memcpy.
         var data = new T[elementCount];
-        var dataBytes = MemoryMarshal.AsBytes(data.AsSpan());
-        raw.CopyTo(dataBytes);
+        int totalBytes = (int)byteLen;
+        if (totalBytes > 0)
+        {
+            var dataBytes = MemoryMarshal.AsBytes(data.AsSpan());
+            lock (_streamLock)
+            {
+                _stream.Seek(_dataBlockStart + entry.DataOffsetStart, SeekOrigin.Begin);
+#if NET5_0_OR_GREATER
+                int off = 0;
+                while (off < totalBytes)
+                {
+                    int n = _stream.Read(dataBytes.Slice(off));
+                    if (n == 0)
+                        throw new EndOfStreamException(
+                            $"Unexpected EOF while reading tensor '{name}' — got {off} of {totalBytes} bytes.");
+                    off += n;
+                }
+#else
+                int chunkLen = Math.Min(totalBytes, 65536);
+                byte[] chunk = ArrayPool<byte>.Shared.Rent(chunkLen);
+                try
+                {
+                    int off = 0;
+                    while (off < totalBytes)
+                    {
+                        int toRead = Math.Min(chunkLen, totalBytes - off);
+                        int n = _stream.Read(chunk, 0, toRead);
+                        if (n == 0)
+                            throw new EndOfStreamException(
+                                $"Unexpected EOF while reading tensor '{name}' — got {off} of {totalBytes} bytes.");
+                        chunk.AsSpan(0, n).CopyTo(dataBytes.Slice(off, n));
+                        off += n;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(chunk);
+                }
+#endif
+            }
+        }
 
         // Tensor<T> wants int[] shape — guard against int overflow.
         var intShape = new int[entry.Shape.Length];

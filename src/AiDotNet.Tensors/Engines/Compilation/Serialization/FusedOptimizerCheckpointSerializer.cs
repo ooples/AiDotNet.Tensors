@@ -1,4 +1,7 @@
 using System.IO;
+#if NET5_0_OR_GREATER
+using System.Runtime.Intrinsics;
+#endif
 
 namespace AiDotNet.Tensors.Engines.Compilation.Serialization;
 
@@ -172,9 +175,33 @@ internal static class FusedOptimizerCheckpointSerializer
 
     private static void ValidateFinite(float[] values)
     {
-        foreach (float value in values)
+        int i = 0;
+        int len = values.Length;
+#if NET5_0_OR_GREATER
+        if (System.Runtime.Intrinsics.X86.Avx.IsSupported && len >= 8)
+        {
+            var absMask = System.Runtime.Intrinsics.Vector256.Create(0x7FFFFFFFu).AsSingle();
+            var vInf = System.Runtime.Intrinsics.Vector256.Create(float.PositiveInfinity);
+            ref float r = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(values.AsSpan());
+            int simdLen = len & ~7;
+            for (; i < simdLen; i += 8)
+            {
+                var v = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref r, (nuint)i);
+                var absV = System.Runtime.Intrinsics.X86.Avx.And(v, absMask);
+                // OrderedLessThanNonSignaling returns all-1s iff absV < +Inf (false for NaN and +/-Inf)
+                var finite = System.Runtime.Intrinsics.X86.Avx.Compare(
+                    absV, vInf, System.Runtime.Intrinsics.X86.FloatComparisonMode.OrderedLessThanNonSignaling);
+                if (System.Runtime.Intrinsics.X86.Avx.MoveMask(finite) != 0xFF)
+                    throw new InvalidDataException("L-BFGS history vectors must be finite.");
+            }
+        }
+#endif
+        for (; i < len; i++)
+        {
+            float value = values[i];
             if (float.IsNaN(value) || float.IsInfinity(value))
                 throw new InvalidDataException("L-BFGS history vectors must be finite.");
+        }
     }
 
     private static void WriteLbfgsHistory(BinaryWriter writer, FusedLbfgsHistoryCheckpoint? h)
@@ -451,11 +478,86 @@ internal static class FusedOptimizerCheckpointSerializer
         };
     }
 
+    // Bulk copies go through element slices of at most BulkChunkBytes, so an array of any length the runtime can
+    // hold (more than 2 GiB of payload included) streams the same way the element-by-element path did.
+    private const int BulkChunkBytes = 1 << 20;
+
+    private static void WritePrimitiveArrayBulk<T>(BinaryWriter writer, T[] values, int elemSize) where T : unmanaged
+    {
+        if (values.Length == 0) return;
+        int chunkElems = BulkChunkBytes / elemSize;
+#if !NET5_0_OR_GREATER
+        byte[] buf = System.Buffers.ArrayPool<byte>.Shared.Rent(BulkChunkBytes);
+        try
+        {
+#endif
+            for (int start = 0; start < values.Length; start += chunkElems)
+            {
+                int count = Math.Min(chunkElems, values.Length - start);
+                var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(new ReadOnlySpan<T>(values, start, count));
+#if NET5_0_OR_GREATER
+                writer.Write(bytes);
+#else
+                bytes.CopyTo(buf);
+                writer.Write(buf, 0, bytes.Length);
+#endif
+            }
+#if !NET5_0_OR_GREATER
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buf);
+        }
+#endif
+    }
+
+    private static void ReadPrimitiveArrayBulk<T>(BinaryReader reader, T[] values, int elemSize, string field) where T : unmanaged
+    {
+        if (values.Length == 0) return;
+        long totalBytes = (long)values.Length * elemSize;
+        long done = 0;
+        int chunkElems = BulkChunkBytes / elemSize;
+#if !NET5_0_OR_GREATER
+        byte[] buf = System.Buffers.ArrayPool<byte>.Shared.Rent(BulkChunkBytes);
+        try
+        {
+#endif
+            for (int start = 0; start < values.Length; start += chunkElems)
+            {
+                int count = Math.Min(chunkElems, values.Length - start);
+                var dst = System.Runtime.InteropServices.MemoryMarshal.AsBytes(new Span<T>(values, start, count));
+                int offset = 0;
+                while (offset < dst.Length)
+                {
+#if NET5_0_OR_GREATER
+                    int n = reader.Read(dst.Slice(offset));
+#else
+                    int n = reader.Read(buf, 0, dst.Length - offset);
+                    new ReadOnlySpan<byte>(buf, 0, n).CopyTo(dst.Slice(offset));
+#endif
+                    if (n == 0)
+                        throw new EndOfStreamException($"Fused optimizer {field} payload was truncated: expected {totalBytes} bytes, got {done + offset}.");
+                    offset += n;
+                }
+                done += dst.Length;
+            }
+#if !NET5_0_OR_GREATER
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buf);
+        }
+#endif
+    }
+
     private static void WriteFloatArray(BinaryWriter writer, float[]? values)
     {
         if (values is null) { writer.Write(-1); return; }
         writer.Write(values.Length);
-        for (int i = 0; i < values.Length; i++) writer.Write(values[i]);
+        if (BitConverter.IsLittleEndian)
+            WritePrimitiveArrayBulk(writer, values, sizeof(float));
+        else
+            for (int i = 0; i < values.Length; i++) writer.Write(values[i]);
     }
 
     private static float[]? ReadFloatArray(BinaryReader reader, int maxElements, bool hasCanonicalParameterLength = false)
@@ -463,7 +565,10 @@ internal static class FusedOptimizerCheckpointSerializer
         int length = ReadArrayLength(reader, "float[]", sizeof(float), maxElements, hasCanonicalParameterLength);
         if (length < 0) return null;
         var values = new float[length];
-        for (int i = 0; i < length; i++) values[i] = reader.ReadSingle();
+        if (BitConverter.IsLittleEndian)
+            ReadPrimitiveArrayBulk(reader, values, sizeof(float), "float[]");
+        else
+            for (int i = 0; i < length; i++) values[i] = reader.ReadSingle();
         return values;
     }
 
@@ -471,7 +576,10 @@ internal static class FusedOptimizerCheckpointSerializer
     {
         if (values is null) { writer.Write(-1); return; }
         writer.Write(values.Length);
-        for (int i = 0; i < values.Length; i++) writer.Write(values[i]);
+        if (BitConverter.IsLittleEndian)
+            WritePrimitiveArrayBulk(writer, values, sizeof(double));
+        else
+            for (int i = 0; i < values.Length; i++) writer.Write(values[i]);
     }
 
     private static double[]? ReadDoubleArray(BinaryReader reader, int maxElements, bool hasCanonicalParameterLength = false)
@@ -479,7 +587,10 @@ internal static class FusedOptimizerCheckpointSerializer
         int length = ReadArrayLength(reader, "double[]", sizeof(double), maxElements, hasCanonicalParameterLength);
         if (length < 0) return null;
         var values = new double[length];
-        for (int i = 0; i < length; i++) values[i] = reader.ReadDouble();
+        if (BitConverter.IsLittleEndian)
+            ReadPrimitiveArrayBulk(reader, values, sizeof(double), "double[]");
+        else
+            for (int i = 0; i < length; i++) values[i] = reader.ReadDouble();
         return values;
     }
 
@@ -487,7 +598,10 @@ internal static class FusedOptimizerCheckpointSerializer
     {
         if (values is null) { writer.Write(-1); return; }
         writer.Write(values.Length);
-        for (int i = 0; i < values.Length; i++) writer.Write(values[i]);
+        if (BitConverter.IsLittleEndian)
+            WritePrimitiveArrayBulk(writer, values, sizeof(int));
+        else
+            for (int i = 0; i < values.Length; i++) writer.Write(values[i]);
     }
 
     private static int[]? ReadIntArray(BinaryReader reader, int maxElements)
@@ -495,7 +609,10 @@ internal static class FusedOptimizerCheckpointSerializer
         int length = ReadArrayLength(reader, "int[]", sizeof(int), maxElements);
         if (length < 0) return null;
         var values = new int[length];
-        for (int i = 0; i < length; i++) values[i] = reader.ReadInt32();
+        if (BitConverter.IsLittleEndian)
+            ReadPrimitiveArrayBulk(reader, values, sizeof(int), "int[]");
+        else
+            for (int i = 0; i < length; i++) values[i] = reader.ReadInt32();
         return values;
     }
 
@@ -519,7 +636,10 @@ internal static class FusedOptimizerCheckpointSerializer
     {
         if (values is null) { writer.Write(-1); return; }
         writer.Write(values.Length);
-        for (int i = 0; i < values.Length; i++) writer.Write(values[i]);
+        if (BitConverter.IsLittleEndian)
+            WritePrimitiveArrayBulk(writer, values, sizeof(ushort));
+        else
+            for (int i = 0; i < values.Length; i++) writer.Write(values[i]);
     }
 
     private static ushort[]? ReadUShortArray(BinaryReader reader, int maxElements, bool hasCanonicalParameterLength = false)
@@ -527,7 +647,10 @@ internal static class FusedOptimizerCheckpointSerializer
         int length = ReadArrayLength(reader, "ushort[]", sizeof(ushort), maxElements, hasCanonicalParameterLength);
         if (length < 0) return null;
         var values = new ushort[length];
-        for (int i = 0; i < length; i++) values[i] = reader.ReadUInt16();
+        if (BitConverter.IsLittleEndian)
+            ReadPrimitiveArrayBulk(reader, values, sizeof(ushort), "ushort[]");
+        else
+            for (int i = 0; i < length; i++) values[i] = reader.ReadUInt16();
         return values;
     }
 

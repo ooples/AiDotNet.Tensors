@@ -1,5 +1,7 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
@@ -38,6 +40,9 @@ internal sealed class PickleInterpreter
     private readonly Stream _stream;
     private readonly Stack<object?> _stack = new();
     private readonly List<object?> _memo = new();
+    private readonly byte[] _scratch = new byte[8];
+    private readonly byte[] _strScratch = new byte[256];
+    private readonly StringBuilder _lineBuf = new(64);
     // Sentinel marker. Used by MARK / TUPLE / LIST / DICT to find
     // where a sub-collection started.
     private static readonly object MarkObject = new();
@@ -84,7 +89,7 @@ internal sealed class PickleInterpreter
             switch (opcode)
             {
                 case PickleOpcode.PROTO: ReadByteChecked(); break;             // protocol number — informational
-                case PickleOpcode.FRAME: ReadBytes(8); break;                  // frame length — informational
+                case PickleOpcode.FRAME: ReadExact(_scratch, 8); break;        // frame length — informational
                 case PickleOpcode.STOP: return _stack.Count > 0 ? _stack.Pop() : null;
 
                 case PickleOpcode.MARK: _stack.Push(MarkObject); break;
@@ -98,12 +103,22 @@ internal sealed class PickleInterpreter
 
                 case PickleOpcode.EMPTY_DICT: _stack.Push(new Dictionary<object, object?>()); break;
                 case PickleOpcode.EMPTY_LIST: _stack.Push(new List<object?>()); break;
-                case PickleOpcode.EMPTY_TUPLE: _stack.Push(new object?[0]); break;
+                case PickleOpcode.EMPTY_TUPLE: _stack.Push(Array.Empty<object?>()); break;
                 case PickleOpcode.EMPTY_SET: _stack.Push(new HashSet<object>()); break;
 
-                case PickleOpcode.BININT: _stack.Push((long)System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(ReadBytes(4))); break;
+                case PickleOpcode.BININT:
+                {
+                    ReadExact(_scratch, 4);
+                    _stack.Push((long)BinaryPrimitives.ReadInt32LittleEndian(_scratch));
+                    break;
+                }
                 case PickleOpcode.BININT1: _stack.Push((long)ReadByteChecked()); break;
-                case PickleOpcode.BININT2: _stack.Push((long)System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(ReadBytes(2))); break;
+                case PickleOpcode.BININT2:
+                {
+                    ReadExact(_scratch, 2);
+                    _stack.Push((long)BinaryPrimitives.ReadUInt16LittleEndian(_scratch));
+                    break;
+                }
                 case PickleOpcode.LONG1:
                 {
                     int len = ReadByteChecked();
@@ -112,43 +127,46 @@ internal sealed class PickleInterpreter
                 }
                 case PickleOpcode.LONG4:
                 {
-                    int len = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(ReadBytes(4));
+                    ReadExact(_scratch, 4);
+                    int len = BinaryPrimitives.ReadInt32LittleEndian(_scratch);
                     _stack.Push(ReadLong(len));
                     break;
                 }
                 case PickleOpcode.BINFLOAT:
                 {
                     // Big-endian double per pickle spec.
-                    var b = ReadBytes(8);
-                    Array.Reverse(b);
-                    _stack.Push(BitConverter.ToDouble(b, 0));
+                    ReadExact(_scratch, 8);
+                    long bits = BinaryPrimitives.ReadInt64BigEndian(_scratch);
+                    _stack.Push(BitConverter.Int64BitsToDouble(bits));
                     break;
                 }
 
                 case PickleOpcode.SHORT_BINSTRING:
                 {
                     int len = ReadByteChecked();
-                    _stack.Push(Encoding.ASCII.GetString(ReadBytes(len)));
+                    _stack.Push(ReadDecodedString(len, Encoding.ASCII));
                     break;
                 }
                 case PickleOpcode.BINUNICODE:
                 {
-                    uint ulen = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(ReadBytes(4));
+                    ReadExact(_scratch, 4);
+                    uint ulen = BinaryPrimitives.ReadUInt32LittleEndian(_scratch);
                     if (ulen > int.MaxValue)
                         throw new InvalidDataException(
                             $"BINUNICODE length {ulen} exceeds int.MaxValue.");
-                    _stack.Push(Encoding.UTF8.GetString(ReadBytes((int)ulen)));
+                    _stack.Push(ReadDecodedString((int)ulen, Encoding.UTF8));
                     break;
                 }
                 case PickleOpcode.SHORT_BINUNICODE:
                 {
                     int len = ReadByteChecked();
-                    _stack.Push(Encoding.UTF8.GetString(ReadBytes(len)));
+                    _stack.Push(ReadDecodedString(len, Encoding.UTF8));
                     break;
                 }
                 case PickleOpcode.BINUNICODE8:
                 {
-                    ulong ulen = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(ReadBytes(8));
+                    ReadExact(_scratch, 8);
+                    ulong ulen = BinaryPrimitives.ReadUInt64LittleEndian(_scratch);
                     // Reject lengths that would overflow int — both
                     // because allocations are int-sized and because a
                     // forged 64-bit length would otherwise wrap and
@@ -156,7 +174,7 @@ internal sealed class PickleInterpreter
                     if (ulen > int.MaxValue)
                         throw new InvalidDataException(
                             $"BINUNICODE8 length {ulen} exceeds int.MaxValue; refusing to allocate.");
-                    _stack.Push(Encoding.UTF8.GetString(ReadBytes((int)ulen)));
+                    _stack.Push(ReadDecodedString((int)ulen, Encoding.UTF8));
                     break;
                 }
 
@@ -224,7 +242,12 @@ internal sealed class PickleInterpreter
                 }
 
                 case PickleOpcode.BINGET: _stack.Push(_memo[ReadByteChecked()]); break;
-                case PickleOpcode.LONG_BINGET: _stack.Push(_memo[(int)System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(ReadBytes(4))]); break;
+                case PickleOpcode.LONG_BINGET:
+                {
+                    ReadExact(_scratch, 4);
+                    _stack.Push(_memo[(int)BinaryPrimitives.ReadUInt32LittleEndian(_scratch)]);
+                    break;
+                }
                 case PickleOpcode.BINPUT:
                 {
                     int idx = ReadByteChecked();
@@ -234,7 +257,8 @@ internal sealed class PickleInterpreter
                 }
                 case PickleOpcode.LONG_BINPUT:
                 {
-                    int idx = (int)System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(ReadBytes(4));
+                    ReadExact(_scratch, 4);
+                    int idx = (int)BinaryPrimitives.ReadUInt32LittleEndian(_scratch);
                     while (_memo.Count <= idx) _memo.Add(null);
                     _memo[idx] = _stack.Peek();
                     break;
@@ -307,9 +331,8 @@ internal sealed class PickleInterpreter
         }
     }
 
-    private byte[] ReadBytes(int n)
+    private void ReadExact(byte[] buf, int n)
     {
-        var buf = new byte[n];
         int off = 0;
         while (off < n)
         {
@@ -317,7 +340,26 @@ internal sealed class PickleInterpreter
             if (r == 0) throw new EndOfStreamException("Unexpected EOF in pickle stream.");
             off += r;
         }
-        return buf;
+    }
+
+    private string ReadDecodedString(int len, Encoding encoding)
+    {
+        if (len == 0) return string.Empty;
+        if (len <= _strScratch.Length)
+        {
+            ReadExact(_strScratch, len);
+            return encoding.GetString(_strScratch, 0, len);
+        }
+        byte[] pooled = ArrayPool<byte>.Shared.Rent(len);
+        try
+        {
+            ReadExact(pooled, len);
+            return encoding.GetString(pooled, 0, len);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(pooled);
+        }
     }
 
     private long ReadLong(int len)
@@ -332,11 +374,11 @@ internal sealed class PickleInterpreter
         if (len < 0 || len > 8)
             throw new InvalidDataException(
                 $"Pickle LONG opcode width {len} cannot fit in a 64-bit integer; refusing to decode.");
-        var b = ReadBytes(len);
+        ReadExact(_scratch, len);
         long v = 0;
-        for (int i = 0; i < len; i++) v |= ((long)b[i]) << (8 * i);
+        for (int i = 0; i < len; i++) v |= ((long)_scratch[i]) << (8 * i);
         // Sign-extend if the high bit of the high byte is set.
-        if ((b[len - 1] & 0x80) != 0 && len < 8)
+        if ((_scratch[len - 1] & 0x80) != 0 && len < 8)
             v |= -1L << (8 * len);
         return v;
     }
@@ -359,14 +401,14 @@ internal sealed class PickleInterpreter
 
     private string ReadLine()
     {
-        var sb = new StringBuilder();
+        _lineBuf.Clear();
         while (true)
         {
             int c = _stream.ReadByte();
             if (c < 0 || c == '\n') break;
-            sb.Append((char)c);
+            _lineBuf.Append((char)c);
         }
-        return sb.ToString();
+        return _lineBuf.ToString();
     }
 
     private List<object?> PopUntilMark()
@@ -376,8 +418,9 @@ internal sealed class PickleInterpreter
         {
             var top = _stack.Pop();
             if (ReferenceEquals(top, MarkObject)) break;
-            items.Insert(0, top);
+            items.Add(top);
         }
+        items.Reverse();
         return items;
     }
 }

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -80,6 +81,9 @@ public sealed class EinsumEquation
         ContractionLabels = contractionLabels;
     }
 
+    private const int MaxParseCacheEntries = 2048;
+    private static readonly ConcurrentDictionary<string, EinsumEquation> s_parseCache = new(StringComparer.Ordinal);
+
     /// <summary>
     /// Parses an einsum equation string. Throws
     /// <see cref="EinsumSyntaxException"/> on malformed input with the
@@ -89,9 +93,35 @@ public sealed class EinsumEquation
     {
         if (equation is null) throw new ArgumentNullException(nameof(equation));
 
-        // Strip whitespace but keep a position map so error messages can point
-        // back at the original equation.
-        var (stripped, positionMap) = StripWhitespace(equation);
+        if (s_parseCache.TryGetValue(equation, out var cached))
+            return cached;
+
+        var parsed = ParseUncached(equation);
+        if (s_parseCache.Count < MaxParseCacheEntries)
+            s_parseCache.TryAdd(equation, parsed);
+        return parsed;
+    }
+
+    private static EinsumEquation ParseUncached(string equation)
+    {
+        // Fast check for whitespace: most equations have none, avoiding StringBuilder + int[] positionMap.
+        bool hasWhitespace = false;
+        for (int i = 0; i < equation.Length; i++)
+        {
+            if (char.IsWhiteSpace(equation[i])) { hasWhitespace = true; break; }
+        }
+
+        string stripped;
+        int[]? positionMap;
+        if (hasWhitespace)
+        {
+            (stripped, positionMap) = StripWhitespace(equation);
+        }
+        else
+        {
+            stripped = equation;
+            positionMap = null;
+        }
 
         if (stripped.Length == 0)
             throw new EinsumSyntaxException(equation, 0, "equation is empty");
@@ -100,32 +130,47 @@ public sealed class EinsumEquation
         int arrow = IndexOfArrow(stripped, positionMap, equation);
         bool hasExplicit = arrow >= 0;
 
-        string inputSide = hasExplicit ? stripped.Substring(0, arrow) : stripped;
-        string outputSide = hasExplicit ? stripped.Substring(arrow + 2) : string.Empty;
-        int inputSideOffset = 0;
-        int outputSideOffset = hasExplicit ? arrow + 2 : -1;
+        int inputSideLen = hasExplicit ? arrow : stripped.Length;
+        int outputSideStart = hasExplicit ? arrow + 2 : stripped.Length;
+        int outputSideLen = hasExplicit ? stripped.Length - outputSideStart : 0;
 
-        // Split operand side on ','.
-        var operands = new List<OperandLabels>();
+        // Count operands up front to pre-size the list.
+        int operandCount = 1;
+        for (int i = 0; i < inputSideLen; i++)
+            if (stripped[i] == ',') operandCount++;
+
+        var operands = new List<OperandLabels>(operandCount);
         bool hasEllipsis = false;
+        ulong allLabelsMask = 0UL;
         var allLabels = new HashSet<char>();
         int cursor = 0;
         int operandIndex = 0;
-        while (cursor <= inputSide.Length)
+        while (cursor <= inputSideLen)
         {
-            int comma = inputSide.IndexOf(',', cursor);
-            int end = comma < 0 ? inputSide.Length : comma;
-            string operandStr = inputSide.Substring(cursor, end - cursor);
-            var labels = ParseOperand(
-                operandStr,
+            int comma = stripped.IndexOf(',', cursor, inputSideLen - cursor);
+            int end = comma < 0 ? inputSideLen : comma;
+            var labels = ParseOperandSlice(
+                stripped,
+                cursor,
+                end - cursor,
                 positionMap,
                 equation,
-                cursor + inputSideOffset,
+                cursor,
                 operandIndex,
                 isOutput: false);
             operands.Add(labels);
             if (labels.HasEllipsis) hasEllipsis = true;
-            foreach (var c in labels.Labels) allLabels.Add(c);
+            var labelList = labels.Labels;
+            for (int li = 0; li < labelList.Count; li++)
+            {
+                char c = labelList[li];
+                ulong bit = 1UL << LabelBit(c);
+                if ((allLabelsMask & bit) == 0UL)
+                {
+                    allLabelsMask |= bit;
+                    allLabels.Add(c);
+                }
+            }
 
             operandIndex++;
             if (comma < 0) break;
@@ -137,59 +182,65 @@ public sealed class EinsumEquation
 
         // Parse / infer output.
         OperandLabels output;
+        ulong outputMask = 0UL;
         if (hasExplicit)
         {
-            output = ParseOperand(
-                outputSide,
+            output = ParseOperandSlice(
+                stripped,
+                outputSideStart,
+                outputSideLen,
                 positionMap,
                 equation,
-                outputSideOffset,
+                outputSideStart,
                 operandIndex: -1,
                 isOutput: true);
 
-            // Every output label must appear somewhere on the input side.
-            foreach (var c in output.Labels)
+            var outLabels = output.Labels;
+            for (int i = 0; i < outLabels.Count; i++)
             {
-                if (!allLabels.Contains(c))
+                char c = outLabels[i];
+                ulong bit = 1UL << LabelBit(c);
+                if ((allLabelsMask & bit) == 0UL)
                     throw new EinsumSyntaxException(
                         equation,
-                        FindOutputLabelPosition(positionMap, outputSideOffset, outputSide, c),
+                        FindOutputLabelPosition(positionMap, outputSideStart, stripped, outputSideStart, outputSideLen, c),
                         $"output label '{c}' does not appear in any operand");
-            }
 
-            // Output may not repeat labels — report the position of the
-            // duplicate (the second occurrence), not the first.
-            var outputSeen = new HashSet<char>();
-            for (int i = 0; i < output.Labels.Count; i++)
-            {
-                char c = output.Labels[i];
-                if (!outputSeen.Add(c))
+                if ((outputMask & bit) != 0UL)
                 {
-                    int labelOffset = FindNthLabelPosition(outputSide, i);
+                    int labelOffset = FindNthLabelPosition(stripped, outputSideStart, outputSideLen, i);
                     throw new EinsumSyntaxException(
                         equation,
-                        MapPosition(positionMap, outputSideOffset + labelOffset),
+                        MapPosition(positionMap, outputSideStart + labelOffset),
                         $"output label '{c}' appears more than once");
                 }
+                outputMask |= bit;
             }
 
             if (output.HasEllipsis && !hasEllipsis)
                 throw new EinsumSyntaxException(
                     equation,
-                    FindEllipsisPosition(positionMap, outputSideOffset, outputSide),
+                    FindEllipsisPosition(positionMap, outputSideStart, stripped, outputSideStart, outputSideLen),
                     "output contains '...' but no operand does");
         }
         else
         {
             output = InferImplicitOutput(operands, hasEllipsis);
+            var outLabels = output.Labels;
+            for (int i = 0; i < outLabels.Count; i++)
+                outputMask |= 1UL << LabelBit(outLabels[i]);
         }
 
         // Contraction labels = (union of operand labels) \ (output labels).
-        var outputSet = new HashSet<char>(output.Labels);
         var contractionLabels = new HashSet<char>();
-        foreach (var c in allLabels)
+        ulong contractedMask = allLabelsMask & ~outputMask;
+        if (contractedMask != 0UL)
         {
-            if (!outputSet.Contains(c)) contractionLabels.Add(c);
+            foreach (var c in allLabels)
+            {
+                if ((outputMask & (1UL << LabelBit(c))) == 0UL)
+                    contractionLabels.Add(c);
+            }
         }
 
         return new EinsumEquation(
@@ -202,27 +253,32 @@ public sealed class EinsumEquation
             contractionLabels: contractionLabels);
     }
 
-    private static OperandLabels ParseOperand(
-        string operand,
-        int[] positionMap,
+    private static int LabelBit(char c)
+        => c >= 'a' ? (c - 'a') : (26 + (c - 'A'));
+
+    private static OperandLabels ParseOperandSlice(
+        string stripped,
+        int start,
+        int length,
+        int[]? positionMap,
         string original,
         int baseOffset,
         int operandIndex,
         bool isOutput)
     {
-        var labels = new List<char>();
+        var labels = new List<char>(length);
         int ellipsisPos = -1;
         int countBefore = 0;
         int countAfter = 0;
 
         int i = 0;
-        while (i < operand.Length)
+        while (i < length)
         {
-            char c = operand[i];
+            char c = stripped[start + i];
             if (c == '.')
             {
                 // Must be exactly three consecutive dots.
-                if (i + 2 >= operand.Length || operand[i + 1] != '.' || operand[i + 2] != '.')
+                if (i + 2 >= length || stripped[start + i + 1] != '.' || stripped[start + i + 2] != '.')
                     throw new EinsumSyntaxException(
                         original,
                         MapPosition(positionMap, baseOffset + i),
@@ -268,28 +324,24 @@ public sealed class EinsumEquation
         IReadOnlyList<OperandLabels> operands,
         bool hasEllipsis)
     {
-        // Count total occurrences of each label across all operands.
-        var counts = new Dictionary<char, int>();
-        foreach (var op in operands)
+        // ASCII letters 'A'-'Z' (65..90) and 'a'-'z' (97..122): count in a stackalloc array
+        // and emit in ascending ASCII order (matches OrderBy(c => c)) with zero Dictionary/LINQ allocs.
+        Span<int> counts = stackalloc int[128];
+        for (int oi = 0; oi < operands.Count; oi++)
         {
-            foreach (var c in op.Labels)
-            {
-                counts[c] = counts.TryGetValue(c, out var n) ? n + 1 : 1;
-            }
+            var labels = operands[oi].Labels;
+            for (int li = 0; li < labels.Count; li++)
+                counts[labels[li]]++;
         }
 
-        // In implicit mode, labels that appear exactly once across the input
-        // side become output labels, sorted alphabetically. If any operand
-        // contains an ellipsis, the output contains a leading '...'.
-        var outputLabels = counts
-            .Where(kv => kv.Value == 1)
-            .Select(kv => kv.Key)
-            .OrderBy(c => c)
-            .ToList();
+        var outputLabels = new List<char>();
+        for (int c = 'A'; c <= 'Z'; c++)
+            if (counts[c] == 1) outputLabels.Add((char)c);
+        for (int c = 'a'; c <= 'z'; c++)
+            if (counts[c] == 1) outputLabels.Add((char)c);
 
         if (hasEllipsis)
         {
-            // Ellipsis is prepended.
             return new OperandLabels(
                 labels: outputLabels,
                 ellipsisPosition: 0,
@@ -326,15 +378,16 @@ public sealed class EinsumEquation
         return (sb.ToString(), map);
     }
 
-    private static int MapPosition(int[] positionMap, int strippedIndex)
+    private static int MapPosition(int[]? positionMap, int strippedIndex)
     {
         if (strippedIndex < 0) return 0;
+        if (positionMap is null) return strippedIndex;
         if (strippedIndex >= positionMap.Length)
             return positionMap.Length == 0 ? 0 : positionMap[positionMap.Length - 1] + 1;
         return positionMap[strippedIndex];
     }
 
-    private static int IndexOfArrow(string stripped, int[] positionMap, string original)
+    private static int IndexOfArrow(string stripped, int[]? positionMap, string original)
     {
         int first = stripped.IndexOf("->", StringComparison.Ordinal);
         if (first < 0) return -1;
@@ -348,45 +401,41 @@ public sealed class EinsumEquation
     }
 
     private static int FindOutputLabelPosition(
-        int[] positionMap,
+        int[]? positionMap,
         int outputSideOffset,
-        string outputSide,
+        string stripped,
+        int start,
+        int length,
         char label)
     {
-        // Walks the (stripped) outputSide ignoring "..." tokens to find the
-        // first stripped-index where `label` occurs.
         int i = 0;
-        while (i < outputSide.Length)
+        while (i < length)
         {
-            if (i + 2 < outputSide.Length
-                && outputSide[i] == '.'
-                && outputSide[i + 1] == '.'
-                && outputSide[i + 2] == '.')
+            if (i + 2 < length
+                && stripped[start + i] == '.'
+                && stripped[start + i + 1] == '.'
+                && stripped[start + i + 2] == '.')
             {
                 i += 3;
                 continue;
             }
-            if (outputSide[i] == label)
+            if (stripped[start + i] == label)
                 return MapPosition(positionMap, outputSideOffset + i);
             i++;
         }
         return MapPosition(positionMap, outputSideOffset);
     }
 
-    /// <summary>
-    /// Given an operand/output string, returns the stripped-index of the
-    /// <paramref name="n"/>-th label character (skipping any "..." tokens).
-    /// </summary>
-    private static int FindNthLabelPosition(string operandStr, int n)
+    private static int FindNthLabelPosition(string stripped, int start, int length, int n)
     {
         int labelCount = 0;
         int i = 0;
-        while (i < operandStr.Length)
+        while (i < length)
         {
-            if (i + 2 < operandStr.Length
-                && operandStr[i] == '.'
-                && operandStr[i + 1] == '.'
-                && operandStr[i + 2] == '.')
+            if (i + 2 < length
+                && stripped[start + i] == '.'
+                && stripped[start + i + 1] == '.'
+                && stripped[start + i + 2] == '.')
             {
                 i += 3;
                 continue;
@@ -395,17 +444,19 @@ public sealed class EinsumEquation
             labelCount++;
             i++;
         }
-        return operandStr.Length;
+        return length;
     }
 
     private static int FindEllipsisPosition(
-        int[] positionMap,
+        int[]? positionMap,
         int outputSideOffset,
-        string outputSide)
+        string stripped,
+        int start,
+        int length)
     {
-        int idx = outputSide.IndexOf("...", StringComparison.Ordinal);
+        int idx = stripped.IndexOf("...", start, length, StringComparison.Ordinal);
         if (idx < 0) return 0;
-        return MapPosition(positionMap, outputSideOffset + idx);
+        return MapPosition(positionMap, outputSideOffset + (idx - start));
     }
 
     private static bool IsLabelChar(char c)
