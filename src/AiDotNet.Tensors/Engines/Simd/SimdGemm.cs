@@ -462,7 +462,7 @@ internal static partial class SimdGemm
     }
 
     /// <summary>How many version entries have been created; 0 while no derived cache has seen any array.</summary>
-    internal static long VersionEntriesCreated => System.Threading.Interlocked.Read(ref s_versionEntriesCreated);
+    internal static long VersionEntriesCreated => System.Threading.Volatile.Read(ref s_versionEntriesCreated);
 
     /// <summary>Current mutation version of <paramref name="weights"/>;
     /// 0 until the first <see cref="MarkWeightDirty"/>.</summary>
@@ -515,7 +515,7 @@ internal static partial class SimdGemm
     [MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     internal static void NoteArrayReused(object? array)
     {
-        if (array is System.Array a && System.Threading.Interlocked.Read(ref s_versionEntriesCreated) != 0)
+        if (array is System.Array a && System.Threading.Volatile.Read(ref s_versionEntriesCreated) != 0)
             NoteArrayReusedSlow(a);
     }
 
@@ -544,7 +544,7 @@ internal static partial class SimdGemm
     [MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     internal static void NoteArrayWritten(System.Array array)
     {
-        long stamp = System.Threading.Interlocked.Read(ref s_versionEntriesCreated);
+        long stamp = System.Threading.Volatile.Read(ref s_versionEntriesCreated);
         if (stamp != 0) NoteArrayWrittenSlow(array, stamp);
     }
 
