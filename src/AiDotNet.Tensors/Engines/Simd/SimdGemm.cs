@@ -419,12 +419,27 @@ internal static partial class SimdGemm
     // never reach — requires it to match. A hit is therefore valid iff
     //   entry.Epoch == WeightCacheEpoch            (no global flush since)
     //   AND entry.SourceVersion == version(array)  (this array not dirtied)
-    private sealed class WeightArrayVersion
+    internal sealed class WeightArrayVersion
     {
         internal long Version;
     }
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<System.Array, WeightArrayVersion> _weightArrayVersions = new();
+
+    // Version entries ever created. An entry exists only for an array a derived cache was built from (or that was
+    // marked dirty), so 0 means no array can be stale and the recycle/write hooks skip their lookup. Monotonic, so a
+    // caller that remembers a lookup can tell when a new entry may have appeared since.
+    private static long s_versionEntriesCreated;
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<System.Array, WeightArrayVersion>.CreateValueCallback
+        s_createVersion = static _ =>
+        {
+            System.Threading.Interlocked.Increment(ref s_versionEntriesCreated);
+            return new WeightArrayVersion();
+        };
+
+    /// <summary>How many version entries have been created; 0 while no derived cache has seen any array.</summary>
+    internal static long VersionEntriesCreated => System.Threading.Interlocked.Read(ref s_versionEntriesCreated);
 
     /// <summary>Current mutation version of <paramref name="weights"/>;
     /// 0 until the first <see cref="MarkWeightDirty"/>.</summary>
@@ -434,6 +449,15 @@ internal static partial class SimdGemm
             : 0L;
 
     /// <summary>
+    /// The version a derived cache records when it builds from <paramref name="weights"/>. Unlike
+    /// <see cref="WeightArrayVersionOf"/> it creates the array's version entry, so that a later pool recycle or write
+    /// (<see cref="NoteArrayReused"/>) can reach it: an array with no entry has nothing to bump, and a cache built at
+    /// version 0 would stay valid for whatever the array holds next.
+    /// </summary>
+    internal static long WeightArrayVersionForCaching([ReadOnlyOperand] System.Array weights)
+        => System.Threading.Interlocked.Read(ref _weightArrayVersions.GetValue(weights, s_createVersion).Version);
+
+    /// <summary>
     /// Invalidate the cached derived forms of ONE weight array (packed
     /// GEMM panels, int8 packs, transposed conv kernels built from it),
     /// leaving every other array's caches hot. Call after mutating that
@@ -441,8 +465,65 @@ internal static partial class SimdGemm
     /// </summary>
     internal static void MarkWeightDirty(System.Array weights)
     {
-        var box = _weightArrayVersions.GetValue(weights, static _ => new WeightArrayVersion());
+        var box = _weightArrayVersions.GetValue(weights, s_createVersion);
         System.Threading.Interlocked.Increment(ref box.Version);
+    }
+
+    /// <summary>
+    /// <paramref name="array"/> changed owner (a pool took it back or handed it out) or is being written. Bumps its
+    /// version when a derived cache was built from it, so no cache serves the previous contents; otherwise one failed
+    /// lookup, or nothing at all while no cache has seen any array.
+    /// </summary>
+    [MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static void NoteArrayReused(object? array)
+    {
+        if (array is System.Array a && System.Threading.Interlocked.Read(ref s_versionEntriesCreated) != 0)
+            NoteArrayReusedSlow(a);
+    }
+
+    private static void NoteArrayReusedSlow(System.Array array)
+    {
+        if (_weightArrayVersions.TryGetValue(array, out var box))
+            System.Threading.Interlocked.Increment(ref box.Version);
+    }
+
+    // The last array this thread wrote and its version entry (null: none), valid while no entry was created since.
+    // A loop writing one tensor element by element then pays a thread-static read per write, not a table lookup.
+    // The array is held weakly so a large buffer is not kept alive by this thread's memo.
+    [System.ThreadStatic] private static System.WeakReference<System.Array>? t_lastWritten;
+    [System.ThreadStatic] private static WeightArrayVersion? t_lastWrittenEntry;
+    [System.ThreadStatic] private static long t_lastWrittenStamp;
+
+    /// <summary>
+    /// <paramref name="array"/> is being (or has just been) written in place. Bumps its version when a derived cache
+    /// was built from it. One volatile read while no cache has seen any array; a thread-static check when the same
+    /// array is written repeatedly.
+    /// </summary>
+    [MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static void NoteArrayWritten(System.Array array)
+    {
+        long stamp = System.Threading.Interlocked.Read(ref s_versionEntriesCreated);
+        if (stamp != 0) NoteArrayWrittenSlow(array, stamp);
+    }
+
+    private static void NoteArrayWrittenSlow(System.Array array, long stamp)
+    {
+        WeightArrayVersion? entry;
+        var last = t_lastWritten;
+        if (t_lastWrittenStamp == stamp && last is not null && last.TryGetTarget(out var lastArray)
+            && ReferenceEquals(lastArray, array))
+        {
+            entry = t_lastWrittenEntry;
+        }
+        else
+        {
+            _weightArrayVersions.TryGetValue(array, out entry);
+            if (last is null) t_lastWritten = new System.WeakReference<System.Array>(array);
+            else last.SetTarget(array);
+            t_lastWrittenEntry = entry;
+            t_lastWrittenStamp = stamp;
+        }
+        if (entry is not null) System.Threading.Interlocked.Increment(ref entry.Version);
     }
 
 #if NET5_0_OR_GREATER
@@ -603,7 +684,7 @@ internal static partial class SimdGemm
         // current. Capturing first is conservatively safe — the same race
         // then leaves the entry stamped with the OLD version, the next
         // lookup sees a mismatch, and the pack rebuilds.
-        long sourceVersion = WeightArrayVersionOf(b);
+        long sourceVersion = WeightArrayVersionForCaching(b);
         int Mc = ChooseAdaptiveMc(m, k, n);
         int numRowBlocks = (m + Mc - 1) / Mc;
         int maxThreads = Helpers.CpuParallelSettings.MaxDegreeOfParallelism;
@@ -817,7 +898,7 @@ internal static partial class SimdGemm
             return threadCached;
 
         long epoch = WeightCacheEpoch;
-        long sourceVersion = WeightArrayVersionOf(b);
+        long sourceVersion = WeightArrayVersionForCaching(b);
         if (_prePackedBCache.TryGetValue(b, out var existing)
             && existing.K == k && existing.N == n
             && existing.Mc == expectedMc
@@ -986,7 +1067,7 @@ internal static partial class SimdGemm
     private static Int8PrePackedB BuildInt8PrePackedB(float[] b, int k, int n, int m)
     {
         // Capture BEFORE reading b — see BuildPrePackedB for the race.
-        long sourceVersion = WeightArrayVersionOf(b);
+        long sourceVersion = WeightArrayVersionForCaching(b);
         float scale = Int8Quantizer.ComputeSymmetricScale(b);
 
         int Mc = ChooseAdaptiveMc(m, k, n);
@@ -1097,7 +1178,7 @@ internal static partial class SimdGemm
     private static Int8PrePackedB GetOrBuildInt8PrePackedB(float[] b, int k, int n, int m, int expectedMc)
     {
         long epoch = WeightCacheEpoch;
-        long sourceVersion = WeightArrayVersionOf(b);
+        long sourceVersion = WeightArrayVersionForCaching(b);
         if (_int8PrePackedBCache.TryGetValue(b, out var existing)
             && existing.K == k && existing.N == n
             && existing.Mc == expectedMc

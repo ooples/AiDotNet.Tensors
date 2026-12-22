@@ -16664,7 +16664,7 @@ public partial class CpuEngine : ITensorLevelEngine
         static float[] GetOrBuildTransposedKernel([ReadOnlyOperand] float[] kernel, int rows, int cols)
         {
             long epoch = AiDotNet.Tensors.Engines.Simd.SimdGemm.WeightCacheEpoch;
-            long sourceVersion = AiDotNet.Tensors.Engines.Simd.SimdGemm.WeightArrayVersionOf(kernel);
+            long sourceVersion = AiDotNet.Tensors.Engines.Simd.SimdGemm.WeightArrayVersionForCaching(kernel);
             if (_kernelTransposeCache.TryGetValue(kernel, out var entry)
                 && entry.Epoch == epoch
                 && entry.SourceVersion == sourceVersion)

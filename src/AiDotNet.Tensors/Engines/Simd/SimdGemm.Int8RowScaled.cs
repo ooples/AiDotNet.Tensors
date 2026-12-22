@@ -70,6 +70,10 @@ internal static partial class SimdGemm
         // so a subsequent caller mutation doesn't silently change the
         // dequant scale of cached tiles.
         internal float[] RowScales = Array.Empty<float>();
+        // Version of the source sbyte[] at build time (WeightArrayVersionForCaching) and the global epoch: a pool
+        // recycle, an in-place write or a flush invalidates the entry.
+        internal long SourceVersion;
+        internal long Epoch;
     }
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<sbyte[], Int8RowScaledPrePackedB>
@@ -270,9 +274,13 @@ internal static partial class SimdGemm
     private static Int8RowScaledPrePackedB GetOrBuildInt8RowScaledPrePackedB(
         sbyte[] bInt8, ReadOnlySpan<float> rowScales, int k, int n, int m, int expectedMc)
     {
+        // Captured before bInt8 is read, so a write that lands while the tiles are packed leaves the entry stale.
+        long sourceVersion = WeightArrayVersionForCaching(bInt8);
+        long epoch = WeightCacheEpoch;
         if (_int8RowScaledPrePackedBCache.TryGetValue(bInt8, out var existing)
             && existing.K == k && existing.N == n
             && existing.Mc == expectedMc
+            && existing.SourceVersion == sourceVersion && existing.Epoch == epoch
             && RowScalesEqual(existing.RowScales, rowScales))
         {
             return existing;
@@ -284,6 +292,7 @@ internal static partial class SimdGemm
             {
                 if (existing.K == k && existing.N == n
                     && existing.Mc == expectedMc
+                    && existing.SourceVersion == sourceVersion && existing.Epoch == epoch
                     && RowScalesEqual(existing.RowScales, rowScales))
                 {
                     return existing;
@@ -291,6 +300,8 @@ internal static partial class SimdGemm
                 _int8RowScaledPrePackedBCache.Remove(bInt8);
             }
             var built = BuildInt8RowScaledPrePackedB(bInt8, rowScales, k, n, m);
+            built.SourceVersion = sourceVersion;
+            built.Epoch = epoch;
             _int8RowScaledPrePackedBCache.Add(bInt8, built);
             return built;
         }
