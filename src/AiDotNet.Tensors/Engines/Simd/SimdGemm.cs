@@ -445,8 +445,17 @@ internal static partial class SimdGemm
     /// <summary>Derived weight forms built so far, process-wide (diagnostics, tests).</summary>
     internal static long DerivedWeightBuilds => System.Threading.Interlocked.Read(ref s_derivedWeightBuilds);
 
+    [System.ThreadStatic] private static long t_derivedWeightBuilds;
+
+    /// <summary>Derived weight forms built on this thread (tests: unaffected by other tests running in parallel).</summary>
+    internal static long DerivedWeightBuildsOnThisThread => t_derivedWeightBuilds;
+
     /// <summary>Counts one derived weight form built on a cache miss.</summary>
-    internal static void CountDerivedWeightBuild() => System.Threading.Interlocked.Increment(ref s_derivedWeightBuilds);
+    internal static void CountDerivedWeightBuild()
+    {
+        System.Threading.Interlocked.Increment(ref s_derivedWeightBuilds);
+        t_derivedWeightBuilds++;
+    }
 
     /// <summary>How many version entries have been created; 0 while no derived cache has seen any array.</summary>
     internal static long VersionEntriesCreated => System.Threading.Interlocked.Read(ref s_versionEntriesCreated);
@@ -939,7 +948,7 @@ internal static partial class SimdGemm
             }
 
             var cached = BuildPrePackedB(b, k, n, m);
-            System.Threading.Interlocked.Increment(ref s_derivedWeightBuilds);
+            CountDerivedWeightBuild();
             // Admission is decided again here, where every admission is serialized: the caller's check ran outside
             // the lock, so two threads could each have seen room for one more pack, and a re-pack of a cached weight
             // at a new shape skipped it. A pack the budget cannot take serves this call only and is not cached.
@@ -1215,7 +1224,7 @@ internal static partial class SimdGemm
             }
 
             var cached = BuildInt8PrePackedB(b, k, n, m);
-            System.Threading.Interlocked.Increment(ref s_derivedWeightBuilds);
+            CountDerivedWeightBuild();
             _int8PrePackedBCache.Add(b, cached);
             return cached;
         }

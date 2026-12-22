@@ -344,7 +344,7 @@ public class PooledArrayDerivedWeightCacheTests
         var delta = new Tensor<float>(KernelShape, new Vector<float>(Pattern(KernelLength, 9)));
         var engine = new CpuEngine();
         Im2ColGemm(input, Backing(kernel), new float[256 * 16]);
-        long before = SimdGemm.DerivedWeightBuilds;
+        long before = SimdGemm.DerivedWeightBuildsOnThisThread;
         const int steps = 5;
         for (int step = 0; step < steps; step++)
         {
@@ -352,8 +352,7 @@ public class PooledArrayDerivedWeightCacheTests
             Im2ColGemm(input, Backing(kernel), new float[256 * 16]);
             Im2ColGemm(input, Backing(kernel), new float[256 * 16]);
         }
-        // Other tests may build concurrently in this process, so the bound is checked from below by the stale-value
-        // tests and from above here.
-        Assert.InRange(SimdGemm.DerivedWeightBuilds - before, steps, steps * 2);
+        // Counted on this thread, so tests running in parallel do not add to it.
+        Assert.Equal(steps, SimdGemm.DerivedWeightBuildsOnThisThread - before);
     }
 }
