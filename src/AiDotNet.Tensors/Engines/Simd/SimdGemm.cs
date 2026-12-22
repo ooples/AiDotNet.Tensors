@@ -438,6 +438,16 @@ internal static partial class SimdGemm
             return new WeightArrayVersion();
         };
 
+    // Derived weight forms built (packed B, int8 packs, transposed conv kernels, row sums): a cache miss each. Tests and
+    // benchmarks read it to check that a weight is re-derived once per update and not on every call.
+    private static long s_derivedWeightBuilds;
+
+    /// <summary>Derived weight forms built so far, process-wide (diagnostics, tests).</summary>
+    internal static long DerivedWeightBuilds => System.Threading.Interlocked.Read(ref s_derivedWeightBuilds);
+
+    /// <summary>Counts one derived weight form built on a cache miss.</summary>
+    internal static void CountDerivedWeightBuild() => System.Threading.Interlocked.Increment(ref s_derivedWeightBuilds);
+
     /// <summary>How many version entries have been created; 0 while no derived cache has seen any array.</summary>
     internal static long VersionEntriesCreated => System.Threading.Interlocked.Read(ref s_versionEntriesCreated);
 
@@ -929,6 +939,7 @@ internal static partial class SimdGemm
             }
 
             var cached = BuildPrePackedB(b, k, n, m);
+            System.Threading.Interlocked.Increment(ref s_derivedWeightBuilds);
             // Admission is decided again here, where every admission is serialized: the caller's check ran outside
             // the lock, so two threads could each have seen room for one more pack, and a re-pack of a cached weight
             // at a new shape skipped it. A pack the budget cannot take serves this call only and is not cached.
@@ -1204,6 +1215,7 @@ internal static partial class SimdGemm
             }
 
             var cached = BuildInt8PrePackedB(b, k, n, m);
+            System.Threading.Interlocked.Increment(ref s_derivedWeightBuilds);
             _int8PrePackedBCache.Add(b, cached);
             return cached;
         }

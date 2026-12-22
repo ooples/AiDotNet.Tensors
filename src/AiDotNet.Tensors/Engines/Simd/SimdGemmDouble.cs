@@ -579,6 +579,7 @@ internal static partial class SimdGemm
                 _prePackedBDoubleCache.Remove(b);
 
             var fresh = BuildPrePackedBDouble(b, k, n, m);
+            CountDerivedWeightBuild();
             fresh.SourceVersion = sourceVersion;
             fresh.Epoch = epoch;
             try { _prePackedBDoubleCache.Add(b, fresh); }

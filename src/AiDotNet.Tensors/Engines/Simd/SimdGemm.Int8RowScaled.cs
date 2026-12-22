@@ -300,6 +300,7 @@ internal static partial class SimdGemm
                 _int8RowScaledPrePackedBCache.Remove(bInt8);
             }
             var built = BuildInt8RowScaledPrePackedB(bInt8, rowScales, k, n, m);
+            CountDerivedWeightBuild();
             built.SourceVersion = sourceVersion;
             built.Epoch = epoch;
             _int8RowScaledPrePackedBCache.Add(bInt8, built);
