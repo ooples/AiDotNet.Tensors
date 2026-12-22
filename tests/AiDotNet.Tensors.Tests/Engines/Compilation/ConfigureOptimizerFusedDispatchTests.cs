@@ -72,7 +72,7 @@ public class ConfigureOptimizerFusedDispatchTests
     [MemberData(nameof(GpuPlanSupportedOptimizers))]
     public void ConfigureOptimizer_GpuPlanSupportedOptimizer_PassesEarlyGate(OptimizerType opt)
     {
-        InvokeValidatePlanOptimizerSupport(opt, isFloat: true, hasGpuParams: true);
+        InvokeValidatePlanOptimizerSupport(opt, hasGpuParams: true);
     }
 
     [Theory]
@@ -91,7 +91,7 @@ public class ConfigureOptimizerFusedDispatchTests
     public void ConfigureOptimizer_GpuPlanSemanticGap_ThrowsAtEarlyGate(OptimizerType opt)
     {
         Assert.Throws<NotSupportedException>(
-            () => InvokeValidatePlanOptimizerSupport(opt, isFloat: true, hasGpuParams: true));
+            () => InvokeValidatePlanOptimizerSupport(opt, hasGpuParams: true));
     }
 
     /// <summary>
@@ -109,7 +109,7 @@ public class ConfigureOptimizerFusedDispatchTests
     {
         var ex = Assert.Throws<NotSupportedException>(
             () => InvokeValidatePlanOptimizerSupport(
-                OptimizerType.SGDMomentum, isFloat: true, hasGpuParams: true, nesterov: true));
+                OptimizerType.SGDMomentum, hasGpuParams: true, nesterov: true));
 
         Assert.Contains("Nesterov", ex.Message);
     }
@@ -126,7 +126,7 @@ public class ConfigureOptimizerFusedDispatchTests
         bool hasGpuParams, bool nesterov)
     {
         InvokeValidatePlanOptimizerSupport(
-            OptimizerType.SGDMomentum, isFloat: true, hasGpuParams: hasGpuParams, nesterov: nesterov);
+            OptimizerType.SGDMomentum, hasGpuParams: hasGpuParams, nesterov: nesterov);
     }
 
     /// <summary>
@@ -175,16 +175,12 @@ public class ConfigureOptimizerFusedDispatchTests
     }
 
     /// <summary>
-    /// The newly-wired optimizers have float-only kernels. A double plan must
-    /// reject them at ConfigureOptimizer (the dtype-aware gate) rather than
-    /// configure-then-throw at step time, so callers cleanly stay on eager.
+    /// A double plan has the same optimizers as a float plan (see DoublePlanOptimizerParityTests), so it rejects the
+    /// same ones, at ConfigureOptimizer rather than at step time, and callers cleanly stay on eager.
     /// </summary>
     [Theory]
-    [InlineData(OptimizerType.Nadam)]
-    [InlineData(OptimizerType.RMSprop)]
-    [InlineData(OptimizerType.Lion)]
-    [InlineData(OptimizerType.AdaMax)]
-    public void ConfigureOptimizer_FloatOnlyOptimizer_OnDoublePlan_Throws(OptimizerType opt)
+    [InlineData(OptimizerType.SparseAdam)]
+    public void ConfigureOptimizer_UnwiredOptimizer_OnDoublePlan_Throws(OptimizerType opt)
     {
         var engine = new CpuEngine();
         var weight = new Tensor<double>(new[] { 8 });
@@ -428,7 +424,7 @@ public class ConfigureOptimizerFusedDispatchTests
     }
 
     private static void InvokeValidatePlanOptimizerSupport(
-        OptimizerType opt, bool isFloat, bool hasGpuParams, bool nesterov = false)
+        OptimizerType opt, bool hasGpuParams, bool nesterov = false)
     {
         var method = typeof(CompiledTrainingPlan<float>).GetMethod(
             "ValidatePlanOptimizerSupport",
@@ -440,7 +436,7 @@ public class ConfigureOptimizerFusedDispatchTests
             // Every parameter must be supplied explicitly: MethodInfo.Invoke does not apply C# optional-
             // parameter defaults, so an arity mismatch here surfaces as a TargetParameterCountException
             // rather than as the gate decision under test.
-            method!.Invoke(null, [opt, isFloat, hasGpuParams, nesterov]);
+            method!.Invoke(null, [opt, hasGpuParams, nesterov]);
         }
         catch (TargetInvocationException ex) when (ex.InnerException is not null)
         {

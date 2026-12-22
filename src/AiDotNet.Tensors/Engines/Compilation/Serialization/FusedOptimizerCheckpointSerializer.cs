@@ -46,7 +46,10 @@ internal static class FusedOptimizerCheckpointSerializer
         writer.Write(checkpoint.Parameters.Length);
         for (int i = 0; i < checkpoint.Parameters.Length; i++)
             WriteParameter(writer, checkpoint.Parameters[i]);
-        WriteLbfgsHistory(writer, checkpoint.LbfgsHistory);
+        // The byte after the parameters names what follows: 0 nothing, 1 a float plan's L-BFGS history, 2 a double plan's
+        // coupled-optimizer state. A reader from before 2 existed rejects it, and payloads without it are unchanged.
+        if (checkpoint.DoublePlan is { } doublePlan) WriteDoublePlanState(writer, doublePlan);
+        else WriteLbfgsHistory(writer, checkpoint.LbfgsHistory);
     }
 
     /// <param name="reader">The reader positioned at the checkpoint.</param>
@@ -125,7 +128,12 @@ internal static class FusedOptimizerCheckpointSerializer
         checkpoint.Parameters = new FusedOptimizerParameterCheckpoint[paramCount];
         for (int i = 0; i < paramCount; i++)
             checkpoint.Parameters[i] = ReadParameter(reader, hasEnrollmentMetadata, checkpoint.OptimizerStep, expectedParameterLengths?[i]);
-        checkpoint.LbfgsHistory = hasEnrollmentMetadata ? ReadLbfgsHistory(reader, checkpoint, expectedTotalElements) : null;
+        if (hasEnrollmentMetadata)
+        {
+            byte present = reader.ReadByte();
+            if (present == DoublePlanStatePresent) checkpoint.DoublePlan = ReadDoublePlanState(reader, checkpoint, expectedTotalElements);
+            else checkpoint.LbfgsHistory = ReadLbfgsHistory(reader, present, checkpoint, expectedTotalElements);
+        }
         ValidateStateMetadata(checkpoint);
         return checkpoint;
     }
@@ -152,6 +160,11 @@ internal static class FusedOptimizerCheckpointSerializer
     internal static void ValidateLbfgsHistory(FusedOptimizerCheckpoint checkpoint)
     {
         var h = checkpoint.LbfgsHistory;
+        if (checkpoint.DoublePlan is { } doublePlan)
+        {
+            ValidateDoublePlanState(checkpoint, doublePlan);
+            return;
+        }
         if ((checkpoint.OptimizerType == OptimizerType.LBFGS && !checkpoint.IsGrouped) != (h is not null))
             throw new InvalidDataException("L-BFGS history is required exactly for an ungrouped L-BFGS optimizer.");
         if (h is null) return;
@@ -217,10 +230,10 @@ internal static class FusedOptimizerCheckpointSerializer
 
     private static FusedLbfgsHistoryCheckpoint? ReadLbfgsHistory(
         BinaryReader reader,
+        byte present,
         FusedOptimizerCheckpoint checkpoint,
         long? expectedTotalElements)
     {
-        byte present = reader.ReadByte();
         if (present == 0) return null;
         if (present != 1) throw new InvalidDataException("Invalid L-BFGS history presence flag.");
         if (checkpoint.OptimizerType != OptimizerType.LBFGS || checkpoint.IsGrouped)
@@ -256,6 +269,90 @@ internal static class FusedOptimizerCheckpointSerializer
             h.Y[i] = ReadFloatArray(reader, h.PrevParam.Length) ?? throw new InvalidDataException("Missing L-BFGS gradient difference.");
         }
         return h;
+    }
+
+    private const byte DoublePlanStatePresent = 2;
+
+    private static void ValidateDoublePlanState(FusedOptimizerCheckpoint checkpoint, FusedDoublePlanState state)
+    {
+        if (checkpoint.LbfgsHistory is not null || checkpoint.IsGrouped
+            || !FusedOptimizerCheckpoint.RequiresFixedActiveDomain(checkpoint.OptimizerType))
+            throw new InvalidDataException("Double plan-wide state belongs only to an ungrouped coupled optimizer.");
+        foreach (double value in new[] { state.HypergradientAdjustment, state.DAdaptationEstimate, state.DAdaptationRAccum,
+            state.ScheduleFreeWeightSum, state.CgPrevGradNorm2, state.GammaNum, state.GammaDen })
+            if (double.IsNaN(value) || double.IsInfinity(value))
+                throw new InvalidDataException("Double plan-wide optimizer state must be finite.");
+        int memory = checkpoint.OptimizerType == OptimizerType.LBFGS ? Math.Max(1, checkpoint.Extras.LbfgsMemorySize) : 0;
+        if (state.S.Length != memory || state.Y.Length != memory || state.Rho.Length != memory
+            || state.PrevParam.Length != state.PrevGrad.Length || state.Count < 0 || state.Count > memory
+            || state.Head < 0 || state.Head >= Math.Max(1, memory) || (!state.HasPrev && state.Count != 0))
+            throw new InvalidDataException("Invalid L-BFGS history dimensions or ring position.");
+        ValidateFinite(state.PrevParam); ValidateFinite(state.PrevGrad); ValidateFinite(state.Rho);
+        for (int i = 0; i < memory; i++)
+        {
+            if (state.S[i].Length != state.PrevParam.Length || state.Y[i].Length != state.PrevParam.Length)
+                throw new InvalidDataException("L-BFGS history vectors must have the canonical flattened width.");
+            ValidateFinite(state.S[i]); ValidateFinite(state.Y[i]);
+        }
+    }
+
+    private static void ValidateFinite(double[] values)
+    {
+        foreach (double value in values)
+            if (double.IsNaN(value) || double.IsInfinity(value))
+                throw new InvalidDataException("L-BFGS history vectors must be finite.");
+    }
+
+    private static void WriteDoublePlanState(BinaryWriter writer, FusedDoublePlanState state)
+    {
+        writer.Write(DoublePlanStatePresent);
+        writer.Write(state.HypergradientAdjustment); writer.Write(state.DAdaptationEstimate);
+        writer.Write(state.DAdaptationRAccum); writer.Write(state.ScheduleFreeWeightSum);
+        writer.Write(state.CgPrevGradNorm2);
+        writer.Write(state.Count); writer.Write(state.Head); writer.Write(state.HasPrev);
+        writer.Write(state.GammaNum); writer.Write(state.GammaDen);
+        WriteDoubleArray(writer, state.PrevParam); WriteDoubleArray(writer, state.PrevGrad); WriteDoubleArray(writer, state.Rho);
+        writer.Write(state.S.Length);
+        for (int i = 0; i < state.S.Length; i++) { WriteDoubleArray(writer, state.S[i]); WriteDoubleArray(writer, state.Y[i]); }
+    }
+
+    private static FusedDoublePlanState ReadDoublePlanState(
+        BinaryReader reader, FusedOptimizerCheckpoint checkpoint, long? expectedTotalElements)
+    {
+        int memory = checkpoint.OptimizerType == OptimizerType.LBFGS ? Math.Max(1, checkpoint.Extras.LbfgsMemorySize) : 0;
+        if (memory > MaxLbfgsMemorySize)
+            throw new InvalidDataException($"L-BFGS history memory size {memory} exceeds maximum {MaxLbfgsMemorySize}.");
+        var state = new FusedDoublePlanState
+        {
+            HypergradientAdjustment = reader.ReadDouble(), DAdaptationEstimate = reader.ReadDouble(),
+            DAdaptationRAccum = reader.ReadDouble(), ScheduleFreeWeightSum = reader.ReadDouble(),
+            CgPrevGradNorm2 = reader.ReadDouble(),
+            Count = reader.ReadInt32(), Head = reader.ReadInt32(),
+        };
+        byte hasPrev = reader.ReadByte();
+        if (hasPrev > 1) throw new InvalidDataException("Invalid L-BFGS previous-iterate flag.");
+        state.HasPrev = hasPrev == 1;
+        state.GammaNum = reader.ReadDouble(); state.GammaDen = reader.ReadDouble();
+        int maxWidth = memory == 0 ? 0
+            : expectedTotalElements is long total && total <= int.MaxValue ? (int)total
+            : (int)(MaxUntrustedParameterBufferBytes / sizeof(double));
+        double[] ReadVector(int maxElements) => ReadDoubleArray(reader, maxElements)
+            ?? throw new InvalidDataException("Missing L-BFGS history vector.");
+        state.PrevParam = ReadVector(maxWidth);
+        if (memory != 0 && expectedTotalElements is long exactTotal && state.PrevParam.LongLength != exactTotal)
+            throw new InvalidDataException("L-BFGS history width does not match the plan's canonical parameter layout.");
+        state.PrevGrad = ReadVector(state.PrevParam.Length);
+        state.Rho = ReadVector(memory);
+        if (reader.ReadInt32() != memory)
+            throw new InvalidDataException("Invalid L-BFGS history dimensions or ring position.");
+        EnsureFitsBudget(reader, (long)memory * 2 * sizeof(int), MaxUntrustedMetadataBytes, "L-BFGS history");
+        state.S = new double[memory][]; state.Y = new double[memory][];
+        for (int i = 0; i < memory; i++)
+        {
+            state.S[i] = ReadVector(state.PrevParam.Length);
+            state.Y[i] = ReadVector(state.PrevParam.Length);
+        }
+        return state;
     }
 
     private static void WriteFixedActiveDomain(BinaryWriter writer, bool[]? domain)

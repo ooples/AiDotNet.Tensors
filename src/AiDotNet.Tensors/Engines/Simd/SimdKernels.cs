@@ -6729,7 +6729,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         }
 
         [MethodImpl(HotInline)]
-        private static double HorizontalSum(Vector256<double> v)
+        internal static double HorizontalSum(Vector256<double> v)
         {
             // SIMD shuffle reduction: add upper 128 to lower 128, then reduce 128-bit
             var lo = v.GetLower();

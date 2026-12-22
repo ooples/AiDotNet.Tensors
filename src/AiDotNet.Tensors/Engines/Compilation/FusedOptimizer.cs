@@ -17,7 +17,7 @@ namespace AiDotNet.Tensors.Engines.Compilation;
 /// All kernels use 4x unrolled AVX2 FMA for maximum throughput (256 bits = 8 floats/cycle).
 /// Scalar fallback for non-AVX hardware and net471.
 /// </summary>
-internal static class FusedOptimizer
+internal static partial class FusedOptimizer
 {
     // ── Element-parallel dispatch (foundation-scale optimizer step) ───────────
     // The per-tensor update kernels below are single SIMD passes over param/grad/

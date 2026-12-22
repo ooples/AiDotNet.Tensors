@@ -3746,6 +3746,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         public float LbfgsGammaNum;
         public float LbfgsGammaDen;
         public float[][]? VMaxFloat;
+        public FusedDoublePlanState? DoublePlan;   // plan-wide state of a double plan's coupled optimizer, else null
         public double[][]? MDouble;
         public double[][]? VDouble;
         public double[][]? VMaxDouble;
@@ -4105,6 +4106,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         target.Scalars.DAdaptationRAccum = src.Scalars.DAdaptationRAccum;
         target.Scalars.ScheduleFreeWeightSum = src.Scalars.ScheduleFreeWeightSum;
         target.Scalars.CgPrevGradNorm2 = src.Scalars.CgPrevGradNorm2;
+        if (src.DoublePlan is { } planState) target.DoublePlan?.CopyFrom(planState);
         return true;
     }
 
@@ -7303,7 +7305,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         bool hasGpuParams = typeof(T) == typeof(float)
             && System.Array.Exists(_parameters, p => p.TryGetGpuBuffer() is not null);
         var ex = extras ?? new FusedOptimizerExtras();
-        ValidatePlanOptimizerSupport(optimizerType, typeof(T) == typeof(float), hasGpuParams, ex.Nesterov);
+        ValidatePlanOptimizerSupport(optimizerType, hasGpuParams, ex.Nesterov);
         ValidateWeightDecayCompatibility(optimizerType, weightDecay);
         ex.Validate();
         if (_momentStorageMode == FusedMomentStorageMode.Int8BlockQuantized
@@ -7320,9 +7322,6 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         }
         if (typeof(T) == typeof(double))
         {
-            // The double closures only implement SGD/Adam/AdamW/AMSGrad; the
-            // extras-driven optimizers are float-only and were already rejected
-            // by ValidatePlanOptimizerSupport above for double.
             ConfigureOptimizerDouble(optimizerType, schedule, beta1, beta2, eps, weightDecay, ex);
             _fixedActiveDomainMask = RequiresFixedActiveDomain(optimizerType)
                 ? (bool[])_optimizerGradientMembership.Clone() : null;
@@ -7421,7 +7420,6 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // Per-group types: validate EVERY group's optimizer, not just the fallback. A group whose type is
         // unsupported would otherwise reach the closure's default case and throw on the first Step(), after
         // earlier parameters had already been updated.
-        bool isFloatPlan = typeof(T) == typeof(float);
         bool nesterov = extras?.Nesterov ?? false;
         if (groupOptimizerTypes is not null && groupOptimizerTypes.Count != groupSchedules.Count)
             throw new ArgumentException(
@@ -7438,7 +7436,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             OptimizerType groupType = groupOptimizerTypes?[g] ?? optimizerType;
             double groupWeightDecay = groupWeightDecays?[g] ?? weightDecay;
-            ValidatePlanOptimizerSupport(groupType, isFloatPlan, hasGpuParams, nesterov);
+            ValidatePlanOptimizerSupport(groupType, hasGpuParams, nesterov);
             ValidateWeightDecayCompatibility(groupType, groupWeightDecay);
             if (_momentStorageMode == FusedMomentStorageMode.Int8BlockQuantized
                 && groupType is not (OptimizerType.Adam or OptimizerType.AdamW))
@@ -7512,7 +7510,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     /// can safely replay, so this keeps configure-time acceptance aligned with
     /// the available closures and backend contracts.</summary>
     private static void ValidatePlanOptimizerSupport(
-        OptimizerType optimizerType, bool isFloat, bool hasGpuParams, bool nesterov = false)
+        OptimizerType optimizerType, bool hasGpuParams, bool nesterov = false)
     {
         // The GPU SgdMomentum kernel implements CLASSICAL momentum only, so a Nesterov request on a
         // GPU-resident plan cannot be honored. Reject it HERE, at configure time, rather than from
@@ -7556,24 +7554,18 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 "match the compiled CPU semantics.");
         }
 
-        // SGD/Adam/AdamW/AMSGrad have both float and double fused-update kernels
-        // (#74 added AMSGrad). GPU AMSGrad is NOT implemented — handled by the
-        // device-aware guard above.
-        bool supportedAnyDtype = optimizerType is OptimizerType.SGD
+        // One set for float and double plans: every update below has a kernel or a plan-wide update for both.
+        bool supported = optimizerType is OptimizerType.SGD
+            or OptimizerType.SGDMomentum
             or OptimizerType.Adam
             or OptimizerType.AdamW
-            or OptimizerType.AMSGrad;
-
-        // #76: these have float-only AVX2 kernels wired into the CPU float
-        // closures (FusedOptimizer.*UpdateSimd float overloads). Double plans
-        // and the GPU path fall outside the supported set (no double/GPU kernel).
-        bool supportedFloatOnly = optimizerType is OptimizerType.Nadam
+            or OptimizerType.AMSGrad
+            or OptimizerType.Nadam
             or OptimizerType.RAdam
             or OptimizerType.LAMB
             or OptimizerType.RMSprop
             or OptimizerType.Adagrad
             or OptimizerType.Lion
-            or OptimizerType.SGDMomentum
             or OptimizerType.AdaMax
             or OptimizerType.AdaDelta
             or OptimizerType.LARS
@@ -7588,20 +7580,15 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             or OptimizerType.HypergradientSGD
             or OptimizerType.DAdaptationSGD
             or OptimizerType.ScheduleFreeSGD;
-
-        bool supported = supportedAnyDtype || (isFloat && supportedFloatOnly);
         if (!supported)
         {
-            string suffix = !isFloat && supportedFloatOnly
-                ? $" ({optimizerType} has a float-only fused kernel; use a float model or Adam/AdamW/AMSGrad/SGD for double.)"
-                : " The kernel for this optimizer may still exist (see OptimizerKernels.IsFusedPathEligible); " +
-                  "use eager apply via OptimizerKernels directly until a plan-level dispatch branch lands.";
             throw new NotSupportedException(
                 $"Optimizer type {optimizerType} is not yet supported by CompiledTrainingPlan's " +
-                "fused-update closures. float: SGD/Adam/AdamW/AMSGrad/Nadam/RAdam/LAMB/RMSprop/" +
-                "Adagrad/Lion/SGDMomentum/AdaMax/AdaDelta/LARS/FTRL/ASGD/Rprop/" +
-                "ProximalL1/LBFGS/TrustRegion/HypergradientSGD/DAdaptationSGD/ScheduleFreeSGD; " +
-                "double: SGD/Adam/AdamW/AMSGrad." + suffix);
+                "fused-update closures. Supported for float and double: SGD/SGDMomentum/Adam/AdamW/AMSGrad/Nadam/RAdam/LAMB/" +
+                "RMSprop/Adagrad/Lion/AdaMax/AdaDelta/LARS/FTRL/ASGD/Rprop/ProximalL1/ADMM/LBFGS/TrustRegion/" +
+                "ConjugateGradient/HypergradientSGD/DAdaptationSGD/ScheduleFreeSGD. " +
+                "The kernel for this optimizer may still exist (see OptimizerKernels.IsFusedPathEligible); " +
+                "use eager apply via OptimizerKernels directly until a plan-level dispatch branch lands.");
         }
     }
 
@@ -9111,7 +9098,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                             FusedOptimizer.AMSGradUpdateSimd(pParam, pGrad, pM, pV, pVMax, len,
                                 AmsLr(extras, lr, b1, b2, parameterStep), b1, b2, AmsEps(extras, epsVal, b1, b2, parameterStep), parameterStep);
                             break;
-                        // #76: float-only kernel-backed optimizers. Buffer slots:
+                        // #76: kernel-backed optimizers. Buffer slots:
                         // pM=first moment/velocity, pV=second moment/accumulator
                         // (AdaMax reuses pV as the infinity-norm u). beta1/beta2/eps
                         // carry each optimizer's hyperparameters (beta2 = RMSprop rho;
@@ -10018,7 +10005,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                             FusedOptimizer.AMSGradUpdateSimd(pParam, pGrad, pM, pV, pVMax, len,
                                 AmsLr(extras, lr, b1, b2, parameterStep), b1, b2, AmsEps(extras, epsVal, b1, b2, parameterStep), parameterStep);
                             break;
-                        // #76: float-only kernel-backed optimizers (see ConfigureOptimizerFloat
+                        // #76: kernel-backed optimizers (see ConfigureOptimizerFloat
                         // for the buffer-slot / hyperparameter-mapping rationale).
                         case OptimizerType.Nadam:
                             if (wd != 0f)
@@ -10123,6 +10110,142 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         };
     }
 
+    /// <summary>
+    /// One parameter's update in a double plan, shared by the plain and the grouped configuration. The rules, buffer slots
+    /// and hyperparameter slots are those of the float plan (see ConfigureOptimizerFloat).
+    /// </summary>
+    private unsafe void ApplyDoubleParameterUpdate(
+        OptimizerType optType, FusedOptimizerExtras extras,
+        double* pParam, double* pGrad, double* pM, double* pV, double* pVMax, int len,
+        double lr, double b1, double b2, double epsVal, double wd, double bc1, double bc2, int parameterStep)
+    {
+        switch (optType)
+        {
+            case OptimizerType.SGD:
+                if (wd != 0)
+                    for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
+                FusedOptimizer.SgdUpdateSimd(pParam, pGrad, len, lr);
+                break;
+            case OptimizerType.Adam:
+                if (wd != 0)
+                    for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
+                FusedOptimizer.AdamUpdateSimd(pParam, pGrad, pM, pV, len,
+                    lr, b1, b2, epsVal, bc1, bc2);
+                break;
+            case OptimizerType.AdamW:
+                FusedOptimizer.AdamWUpdateSimd(pParam, pGrad, pM, pV, len,
+                    lr, b1, b2, epsVal, wd, bc1, bc2);
+                break;
+            case OptimizerType.AMSGrad:
+                // AMSGrad (#74): Adam with a running max of v̂ so the
+                // denominator can only grow — the non-increasing-step
+                // property the FeedForwardNeuralNetwork default relies on
+                // (drift fix, AiDotNet #1332). Uses Adam's L2 weight-decay
+                // convention (grad += wd*param); wd is 0 for that default.
+                // AMSGradUpdateSimd binds the float or double overload by
+                // pointer type. DecoupledWeightDecay (AdamW + AMSGrad) instead
+                // scales the parameter by 1 - lr*wd first, PyTorch AdamW's order.
+                if (wd != 0 && extras.DecoupledWeightDecay)
+                {
+                    double decay = 1.0 - lr * wd;
+                    for (int i = 0; i < len; i++) pParam[i] *= decay;
+                }
+                else if (wd != 0)
+                    for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
+                FusedOptimizer.AMSGradUpdateSimd(pParam, pGrad, pM, pV, pVMax, len,
+                    AmsLr(extras, lr, b1, b2, parameterStep), b1, b2, AmsEps(extras, epsVal, b1, b2, parameterStep), parameterStep);
+                break;
+            case OptimizerType.Nadam:
+                if (wd != 0)
+                    for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
+                FusedOptimizer.NadamUpdateSimd(pParam, pGrad, pM, pV, len,
+                    lr, b1, b2, epsVal, parameterStep);
+                break;
+            case OptimizerType.RAdam:
+                if (wd != 0)
+                    for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
+                FusedOptimizer.RAdamUpdateSimd(pParam, pGrad, pM, pV, len,
+                    lr, b1, b2, epsVal, parameterStep);
+                break;
+            case OptimizerType.LAMB:
+                FusedOptimizer.LAMBUpdateSimd(pParam, pGrad, pM, pV, len,
+                    lr, b1, b2, epsVal, wd, parameterStep, extras.LambMaxTrustRatio, !extras.LambDisableBiasCorrection);
+                break;
+            case OptimizerType.RMSprop:
+                if (wd != 0)
+                    for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
+                FusedOptimizer.RMSpropUpdateSimd(pParam, pGrad, pV, len, lr, b2, epsVal);
+                break;
+            case OptimizerType.Adagrad:
+                if (wd != 0)
+                    for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
+                FusedOptimizer.AdagradUpdateSimd(pParam, pGrad, pV, len, lr, epsVal);
+                break;
+            case OptimizerType.Lion:
+                FusedOptimizer.LionUpdateSimd(pParam, pGrad, pM, len, lr, b1, b2, wd);
+                break;
+            case OptimizerType.SGDMomentum:
+                if (wd != 0)
+                    for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
+                if (extras.VelocityIncludesLearningRate)
+                    FusedOptimizer.SgdMomentumLearningRateVelocityUpdateSimd(pParam, pGrad, pM, len, lr, b1);
+                else
+                    FusedOptimizer.SgdMomentumUpdateSimd(pParam, pGrad, pM, len, lr, b1, extras.Nesterov);
+                break;
+            case OptimizerType.AdaMax:
+                if (wd != 0)
+                    for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
+                FusedOptimizer.AdaMaxUpdateSimd(pParam, pGrad, pM, pV, len,
+                    lr, b1, b2, epsVal, parameterStep);
+                break;
+            // #76: optimizers needing extra hyperparameters (FusedOptimizerExtras).
+            case OptimizerType.AdaDelta:
+                // accumGrad=pV, accumUpdate=pVMax; rho carried in the beta2 slot.
+                if (wd != 0)
+                    for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
+                FusedOptimizer.AdaDeltaUpdateSimd(pParam, pGrad, pV, pVMax, len, lr, b2, epsVal);
+                break;
+            case OptimizerType.LARS:
+                // velocity=pM; layer-wise trust ratio consumes wd + trust coefficient.
+                FusedOptimizer.LARSUpdateSimd(pParam, pGrad, pM, len,
+                    lr, extras.Momentum, wd, extras.TrustCoefficient, epsVal);
+                break;
+            case OptimizerType.FTRL:
+                // z=pV, n=pVMax; FTRL applies its own L1/L2 regularization.
+                FusedOptimizer.FTRLUpdateSimd(pParam, pGrad, pV, pVMax, len,
+                    lr, extras.L1, extras.L2, extras.LrPower, extras.FtrlBeta);
+                break;
+            case OptimizerType.ASGD:
+                {
+                    // η_t = lr/(1+λ·lr·t)^α ; μ_t = 1/max(1, t−t0); ax=pM.
+                    double etaT = lr / Math.Pow(1.0 + extras.Lambd * lr * parameterStep, extras.Alpha);
+                    double muT = 1.0 / Math.Max(1.0, parameterStep - (double)extras.T0);
+                    FusedOptimizer.ASGDUpdateSimd(pParam, pGrad, pM, len,
+                        etaT, extras.Lambd, extras.Alpha, wd, muT);
+                }
+                break;
+            case OptimizerType.Rprop:
+                // prevGrad=pM (zero-init); stepSize=pV (seed to the initial step on step 1).
+                if (parameterStep == 1)
+                    for (int i = 0; i < len; i++) pV[i] = extras.RpropInitialStep;
+                FusedOptimizer.RpropUpdate(pParam, pGrad, pM, pV, len,
+                    extras.RpropEtaPlus, extras.RpropEtaMinus, extras.RpropStepMin, extras.RpropStepMax);
+                break;
+            case OptimizerType.ProximalL1:
+                // Stateless: the prox reads only param and grad. L1 strength from extras.
+                FusedOptimizer.ProximalL1UpdateSimd(pParam, pGrad, len, lr, extras.L1);
+                break;
+            case OptimizerType.ADMM:
+                // z=pM, u=pV; rho and the prox threshold from extras.
+                FusedOptimizer.AdmmUpdateSimd(pParam, pGrad, pM, pV, len,
+                    lr, extras.AdmmRho, extras.L1);
+                break;
+            default:
+                throw new NotSupportedException(
+                    $"Optimizer type {optType} has no double update in a compiled plan.");
+        }
+    }
+
     private unsafe void ConfigureOptimizerDouble(
         OptimizerType optimizerType, LrSchedule schedule, double beta1, double beta2, double eps, double weightDecay,
         FusedOptimizerExtras extras)
@@ -10183,13 +10306,14 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 or OptimizerType.RAdam or OptimizerType.LAMB
                 or OptimizerType.LARS or OptimizerType.ASGD or OptimizerType.Rprop
                 or OptimizerType.HypergradientSGD or OptimizerType.DAdaptationSGD
+                or OptimizerType.ConjugateGradient or OptimizerType.ScheduleFreeSGD
                 or OptimizerType.ADMM;
             bool needsSecondMoment = optimizerType is OptimizerType.Adam or OptimizerType.AdamW
                 or OptimizerType.RMSprop or OptimizerType.Nadam or OptimizerType.AMSGrad
                 or OptimizerType.Adagrad
                 or OptimizerType.RAdam or OptimizerType.LAMB or OptimizerType.AdaMax
                 or OptimizerType.AdaDelta or OptimizerType.FTRL or OptimizerType.Rprop
-                or OptimizerType.ADMM;
+                or OptimizerType.ScheduleFreeSGD or OptimizerType.ADMM;
 
             m[p] = needsMomentum ? TensorArena.RentPersistentZeroed<double>(lengths[p]) : Array.Empty<double>();
             v[p] = needsSecondMoment ? TensorArena.RentPersistentZeroed<double>(lengths[p]) : Array.Empty<double>();
@@ -10218,6 +10342,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         var optType = optimizerType;
         var lrSchedule = schedule;
 
+        var planState = CreateDoublePlanState(optimizerType, extras, paramArrays, paramOffsets, stagedParams, lengths, m, v);
         _optimizerRuntimeState = new FusedOptimizerRuntimeState
         {
             OptimizerType = optimizerType,
@@ -10234,6 +10359,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             MDouble = m,
             VDouble = v,
             VMaxDouble = vMax,
+            DoublePlan = planState,
         };
 
         _capturedOptimizerFactory = null;
@@ -10255,6 +10381,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             double stepBc1 = 1.0 - System.Math.Pow(b1, _optimizerStep);
             double stepBc2 = 1.0 - System.Math.Pow(b2, _optimizerStep);
             double lr = lrSchedule.GetLr(_optimizerStep);
+            if (planState is not null && TryApplyDoublePlanWideUpdate(optType, planState, extras, lr,
+                paramArrays, paramOffsets, gradArrays, gradOffsets, lengths, m, v))
+                return;
             // Multi-tensor (PyTorch foreach) fast path: update EVERY parameter in one
             // fused-AdamW call — the SIMD constant vectors are built once instead of
             // rebuilt (plus a method call) per tensor, the redundancy a deep model with
@@ -10262,7 +10391,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             // loop below (same math, same per-tensor SIMD/scalar-tail split). This
             // (non-grouped double) path is pure CPU fp32-moment AdamW — no GPU-resident
             // or bf16/int8 branch to preserve — so the fast path is unconditional here.
-            if (multiTensorEligible && optType is OptimizerType.Adam or OptimizerType.AdamW)
+            // Adam's L2 decay joins each gradient first, which only the per-parameter loop does.
+            if (multiTensorEligible && (optType == OptimizerType.AdamW || (optType == OptimizerType.Adam && wd == 0)))
             {
                 foreach (var indices in ActiveParameterAgeGroups())
                 {
@@ -10294,43 +10424,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                        pGrad = &gradArrays[p][gradOffsets[p]],
                        pM = m[p], pV = v[p], pVMax = vMax[p])
                 {
-                    switch (optType)
-                    {
-                        case OptimizerType.SGD:
-                            FusedOptimizer.SgdUpdateSimd(pParam, pGrad, len, lr);
-                            break;
-                        case OptimizerType.Adam:
-                            FusedOptimizer.AdamUpdateSimd(pParam, pGrad, pM, pV, len,
-                                lr, b1, b2, epsVal, parameterBc1, parameterBc2);
-                            break;
-                        case OptimizerType.AdamW:
-                            FusedOptimizer.AdamWUpdateSimd(pParam, pGrad, pM, pV, len,
-                                lr, b1, b2, epsVal, wd, parameterBc1, parameterBc2);
-                            break;
-                        case OptimizerType.AMSGrad:
-                            // AMSGrad (#74): Adam with a running max of v̂ so the
-                            // denominator can only grow — the non-increasing-step
-                            // property the FeedForwardNeuralNetwork default relies on
-                            // (drift fix, AiDotNet #1332). Uses Adam's L2 weight-decay
-                            // convention (grad += wd*param); wd is 0 for that default.
-                            // AMSGradUpdateSimd binds the float or double overload by
-                            // pointer type. DecoupledWeightDecay (AdamW + AMSGrad) instead
-                            // scales the parameter by 1 - lr*wd first, PyTorch AdamW's order.
-                            if (wd != 0f && extras.DecoupledWeightDecay)
-                            {
-                                var decay = 1f - lr * wd;
-                                for (int i = 0; i < len; i++) pParam[i] *= decay;
-                            }
-                            else if (wd != 0f)
-                                for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
-                            FusedOptimizer.AMSGradUpdateSimd(pParam, pGrad, pM, pV, pVMax, len,
-                                AmsLr(extras, lr, b1, b2, parameterStep), b1, b2, AmsEps(extras, epsVal, b1, b2, parameterStep), parameterStep);
-                            break;
-                        default:
-                            throw new NotSupportedException(
-                                $"Optimizer type {optType} is not yet supported by ConfigureOptimizer (double). " +
-                                $"Supported: SGD, Adam, AdamW. Apply gradients manually for other types.");
-                    }
+                    ApplyDoubleParameterUpdate(optType, extras, pParam, pGrad, pM, pV, pVMax, len,
+                        lr, b1, b2, epsVal, wd, parameterBc1, parameterBc2, parameterStep);
                 }
                 MarkHostWeightMutated(p);
             }
@@ -10492,43 +10587,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                        pGrad = &gradArrays[p][gradOffsets[p]],
                        pM = m[p], pV = v[p], pVMax = vMax[p])
                 {
-                    switch (optType)
-                    {
-                        case OptimizerType.SGD:
-                            FusedOptimizer.SgdUpdateSimd(pParam, pGrad, len, lr);
-                            break;
-                        case OptimizerType.Adam:
-                            FusedOptimizer.AdamUpdateSimd(pParam, pGrad, pM, pV, len,
-                                lr, b1, b2, epsVal, parameterBc1, parameterBc2);
-                            break;
-                        case OptimizerType.AdamW:
-                            FusedOptimizer.AdamWUpdateSimd(pParam, pGrad, pM, pV, len,
-                                lr, b1, b2, epsVal, wd, parameterBc1, parameterBc2);
-                            break;
-                        case OptimizerType.AMSGrad:
-                            // AMSGrad (#74): Adam with a running max of v̂ so the
-                            // denominator can only grow — the non-increasing-step
-                            // property the FeedForwardNeuralNetwork default relies on
-                            // (drift fix, AiDotNet #1332). Uses Adam's L2 weight-decay
-                            // convention (grad += wd*param); wd is 0 for that default.
-                            // AMSGradUpdateSimd binds the float or double overload by
-                            // pointer type. DecoupledWeightDecay (AdamW + AMSGrad) instead
-                            // scales the parameter by 1 - lr*wd first, PyTorch AdamW's order.
-                            if (wd != 0f && extras.DecoupledWeightDecay)
-                            {
-                                var decay = 1f - lr * wd;
-                                for (int i = 0; i < len; i++) pParam[i] *= decay;
-                            }
-                            else if (wd != 0f)
-                                for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
-                            FusedOptimizer.AMSGradUpdateSimd(pParam, pGrad, pM, pV, pVMax, len,
-                                AmsLr(extras, lr, b1, b2, parameterStep), b1, b2, AmsEps(extras, epsVal, b1, b2, parameterStep), parameterStep);
-                            break;
-                        default:
-                            throw new NotSupportedException(
-                                $"Optimizer type {optType} is not yet supported by ConfigureOptimizerGrouped (double). " +
-                                $"Supported: SGD, Adam, AdamW.");
-                    }
+                    ApplyDoubleParameterUpdate(optType, extras, pParam, pGrad, pM, pV, pVMax, len,
+                        lr, b1, b2, epsVal, wd, parameterBc1, parameterBc2, parameterStep);
                 }
                 MarkHostWeightMutated(p);
             }
@@ -10601,6 +10661,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     GammaNum = rt.LbfgsGammaNum, GammaDen = rt.LbfgsGammaDen,
                 }
                 : null,
+            DoublePlan = rt.DoublePlan?.Clone(),
             Parameters = new FusedOptimizerParameterCheckpoint[_parameters.Length],
         };
 
@@ -10627,6 +10688,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         FusedOptimizerCheckpointSerializer.ValidateLbfgsHistory(checkpoint);
         if (checkpoint.LbfgsHistory is { } history
             && history.PrevParam.LongLength != _parameters.Sum(parameter => (long)parameter.Length))
+            throw new InvalidDataException("L-BFGS history width does not match the plan's canonical parameter layout.");
+        if (checkpoint.OptimizerType == OptimizerType.LBFGS && checkpoint.DoublePlan is { } doubleHistory
+            && doubleHistory.PrevParam.LongLength != _parameters.Sum(parameter => (long)parameter.Length))
             throw new InvalidDataException("L-BFGS history width does not match the plan's canonical parameter layout.");
 
         // Restoring reconfigures the optimizer before per-parameter state sizes can be checked against the freshly
@@ -10764,6 +10828,10 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         rt.Scalars.DAdaptationRAccum = checkpoint.Scalars.DAdaptationRAccum;
         rt.Scalars.ScheduleFreeWeightSum = checkpoint.Scalars.ScheduleFreeWeightSum;
         rt.Scalars.CgPrevGradNorm2 = checkpoint.Scalars.ConjugateGradientPrevGradNorm2;
+        // A coupled optimizer's state is held in the plan's own precision, so it only fits a plan of the same type.
+        if ((rt.DoublePlan is null) != (checkpoint.DoublePlan is null))
+            throw new InvalidDataException("The coupled optimizer state was saved by a plan of the other precision.");
+        if (checkpoint.DoublePlan is { } savedPlanState) rt.DoublePlan?.CopyFrom(savedPlanState);
         if (checkpoint.LbfgsHistory is { } history)
         {
             rt.LbfgsS = history.S.Select(row => (float[])row.Clone()).ToArray();
