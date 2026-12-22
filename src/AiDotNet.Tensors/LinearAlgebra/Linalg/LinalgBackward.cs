@@ -34,15 +34,42 @@ internal static class LinalgBackward
     /// The backward of a method without a gradient. It throws when the gradient would go on to a tensor that is trained,
     /// and does nothing for constants. <paramref name="tape"/> is the tape the method was recorded on.
     /// </summary>
-    internal static BackwardFunction<T> NoGradient<T>(string method, GradientTape<T>? tape)
+    internal static BackwardFunction<T> NoGradient<T>(string method, GradientTape<T>? tape, string missing = "gradient")
         where T : unmanaged, IEquatable<T>, IComparable<T>
         => (gradOutput, inputs, output, savedState, engine, grads) =>
         {
             if (!DependsOnTrainedTensor(inputs, tape)) return;
             throw new NotSupportedException(
-                $"{method} has no gradient, so the tensors its input is computed from cannot be trained through it. " +
+                $"{method} has no {missing}, so the tensors its input is computed from cannot be trained through it. " +
                 "If its input is meant to be constant, call it inside a NoGradScope, or pass only the tensors you train " +
                 "as the sources of ComputeGradients.");
+        };
+
+    /// <summary>
+    /// <paramref name="backward"/> for a method without a second derivative. When the backward pass is itself recorded
+    /// (createGraph), its results are recorded too, with a backward that throws like <see cref="NoGradient{T}"/>.
+    /// </summary>
+    internal static BackwardFunction<T> FirstOrder<T>(string method, BackwardFunction<T> backward)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => (gradOutput, inputs, output, savedState, engine, grads) =>
+        {
+            if (!DifferentiableOps.IsRecording<T>())
+            {
+                backward(gradOutput, inputs, output, savedState, engine, grads);
+                return;
+            }
+
+            var own = new Dictionary<Tensor<T>, Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
+            using (new NoGradScope<T>()) backward(gradOutput, inputs, output, savedState, engine, own);
+            var sources = new Tensor<T>[inputs.Length + 1];
+            Array.Copy(inputs, sources, inputs.Length);
+            sources[inputs.Length] = gradOutput;
+            var refuse = NoGradient(method, GradientTape<T>.Current, "second derivative");
+            foreach (var pair in own)
+            {
+                DifferentiableOps.RecordIfActive(method, pair.Value, sources, refuse);
+                grads[pair.Key] = grads.TryGetValue(pair.Key, out var existing) ? engine.TensorAdd(existing, pair.Value) : pair.Value;
+            }
         };
 
     private static bool DependsOnTrainedTensor<T>(Tensor<T>[] inputs, GradientTape<T>? tape)

@@ -165,7 +165,7 @@ public static partial class Linalg
         // `info` is an integer diagnostic and stays out of the graph.
         NoteOutsideTrace("Linalg.Cholesky", factor, input);
         DifferentiableOps.RecordUnary(
-            "Linalg.Cholesky", factor, input, LinalgBackward.CholeskyBackward<T>(),
+            "Linalg.Cholesky", factor, input, LinalgBackward.FirstOrder("Linalg.Cholesky", LinalgBackward.CholeskyBackward<T>()),
             savedState: new object[] { upper });
         return (factor, info);
     }
@@ -361,7 +361,7 @@ public static partial class Linalg
         }
         else result = LinearSolvers.Solve(a, b);
         NoteOutsideTrace("Linalg.Solve", result, a, b);
-        DifferentiableOps.RecordBinary("Linalg.Solve", result, a, b, LinalgBackward.SolveBackward<T>());
+        DifferentiableOps.RecordBinary("Linalg.Solve", result, a, b, LinalgBackward.FirstOrder("Linalg.Solve", LinalgBackward.SolveBackward<T>()));
         return result;
     }
 
@@ -371,7 +371,7 @@ public static partial class Linalg
     {
         var (solution, info) = SolveExCore(Computed(a), Computed(b));
         NoteOutsideTrace("Linalg.SolveEx", solution, a, b);
-        DifferentiableOps.RecordBinary("Linalg.SolveEx", solution, a, b, LinalgBackward.SolveBackward<T>());
+        DifferentiableOps.RecordBinary("Linalg.SolveEx", solution, a, b, LinalgBackward.FirstOrder("Linalg.SolveEx", LinalgBackward.SolveBackward<T>()));
         return (solution, info);
     }
 
@@ -395,7 +395,7 @@ public static partial class Linalg
         NoteOutsideTrace("Linalg.SolveTriangular", solution, a, b);
         if (DifferentiableOps.IsRecording<T>())
             DifferentiableOps.RecordBinary(
-                "Linalg.SolveTriangular", solution, a, b, LinalgBackward.SolveTriangularBackward<T>(upper, unitDiagonal));
+                "Linalg.SolveTriangular", solution, a, b, LinalgBackward.FirstOrder("Linalg.SolveTriangular", LinalgBackward.SolveTriangularBackward<T>(upper, unitDiagonal)));
         return solution;
     }
 
@@ -457,7 +457,7 @@ public static partial class Linalg
     {
         var result = LinalgInverses.Inv(Computed(input));
         NoteOutsideTrace("Linalg.Inv", result, input);
-        DifferentiableOps.RecordUnary("Linalg.Inv", result, input, LinalgBackward.InvBackward<T>());
+        DifferentiableOps.RecordUnary("Linalg.Inv", result, input, LinalgBackward.FirstOrder("Linalg.Inv", LinalgBackward.InvBackward<T>()));
         return result;
     }
 
@@ -467,7 +467,7 @@ public static partial class Linalg
     {
         var (inverse, info) = InvExCore(Computed(input));
         NoteOutsideTrace("Linalg.InvEx", inverse, input);
-        DifferentiableOps.RecordUnary("Linalg.InvEx", inverse, input, LinalgBackward.InvBackward<T>());
+        DifferentiableOps.RecordUnary("Linalg.InvEx", inverse, input, LinalgBackward.FirstOrder("Linalg.InvEx", LinalgBackward.InvBackward<T>()));
         return (inverse, info);
     }
 
@@ -494,7 +494,7 @@ public static partial class Linalg
     {
         var result = LinalgScalars.Det(Computed(input));
         NoteOutsideTrace("Linalg.Det", result, input);
-        DifferentiableOps.RecordUnary("Linalg.Det", result, input, LinalgBackward.DetBackward<T>());
+        DifferentiableOps.RecordUnary("Linalg.Det", result, input, LinalgBackward.FirstOrder("Linalg.Det", LinalgBackward.DetBackward<T>()));
         return result;
     }
 
@@ -505,7 +505,7 @@ public static partial class Linalg
         var (sign, logAbs) = LinalgScalars.SlogDet(Computed(input));
         // Record backward on the log-abs branch (sign has zero gradient).
         NoteOutsideTrace("Linalg.SlogDet", logAbs, input);
-        DifferentiableOps.RecordUnary("Linalg.SlogDet", logAbs, input, LinalgBackward.SlogDetBackward<T>());
+        DifferentiableOps.RecordUnary("Linalg.SlogDet", logAbs, input, LinalgBackward.FirstOrder("Linalg.SlogDet", LinalgBackward.SlogDetBackward<T>()));
         return (sign, logAbs);
     }
 
@@ -571,7 +571,7 @@ public static partial class Linalg
 
         NoteOutsideTrace(method, result, input);
         if (DifferentiableOps.IsRecording<T>())
-            DifferentiableOps.RecordUnary(method, result, input, LinalgBackward.RootOfSquaresBackward<T>(dim));
+            DifferentiableOps.RecordUnary(method, result, input, LinalgBackward.FirstOrder(method, LinalgBackward.RootOfSquaresBackward<T>(dim)));
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -585,7 +585,7 @@ public static partial class Linalg
         var result = LinalgStructural.MatrixPower(Computed(input), n);
         NoteOutsideTrace("Linalg.MatrixPower", result, input);
         DifferentiableOps.RecordUnary("Linalg.MatrixPower", result, input,
-            LinalgBackward.MatrixPowerBackward<T>(), savedState: new object[] { n });
+            LinalgBackward.FirstOrder("Linalg.MatrixPower", LinalgBackward.MatrixPowerBackward<T>()), savedState: new object[] { n });
         return result;
     }
 
