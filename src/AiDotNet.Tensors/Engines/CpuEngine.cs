@@ -16684,6 +16684,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 ? entry.Data
                 : new float[needed];
             TransposeFloatParallel(kernel, 0, kernelT, 0, rows, cols);
+            AiDotNet.Tensors.Engines.Simd.SimdGemm.CountDerivedWeightBuild();
             _kernelTransposeCache.Remove(kernel);
             try
             {

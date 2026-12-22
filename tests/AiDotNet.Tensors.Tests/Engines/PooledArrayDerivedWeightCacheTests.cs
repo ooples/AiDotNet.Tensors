@@ -316,4 +316,58 @@ public class PooledArrayDerivedWeightCacheTests
         for (int i = 0; i < 5; i++) Im2ColGemm(input, array, new float[256 * 16]);
         Assert.Same(first, Entry(array));
     }
+
+    [Fact]
+    public void FloatPackedBCache_PooledB_ChangedOffTheFingerprintSamples_IsNotServedStale()
+    {
+        // B [512, 512] samples every 256th element, so a change at index 1 is invisible to the fingerprint.
+        const int m = 256, k = 512, n = 512;
+        var engine = new CpuEngine();
+        AutoTensorCache.Clear();
+        try
+        {
+            var a = Pattern(m * k, 4);
+            var first = Pattern(k * n, 5);
+            var second = (float[])first.Clone();
+            second[1] += 1f;
+            var b1 = PooledCopy(engine, new[] { k, n }, first);
+            var firstArray = Backing(b1);
+            SimdGemm.SgemmWithCachedB(a, firstArray, new float[m * n], m, k, n);
+            AutoTensorCache.Return(b1);
+
+            var b2 = PooledCopy(engine, new[] { k, n }, second);
+            Assert.Same(firstArray, Backing(b2));
+            var pooled = new float[m * n];
+            SimdGemm.SgemmWithCachedB(a, Backing(b2), pooled, m, k, n);
+            var fresh = new float[m * n];
+            SimdGemm.SgemmWithCachedB(a, (float[])second.Clone(), fresh, m, k, n);
+            Assert.Equal(fresh, pooled);
+        }
+        finally
+        {
+            AutoTensorCache.Clear();
+        }
+    }
+
+    [Fact]
+    public void TransposedKernelCache_RebuildsOncePerUpdate()
+    {
+        // A training loop updates the weight once per step and reads it several times: one re-transpose per update.
+        var input = Pattern(64 * 8 * 8, 1);
+        var kernel = new Tensor<float>(KernelShape, new Vector<float>(Pattern(KernelLength, 2)));
+        var delta = new Tensor<float>(KernelShape, new Vector<float>(Pattern(KernelLength, 9)));
+        var engine = new CpuEngine();
+        Im2ColGemm(input, Backing(kernel), new float[256 * 16]);
+        long before = SimdGemm.DerivedWeightBuilds;
+        const int steps = 5;
+        for (int step = 0; step < steps; step++)
+        {
+            engine.TensorAddInPlace(kernel, delta);
+            Im2ColGemm(input, Backing(kernel), new float[256 * 16]);
+            Im2ColGemm(input, Backing(kernel), new float[256 * 16]);
+        }
+        // Other tests may build concurrently in this process, so the bound is checked from below by the stale-value
+        // tests and from above here.
+        Assert.InRange(SimdGemm.DerivedWeightBuilds - before, steps, steps * 2);
+    }
 }

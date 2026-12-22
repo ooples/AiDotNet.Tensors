@@ -320,6 +320,7 @@ internal static partial class SimdGemm
         }
         // ConditionalWeakTable.AddOrUpdate is not on net471; Remove+Add is fine
         // (single-writer-per-weight-matrix in practice; a benign recompute on race).
+        CountDerivedWeightBuild();
         s_bRowSumCache.Remove(bInt8);
         try { s_bRowSumCache.Add(bInt8, new BRowSumEntry(rowSum, sourceVersion, epoch)); }
         catch (ArgumentException) { /* a concurrent caller added its own (equally correct) entry */ }
