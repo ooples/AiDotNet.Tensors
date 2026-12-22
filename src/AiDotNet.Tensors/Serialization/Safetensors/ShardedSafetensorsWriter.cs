@@ -42,10 +42,13 @@ public sealed class ShardedSafetensorsWriter
     /// <summary>Default per-shard byte budget — matches HF's 5 GB default.</summary>
     public const long DefaultShardSizeBytes = 5L * 1024 * 1024 * 1024;
 
+    private static readonly char[] InvalidFileNameChars = Path.GetInvalidFileNameChars();
+
     private readonly string _outputDir;
     private readonly string _filenamePrefix;
     private readonly long _shardSizeBytes;
     private readonly List<PendingTensor> _pending = new();
+    private readonly HashSet<string> _names = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _metadata = new(StringComparer.Ordinal);
     private bool _saved;
 
@@ -83,7 +86,7 @@ public sealed class ShardedSafetensorsWriter
         // Path.Combine(outputDir, ...) to escape outputDir entirely.
         // Path.GetInvalidFileNameChars covers OS-specific cases ('/'
         // on POSIX, '\' on Windows, plus control characters etc.)
-        char[] invalid = Path.GetInvalidFileNameChars();
+        char[] invalid = InvalidFileNameChars;
         for (int i = 0; i < filenamePrefix.Length; i++)
         {
             char c = filenamePrefix[i];
@@ -132,9 +135,8 @@ public sealed class ShardedSafetensorsWriter
             throw new ArgumentException(
                 "'__metadata__' is reserved for the metadata dict — use Metadata[\"...\"] = \"...\" instead.",
                 nameof(name));
-        for (int i = 0; i < _pending.Count; i++)
-            if (_pending[i].Name == name)
-                throw new ArgumentException($"Tensor name '{name}' already added.", nameof(name));
+        if (_names.Contains(name))
+            throw new ArgumentException($"Tensor name '{name}' already added.", nameof(name));
 
         // Materialise the byte payload now so the bin-packer has a
         // concrete size to dispatch against.
@@ -144,6 +146,7 @@ public sealed class ShardedSafetensorsWriter
         var shape = new long[tensor._shape.Length];
         for (int i = 0; i < shape.Length; i++) shape[i] = tensor._shape[i];
 
+        _names.Add(name);
         _pending.Add(new PendingTensor(name, dtype, shape, bytes));
     }
 
@@ -164,9 +167,8 @@ public sealed class ShardedSafetensorsWriter
             throw new ArgumentException(
                 "'__metadata__' is reserved for the metadata dict — use Metadata[\"...\"] = \"...\" instead.",
                 nameof(name));
-        for (int i = 0; i < _pending.Count; i++)
-            if (_pending[i].Name == name)
-                throw new ArgumentException($"Tensor name '{name}' already added.", nameof(name));
+        if (_names.Contains(name))
+            throw new ArgumentException($"Tensor name '{name}' already added.", nameof(name));
 
         // Validate shape entries and the payload length up front so
         // a malformed AddRaw produces a clear error AT THE CALL SITE
@@ -209,6 +211,7 @@ public sealed class ShardedSafetensorsWriter
                     $"for tensor '{name}' dtype {dtype}.", nameof(payload));
         }
 
+        _names.Add(name);
         _pending.Add(new PendingTensor(name, dtype, (long[])shape.Clone(), (byte[])payload.Clone()));
     }
 
@@ -252,7 +255,7 @@ public sealed class ShardedSafetensorsWriter
             shards.Add(new List<PendingTensor>());
         }
 
-        var weightMap = new Dictionary<string, string>(StringComparer.Ordinal);
+        var weightMap = new Dictionary<string, string>(_pending.Count, StringComparer.Ordinal);
         long totalSize = 0;
         // Per-shard write happens under an InternalOperation scope so
         // each shard's SafetensorsWriter.Create call doesn't tick the

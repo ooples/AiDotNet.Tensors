@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO;
 using System.Runtime.InteropServices;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -115,18 +116,76 @@ internal static class TensorTableReader
     private static long Remaining(Stream stream) => stream.Length - stream.Position;
 
     /// <summary>
-    /// Reads raw element bytes from the stream into an existing tensor.
+    /// Reads raw element bytes from the stream into an existing tensor without
+    /// allocating an intermediate full-tensor byte array.
     /// </summary>
     private static void ReadRawElements<T>(BinaryReader reader, Tensor<T> tensor, int elementCount, int elementSize)
     {
         int byteCount = checked(elementCount * elementSize);
-        var bytes = reader.ReadBytes(byteCount);
-        if (bytes.Length < byteCount)
-            throw new InvalidDataException(
-                $"Truncated tensor data: expected {byteCount} bytes, got {bytes.Length}. File may be corrupt.");
+        if (byteCount == 0) return;
 
         using var dataLease = tensor.LeaseArray();
         var data = dataLease.Array;
-        Buffer.BlockCopy(bytes, 0, data, 0, byteCount);
+
+#if NET5_0_OR_GREATER
+        if (TryAsWritableBytes(data, elementCount, out var destBytes))
+        {
+            ReadExactSpan(reader, destBytes);
+            return;
+        }
+#endif
+
+        int chunkLen = Math.Min(byteCount, 65536);
+        byte[] chunk = ArrayPool<byte>.Shared.Rent(chunkLen);
+        try
+        {
+            int off = 0;
+            while (off < byteCount)
+            {
+                int toRead = Math.Min(chunkLen, byteCount - off);
+                int n = reader.Read(chunk, 0, toRead);
+                if (n == 0)
+                    throw new InvalidDataException(
+                        $"Truncated tensor data: expected {byteCount} bytes, got {off}. File may be corrupt.");
+                Buffer.BlockCopy(chunk, 0, data, off, n);
+                off += n;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk);
+        }
     }
+
+#if NET5_0_OR_GREATER
+    private static bool TryAsWritableBytes<T>(T[] data, int elementCount, out Span<byte> bytes)
+    {
+        if (typeof(T) == typeof(float))  { bytes = MemoryMarshal.AsBytes(((float[])(object)data).AsSpan(0, elementCount)); return true; }
+        if (typeof(T) == typeof(double)) { bytes = MemoryMarshal.AsBytes(((double[])(object)data).AsSpan(0, elementCount)); return true; }
+        if (typeof(T) == typeof(int))    { bytes = MemoryMarshal.AsBytes(((int[])(object)data).AsSpan(0, elementCount)); return true; }
+        if (typeof(T) == typeof(long))   { bytes = MemoryMarshal.AsBytes(((long[])(object)data).AsSpan(0, elementCount)); return true; }
+        if (typeof(T) == typeof(short))  { bytes = MemoryMarshal.AsBytes(((short[])(object)data).AsSpan(0, elementCount)); return true; }
+        if (typeof(T) == typeof(byte))   { bytes = ((byte[])(object)data).AsSpan(0, elementCount); return true; }
+        if (typeof(T) == typeof(sbyte))  { bytes = MemoryMarshal.AsBytes(((sbyte[])(object)data).AsSpan(0, elementCount)); return true; }
+        if (typeof(T) == typeof(uint))   { bytes = MemoryMarshal.AsBytes(((uint[])(object)data).AsSpan(0, elementCount)); return true; }
+        if (typeof(T) == typeof(ulong))  { bytes = MemoryMarshal.AsBytes(((ulong[])(object)data).AsSpan(0, elementCount)); return true; }
+        if (typeof(T) == typeof(ushort)) { bytes = MemoryMarshal.AsBytes(((ushort[])(object)data).AsSpan(0, elementCount)); return true; }
+        if (typeof(T) == typeof(bool))   { bytes = MemoryMarshal.AsBytes(((bool[])(object)data).AsSpan(0, elementCount)); return true; }
+        bytes = default;
+        return false;
+    }
+
+    private static void ReadExactSpan(BinaryReader reader, Span<byte> dest)
+    {
+        int off = 0;
+        while (off < dest.Length)
+        {
+            int n = reader.Read(dest.Slice(off));
+            if (n == 0)
+                throw new InvalidDataException(
+                    $"Truncated tensor data: expected {dest.Length} bytes, got {off}. File may be corrupt.");
+            off += n;
+        }
+    }
+#endif
 }

@@ -1,4 +1,7 @@
 using System;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Interfaces;
 
@@ -176,21 +179,87 @@ public class BitOperations : INumericOperations<Bit>
     /// <summary>Element-wise OR into destination.</summary>
     public void Add(ReadOnlySpan<Bit> x, ReadOnlySpan<Bit> y, Span<Bit> destination)
     {
-        for (int i = 0; i < x.Length; i++)
+        // The vector loops below write through unchecked refs, so lengths are validated first.
+        if (y.Length < x.Length || destination.Length < x.Length)
+            throw new ArgumentException("y and destination must be at least as long as x.");
+        var xb = MemoryMarshal.AsBytes(x);
+        var yb = MemoryMarshal.AsBytes(y);
+        var db = MemoryMarshal.AsBytes(destination);
+        int len = xb.Length;
+        int i = 0;
+        int w = Vector<byte>.Count;
+        if (Vector.IsHardwareAccelerated && len >= w)
+        {
+            int end = len - (len % w);
+            ref byte xRef = ref MemoryMarshal.GetReference(xb);
+            ref byte yRef = ref MemoryMarshal.GetReference(yb);
+            ref byte dRef = ref MemoryMarshal.GetReference(db);
+            for (; i < end; i += w)
+            {
+                var vx = Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref xRef, i));
+                var vy = Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref yRef, i));
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dRef, i), Vector.BitwiseOr(vx, vy));
+            }
+        }
+        for (; i < len; i++)
             destination[i] = x[i] | y[i];
     }
 
     /// <summary>Element-wise XOR into destination.</summary>
     public void Subtract(ReadOnlySpan<Bit> x, ReadOnlySpan<Bit> y, Span<Bit> destination)
     {
-        for (int i = 0; i < x.Length; i++)
+        // The vector loops below write through unchecked refs, so lengths are validated first.
+        if (y.Length < x.Length || destination.Length < x.Length)
+            throw new ArgumentException("y and destination must be at least as long as x.");
+        var xb = MemoryMarshal.AsBytes(x);
+        var yb = MemoryMarshal.AsBytes(y);
+        var db = MemoryMarshal.AsBytes(destination);
+        int len = xb.Length;
+        int i = 0;
+        int w = Vector<byte>.Count;
+        if (Vector.IsHardwareAccelerated && len >= w)
+        {
+            int end = len - (len % w);
+            ref byte xRef = ref MemoryMarshal.GetReference(xb);
+            ref byte yRef = ref MemoryMarshal.GetReference(yb);
+            ref byte dRef = ref MemoryMarshal.GetReference(db);
+            for (; i < end; i += w)
+            {
+                var vx = Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref xRef, i));
+                var vy = Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref yRef, i));
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dRef, i), Vector.Xor(vx, vy));
+            }
+        }
+        for (; i < len; i++)
             destination[i] = x[i] ^ y[i];
     }
 
     /// <summary>Element-wise AND into destination.</summary>
     public void Multiply(ReadOnlySpan<Bit> x, ReadOnlySpan<Bit> y, Span<Bit> destination)
     {
-        for (int i = 0; i < x.Length; i++)
+        // The vector loops below write through unchecked refs, so lengths are validated first.
+        if (y.Length < x.Length || destination.Length < x.Length)
+            throw new ArgumentException("y and destination must be at least as long as x.");
+        var xb = MemoryMarshal.AsBytes(x);
+        var yb = MemoryMarshal.AsBytes(y);
+        var db = MemoryMarshal.AsBytes(destination);
+        int len = xb.Length;
+        int i = 0;
+        int w = Vector<byte>.Count;
+        if (Vector.IsHardwareAccelerated && len >= w)
+        {
+            int end = len - (len % w);
+            ref byte xRef = ref MemoryMarshal.GetReference(xb);
+            ref byte yRef = ref MemoryMarshal.GetReference(yb);
+            ref byte dRef = ref MemoryMarshal.GetReference(db);
+            for (; i < end; i += w)
+            {
+                var vx = Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref xRef, i));
+                var vy = Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref yRef, i));
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dRef, i), Vector.BitwiseAnd(vx, vy));
+            }
+        }
+        for (; i < len; i++)
             destination[i] = x[i] & y[i];
     }
 
@@ -203,19 +272,48 @@ public class BitOperations : INumericOperations<Bit>
 
     /// <summary>Dot product = count of positions where both are True.</summary>
     public Bit Dot(ReadOnlySpan<Bit> x, ReadOnlySpan<Bit> y)
-        => VectorizedOperationsFallback.Dot(_instance, x, y);
+    {
+        if (y.Length != x.Length) throw new ArgumentException("x and y must have the same length.", nameof(y));
+        var xb = MemoryMarshal.AsBytes(x);
+        var yb = MemoryMarshal.AsBytes(y);
+        int len = xb.Length;
+        int i = 0;
+        int w = Vector<byte>.Count;
+        if (Vector.IsHardwareAccelerated && len >= w)
+        {
+            int end = len - (len % w);
+            ref byte xRef = ref MemoryMarshal.GetReference(xb);
+            ref byte yRef = ref MemoryMarshal.GetReference(yb);
+            for (; i < end; i += w)
+            {
+                var vx = Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref xRef, i));
+                var vy = Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref yRef, i));
+                if (!Vector.EqualsAll(Vector.BitwiseAnd(vx, vy), Vector<byte>.Zero))
+                    return Bit.True;
+            }
+        }
+        for (; i < len; i++)
+            if ((bool)(x[i] & y[i])) return Bit.True;
+        return Bit.False;
+    }
 
     /// <summary>Sum = OR reduction (any True → True).</summary>
     public Bit Sum(ReadOnlySpan<Bit> x)
-        => VectorizedOperationsFallback.Sum(_instance, x);
+        => MemoryMarshal.AsBytes(x).IndexOf((byte)1) >= 0 ? Bit.True : Bit.False;
 
     /// <summary>Max = OR reduction (any True → True).</summary>
     public Bit Max(ReadOnlySpan<Bit> x)
-        => VectorizedOperationsFallback.Max(_instance, x);
+    {
+        if (x.IsEmpty) throw new ArgumentException("Span cannot be empty.", nameof(x));
+        return MemoryMarshal.AsBytes(x).IndexOf((byte)1) >= 0 ? Bit.True : Bit.False;
+    }
 
     /// <summary>Min = AND reduction (all True → True).</summary>
     public Bit Min(ReadOnlySpan<Bit> x)
-        => VectorizedOperationsFallback.Min(_instance, x);
+    {
+        if (x.IsEmpty) throw new ArgumentException("Span cannot be empty.", nameof(x));
+        return MemoryMarshal.AsBytes(x).IndexOf((byte)0) < 0 ? Bit.True : Bit.False;
+    }
 
     /// <summary>Exp span — always sets destination to True.</summary>
     public void Exp(ReadOnlySpan<Bit> x, Span<Bit> destination) => destination.Fill(Bit.True);
@@ -244,19 +342,31 @@ public class BitOperations : INumericOperations<Bit>
 
     /// <summary>Scalar multiply (AND) each element.</summary>
     public void MultiplyScalar(ReadOnlySpan<Bit> x, Bit scalar, Span<Bit> destination)
-        => VectorizedOperationsFallback.MultiplyScalar(_instance, x, scalar, destination);
+    {
+        if ((bool)scalar) x.CopyTo(destination);
+        else destination.Slice(0, x.Length).Fill(Bit.False);
+    }
 
     /// <summary>Scalar divide each element.</summary>
     public void DivideScalar(ReadOnlySpan<Bit> x, Bit scalar, Span<Bit> destination)
-        => VectorizedOperationsFallback.DivideScalar(_instance, x, scalar, destination);
+    {
+        if ((bool)scalar) x.CopyTo(destination);
+        else destination.Slice(0, x.Length).Fill(Bit.True);
+    }
 
     /// <summary>Scalar add (OR) each element.</summary>
     public void AddScalar(ReadOnlySpan<Bit> x, Bit scalar, Span<Bit> destination)
-        => VectorizedOperationsFallback.AddScalar(_instance, x, scalar, destination);
+    {
+        if ((bool)scalar) destination.Slice(0, x.Length).Fill(Bit.True);
+        else x.CopyTo(destination);
+    }
 
     /// <summary>Scalar subtract (XOR) each element.</summary>
     public void SubtractScalar(ReadOnlySpan<Bit> x, Bit scalar, Span<Bit> destination)
-        => VectorizedOperationsFallback.SubtractScalar(_instance, x, scalar, destination);
+    {
+        if ((bool)scalar) Negate(x, destination);
+        else x.CopyTo(destination);
+    }
 
     /// <summary>Sqrt span — identity for Bit.</summary>
     public void Sqrt(ReadOnlySpan<Bit> x, Span<Bit> destination) => x.CopyTo(destination);
@@ -267,7 +377,25 @@ public class BitOperations : INumericOperations<Bit>
     /// <summary>Negate span — logical NOT of each element.</summary>
     public void Negate(ReadOnlySpan<Bit> x, Span<Bit> destination)
     {
-        for (int i = 0; i < x.Length; i++)
+        if (destination.Length < x.Length) throw new ArgumentException("destination must be at least as long as x.", nameof(destination));
+        var xb = MemoryMarshal.AsBytes(x);
+        var db = MemoryMarshal.AsBytes(destination);
+        int len = xb.Length;
+        int i = 0;
+        int w = Vector<byte>.Count;
+        if (Vector.IsHardwareAccelerated && len >= w)
+        {
+            var vOne = Vector<byte>.One;
+            int end = len - (len % w);
+            ref byte xRef = ref MemoryMarshal.GetReference(xb);
+            ref byte dRef = ref MemoryMarshal.GetReference(db);
+            for (; i < end; i += w)
+            {
+                var vx = Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref xRef, i));
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dRef, i), Vector.Xor(vx, vOne));
+            }
+        }
+        for (; i < len; i++)
             destination[i] = !x[i];
     }
 
@@ -277,7 +405,7 @@ public class BitOperations : INumericOperations<Bit>
 
     /// <summary>Pow span.</summary>
     public void Pow(ReadOnlySpan<Bit> x, Bit power, Span<Bit> destination)
-        => VectorizedOperationsFallback.Pow(_instance, x, power, destination);
+        => MultiplyScalar(x, power, destination);
 
     /// <summary>Copy span.</summary>
     public void Copy(ReadOnlySpan<Bit> source, Span<Bit> destination) => source.CopyTo(destination);
@@ -299,15 +427,22 @@ public class BitOperations : INumericOperations<Bit>
 
     /// <summary>Multiply-add span.</summary>
     public void MultiplyAdd(ReadOnlySpan<Bit> x, ReadOnlySpan<Bit> y, Bit scalar, Span<Bit> destination)
-        => VectorizedOperationsFallback.MultiplyAdd(_instance, x, y, scalar, destination);
+    {
+        if (!(bool)scalar) x.CopyTo(destination);   // x + y * false = x
+        else Add(x, y, destination);
+    }
 
     /// <summary>Converts Bit span to float span.</summary>
     public void ToFloatSpan(ReadOnlySpan<Bit> source, Span<float> destination)
-        => VectorizedOperationsFallback.ToFloatSpan(_instance, source, destination);
+    {
+        for (int i = 0; i < source.Length; i++) destination[i] = (bool)source[i] ? 1f : 0f;
+    }
 
     /// <summary>Converts float span to Bit span.</summary>
     public void FromFloatSpan(ReadOnlySpan<float> source, Span<Bit> destination)
-        => VectorizedOperationsFallback.FromFloatSpan(_instance, source, destination);
+    {
+        for (int i = 0; i < source.Length; i++) destination[i] = source[i] != 0f ? Bit.True : Bit.False;
+    }
 
     /// <summary>Converts Bit span to Half span.</summary>
     public void ToHalfSpan(ReadOnlySpan<Bit> source, Span<Half> destination)

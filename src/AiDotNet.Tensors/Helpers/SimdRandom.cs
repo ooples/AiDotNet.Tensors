@@ -172,20 +172,63 @@ public sealed class SimdRandom
         int length = destination.Length;
         int i = 0;
 
-        // Process 4 at a time: generate one round of 4 doubles then convert to float. This runs on every ISA,
-        // not only with AVX2, because NextDoubles produces the same four-lane round either way.
-        if (length >= 4)
+        int roundsEnd = length >= 4 ? length & ~3 : 0;
+
+#if NET5_0_OR_GREATER
+        if (Avx2.IsSupported && roundsEnd > 0)
         {
-            Span<double> temp = stackalloc double[4];
-            int simdLength = i + ((length - i) & ~3);
-            for (; i < simdLength; i += 4)
+            var vs0 = Vector256.Create(_s0[0], _s0[1], _s0[2], _s0[3]);
+            var vs1 = Vector256.Create(_s1[0], _s1[1], _s1[2], _s1[3]);
+            var vs2 = Vector256.Create(_s2[0], _s2[1], _s2[2], _s2[3]);
+            var vs3 = Vector256.Create(_s3[0], _s3[1], _s3[2], _s3[3]);
+
+            var one = Vector256.Create(1.0);
+            var exponentMask = Vector256.Create(0x3FF0000000000000UL);
+            var mantissaMask = Vector256.Create(0x000FFFFFFFFFFFFFUL);
+            var maxFloat = Vector128.Create(0.99999994f);
+            var five = Vector256.Create(5UL);
+            var nine = Vector256.Create(9UL);
+
+            for (; i < roundsEnd; i += 4)
             {
-                NextDoubles(temp);
-                destination[i] = Math.Min((float)temp[0], 0.99999994f);
-                destination[i + 1] = Math.Min((float)temp[1], 0.99999994f);
-                destination[i + 2] = Math.Min((float)temp[2], 0.99999994f);
-                destination[i + 3] = Math.Min((float)temp[3], 0.99999994f);
+                var s1x5 = Multiply(vs1, five);
+                var result = Multiply(RotateLeft7(s1x5), nine);
+
+                var shifted = Avx2.ShiftRightLogical(result, 12);
+                var bits = Avx2.Or(Avx2.And(shifted, mantissaMask), exponentMask);
+                var doubles = Avx.Subtract(bits.AsDouble(), one);
+                var floats = Sse.Min(Avx.ConvertToVector128Single(doubles), maxFloat);
+
+                Unsafe.WriteUnaligned(
+                    ref Unsafe.As<float, byte>(ref destination[i]),
+                    floats);
+
+                var t = Avx2.ShiftLeftLogical(vs1, 17);
+                vs2 = Avx2.Xor(vs2, vs0);
+                vs3 = Avx2.Xor(vs3, vs1);
+                vs1 = Avx2.Xor(vs1, vs2);
+                vs0 = Avx2.Xor(vs0, vs3);
+                vs2 = Avx2.Xor(vs2, t);
+                vs3 = RotateLeft45(vs3);
             }
+
+            for (int lane = 0; lane < 4; lane++)
+            {
+                _s0[lane] = vs0.GetElement(lane);
+                _s1[lane] = vs1.GetElement(lane);
+                _s2[lane] = vs2.GetElement(lane);
+                _s3[lane] = vs3.GetElement(lane);
+            }
+        }
+#endif
+
+        // Same four-lane rounds without AVX2, so a seed gives the same values on every ISA.
+        for (; i < roundsEnd; i += 4)
+        {
+            destination[i] = Math.Min((float)NextDoubleScalar(0), 0.99999994f);
+            destination[i + 1] = Math.Min((float)NextDoubleScalar(1), 0.99999994f);
+            destination[i + 2] = Math.Min((float)NextDoubleScalar(2), 0.99999994f);
+            destination[i + 3] = Math.Min((float)NextDoubleScalar(3), 0.99999994f);
         }
 
         for (; i < length; i++)
@@ -203,26 +246,28 @@ public sealed class SimdRandom
         int length = destination.Length;
         int i = 0;
 
-        // Box-Muller produces pairs
-        Span<double> u = stackalloc double[2];
+        // Box-Muller produces pairs from lane 0 (preserving exact sequence of NextDoubles(len=2)).
         for (; i + 1 < length; i += 2)
         {
-            NextDoubles(u);
-            // Clamp u[0] away from 0 to avoid log(0)
-            double u1 = Math.Max(u[0], double.Epsilon);
-            double u2 = u[1];
+            double u1 = Math.Max(NextDoubleScalar(0), double.Epsilon);
+            double u2 = NextDoubleScalar(0);
             double r = Math.Sqrt(-2.0 * Math.Log(u1));
             double theta = 2.0 * Math.PI * u2;
+#if NET6_0_OR_GREATER
+            var (sinT, cosT) = Math.SinCos(theta);
+            destination[i] = r * cosT;
+            destination[i + 1] = r * sinT;
+#else
             destination[i] = r * Math.Cos(theta);
             destination[i + 1] = r * Math.Sin(theta);
+#endif
         }
 
         // Handle odd length
         if (i < length)
         {
-            NextDoubles(u);
-            double u1 = Math.Max(u[0], double.Epsilon);
-            double u2 = u[1];
+            double u1 = Math.Max(NextDoubleScalar(0), double.Epsilon);
+            double u2 = NextDoubleScalar(0);
             double r = Math.Sqrt(-2.0 * Math.Log(u1));
             destination[i] = r * Math.Cos(2.0 * Math.PI * u2);
         }
@@ -457,7 +502,25 @@ public sealed class SimdRandom
                 using var rng = System.Security.Cryptography.RandomNumberGenerator.Create();
                 rng.GetBytes(bytes, 0, byteCount);
 #endif
-                for (int i = 0; i < chunk; i++)
+                int i = 0;
+#if NET5_0_OR_GREATER
+                if (Avx2.IsSupported && chunk >= 8)
+                {
+                    var one = Vector256.Create(1.0f);
+                    var exponentMask = Vector256.Create(0x3F800000U);
+                    int simdLen = chunk & ~7;
+                    for (; i < simdLen; i += 8)
+                    {
+                        var raw = Unsafe.ReadUnaligned<Vector256<uint>>(ref bytes[i * 4]);
+                        var bits = Avx2.Or(Avx2.ShiftRightLogical(raw, 9), exponentMask);
+                        var floats = Avx.Subtract(bits.AsSingle(), one);
+                        Unsafe.WriteUnaligned(
+                            ref Unsafe.As<float, byte>(ref destination[offset + i]),
+                            floats);
+                    }
+                }
+#endif
+                for (; i < chunk; i++)
                 {
                     uint raw = BitConverter.ToUInt32(bytes, i * 4);
                     int bits = (int)((raw >> 9) | 0x3F800000U);

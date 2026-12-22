@@ -275,6 +275,17 @@ public partial class DifferentiableOpsGradCheckSweep
             OutSlot(),
             new Tensor<bool>(new[] { 1 })
         ];
+        cases["RasterizeGaussians"] = r =>
+        [
+            new Tensor<double>(new[] { 1.5, 2.5, 5.0, 4.0, 3.0, 6.0 }, new[] { 3, 2 }),
+            new Tensor<double>(new[] { 2.0, 0.0, 2.0, 3.0, 0.5, 2.0, 2.0, -0.5, 2.5 }, new[] { 3, 3 }),
+            SafeTensor([3, 3], r),
+            new Tensor<double>(new[] { 0.5, 0.7, 0.8 }, new[] { 3 }),
+            new Tensor<double>(new[] { 1.0, 2.0, 3.0 }, new[] { 3 }),
+            8,
+            8,
+            16
+        ];
         cases["ReorderToNchwc"] = r => [SafeTensor([1, 8, 2, 2], r), TensorLayout.Nchwc8];
         cases["TensorBinomial"] = r =>
         {

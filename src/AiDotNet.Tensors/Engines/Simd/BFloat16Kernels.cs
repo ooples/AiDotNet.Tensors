@@ -4,7 +4,9 @@ using static AiDotNet.Tensors.Compatibility.MethodImplHelper;
 
 #if NET5_0_OR_GREATER
 using System;
+using System.Buffers;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using AiDotNet.Tensors.NumericOperations;
@@ -174,45 +176,82 @@ public static class BFloat16Kernels
             throw new ArgumentException($"b span ({b.Length}) too short for k={k}, n={n}, stride={bRowStride}.");
         if (cRequired > c.Length)
             throw new ArgumentException($"c span ({c.Length}) too short for m={m}, n={n}, stride={cRowStride}.");
-        Span<float> tmpB = stackalloc float[8];
-        for (int i = 0; i < m; i++)
+        if (m == 0 || n == 0) return;
+
+        // Flip loop to i -> kk -> j (SAXPY / outer-product order) so B[kk, j..j+8] streams
+        // contiguously in L1 with zero strided scalar gathers, accumulating row i in FP32.
+        float[] rentedAcc = ArrayPool<float>.Shared.Rent(n);
+        try
         {
-            for (int j = 0; j < n; j++)
+            Span<float> accRow = rentedAcc.AsSpan(0, n);
+            ref float accRef = ref MemoryMarshal.GetReference(accRow);
+            ref BFloat16 bRef = ref MemoryMarshal.GetReference(b);
+            bool useAvx2 = Avx2.IsSupported;
+            bool useFma = Fma.IsSupported;
+
+            for (int i = 0; i < m; i++)
             {
-                float acc = 0f;
+                accRow.Clear();
                 int aRow = i * aRowStride;
-                int bCol = j;
-                int kk = 0;
-                if (Avx2.IsSupported && k >= 8)
+                for (int kk = 0; kk < k; kk++)
                 {
-                    var vsum = Vector256<float>.Zero;
-                    for (; kk + 8 <= k; kk += 8)
+                    // No zero-activation skip: 0 * NaN/Inf weights must still produce NaN, as the scalar product does.
+                    float aVal = (float)a[aRow + kk];
+                    int bRow = kk * bRowStride;
+                    int j = 0;
+                    if (useAvx2 && n >= 8)
                     {
-                        var av = Bf16ToFloatX8(a.Slice(aRow + kk, 8));
-                        // Strided gather for B[k..k+8, j]. Cheaper than
-                        // gather: scalar inner-loop fallback when bRowStride
-                        // != 1 by column. For the n-major contiguous row
-                        // pattern (B stored as [k][n]), we'd want the
-                        // outer reorder; this is the j-stride layout.
-                        for (int t = 0; t < 8; t++)
-                            tmpB[t] = (float)b[(kk + t) * bRowStride + bCol];
-                        var bv = Vector256.Create(tmpB[0], tmpB[1], tmpB[2], tmpB[3],
-                                                   tmpB[4], tmpB[5], tmpB[6], tmpB[7]);
-                        vsum = Fma.IsSupported ? Fma.MultiplyAdd(av, bv, vsum) : Avx.Add(vsum, Avx.Multiply(av, bv));
+                        var vA = Vector256.Create(aVal);
+                        int simdEnd = n & ~7;
+                        if (useFma)
+                        {
+                            for (; j < simdEnd; j += 8)
+                            {
+                                var bv = Bf16ToFloatX8(ref Unsafe.Add(ref bRef, bRow + j));
+                                var cv = Unsafe.ReadUnaligned<Vector256<float>>(
+                                    ref Unsafe.As<float, byte>(ref Unsafe.Add(ref accRef, j)));
+                                Unsafe.WriteUnaligned(
+                                    ref Unsafe.As<float, byte>(ref Unsafe.Add(ref accRef, j)),
+                                    Fma.MultiplyAdd(vA, bv, cv));
+                            }
+                        }
+                        else
+                        {
+                            for (; j < simdEnd; j += 8)
+                            {
+                                var bv = Bf16ToFloatX8(ref Unsafe.Add(ref bRef, bRow + j));
+                                var cv = Unsafe.ReadUnaligned<Vector256<float>>(
+                                    ref Unsafe.As<float, byte>(ref Unsafe.Add(ref accRef, j)));
+                                Unsafe.WriteUnaligned(
+                                    ref Unsafe.As<float, byte>(ref Unsafe.Add(ref accRef, j)),
+                                    Avx.Add(cv, Avx.Multiply(vA, bv)));
+                            }
+                        }
                     }
-                    var lo = vsum.GetLower();
-                    var hi = vsum.GetUpper();
-                    var sum128 = Sse.Add(lo, hi);
-                    sum128 = Sse.Add(sum128, Sse.Shuffle(sum128, sum128, 0b01_00_11_10));
-                    sum128 = Sse.Add(sum128, Sse.Shuffle(sum128, sum128, 0b10_11_00_01));
-                    acc = sum128.ToScalar();
+                    for (; j < n; j++)
+                        accRow[j] += aVal * (float)b[bRow + j];
                 }
-                for (; kk < k; kk++)
+
+                // Narrow FP32 row accumulator -> BF16 destination row
+                int cRow = i * cRowStride;
+                int cj = 0;
+                if (useAvx2 && n >= 8)
                 {
-                    acc += (float)a[aRow + kk] * (float)b[kk * bRowStride + bCol];
+                    int simdEnd = n & ~7;
+                    for (; cj < simdEnd; cj += 8)
+                    {
+                        var cv = Unsafe.ReadUnaligned<Vector256<float>>(
+                            ref Unsafe.As<float, byte>(ref Unsafe.Add(ref accRef, cj)));
+                        FloatX8ToBf16(cv, c.Slice(cRow + cj, 8));
+                    }
                 }
-                c[i * cRowStride + j] = BFloat16.FromFloat(acc);
+                for (; cj < n; cj++)
+                    c[cRow + cj] = BFloat16.FromFloat(accRow[cj]);
             }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(rentedAcc);
         }
     }
 
@@ -229,7 +268,26 @@ public static class BFloat16Kernels
             throw new ArgumentException($"dst length {dst.Length} must be ≥ x length {x.Length}.");
         const float c0 = 0.7978845608f; // sqrt(2/π)
         const float c1 = 0.044715f;
-        for (int i = 0; i < x.Length; i++)
+        int n = x.Length;
+        int i = 0;
+        if (Avx2.IsSupported && Fma.IsSupported && n >= 8)
+        {
+            var vHalf = Vector256.Create(0.5f);
+            var vOne = Vector256.Create(1f);
+            var vC0 = Vector256.Create(c0);
+            var vC1 = Vector256.Create(c1);
+            int simdEnd = n & ~7;
+            ref BFloat16 xRef = ref MemoryMarshal.GetReference(x);
+            for (; i < simdEnd; i += 8)
+            {
+                var v = Bf16ToFloatX8(ref Unsafe.Add(ref xRef, i));
+                var v3 = Avx.Multiply(Avx.Multiply(v, v), v);
+                var arg = Avx.Multiply(vC0, Fma.MultiplyAdd(vC1, v3, v));
+                var t = SimdKernels.FastTanh256(arg);
+                FloatX8ToBf16(Avx.Multiply(Avx.Multiply(vHalf, v), Avx.Add(vOne, t)), dst.Slice(i, 8));
+            }
+        }
+        for (; i < n; i++)
         {
             float v = (float)x[i];
             float v3 = v * v * v;
@@ -245,7 +303,32 @@ public static class BFloat16Kernels
     {
         if (dst.Length < x.Length)
             throw new ArgumentException($"dst length {dst.Length} must be ≥ x length {x.Length}.");
-        for (int i = 0; i < x.Length; i++)
+        int n = x.Length;
+        int i = 0;
+        if (Avx2.IsSupported && Fma.IsSupported && n >= 8)
+        {
+            int simdEnd = n & ~7;
+            ref BFloat16 xRef = ref MemoryMarshal.GetReference(x);
+            for (; i < simdEnd; i += 8)
+            {
+                var v = Bf16ToFloatX8(ref Unsafe.Add(ref xRef, i));
+                var s = SimdKernels.FastSigmoid256(v);
+                // FastSigmoid256 clamps its exponent at 87, so below that it no longer tracks the sigmoid (it bottoms
+                // out near 1.65e-38). Blocks with such lanes use the scalar formula, which keeps the tiny results
+                // BF16 can represent and returns zero once exp overflows.
+                if (Avx.MoveMask(Avx.CompareLessThan(v, Vector256.Create(-87f))) != 0)
+                {
+                    for (int l = 0; l < 8; l++)
+                    {
+                        float vl = (float)x[i + l];
+                        dst[i + l] = BFloat16.FromFloat(vl * (1f / (1f + MathF.Exp(-vl))));
+                    }
+                    continue;
+                }
+                FloatX8ToBf16(Avx.Multiply(v, s), dst.Slice(i, 8));
+            }
+        }
+        for (; i < n; i++)
         {
             float v = (float)x[i];
             float s = 1f / (1f + MathF.Exp(-v));
@@ -262,21 +345,78 @@ public static class BFloat16Kernels
         if (dst.Length < n)
             throw new ArgumentException($"dst length {dst.Length} must be ≥ x length {n}.");
         if (n == 0) return;
+
         // Pass 1: max (in float).
-        float m = (float)x[0];
-        for (int i = 1; i < n; i++) { float v = (float)x[i]; if (v > m) m = v; }
-        // Pass 2: exp & sum.
-        Span<float> tmp = n <= 1024 ? stackalloc float[n] : new float[n];
-        float sum = 0f;
-        for (int i = 0; i < n; i++)
+        float m = float.NegativeInfinity;
+        int i = 0;
+        if (Avx2.IsSupported && n >= 8)
         {
-            float e = MathF.Exp((float)x[i] - m);
-            tmp[i] = e;
-            sum += e;
+            var vMax = Vector256.Create(float.NegativeInfinity);
+            int simdEnd = n & ~7;
+            ref BFloat16 xRef = ref MemoryMarshal.GetReference(x);
+            for (; i < simdEnd; i += 8)
+                vMax = Avx.Max(vMax, Bf16ToFloatX8(ref Unsafe.Add(ref xRef, i)));
+            var m128 = Sse.Max(vMax.GetLower(), vMax.GetUpper());
+            m128 = Sse.Max(m128, Sse.Shuffle(m128, m128, 0x4E));
+            m128 = Sse.Max(m128, Sse.Shuffle(m128, m128, 0xB1));
+            m = m128.ToScalar();
         }
-        // Pass 3: normalize + write.
-        float inv = 1f / sum;
-        for (int i = 0; i < n; i++) dst[i] = BFloat16.FromFloat(tmp[i] * inv);
+        for (; i < n; i++) { float v = (float)x[i]; if (v > m) m = v; }
+
+        // Pass 2 & 3: exp, sum, normalize + write using pooled scratch for large rows.
+        float[]? rented = n > 1024 ? ArrayPool<float>.Shared.Rent(n) : null;
+        try
+        {
+            Span<float> tmp = rented is not null ? rented.AsSpan(0, n) : stackalloc float[n];
+            float sum = 0f;
+            i = 0;
+            if (Avx2.IsSupported && Fma.IsSupported && n >= 8)
+            {
+                var vM = Vector256.Create(m);
+                var vSum = Vector256<float>.Zero;
+                int simdEnd = n & ~7;
+                ref BFloat16 xRef = ref MemoryMarshal.GetReference(x);
+                ref float tRef = ref MemoryMarshal.GetReference(tmp);
+                for (; i < simdEnd; i += 8)
+                {
+                    var e = SimdKernels.FastExp256(Avx.Subtract(Bf16ToFloatX8(ref Unsafe.Add(ref xRef, i)), vM));
+                    Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref tRef, i)), e);
+                    vSum = Avx.Add(vSum, e);
+                }
+                var lo = vSum.GetLower();
+                var hi = vSum.GetUpper();
+                var s128 = Sse.Add(lo, hi);
+                s128 = Sse.Add(s128, Sse.Shuffle(s128, s128, 0b01_00_11_10));
+                s128 = Sse.Add(s128, Sse.Shuffle(s128, s128, 0b10_11_00_01));
+                sum = s128.ToScalar();
+            }
+            for (; i < n; i++)
+            {
+                float e = MathF.Exp((float)x[i] - m);
+                tmp[i] = e;
+                sum += e;
+            }
+
+            float inv = 1f / sum;
+            i = 0;
+            if (Avx2.IsSupported && n >= 8)
+            {
+                var vInv = Vector256.Create(inv);
+                int simdEnd = n & ~7;
+                ref float tRef = ref MemoryMarshal.GetReference(tmp);
+                for (; i < simdEnd; i += 8)
+                {
+                    var v = Unsafe.ReadUnaligned<Vector256<float>>(
+                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref tRef, i)));
+                    FloatX8ToBf16(Avx.Multiply(v, vInv), dst.Slice(i, 8));
+                }
+            }
+            for (; i < n; i++) dst[i] = BFloat16.FromFloat(tmp[i] * inv);
+        }
+        finally
+        {
+            if (rented is not null) ArrayPool<float>.Shared.Return(rented);
+        }
     }
 
     /// <summary>LayerNorm on bf16 row. mean/var in float, scaled output in bf16.</summary>
@@ -319,31 +459,34 @@ public static class BFloat16Kernels
     /// left by 16. Equivalent to AVX-512's <c>VCVTBF16PS</c>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
     private static Vector256<float> Bf16ToFloatX8(ReadOnlySpan<BFloat16> bf)
+        => Bf16ToFloatX8(ref MemoryMarshal.GetReference(bf));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
+    private static Vector256<float> Bf16ToFloatX8([AiDotNet.Tensors.Helpers.ReadOnlyOperand] ref BFloat16 bf)
     {
-        // Pack 8 ushort raw bits into a uint vector with the bf16 in the
-        // upper half, then bit-cast to float.
-        Span<uint> upper = stackalloc uint[8];
-        for (int i = 0; i < 8; i++) upper[i] = ((uint)bf[i].RawValue) << 16;
-        return Vector256.Create(
-            BitConverter.UInt32BitsToSingle(upper[0]),
-            BitConverter.UInt32BitsToSingle(upper[1]),
-            BitConverter.UInt32BitsToSingle(upper[2]),
-            BitConverter.UInt32BitsToSingle(upper[3]),
-            BitConverter.UInt32BitsToSingle(upper[4]),
-            BitConverter.UInt32BitsToSingle(upper[5]),
-            BitConverter.UInt32BitsToSingle(upper[6]),
-            BitConverter.UInt32BitsToSingle(upper[7]));
+        var u16 = Unsafe.ReadUnaligned<Vector128<ushort>>(ref Unsafe.As<BFloat16, byte>(ref bf));
+        var u32 = Avx2.ConvertToVector256Int32(u16);
+        return Avx2.ShiftLeftLogical(u32, 16).AsSingle();
     }
 
     /// <summary>Narrow a Vector256&lt;float&gt; back to 8 bf16 values with
-    /// round-to-nearest-even. AVX-512 BF16 has <c>VCVTNEPS2BF16</c> for
-    /// this in hardware; AVX2 falls back to scalar RNE.</summary>
+    /// round-to-nearest-even (and NaN quieting) in pure AVX2.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
     private static void FloatX8ToBf16(Vector256<float> v, Span<BFloat16> dst)
     {
-        Span<float> tmp = stackalloc float[8];
-        for (int i = 0; i < 8; i++) tmp[i] = v.GetElement(i);
-        for (int i = 0; i < 8; i++) dst[i] = BFloat16.FromFloat(tmp[i]);
+        var bits = v.AsUInt32();
+        var absBits = Avx2.And(bits, Vector256.Create(0x7FFFFFFFu));
+        var isNan = Avx2.CompareGreaterThan(absBits.AsInt32(), Vector256.Create(0x7F800000));
+        // RNE: bits + 0x7FFF + ((bits >> 16) & 1)
+        var lsb = Avx2.And(Avx2.ShiftRightLogical(bits, 16), Vector256.Create(1u));
+        var rounded = Avx2.Add(bits, Avx2.Add(Vector256.Create(0x7FFFu), lsb));
+        var quietNan = Avx2.Or(bits, Vector256.Create(0x00400000u));
+        var chosen = Avx2.BlendVariable(rounded.AsByte(), quietNan.AsByte(), isNan.AsByte()).AsUInt32();
+        var shifted = Avx2.ShiftRightLogical(chosen, 16);
+        // Pack 8 x uint32 (values 0..65535) -> 8 x ushort in lower 128 bits.
+        var packed = Avx2.PackUnsignedSaturate(shifted.AsInt32(), shifted.AsInt32());
+        var ordered = Avx2.Permute4x64(packed.AsInt64(), 0xD8).AsUInt16();
+        Unsafe.WriteUnaligned(ref Unsafe.As<BFloat16, byte>(ref MemoryMarshal.GetReference(dst)), ordered.GetLower());
     }
 }
 #endif

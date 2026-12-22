@@ -98,18 +98,27 @@ public sealed class PtReader
     private static PtReader ReadZipFormat(Stream stream)
     {
         var reader = new PtReader();
+        // Upper bound for trusting an entry's declared size (see ReadZipEntryBytes).
+        long archiveLength = stream.CanSeek ? stream.Length : 0;
         using var zip = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true);
 
-        // Locate the data.pkl entry — it's nested under the archive's
-        // top-level folder (e.g. "model_name/data.pkl"). PyTorch
-        // emits the folder name from the variable's repr, which we
-        // can't predict, so search by suffix.
+        // Index zip entries once in O(N) so persistent-id storage lookups are O(1) instead of O(N^2).
+        var entries = zip.Entries;
+        var entryMap = new Dictionary<string, ZipArchiveEntry>(entries.Count, StringComparer.Ordinal);
         ZipArchiveEntry? pickleEntry = null;
-        foreach (var e in zip.Entries)
-            if (e.FullName.EndsWith("/data.pkl", StringComparison.Ordinal)
-                || e.FullName.EndsWith("\\data.pkl", StringComparison.Ordinal)
-                || e.FullName == "data.pkl")
-            { pickleEntry = e; break; }
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var e = entries[i];
+            if (!entryMap.ContainsKey(e.FullName))
+                entryMap[e.FullName] = e;
+            if (pickleEntry is null
+                && (e.FullName.EndsWith("/data.pkl", StringComparison.Ordinal)
+                    || e.FullName.EndsWith("\\data.pkl", StringComparison.Ordinal)
+                    || e.FullName == "data.pkl"))
+            {
+                pickleEntry = e;
+            }
+        }
         if (pickleEntry is null)
             throw new InvalidDataException("Zip-format .pt: no data.pkl entry found.");
 
@@ -118,13 +127,7 @@ public sealed class PtReader
             ? pickleEntry.FullName.Substring(0, pickleEntry.FullName.Length - "data.pkl".Length)
             : "";
 
-        byte[] pickleBytes;
-        using (var es = pickleEntry.Open())
-        {
-            using var ms = new MemoryStream();
-            es.CopyTo(ms);
-            pickleBytes = ms.ToArray();
-        }
+        byte[] pickleBytes = ReadZipEntryBytes(pickleEntry, archiveLength);
 
         var interp = new PickleInterpreter(new MemoryStream(pickleBytes));
         WireDispatch(interp,
@@ -134,10 +137,7 @@ public sealed class PtReader
                 if (pid is not object?[] arr || arr.Length < 5) return null;
                 string key = arr[2]?.ToString() ?? "";
                 string entryPath = folderPrefix + "data/" + key;
-                ZipArchiveEntry? storageEntry = null;
-                foreach (var e in zip.Entries)
-                    if (e.FullName == entryPath) { storageEntry = e; break; }
-                if (storageEntry is null)
+                if (!entryMap.TryGetValue(entryPath, out var storageEntry))
                     // Don't return null — the pickle stream's
                     // persistent ID promised a storage; if the zip
                     // doesn't have it, the checkpoint is corrupt and
@@ -149,15 +149,42 @@ public sealed class PtReader
                         $".pt file references storage '{entryPath}' but the zip archive doesn't " +
                         $"contain that entry. Checkpoint is corrupt.");
 
-                using var es = storageEntry.Open();
-                using var ms = new MemoryStream();
-                es.CopyTo(ms);
-                return new RawStorage(arr[1]?.ToString() ?? "FloatStorage", ms.ToArray());
+                return new RawStorage(arr[1]?.ToString() ?? "FloatStorage", ReadZipEntryBytes(storageEntry, archiveLength));
             });
         var result = interp.Load();
         reader._root = result;
         reader.Extract(result);
         return reader;
+    }
+
+    private static byte[] ReadZipEntryBytes(ZipArchiveEntry entry, long archiveLength)
+    {
+        long expectedLen = entry.Length;
+        using var es = entry.Open();
+        // The declared size comes from the archive headers, which ZipArchive does not check against the decompressed
+        // data. Size the buffer from it only when the archive itself is at least that large (always true for the
+        // stored entries torch.save writes), so a crafted header cannot force a huge allocation up front; anything
+        // else grows with the bytes actually read.
+        if (expectedLen > 0 && expectedLen <= int.MaxValue && expectedLen <= archiveLength)
+        {
+            int len = (int)expectedLen;
+            var buf = new byte[len];
+            int offset = 0;
+            while (offset < len)
+            {
+                int n = es.Read(buf, offset, len - offset);
+                if (n == 0) break;
+                offset += n;
+            }
+            if (offset == len)
+                return buf;
+            var trimmed = new byte[offset];
+            Buffer.BlockCopy(buf, 0, trimmed, 0, offset);
+            return trimmed;
+        }
+        using var ms = new MemoryStream();
+        es.CopyTo(ms);
+        return ms.ToArray();
     }
 
     private static PtReader ReadLegacyFormat(Stream stream)

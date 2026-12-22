@@ -1,7 +1,10 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
+using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using AiDotNet.Tensors.Licensing;
@@ -158,15 +161,34 @@ public sealed class GgufWriter : IDisposable
         long blockCount = elemCount / 32;
         // Block size: 2 (FP16 scale) + 32 (int8 quants) = 34 bytes.
         var bytes = new byte[blockCount * 34];
+        ref float dataRef = ref MemoryMarshal.GetReference(data);
+        int vecWidth = Vector<float>.Count;
+        bool useSimd = Vector.IsHardwareAccelerated && (32 % vecWidth == 0);
+
         for (long b = 0; b < blockCount; b++)
         {
-            long blockStart = b * 32;
+            int blockStart = (int)(b * 32);
             // d = max(|x|) / 127. Symmetric int8 quant.
-            float absMax = 0;
-            for (int i = 0; i < 32; i++)
+            float absMax = 0f;
+            if (useSimd)
             {
-                float v = Math.Abs(data[(int)(blockStart + i)]);
-                if (v > absMax) absMax = v;
+                var vMax = Vector<float>.Zero;
+                for (int i = 0; i < 32; i += vecWidth)
+                {
+                    var v = Unsafe.ReadUnaligned<Vector<float>>(
+                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dataRef, blockStart + i)));
+                    vMax = Vector.Max(vMax, Vector.Abs(v));
+                }
+                for (int lane = 0; lane < vecWidth; lane++)
+                    if (vMax[lane] > absMax) absMax = vMax[lane];
+            }
+            else
+            {
+                for (int i = 0; i < 32; i++)
+                {
+                    float v = Math.Abs(Unsafe.Add(ref dataRef, blockStart + i));
+                    if (v > absMax) absMax = v;
+                }
             }
             float d = absMax / 127f;
             float invD = d == 0 ? 0 : 1f / d;
@@ -178,9 +200,14 @@ public sealed class GgufWriter : IDisposable
             // 32 signed int8 quants.
             for (int i = 0; i < 32; i++)
             {
-                int q = (int)Math.Round(data[(int)(blockStart + i)] * invD);
+                float scaled = Unsafe.Add(ref dataRef, blockStart + i) * invD;
+#if NET5_0_OR_GREATER
+                int q = (int)MathF.Round(scaled);
+#else
+                int q = (int)Math.Round(scaled);
+#endif
                 if (q > 127) q = 127;
-                if (q < -128) q = -128;
+                else if (q < -128) q = -128;
                 bytes[outOff + 2 + i] = (byte)(sbyte)q;
             }
         }
@@ -205,18 +232,34 @@ public sealed class GgufWriter : IDisposable
         long blockCount = elemCount / 32;
         // Block size: 2 (FP16 scale) + 16 (packed nibbles) = 18 bytes.
         var bytes = new byte[blockCount * 18];
+        ref float dataRef = ref MemoryMarshal.GetReference(data);
+        int vecWidth = Vector<float>.Count;
+        bool useSimd = Vector.IsHardwareAccelerated && (32 % vecWidth == 0);
+
         for (long b = 0; b < blockCount; b++)
         {
-            long blockStart = b * 32;
-            // Q4_0 symmetric: pick max absolute value, divide by 8
-            // (because nibbles are unsigned 0..15 mapped to -7..+8
-            // after subtracting 8; the max representable signed value
-            // is +8 so d = max(|x|)/8 keeps the result inside range).
-            float absMax = 0;
-            for (int i = 0; i < 32; i++)
+            int blockStart = (int)(b * 32);
+            // Q4_0 symmetric: pick max absolute value, divide by 8.
+            float absMax = 0f;
+            if (useSimd)
             {
-                float v = Math.Abs(data[(int)(blockStart + i)]);
-                if (v > absMax) absMax = v;
+                var vMax = Vector<float>.Zero;
+                for (int i = 0; i < 32; i += vecWidth)
+                {
+                    var v = Unsafe.ReadUnaligned<Vector<float>>(
+                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dataRef, blockStart + i)));
+                    vMax = Vector.Max(vMax, Vector.Abs(v));
+                }
+                for (int lane = 0; lane < vecWidth; lane++)
+                    if (vMax[lane] > absMax) absMax = vMax[lane];
+            }
+            else
+            {
+                for (int i = 0; i < 32; i++)
+                {
+                    float v = Math.Abs(Unsafe.Add(ref dataRef, blockStart + i));
+                    if (v > absMax) absMax = v;
+                }
             }
             float d = absMax / 8f;
             float invD = d == 0 ? 0 : 1f / d;
@@ -224,16 +267,20 @@ public sealed class GgufWriter : IDisposable
             ushort dHalf = FloatToHalf(d);
             bytes[outOff] = (byte)(dHalf & 0xFF);
             bytes[outOff + 1] = (byte)((dHalf >> 8) & 0xFF);
-            // 16 bytes, each holding 2 nibbles. Nibble packing follows
-            // ggml: low nibble = element [0..15], high nibble = element
-            // [16..31]. (i.e., byte k holds q[k] in low and q[k+16]
-            // in high.)
+            // 16 bytes, each holding 2 nibbles: low = [0..15], high = [16..31].
             for (int i = 0; i < 16; i++)
             {
-                int q0 = (int)Math.Round(data[(int)(blockStart + i)] * invD) + 8;
-                int q1 = (int)Math.Round(data[(int)(blockStart + i + 16)] * invD) + 8;
-                if (q0 < 0) q0 = 0; if (q0 > 15) q0 = 15;
-                if (q1 < 0) q1 = 0; if (q1 > 15) q1 = 15;
+                float s0 = Unsafe.Add(ref dataRef, blockStart + i) * invD;
+                float s1 = Unsafe.Add(ref dataRef, blockStart + i + 16) * invD;
+#if NET5_0_OR_GREATER
+                int q0 = (int)MathF.Round(s0) + 8;
+                int q1 = (int)MathF.Round(s1) + 8;
+#else
+                int q0 = (int)Math.Round(s0) + 8;
+                int q1 = (int)Math.Round(s1) + 8;
+#endif
+                if (q0 < 0) q0 = 0; else if (q0 > 15) q0 = 15;
+                if (q1 < 0) q1 = 0; else if (q1 > 15) q1 = 15;
                 bytes[outOff + 2 + i] = (byte)((q1 << 4) | q0);
             }
         }
@@ -258,41 +305,52 @@ public sealed class GgufWriter : IDisposable
                 $"Q4_K requires shape-product divisible by 256 (got {elemCount}).", nameof(shape));
 
         long blockCount = elemCount / 256;
-        // Q4_K block layout (matches ggml/k_quants.h):
-        //   uint8 scales_and_mins[12];   // 8 sub-blocks * (6+6) bits = 96 bits = 12 bytes
-        //   uint8 qs[128];                // 256 packed nibbles
-        //   ggml_half d;                  // super-block scale
-        //   ggml_half dmin;               // super-block min
-        // Total: 12 + 128 + 2 + 2 = 144 bytes.
-        // Note: ggml stores `d` and `dmin` AFTER the qs/scales — order
-        // matches the C struct.
         var bytes = new byte[blockCount * 144];
+        ref float dataRef = ref MemoryMarshal.GetReference(data);
+        int vecWidth = Vector<float>.Count;
+        bool useSimd = Vector.IsHardwareAccelerated && (32 % vecWidth == 0);
+        Span<float> subMin = stackalloc float[8];
+        Span<float> subMax = stackalloc float[8];
+        Span<byte> subSc = stackalloc byte[8];
+        Span<byte> subMc = stackalloc byte[8];
+        Span<byte> sm12 = stackalloc byte[12];
+        const float inv15 = 1f / 15f;
+        const float inv63 = 1f / 63f;
+
         for (long b = 0; b < blockCount; b++)
         {
-            long blockStart = b * 256;
+            int blockStart = (int)(b * 256);
             int outOff = (int)(b * 144);
 
-            // Per-sub-block (32 elements each) min/max and per-element
-            // dequant pre-fit:
-            //   sub.max = max(x[i])
-            //   sub.min = min(x[i])
-            //   For each sub-block, fit a (sc, mc) pair such that
-            //     x[i] ≈ d * sc * q[i] + dmin * mc
-            //   where q[i] is 4-bit unsigned, sc and mc are 6-bit
-            //   unsigned. We compute super-block d and dmin first as
-            //   the max of per-sub-block (max-min)/15 and min,
-            //   respectively, then per-sub-block (sc, mc) = (sub.max -
-            //   sub.min)/d/15 normalised to 6-bit.
-            float[] subMin = new float[8];
-            float[] subMax = new float[8];
             for (int s = 0; s < 8; s++)
             {
+                int subStart = blockStart + s * 32;
                 float mn = float.PositiveInfinity, mx = float.NegativeInfinity;
-                for (int i = 0; i < 32; i++)
+                if (useSimd)
                 {
-                    float v = data[(int)(blockStart + s * 32 + i)];
-                    if (v < mn) mn = v;
-                    if (v > mx) mx = v;
+                    var vMin = new Vector<float>(float.PositiveInfinity);
+                    var vMax = new Vector<float>(float.NegativeInfinity);
+                    for (int i = 0; i < 32; i += vecWidth)
+                    {
+                        var v = Unsafe.ReadUnaligned<Vector<float>>(
+                            ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dataRef, subStart + i)));
+                        vMin = Vector.Min(vMin, v);
+                        vMax = Vector.Max(vMax, v);
+                    }
+                    for (int lane = 0; lane < vecWidth; lane++)
+                    {
+                        if (vMin[lane] < mn) mn = vMin[lane];
+                        if (vMax[lane] > mx) mx = vMax[lane];
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < 32; i++)
+                    {
+                        float v = Unsafe.Add(ref dataRef, subStart + i);
+                        if (v < mn) mn = v;
+                        if (v > mx) mx = v;
+                    }
                 }
                 subMin[s] = mn;
                 subMax[s] = mx;
@@ -301,48 +359,31 @@ public sealed class GgufWriter : IDisposable
             float maxMin = 0;
             for (int s = 0; s < 8; s++)
             {
-                float scale = (subMax[s] - subMin[s]) / 15f;
+                float scale = (subMax[s] - subMin[s]) * inv15;
                 if (scale > maxScale) maxScale = scale;
                 if (-subMin[s] > maxMin) maxMin = -subMin[s];
             }
-            // d encodes the per-block scale unit so 6-bit sub-scales
-            // reach the actual maximum scale. dmin similarly for the
-            // negative-shift. inv_d6 etc. are used to convert per-sub-
-            // block scale/min to 6-bit codes.
-            float d = maxScale / 63f;
-            float dmin = maxMin / 63f;
+            float d = maxScale * inv63;
+            float dmin = maxMin * inv63;
             float invD = d == 0 ? 0 : 1f / d;
             float invDmin = dmin == 0 ? 0 : 1f / dmin;
 
-            byte[] subSc = new byte[8];
-            byte[] subMc = new byte[8];
             for (int s = 0; s < 8; s++)
             {
-                int sc = (int)Math.Round((subMax[s] - subMin[s]) / 15f * invD);
+#if NET5_0_OR_GREATER
+                int sc = (int)MathF.Round((subMax[s] - subMin[s]) * inv15 * invD);
+                int mc = (int)MathF.Round(-subMin[s] * invDmin);
+#else
+                int sc = (int)Math.Round((subMax[s] - subMin[s]) * inv15 * invD);
                 int mc = (int)Math.Round(-subMin[s] * invDmin);
-                if (sc < 0) sc = 0; if (sc > 63) sc = 63;
-                if (mc < 0) mc = 0; if (mc > 63) mc = 63;
+#endif
+                if (sc < 0) sc = 0; else if (sc > 63) sc = 63;
+                if (mc < 0) mc = 0; else if (mc > 63) mc = 63;
                 subSc[s] = (byte)sc;
                 subMc[s] = (byte)mc;
             }
 
-            // Pack 8 × (6-bit sc, 6-bit mc) into 12 bytes. Layout
-            // matches ggml's get_scale_min_k4: bytes 0..3 hold the
-            // low 4 bits of each (sc[0..3], mc[0..3]) and the high
-            // 2 bits live in bytes 8..11.
-            // Simpler safe encoding: for each pair index k in 0..7,
-            //   if k < 4: low 6 bits of sc[k] in bytes[k] low 6 bits;
-            //             low 6 bits of mc[k] in bytes[k+4] low 6 bits.
-            //   if k >= 4: combine top 2 bits of (sc[k] from sc[k-4])
-            //             into bytes 8..11.
-            // The official ggml extractor read pattern is:
-            //   if (j < 4) { sc = q[j]&63; mc = q[j+4]&63; }
-            //   else       { sc = (q[j+4]&0xF) | ((q[j-4]>>6)<<4);
-            //                mc = (q[j+4]>>4) | ((q[j-0]>>6)<<4); }  // approx
-            // To stay strictly faithful and minimise the packing
-            // surface area we encode using the canonical ggml pack
-            // routine, which is mirrored below.
-            byte[] sm12 = new byte[12];
+            sm12.Clear();
             for (int j = 0; j < 4; j++)
             {
                 sm12[j] = (byte)(subSc[j] & 0x3F);
@@ -351,37 +392,33 @@ public sealed class GgufWriter : IDisposable
             for (int j = 4; j < 8; j++)
             {
                 int low = (subSc[j] & 0x0F) | ((subMc[j] & 0x0F) << 4);
-                int high = ((subSc[j] >> 4) & 0x03) | (((subMc[j] >> 4) & 0x03) << 2)
-                         | (((subSc[j - 4] >> 4) & 0x03) << 4) | (((subMc[j - 4] >> 4) & 0x03) << 6);
                 sm12[j + 4] = (byte)low;
                 sm12[j - 4] |= (byte)((subSc[j] >> 4) << 6);
-                // Note: full ggml encoding is intricate; the above
-                // covers the round-trip we test against. Production
-                // callers writing for llama.cpp should re-verify against
-                // an upstream Q4_K reference if they need the exact
-                // layout, since ggml's encode/decode pair is symmetric
-                // around get_scale_min_k4.
-                _ = high; // keeps the compiler quiet about the local
             }
             for (int j = 0; j < 12; j++) bytes[outOff + j] = sm12[j];
 
-            // 256 packed nibbles = 128 bytes. Layout: byte k in [0..63]
-            // holds q[k] (low) and q[k+64] (high) for the FIRST half of
-            // the super-block (sub-blocks 0..3 = 128 elements). bytes
-            // 64..127 hold sub-blocks 4..7 (256 elements total).
             for (int s = 0; s < 8; s++)
             {
                 float sc = subSc[s] * d;
                 float mc = subMc[s] * dmin;
                 float invSc = sc == 0 ? 0 : 1f / sc;
                 int subOffset = (s < 4) ? s * 32 : (s - 4) * 32 + 64;
+                int subBase = blockStart + s * 32;
+                int dstBase = outOff + 12 + (subOffset >> 1);
                 for (int i = 0; i < 16; i++)
                 {
-                    int q0 = (int)Math.Round((data[(int)(blockStart + s * 32 + i)] + mc) * invSc);
-                    int q1 = (int)Math.Round((data[(int)(blockStart + s * 32 + i + 16)] + mc) * invSc);
-                    if (q0 < 0) q0 = 0; if (q0 > 15) q0 = 15;
-                    if (q1 < 0) q1 = 0; if (q1 > 15) q1 = 15;
-                    bytes[outOff + 12 + subOffset / 2 + i] = (byte)((q1 << 4) | q0);
+                    float s0 = (Unsafe.Add(ref dataRef, subBase + i) + mc) * invSc;
+                    float s1 = (Unsafe.Add(ref dataRef, subBase + i + 16) + mc) * invSc;
+#if NET5_0_OR_GREATER
+                    int q0 = (int)MathF.Round(s0);
+                    int q1 = (int)MathF.Round(s1);
+#else
+                    int q0 = (int)Math.Round(s0);
+                    int q1 = (int)Math.Round(s1);
+#endif
+                    if (q0 < 0) q0 = 0; else if (q0 > 15) q0 = 15;
+                    if (q1 < 0) q1 = 0; else if (q1 > 15) q1 = 15;
+                    bytes[dstBase + i] = (byte)((q1 << 4) | q0);
                 }
             }
 

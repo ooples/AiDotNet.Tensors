@@ -61,8 +61,9 @@ public static class StructuredBridges
             for (int b = 0; b < batch; b++)
             {
                 int rowLen = Math.Min(nested.RowLength(b), padLen);
-                int start = b * rowStride;
-                for (int i = 0; i < rowLen * featureSize; i++) mask[start + i] = true;
+                int count = rowLen * featureSize;
+                if (count > 0)
+                    mask.AsSpan(b * rowStride, count).Fill(true);
             }
         }
         else
@@ -70,8 +71,8 @@ public static class StructuredBridges
             for (int b = 0; b < batch; b++)
             {
                 int rowLen = Math.Min(nested.RowLength(b), padLen);
-                int start = b * padLen;
-                for (int i = 0; i < rowLen; i++) mask[start + i] = true;
+                if (rowLen > 0)
+                    mask.AsSpan(b * padLen, rowLen).Fill(true);
             }
         }
         return new MaskedTensor<T>(values, mask);
@@ -112,40 +113,70 @@ public static class StructuredBridges
         if (masked.Rank != 2 && masked.Rank != 3)
             throw new ArgumentException("MaskedToNested requires rank 2 or 3.");
 
-        int batch = masked.Shape[0];
-        int padLen = masked.Shape[1];
+        int[] shape = masked.Values._shape;
+        int batch = shape[0];
+        int padLen = shape[1];
         bool hasFeatureAxis = masked.Rank == 3;
-        int featureSize = hasFeatureAxis ? masked.Shape[2] : 0;
+        int featureSize = hasFeatureAxis ? shape[2] : 0;
         var lengths = new int[batch];
+        ReadOnlySpan<byte> packed = masked.PackedMask;
 
-        // Each row's mask must be a contiguous prefix of trues to round-trip
-        // cleanly through nested form. We count the longest prefix where
-        // every feature lane in the timestep is valid — the previous code
-        // checked only the first feature, so a partially-masked timestep
-        // (e.g. one feature dropped via FromDenseWithSentinel) was treated
-        // as fully valid and the row length was overestimated.
-        for (int b = 0; b < batch; b++)
+        if (hasFeatureAxis)
         {
-            int len = 0;
-            for (int s = 0; s < padLen; s++)
+            for (int b = 0; b < batch; b++)
             {
-                if (hasFeatureAxis)
+                int len = 0;
+                int rowBase = b * padLen * featureSize;
+                for (int s = 0; s < padLen; s++)
                 {
+                    int baseIdx = rowBase + s * featureSize;
                     bool allValid = true;
-                    int baseIdx = (b * padLen + s) * featureSize;
-                    for (int f = 0; f < featureSize; f++)
+                    int f = 0;
+                    // Fast path when byte-aligned: check 8 lanes per byte.
+                    while (f < featureSize && ((baseIdx + f) & 7) != 0)
                     {
-                        if (!masked.IsValid(baseIdx + f)) { allValid = false; break; }
+                        int idx = baseIdx + f;
+                        if ((packed[idx >> 3] & (1 << (idx & 7))) == 0) { allValid = false; break; }
+                        f++;
+                    }
+                    if (allValid)
+                    {
+                        int byteIdx = (baseIdx + f) >> 3;
+                        while (f + 8 <= featureSize)
+                        {
+                            if (packed[byteIdx] != 0xFF) { allValid = false; break; }
+                            byteIdx++;
+                            f += 8;
+                        }
+                    }
+                    if (allValid)
+                    {
+                        for (; f < featureSize; f++)
+                        {
+                            int idx = baseIdx + f;
+                            if ((packed[idx >> 3] & (1 << (idx & 7))) == 0) { allValid = false; break; }
+                        }
                     }
                     if (!allValid) break;
+                    len++;
                 }
-                else
-                {
-                    if (!masked.IsValid(b * padLen + s)) break;
-                }
-                len++;
+                lengths[b] = len;
             }
-            lengths[b] = len;
+        }
+        else
+        {
+            for (int b = 0; b < batch; b++)
+            {
+                int len = 0;
+                int rowBase = b * padLen;
+                for (int s = 0; s < padLen; s++)
+                {
+                    int idx = rowBase + s;
+                    if ((packed[idx >> 3] & (1 << (idx & 7))) == 0) break;
+                    len++;
+                }
+                lengths[b] = len;
+            }
         }
         return NestedTensor<T>.FromPadded(masked.Values, lengths);
     }

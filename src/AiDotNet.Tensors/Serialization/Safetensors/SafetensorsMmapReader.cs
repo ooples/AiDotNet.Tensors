@@ -1,5 +1,6 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.MemoryMappedFiles;
@@ -164,11 +165,20 @@ public sealed class SafetensorsMmapReader : IDisposable
                 $"Tensor '{name}' has {elementCount} elements > int.MaxValue.");
 
         var data = new T[elementCount];
-        long absoluteOffset = _dataBlockStart + entry.DataOffsetStart;
-        // ReadArray reads count Ts starting at the byte offset. The
-        // mmap view fault-loads pages on access, so this still
-        // benefits from the OS page cache on repeat loads.
-        _view.ReadArray(absoluteOffset, data, 0, (int)elementCount);
+        if (byteLen > 0)
+        {
+            // Copy in element slices of at most 1 GiB: a byte span of the whole array cannot exceed int.MaxValue,
+            // but a typed array (with gcAllowVeryLargeObjects / 64-bit) can. Each slice is range-checked.
+            int sliceElems = (1 << 30) / elementSize;
+            int start = 0;
+            while (start < data.Length)
+            {
+                int count = Math.Min(sliceElems, data.Length - start);
+                CopyFromView(name, checked(entry.DataOffsetStart + (long)start * elementSize),
+                    MemoryMarshal.AsBytes(data.AsSpan(start, count)));
+                start += count;
+            }
+        }
 
         var intShape = new int[entry.Shape.Length];
         for (int i = 0; i < entry.Shape.Length; i++)
@@ -197,8 +207,42 @@ public sealed class SafetensorsMmapReader : IDisposable
             throw new InvalidOperationException(
                 $"Tensor '{name}' is {byteLen} bytes — cannot fit in a single byte[].");
         var buf = new byte[byteLen];
-        _view.ReadArray(_dataBlockStart + entry.DataOffsetStart, buf, 0, (int)byteLen);
+        if (byteLen > 0)
+            CopyFromView(name, entry.DataOffsetStart, buf.AsSpan());
         return buf;
+    }
+
+    private unsafe void CopyFromView(string name, long dataOffset, Span<byte> destination)
+    {
+        // The offsets come from the file header. Bound them by subtraction (no sum that a crafted value could
+        // overflow past the checks) before any pointer arithmetic.
+        long capacity = _view.Capacity;
+        long length = destination.Length;
+        if (dataOffset < 0 || _dataBlockStart < 0 || _dataBlockStart > capacity || dataOffset > capacity - _dataBlockStart)
+            throw new EndOfStreamException($"Tensor '{name}' offset {dataOffset} lies outside the mapped file (capacity {capacity}).");
+        long absoluteOffset = _dataBlockStart + dataOffset;
+        if (length > capacity - absoluteOffset)
+            throw new EndOfStreamException(
+                $"Tensor '{name}' range [{absoluteOffset}, +{length}) exceeds mapped file capacity {capacity}.");
+
+        byte* basePtr = null;
+        _view.SafeMemoryMappedViewHandle.AcquirePointer(ref basePtr);
+        try
+        {
+            fixed (byte* dstPtr = destination)
+            {
+                Buffer.MemoryCopy(
+                    basePtr + _view.PointerOffset + absoluteOffset,
+                    dstPtr,
+                    destination.Length,
+                    destination.Length);
+            }
+        }
+        finally
+        {
+            if (basePtr != null)
+                _view.SafeMemoryMappedViewHandle.ReleasePointer();
+        }
     }
 
     private static (long DataBlockStart, Dictionary<string, SafetensorsTensorEntry> Entries, Dictionary<string, string> Metadata)
@@ -216,15 +260,15 @@ public sealed class SafetensorsMmapReader : IDisposable
             throw new InvalidDataException(
                 $"Safetensors header length {headerLen} exceeds file size {fileLen}.");
 
-        var headerBytes = new byte[(int)headerLen];
-        view.ReadArray(8, headerBytes, 0, headerBytes.Length);
-
+        int headerLenInt = (int)headerLen;
+        byte[] headerBytes = ArrayPool<byte>.Shared.Rent(headerLenInt);
         var entries = new Dictionary<string, SafetensorsTensorEntry>(StringComparer.Ordinal);
         var metadata = new Dictionary<string, string>(StringComparer.Ordinal);
 
         try
         {
-            using var doc = JsonDocument.Parse(headerBytes);
+            view.ReadArray(8, headerBytes, 0, headerLenInt);
+            using var doc = JsonDocument.Parse(new ReadOnlyMemory<byte>(headerBytes, 0, headerLenInt));
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
                 throw new InvalidDataException("Safetensors header root must be a JSON object.");
@@ -279,6 +323,10 @@ public sealed class SafetensorsMmapReader : IDisposable
         catch (JsonException ex)
         {
             throw new InvalidDataException("Safetensors header is not valid JSON: " + ex.Message, ex);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(headerBytes);
         }
 
         long dataBlockStart = 8 + (long)headerLen;

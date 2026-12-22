@@ -314,8 +314,15 @@ internal static class AutoTensorCache
         // tensors: handing them out to an unrelated op would overwrite live external/parent data. Oversized
         // ArrayPool backing arrays (_storage.Length >= Length, _storageOffset == 0, !IsView) are owned.
         if (!Enabled || tensor == null || !tensor.IsContiguous || tensor.IsView || tensor._storageOffset != 0
-            || tensor._storage.IsReadOnlyMapped || tensor._storage.IsWritableMmapped || tensor._storage.HasGpuBufferOwner
-            || (tensor.Length > 0 && tensor.GetBackingArrayForCacheLookupUnsafe() is null))
+            || tensor._storage.IsReadOnlyMapped || tensor._storage.IsWritableMmapped || tensor._storage.HasGpuBufferOwner)
+            return;
+
+        long elements = tensor.Length;
+        if (elements > MaxElementsPerTensor)
+            return;
+
+        var backing = tensor.GetBackingArrayForCacheLookupUnsafe();
+        if (elements > 0 && backing is null)
             return;
 
         // Tape-pinning safety check: when a tensor has a live GradFn, it
@@ -340,35 +347,27 @@ internal static class AutoTensorCache
         // in a later engine's work. Measured: a captured training step reported a NEGATIVE mean-squared loss late in a
         // long test process. TensorPool refuses these tensors for the same reason (PR #638).
         if (tensor._gpuBuffer is not null || tensor._device != TensorDevice.CPU) return;
-        if (tensor.GetBackingArrayForCacheLookupUnsafe() is { } backing && HostSync.IsPending(backing)) return;
-        // Arena memory belongs to the arena, which reissues it after every step boundary (and, with
-        // Engines.Autodiff.BackwardRecycler, within a step once nothing reads it), while this cache outlives the step.
-        // Keeping it here put one buffer behind two owners: Conv2DBackwardInputInto's flipped kernel came back from
-        // this cache in a later conv backward while the arena had handed it to another, corrupting FasterRCNN's
-        // gradients. TensorPool refuses arena buffers for the same reason.
-        if (tensor.GetBackingArrayForCacheLookupUnsafe() is { } owned && TensorArena.IsArenaIssued(owned)) return;
-
-        long elements = tensor.Length;
-        if (elements > MaxElementsPerTensor)
-            return;
+        if (backing is not null && (HostSync.IsPending(backing) || TensorArena.IsArenaIssued(backing))) return;
 
         var pools = ThreadPools(out var registration);
         long key = ComputeKey<T>(tensor._shape);
-        var pool = pools.GetOrAdd(key, _ => new ConcurrentQueue<object>());
 
-        // Use O(1) counter instead of O(n) pool.Count
+        // Use O(1) counter instead of O(n) pool.Count, checking capacity before pool creation.
         SyncClearEpoch();
         var counts = _poolCounts ??= new Dictionary<long, int>();
         int currentCount = (counts.TryGetValue(key, out var _cv) ? _cv : 0);
         int maxCopies = GetMaxPerShape(elements);
-        long bytes = elements * System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
         if (currentCount >= maxCopies) return;
+
+        long bytes = elements * System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
         // Reserve the bytes first, so concurrent returns from parallel workers cannot all pass the check together.
         if (System.Threading.Interlocked.Add(ref s_pooledBytes, bytes) > MaxPooledBytes)
         {
             System.Threading.Interlocked.Add(ref s_pooledBytes, -bytes);
             return;
         }
+        if (!pools.TryGetValue(key, out var pool))
+            pool = pools.GetOrAdd(key, _ => new ConcurrentQueue<object>());
         System.Threading.Interlocked.Add(ref registration.Bytes, bytes);
         pool.Enqueue(tensor);
         counts[key] = currentCount + 1;

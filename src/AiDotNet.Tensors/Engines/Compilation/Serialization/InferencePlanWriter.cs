@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Buffers.Binary;
 using System.IO;
 using System.Text;
 using AiDotNet.Tensors.Helpers.Autotune;
@@ -32,7 +34,7 @@ internal static class InferencePlanWriter
         // internal buffer (GetBuffer/WriteTo) to avoid a second full-size
         // allocation — previously a ToArray() call cloned the whole payload,
         // turning save into an OOM risk for plans with serialized weights.
-        using var body = new MemoryStream();
+        using var body = new MemoryStream(Math.Max(512, steps.Length * 128));
         using var writer = new BinaryWriter(body, Encoding.UTF8, leaveOpen: true);
 
         // ── Header ──────────────────────────────────────────────────────
@@ -51,9 +53,7 @@ internal static class InferencePlanWriter
         writer.Write(PlanFormatConstants.TensorCodecVersion);
 
         // Hardware fingerprint (length-prefixed UTF-8)
-        var fpBytes = Encoding.UTF8.GetBytes(HardwareFingerprint.Current);
-        writer.Write(fpBytes.Length);
-        writer.Write(fpBytes);
+        WriteUtf8StringPooled(writer, HardwareFingerprint.Current);
 
         // ── Tensor table ────────────────────────────────────────────────
         var tensorMap = TensorTableWriter.BuildMap(steps, compiledInputTensors);
@@ -93,9 +93,17 @@ internal static class InferencePlanWriter
         // body.WriteTo streams the internal buffer straight to the output,
         // also skipping an intermediate array allocation.
         body.WriteTo(stream);
-        using var footerWriter = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
-        footerWriter.Write((long)bodyLength);
-        footerWriter.Write(checksum); // ulong — reader uses ToUInt64
+#if NET5_0_OR_GREATER
+        Span<byte> footer = stackalloc byte[16];
+        BinaryPrimitives.WriteInt64LittleEndian(footer, bodyLength);
+        BinaryPrimitives.WriteUInt64LittleEndian(footer.Slice(8), checksum);
+        stream.Write(footer);
+#else
+        var footer = new byte[16];
+        BinaryPrimitives.WriteInt64LittleEndian(footer.AsSpan(0, 8), bodyLength);
+        BinaryPrimitives.WriteUInt64LittleEndian(footer.AsSpan(8, 8), checksum);
+        stream.Write(footer, 0, 16);
+#endif
     }
 
     /// <summary>
@@ -122,9 +130,7 @@ internal static class InferencePlanWriter
         writer.Write((byte)step.OpType);
 
         // OpName (length-prefixed UTF-8 for forward compat)
-        var nameBytes = Encoding.UTF8.GetBytes(step.OpName);
-        writer.Write(nameBytes.Length);
-        writer.Write(nameBytes);
+        WriteUtf8StringPooled(writer, step.OpName);
 
         // Input tensor IDs
         writer.Write(step.Inputs.Length);
@@ -136,5 +142,26 @@ internal static class InferencePlanWriter
 
         // SavedState
         SavedStateSerializer.Write(writer, step.SavedState, tensorMap);
+    }
+
+    private static void WriteUtf8StringPooled(BinaryWriter writer, string value)
+    {
+        if (value.Length == 0)
+        {
+            writer.Write(0);
+            return;
+        }
+        int maxBytes = Encoding.UTF8.GetMaxByteCount(value.Length);
+        byte[] buf = ArrayPool<byte>.Shared.Rent(maxBytes);
+        try
+        {
+            int written = Encoding.UTF8.GetBytes(value, 0, value.Length, buf, 0);
+            writer.Write(written);
+            writer.Write(buf, 0, written);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+        }
     }
 }

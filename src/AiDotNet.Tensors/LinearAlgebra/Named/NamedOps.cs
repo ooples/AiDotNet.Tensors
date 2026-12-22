@@ -44,40 +44,71 @@ public static class NamedOps
 
     private static Tensor<T> ExpandToShape<T>(Tensor<T> source, int[] targetShape)
     {
+        int rank = targetShape.Length;
         // If source already matches, return as-is.
-        if (source.Rank == targetShape.Length)
+        if (source.Rank == rank)
         {
             bool same = true;
-            for (int i = 0; i < targetShape.Length; i++)
+            for (int i = 0; i < rank; i++)
                 if (source._shape[i] != targetShape[i]) { same = false; break; }
             if (same) return source;
         }
-        // Copy source into a target-shape tensor, broadcasting any size-1
-        // axes. Cheap fallback for the multiply path; ops that already
-        // broadcast natively (Add via TensorAdd) skip this.
+        // Copy source into a target-shape tensor using an incremental odometer (no per-element % /).
         var result = new Tensor<T>(targetShape);
-        var srcStrides = ComputeStrides(source._shape);
+        int totalLen = result.Length;
+        if (totalLen == 0) return result;
+
+        Span<int> srcStrides = rank <= 16 ? stackalloc int[rank] : new int[rank];
+        Span<int> effectiveStrides = rank <= 16 ? stackalloc int[rank] : new int[rank];
+        Span<int> idx = rank <= 16 ? stackalloc int[rank] : new int[rank];
+        int stride = 1;
+        for (int d = source.Rank - 1; d >= 0; d--)
+        {
+            srcStrides[d] = stride;
+            stride *= source._shape[d];
+        }
+        for (int d = 0; d < rank; d++)
+        {
+            effectiveStrides[d] = (d < source.Rank && source._shape[d] > 1) ? srcStrides[d] : 0;
+            idx[d] = 0;
+        }
+
         using var dstSpanLease = result.LeaseWritable();
         var dstSpan = dstSpanLease.Span;
         using var srcSpanLease = source.Lease();
         var srcSpan = srcSpanLease.Span;
-        var idx = new int[targetShape.Length];
-        for (int linear = 0; linear < result.Length; linear++)
+
+        int innerDim = targetShape[rank - 1];
+        int innerStride = effectiveStrides[rank - 1];
+        int outerCount = totalLen / innerDim;
+        int srcBase = 0;
+        int dstOffset = 0;
+
+        for (int o = 0; o < outerCount; o++)
         {
-            int rem = linear;
-            for (int d = targetShape.Length - 1; d >= 0; d--)
+            if (innerStride == 1)
             {
-                idx[d] = rem % targetShape[d];
-                rem /= targetShape[d];
+                srcSpan.Slice(srcBase, innerDim).CopyTo(dstSpan.Slice(dstOffset, innerDim));
             }
-            int srcLinear = 0;
-            for (int d = 0; d < source.Rank; d++)
+            else if (innerStride == 0)
             {
-                int dim = source._shape[d];
-                int coord = dim == 1 ? 0 : idx[d];
-                srcLinear += coord * srcStrides[d];
+                dstSpan.Slice(dstOffset, innerDim).Fill(srcSpan[srcBase]);
             }
-            dstSpan[linear] = srcSpan[srcLinear];
+            else
+            {
+                for (int i = 0; i < innerDim; i++)
+                    dstSpan[dstOffset + i] = srcSpan[srcBase + i * innerStride];
+            }
+            dstOffset += innerDim;
+
+            for (int d = rank - 2; d >= 0; d--)
+            {
+                idx[d]++;
+                srcBase += effectiveStrides[d];
+                if (idx[d] < targetShape[d]) break;
+                srcBase -= idx[d] * effectiveStrides[d];
+                idx[d] = 0;
+            }
         }
         return result;
     }
@@ -126,8 +157,10 @@ public static class NamedOps
         var alignedShape = new int[a.Rank];
         for (int i = 0; i < a.Rank; i++) alignedShape[i] = 1;
 
-        // For each name in `a`, look it up in `b`.
-        var bDimToA = new Dictionary<int, int>();
+        int bRank = b.Rank;
+        Span<int> bToA = bRank <= 16 ? stackalloc int[bRank] : new int[bRank];
+        for (int i = 0; i < bRank; i++) bToA[i] = -1;
+
         for (int aIdx = 0; aIdx < a.Rank; aIdx++)
         {
             string? n = a.Names[aIdx];
@@ -144,15 +177,12 @@ public static class NamedOps
                     throw new InvalidOperationException(
                         $"Broadcast mismatch on axis '{n}': a={aDim} vs b={bDim}.");
                 alignedShape[aIdx] = bDim;
-                bDimToA[bIdx] = aIdx;
+                bToA[bIdx] = aIdx;
             }
         }
-        // Reject (a) any names in b not in a, and (b) any unnamed axis
-        // in b that isn't size 1. Non-singleton unnamed axes don't
-        // participate in the bDimToA projection — they would silently
-        // collapse onto the same destination slot, leaving only the
-        // last value written.
-        for (int bIdx = 0; bIdx < b.Rank; bIdx++)
+        bool monotonic = true;
+        int prevA = -1;
+        for (int bIdx = 0; bIdx < bRank; bIdx++)
         {
             if (b.Names[bIdx] is null)
             {
@@ -161,58 +191,67 @@ public static class NamedOps
                         $"Broadcast: unnamed axis {bIdx} in b must have size 1, got {b.Tensor._shape[bIdx]}.");
                 continue;
             }
-            if (!bDimToA.ContainsKey(bIdx))
+            int mappedA = bToA[bIdx];
+            if (mappedA < 0)
                 throw new InvalidOperationException(
                     $"Broadcast: name '{b.Names[bIdx]}' from b is not in a's names.");
+            if (b.Tensor._shape[bIdx] > 1)
+            {
+                if (mappedA < prevA) monotonic = false;
+                prevA = mappedA;
+            }
         }
 
-        // Build the aligned dense tensor by copying b values into the
-        // matching positions; fill broadcast axes with the (already 1)
-        // shape so the engine's TensorAdd/Multiply broadcasts naturally.
         var aligned = new Tensor<T>(alignedShape);
-        // Cheap path when b's names are exactly a subset and ordered the
-        // same way: we just reshape b to alignedShape — no per-element move.
-        // General path: iterate b's elements, project into alignedShape index.
+        int bLen = b.Tensor.Length;
+        if (bLen == 0)
+            return (aligned, (string?[])a.Names.Clone());
+
         using var bSpanLease = b.Tensor.Lease();
         var bSpan = bSpanLease.Span;
         using var dstLease = aligned.LeaseWritable();
         var dst = dstLease.Span;
+
+        // Fast path: non-singleton axes of b appear in the same relative order as in a,
+        // so the flat memory layout is identical — single vectorized CopyTo.
+        if (monotonic)
+        {
+            bSpan.CopyTo(dst);
+            return (aligned, (string?[])a.Names.Clone());
+        }
+
+        // General permutation path: incremental odometer with zero Dictionary / % / / per element.
         var bShape = b.Tensor._shape;
-        var bStrides = ComputeStrides(bShape);
-        var alignedStrides = ComputeStrides(alignedShape);
-
-        var bIdxBuf = new int[b.Rank];
-        for (int linearB = 0; linearB < b.Tensor.Length; linearB++)
+        Span<int> alignedStrides = a.Rank <= 16 ? stackalloc int[a.Rank] : new int[a.Rank];
+        int st = 1;
+        for (int d = a.Rank - 1; d >= 0; d--)
         {
-            int rem = linearB;
-            for (int d = b.Rank - 1; d >= 0; d--)
-            {
-                bIdxBuf[d] = rem % bShape[d];
-                rem /= bShape[d];
-            }
-            int linearA = 0;
-            for (int d = 0; d < b.Rank; d++)
-            {
-                if (bDimToA.TryGetValue(d, out int aDim))
-                    linearA += bIdxBuf[d] * alignedStrides[aDim];
-                // unnamed/missing dims contribute nothing — broadcast-1 in aligned.
-            }
+            alignedStrides[d] = st;
+            st *= alignedShape[d];
+        }
+        Span<int> dstStep = bRank <= 16 ? stackalloc int[bRank] : new int[bRank];
+        Span<int> bIdxBuf = bRank <= 16 ? stackalloc int[bRank] : new int[bRank];
+        for (int d = 0; d < bRank; d++)
+        {
+            int mappedA = bToA[d];
+            dstStep[d] = mappedA >= 0 ? alignedStrides[mappedA] : 0;
+            bIdxBuf[d] = 0;
+        }
+
+        int linearA = 0;
+        for (int linearB = 0; linearB < bLen; linearB++)
+        {
             dst[linearA] = bSpan[linearB];
+            for (int d = bRank - 1; d >= 0; d--)
+            {
+                bIdxBuf[d]++;
+                linearA += dstStep[d];
+                if (bIdxBuf[d] < bShape[d]) break;
+                linearA -= bIdxBuf[d] * dstStep[d];
+                bIdxBuf[d] = 0;
+            }
         }
-        _ = bStrides;
         return (aligned, (string?[])a.Names.Clone());
-    }
-
-    private static int[] ComputeStrides(int[] shape)
-    {
-        var s = new int[shape.Length];
-        int v = 1;
-        for (int i = shape.Length - 1; i >= 0; i--)
-        {
-            s[i] = v;
-            v *= shape[i];
-        }
-        return s;
     }
 
     private static string?[] BuildNamesAfterReduce(string?[] src, int reducedAxis, bool keepDim)

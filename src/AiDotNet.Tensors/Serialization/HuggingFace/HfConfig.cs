@@ -81,7 +81,24 @@ public sealed class HfConfig
         if (path is null) throw new ArgumentNullException(nameof(path));
         if (!File.Exists(path))
             throw new FileNotFoundException($"HF config file not found: {path}");
-        return Parse(File.ReadAllText(path));
+        using var doc = ParseJsonFile(path);
+        return ParseDocument(doc);
+    }
+
+    /// <summary>
+    /// Parses a JSON file the way <c>JsonDocument.Parse(File.ReadAllText(path))</c> would, streaming the bytes when
+    /// they are UTF-8 (BOM or not) and decoding by the byte-order mark when the file is UTF-16 or UTF-32.
+    /// </summary>
+    internal static JsonDocument ParseJsonFile(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        int b0 = fs.ReadByte(), b1 = fs.ReadByte();
+        fs.Position = 0;
+        // FF FE: UTF-16 LE or UTF-32 LE; FE FF: UTF-16 BE; 00 00: UTF-32 BE (00 00 FE FF).
+        bool wideBom = (b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF) || (b0 == 0x00 && b1 == 0x00);
+        if (!wideBom) return JsonDocument.Parse(fs);
+        using var reader = new StreamReader(fs, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        return JsonDocument.Parse(reader.ReadToEnd());
     }
 
     /// <summary>Parses an in-memory JSON string.</summary>
@@ -89,6 +106,11 @@ public sealed class HfConfig
     {
         if (json is null) throw new ArgumentNullException(nameof(json));
         using var doc = JsonDocument.Parse(json);
+        return ParseDocument(doc);
+    }
+
+    private static HfConfig ParseDocument(JsonDocument doc)
+    {
         var root = doc.RootElement;
         if (root.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException("HF config root must be a JSON object.");
@@ -104,59 +126,46 @@ public sealed class HfConfig
             raw[prop.Name] = prop.Value.Clone();
         }
 
-        // Reads the first matching key, returning null if none of the
-        // aliases is present or the value is the wrong JsonValueKind.
-        int? GetInt(params string[] keys)
-        {
-            foreach (var k in keys)
-                if (raw.TryGetValue(k, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n))
-                    return n;
-            return null;
-        }
-        double? GetDouble(params string[] keys)
-        {
-            foreach (var k in keys)
-                if (raw.TryGetValue(k, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var d))
-                    return d;
-            return null;
-        }
-        string? GetString(params string[] keys)
-        {
-            foreach (var k in keys)
-                if (raw.TryGetValue(k, out var v) && v.ValueKind == JsonValueKind.String)
-                    return v.GetString();
-            return null;
-        }
+        static int? TryInt(Dictionary<string, JsonElement> map, string k)
+            => map.TryGetValue(k, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n) ? n : null;
+        static int? GetInt3(Dictionary<string, JsonElement> map, string k1, string k2, string k3)
+            => TryInt(map, k1) ?? TryInt(map, k2) ?? TryInt(map, k3);
+        static double? TryDouble(Dictionary<string, JsonElement> map, string k)
+            => map.TryGetValue(k, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var d) ? d : null;
+        static double? GetDouble3(Dictionary<string, JsonElement> map, string k1, string k2, string k3)
+            => TryDouble(map, k1) ?? TryDouble(map, k2) ?? TryDouble(map, k3);
+        static string? TryString(Dictionary<string, JsonElement> map, string k)
+            => map.TryGetValue(k, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
         IReadOnlyList<string>? archs = null;
         if (raw.TryGetValue("architectures", out var aEl) && aEl.ValueKind == JsonValueKind.Array)
         {
-            var list = new List<string>();
+            var list = new List<string>(aEl.GetArrayLength());
             foreach (var el in aEl.EnumerateArray())
                 if (el.ValueKind == JsonValueKind.String) list.Add(el.GetString() ?? "");
             archs = list;
         }
 
-        int? numAttentionHeads = GetInt("num_attention_heads", "n_head", "num_heads");
+        int? numAttentionHeads = GetInt3(raw, "num_attention_heads", "n_head", "num_heads");
         // NumKeyValueHeads defaults to NumAttentionHeads when the
         // config doesn't declare GQA — matches the documented
         // fallback on the property and matches HF's transformers
         // library behaviour (config_class.num_key_value_heads is
         // num_attention_heads if not overridden).
-        int? numKeyValueHeads = GetInt("num_key_value_heads") ?? numAttentionHeads;
+        int? numKeyValueHeads = TryInt(raw, "num_key_value_heads") ?? numAttentionHeads;
 
         return new HfConfig
         {
-            ModelType = GetString("model_type"),
+            ModelType = TryString(raw, "model_type"),
             Architectures = archs,
-            HiddenSize = GetInt("hidden_size", "d_model", "n_embd"),
-            NumHiddenLayers = GetInt("num_hidden_layers", "n_layer", "num_layers"),
+            HiddenSize = GetInt3(raw, "hidden_size", "d_model", "n_embd"),
+            NumHiddenLayers = GetInt3(raw, "num_hidden_layers", "n_layer", "num_layers"),
             NumAttentionHeads = numAttentionHeads,
             NumKeyValueHeads = numKeyValueHeads,
-            VocabSize = GetInt("vocab_size"),
-            IntermediateSize = GetInt("intermediate_size", "n_inner", "ffn_dim"),
-            MaxPositionEmbeddings = GetInt("max_position_embeddings", "n_ctx", "max_sequence_length"),
-            LayerNormEps = GetDouble("layer_norm_eps", "layer_norm_epsilon", "rms_norm_eps"),
+            VocabSize = TryInt(raw, "vocab_size"),
+            IntermediateSize = GetInt3(raw, "intermediate_size", "n_inner", "ffn_dim"),
+            MaxPositionEmbeddings = GetInt3(raw, "max_position_embeddings", "n_ctx", "max_sequence_length"),
+            LayerNormEps = GetDouble3(raw, "layer_norm_eps", "layer_norm_epsilon", "rms_norm_eps"),
             Raw = raw,
         };
     }

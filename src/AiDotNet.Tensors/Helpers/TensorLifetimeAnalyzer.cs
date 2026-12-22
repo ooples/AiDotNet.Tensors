@@ -152,149 +152,151 @@ public sealed class TensorLifetimeAnalyzer
         // Step 1: Compute live ranges
         var liveRanges = ComputeLiveRanges(operations, tensorCount);
 
-        // Step 2: Mark input tensors as excluded (they're not workspace-managed)
-        var isInput = new bool[tensorCount];
-        foreach (int id in inputTensorIds)
+        // Step 2: Mark input tensors as excluded (pooled to avoid temporary heap arrays)
+        bool[] isInput = System.Buffers.ArrayPool<bool>.Shared.Rent(tensorCount);
+        int[] sortedIds = System.Buffers.ArrayPool<int>.Shared.Rent(tensorCount);
+        int[] firstUses = System.Buffers.ArrayPool<int>.Shared.Rent(tensorCount);
+        int[] slotSizeBuf = System.Buffers.ArrayPool<int>.Shared.Rent(Math.Max(16, tensorCount));
+        int[] slotLastUseBuf = System.Buffers.ArrayPool<int>.Shared.Rent(Math.Max(16, tensorCount));
+        try
         {
-            if (id >= 0 && id < tensorCount)
-                isInput[id] = true;
-        }
-
-        // Step 3: Greedy interval coloring — assign slots to non-input tensors
-        // Sort tensor IDs by first use (earliest first) for greedy assignment
-        var sortedIds = new int[tensorCount];
-        for (int i = 0; i < tensorCount; i++) sortedIds[i] = i;
-        Array.Sort(sortedIds, (a, b) => liveRanges[a].FirstUse.CompareTo(liveRanges[b].FirstUse));
-
-        var slotAssignments = new int[tensorCount];
-        for (int i = 0; i < slotAssignments.Length; i++) slotAssignments[i] = -1;
-
-        // Each slot tracks: current size and last-use time of current occupant
-        var slots = new List<(int size, int lastUse)>();
-
-        foreach (int tensorId in sortedIds)
-        {
-            if (isInput[tensorId]) continue;
-
-            var lr = liveRanges[tensorId];
-            if (lr.Size == 0) continue; // Skip zero-size tensors
-
-            // Try to find an existing slot that is free (last occupant dead before this tensor starts)
-            // and large enough (or will be expanded)
-            int bestSlot = -1;
-            int bestWaste = int.MaxValue;
-
-            for (int s = 0; s < slots.Count; s++)
+            Array.Clear(isInput, 0, tensorCount);
+            for (int i = 0; i < inputTensorIds.Length; i++)
             {
-                var (slotSize, slotLastUse) = slots[s];
-                if (slotLastUse < lr.FirstUse)
+                int id = inputTensorIds[i];
+                if ((uint)id < (uint)tensorCount)
+                    isInput[id] = true;
+            }
+
+            // Step 3: Greedy interval coloring — sort tensor IDs by first use with zero closure/delegate allocs
+            for (int i = 0; i < tensorCount; i++)
+            {
+                sortedIds[i] = i;
+                firstUses[i] = liveRanges[i].FirstUse;
+            }
+            Array.Sort(firstUses, sortedIds, 0, tensorCount);
+
+            var slotAssignments = new int[tensorCount];
+            for (int i = 0; i < slotAssignments.Length; i++) slotAssignments[i] = -1;
+
+            int slotCount = 0;
+            for (int idx = 0; idx < tensorCount; idx++)
+            {
+                int tensorId = sortedIds[idx];
+                if (isInput[tensorId]) continue;
+
+                var lr = liveRanges[tensorId];
+                if (lr.Size == 0) continue; // Skip zero-size tensors
+
+                int bestSlot = -1;
+                int bestWaste = int.MaxValue;
+
+                for (int s = 0; s < slotCount; s++)
                 {
-                    // Slot is free — prefer one with minimal size waste
-                    // Prefer slots that are already large enough (no expansion needed).
-                    // Among those, prefer the smallest waste. Among slots that need expansion,
-                    // prefer the smallest expansion (penalized by adding int.MaxValue/2 to
-                    // separate them from the "fits" category).
-                    int waste = slotSize >= lr.Size
-                        ? slotSize - lr.Size
-                        : (lr.Size - slotSize) + (int.MaxValue / 2);
-                    if (waste < bestWaste)
+                    if (slotLastUseBuf[s] < lr.FirstUse)
                     {
-                        bestWaste = waste;
-                        bestSlot = s;
+                        int slotSize = slotSizeBuf[s];
+                        int waste = slotSize >= lr.Size
+                            ? slotSize - lr.Size
+                            : (lr.Size - slotSize) + (int.MaxValue / 2);
+                        if (waste < bestWaste)
+                        {
+                            bestWaste = waste;
+                            bestSlot = s;
+                        }
+                    }
+                }
+
+                if (bestSlot >= 0)
+                {
+                    slotAssignments[tensorId] = bestSlot;
+                    if (lr.Size > slotSizeBuf[bestSlot])
+                        slotSizeBuf[bestSlot] = lr.Size;
+                    slotLastUseBuf[bestSlot] = lr.LastUse;
+                }
+                else
+                {
+                    int newSlot = slotCount++;
+                    slotAssignments[tensorId] = newSlot;
+                    slotSizeBuf[newSlot] = lr.Size;
+                    slotLastUseBuf[newSlot] = lr.LastUse;
+                }
+            }
+
+            var slotSizes = new int[slotCount];
+            if (slotCount > 0)
+                Array.Copy(slotSizeBuf, 0, slotSizes, 0, slotCount);
+
+            // Step 4: Detect in-place opportunities
+            var inPlaceOps = new Dictionary<int, (int, int)>();
+            for (int opIdx = 0; opIdx < operations.Length; opIdx++)
+            {
+                ref readonly var op = ref operations[opIdx];
+                if (!op.CanExecuteInPlace || op.Inputs.Length == 0 || op.Outputs.Length == 0)
+                    continue;
+
+                int inputId = op.Inputs[0];
+                int outputId = op.Outputs[0];
+
+                if ((uint)inputId >= (uint)tensorCount || (uint)outputId >= (uint)tensorCount)
+                    continue;
+                if (isInput[inputId]) continue; // Can't overwrite external inputs
+
+                var inputRange = liveRanges[inputId];
+                var outputRange = liveRanges[outputId];
+
+                if (inputRange.LastUse == opIdx && inputRange.Size == outputRange.Size &&
+                    slotAssignments[inputId] >= 0 && slotAssignments[outputId] >= 0)
+                {
+                    int inputSlot = slotAssignments[inputId];
+
+                    bool slotIsSafe = true;
+                    for (int t = 0; t < tensorCount; t++)
+                    {
+                        if (t == inputId || t == outputId) continue;
+                        if (slotAssignments[t] != inputSlot) continue;
+                        var tRange = liveRanges[t];
+                        if (tRange.FirstUse < outputRange.LastUse && outputRange.FirstUse < tRange.LastUse)
+                        {
+                            slotIsSafe = false;
+                            break;
+                        }
+                    }
+
+                    if (slotIsSafe)
+                    {
+                        slotAssignments[outputId] = inputSlot;
+                        inPlaceOps[opIdx] = (inputId, outputId);
                     }
                 }
             }
 
-            if (bestSlot >= 0)
+            // Recompute slot sizes after in-place reassignment to remove inflated counts
+            if (inPlaceOps.Count > 0)
             {
-                // Reuse existing slot — expand if needed
-                slotAssignments[tensorId] = bestSlot;
-                var (oldSize, _) = slots[bestSlot];
-                slots[bestSlot] = (Math.Max(oldSize, lr.Size), lr.LastUse);
-            }
-            else
-            {
-                // Allocate new slot
-                int newSlot = slots.Count;
-                slotAssignments[tensorId] = newSlot;
-                slots.Add((lr.Size, lr.LastUse));
-            }
-        }
-
-        // Build slot sizes array
-        var slotSizes = new int[slots.Count];
-        for (int i = 0; i < slots.Count; i++)
-            slotSizes[i] = slots[i].size;
-
-        // Step 4: Detect in-place opportunities
-        // An operation can execute in-place when:
-        // 1. CanExecuteInPlace is true
-        // 2. The first input tensor dies at this operation (lastUse == opIndex)
-        // 3. The output and input have the same size
-        // 4. Both are assigned workspace slots
-        var inPlaceOps = new Dictionary<int, (int, int)>();
-        for (int opIdx = 0; opIdx < operations.Length; opIdx++)
-        {
-            ref readonly var op = ref operations[opIdx];
-            if (!op.CanExecuteInPlace || op.Inputs.Length == 0 || op.Outputs.Length == 0)
-                continue;
-
-            int inputId = op.Inputs[0];
-            int outputId = op.Outputs[0];
-
-            if (inputId < 0 || inputId >= tensorCount || outputId < 0 || outputId >= tensorCount)
-                continue;
-            if (isInput[inputId]) continue; // Can't overwrite external inputs
-
-            var inputRange = liveRanges[inputId];
-            var outputRange = liveRanges[outputId];
-
-            // Input must die at this operation and sizes must match
-            if (inputRange.LastUse == opIdx && inputRange.Size == outputRange.Size &&
-                slotAssignments[inputId] >= 0 && slotAssignments[outputId] >= 0)
-            {
-                int inputSlot = slotAssignments[inputId];
-
-                // Safety check: ensure no other tensor in the input's slot has a
-                // lifetime that strictly overlaps with the output's lifetime.
-                // A tensor produced at the same op where the output dies is safe
-                // (consumption before production at the same op index).
-                bool slotIsSafe = true;
-                for (int t = 0; t < tensorCount; t++)
+                Array.Clear(slotSizes, 0, slotSizes.Length);
+                for (int tid = 0; tid < tensorCount; tid++)
                 {
-                    if (t == inputId || t == outputId) continue;
-                    if (slotAssignments[t] != inputSlot) continue;
-                    var tRange = liveRanges[t];
-                    // Conflict only if the other tensor is alive during the output's
-                    // exclusive live range (firstUse < other.lastUse AND other.firstUse < lastUse)
-                    if (tRange.FirstUse < outputRange.LastUse && outputRange.FirstUse < tRange.LastUse)
+                    int slot = slotAssignments[tid];
+                    if ((uint)slot < (uint)slotSizes.Length)
                     {
-                        slotIsSafe = false;
-                        break;
+                        int sz = liveRanges[tid].Size;
+                        if (sz > slotSizes[slot])
+                            slotSizes[slot] = sz;
                     }
                 }
-
-                if (slotIsSafe)
-                {
-                    slotAssignments[outputId] = inputSlot;
-                    inPlaceOps[opIdx] = (inputId, outputId);
-                }
             }
-        }
 
-        // Recompute slot sizes after in-place reassignment to remove inflated counts
-        if (inPlaceOps.Count > 0)
+            return new AllocationPlan(liveRanges, slotAssignments, slotSizes, inPlaceOps);
+        }
+        finally
         {
-            Array.Clear(slotSizes, 0, slotSizes.Length);
-            for (int tid = 0; tid < tensorCount; tid++)
-            {
-                int slot = slotAssignments[tid];
-                if (slot >= 0 && slot < slotSizes.Length)
-                    slotSizes[slot] = Math.Max(slotSizes[slot], liveRanges[tid].Size);
-            }
+            System.Buffers.ArrayPool<bool>.Shared.Return(isInput);
+            System.Buffers.ArrayPool<int>.Shared.Return(sortedIds);
+            System.Buffers.ArrayPool<int>.Shared.Return(firstUses);
+            System.Buffers.ArrayPool<int>.Shared.Return(slotSizeBuf);
+            System.Buffers.ArrayPool<int>.Shared.Return(slotLastUseBuf);
         }
-
-        return new AllocationPlan(liveRanges, slotAssignments, slotSizes, inPlaceOps);
     }
 
     /// <summary>
@@ -302,46 +304,61 @@ public sealed class TensorLifetimeAnalyzer
     /// </summary>
     private static LiveRange[] ComputeLiveRanges(ReadOnlySpan<Operation> operations, int tensorCount)
     {
-        var firstUse = new int[tensorCount];
-        var lastUse = new int[tensorCount];
-        var sizes = new int[tensorCount];
-        for (int i = 0; i < firstUse.Length; i++) firstUse[i] = int.MaxValue;
-        for (int i = 0; i < lastUse.Length; i++) lastUse[i] = -1;
-
-        for (int opIdx = 0; opIdx < operations.Length; opIdx++)
+        int[] firstUse = System.Buffers.ArrayPool<int>.Shared.Rent(tensorCount);
+        int[] lastUse = System.Buffers.ArrayPool<int>.Shared.Rent(tensorCount);
+        int[] sizes = System.Buffers.ArrayPool<int>.Shared.Rent(tensorCount);
+        try
         {
-            ref readonly var op = ref operations[opIdx];
-
-            // Outputs are produced at this operation
-            for (int i = 0; i < op.Outputs.Length; i++)
+            for (int i = 0; i < tensorCount; i++)
             {
-                int tid = op.Outputs[i];
-                if (tid < 0 || tid >= tensorCount) continue;
-                firstUse[tid] = Math.Min(firstUse[tid], opIdx);
-                lastUse[tid] = Math.Max(lastUse[tid], opIdx);
-                if (i < op.OutputSizes.Length)
-                    sizes[tid] = op.OutputSizes[i];
+                firstUse[i] = int.MaxValue;
+                lastUse[i] = -1;
+                sizes[i] = 0;
             }
 
-            // Inputs are consumed at this operation
-            foreach (int tid in op.Inputs)
+            for (int opIdx = 0; opIdx < operations.Length; opIdx++)
             {
-                if (tid < 0 || tid >= tensorCount) continue;
-                firstUse[tid] = Math.Min(firstUse[tid], opIdx);
-                lastUse[tid] = Math.Max(lastUse[tid], opIdx);
+                ref readonly var op = ref operations[opIdx];
+
+                var outputs = op.Outputs;
+                var outputSizes = op.OutputSizes;
+                for (int i = 0; i < outputs.Length; i++)
+                {
+                    int tid = outputs[i];
+                    if ((uint)tid >= (uint)tensorCount) continue;
+                    if (opIdx < firstUse[tid]) firstUse[tid] = opIdx;
+                    if (opIdx > lastUse[tid]) lastUse[tid] = opIdx;
+                    if (i < outputSizes.Length)
+                        sizes[tid] = outputSizes[i];
+                }
+
+                var inputs = op.Inputs;
+                for (int i = 0; i < inputs.Length; i++)
+                {
+                    int tid = inputs[i];
+                    if ((uint)tid >= (uint)tensorCount) continue;
+                    if (opIdx < firstUse[tid]) firstUse[tid] = opIdx;
+                    if (opIdx > lastUse[tid]) lastUse[tid] = opIdx;
+                }
             }
-        }
 
-        var ranges = new LiveRange[tensorCount];
-        for (int i = 0; i < tensorCount; i++)
+            var ranges = new LiveRange[tensorCount];
+            for (int i = 0; i < tensorCount; i++)
+            {
+                ranges[i] = new LiveRange(
+                    firstUse[i] == int.MaxValue ? 0 : firstUse[i],
+                    lastUse[i] == -1 ? 0 : lastUse[i],
+                    sizes[i]);
+            }
+
+            return ranges;
+        }
+        finally
         {
-            ranges[i] = new LiveRange(
-                firstUse[i] == int.MaxValue ? 0 : firstUse[i],
-                lastUse[i] == -1 ? 0 : lastUse[i],
-                sizes[i]);
+            System.Buffers.ArrayPool<int>.Shared.Return(firstUse);
+            System.Buffers.ArrayPool<int>.Shared.Return(lastUse);
+            System.Buffers.ArrayPool<int>.Shared.Return(sizes);
         }
-
-        return ranges;
     }
 
     /// <summary>

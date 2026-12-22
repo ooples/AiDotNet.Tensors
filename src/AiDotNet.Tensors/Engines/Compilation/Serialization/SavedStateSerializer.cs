@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -78,8 +80,7 @@ internal static class SavedStateSerializer
             case int[] intArr:
                 writer.Write(PlanFormatConstants.TagInt32Array);
                 writer.Write(intArr.Length);
-                for (int j = 0; j < intArr.Length; j++)
-                    writer.Write(intArr[j]);
+                WriteInt32SpanBulk(writer, intArr.AsSpan());
                 break;
 
             case long longVal:
@@ -90,8 +91,7 @@ internal static class SavedStateSerializer
             case long[] longArr:
                 writer.Write(PlanFormatConstants.TagInt64Array);
                 writer.Write(longArr.Length);
-                for (int j = 0; j < longArr.Length; j++)
-                    writer.Write(longArr[j]);
+                WriteInt64SpanBulk(writer, longArr.AsSpan());
                 break;
 
             case double doubleVal:
@@ -111,9 +111,7 @@ internal static class SavedStateSerializer
 
             case string strVal:
                 writer.Write(PlanFormatConstants.TagString);
-                var bytes = Encoding.UTF8.GetBytes(strVal);
-                writer.Write(bytes.Length);
-                writer.Write(bytes);
+                WriteUtf8String(writer, strVal);
                 break;
 
             case byte[] byteArr:
@@ -125,8 +123,7 @@ internal static class SavedStateSerializer
             case bool[] boolArr:
                 writer.Write(PlanFormatConstants.TagBoolArray);
                 writer.Write(boolArr.Length);
-                for (int j = 0; j < boolArr.Length; j++)
-                    writer.Write(boolArr[j]);
+                WriteBoolSpanBulk(writer, boolArr.AsSpan());
                 break;
 
             case FusedActivationParams activationParams:
@@ -141,8 +138,7 @@ internal static class SavedStateSerializer
                 else
                 {
                     writer.Write(activationParams.PReluSlope.Length);
-                    for (int j = 0; j < activationParams.PReluSlope.Length; j++)
-                        writer.Write(activationParams.PReluSlope[j]);
+                    WriteSingleSpanBulk(writer, activationParams.PReluSlope.AsSpan());
                 }
                 break;
 
@@ -155,11 +151,20 @@ internal static class SavedStateSerializer
                 // A boolean mask the op reads live (TensorMaskedFill): its values at save time, written as bool[] (read
                 // back as bool[], which the op's rebuild takes with the shape entry beside it).
                 {
-                    var maskValues = boolTensor.ToArray();
                     writer.Write(PlanFormatConstants.TagBoolArray);
-                    writer.Write(maskValues.Length);
-                    for (int j = 0; j < maskValues.Length; j++)
-                        writer.Write(maskValues[j]);
+                    if (boolTensor.IsContiguous && boolTensor._storageOffset == 0)
+                    {
+                        using var maskLease = boolTensor.LeaseReadMemory();
+                        var maskSpan = maskLease.Memory.Span.Slice(0, boolTensor.Length);
+                        writer.Write(maskSpan.Length);
+                        WriteBoolSpanBulk(writer, maskSpan);
+                    }
+                    else
+                    {
+                        var maskValues = boolTensor.ToArray();
+                        writer.Write(maskValues.Length);
+                        WriteBoolSpanBulk(writer, maskValues.AsSpan());
+                    }
                 }
                 break;
 
@@ -169,10 +174,20 @@ internal static class SavedStateSerializer
                 writer.Write(PlanFormatConstants.TagInt32Tensor);
                 var indexShape = indices._shape;
                 writer.Write(indexShape.Length);
-                foreach (int d in indexShape) writer.Write(d);
-                var indexValues = indices.ToArray();
-                writer.Write(indexValues.Length);
-                foreach (int v in indexValues) writer.Write(v);
+                WriteInt32SpanBulk(writer, indexShape.AsSpan());
+                if (indices.IsContiguous && indices._storageOffset == 0)
+                {
+                    using var idxLease = indices.LeaseReadMemory();
+                    var idxSpan = idxLease.Memory.Span.Slice(0, indices.Length);
+                    writer.Write(idxSpan.Length);
+                    WriteInt32SpanBulk(writer, idxSpan);
+                }
+                else
+                {
+                    var indexValues = indices.ToArray();
+                    writer.Write(indexValues.Length);
+                    WriteInt32SpanBulk(writer, indexValues.AsSpan());
+                }
                 break;
 
             case Enum enumVal:
@@ -187,9 +202,7 @@ internal static class SavedStateSerializer
                 var enumTypeName = enumVal.GetType().AssemblyQualifiedName
                     ?? throw new NotSupportedException(
                         $"Enum type {enumVal.GetType().FullName} has no AssemblyQualifiedName and cannot be serialized.");
-                var enumTypeBytes = Encoding.UTF8.GetBytes(enumTypeName);
-                writer.Write(enumTypeBytes.Length);
-                writer.Write(enumTypeBytes);
+                WriteUtf8String(writer, enumTypeName);
                 writer.Write(Convert.ToInt64(enumVal)); // int64 to cover all underlying types
                 break;
 
@@ -235,11 +248,7 @@ internal static class SavedStateSerializer
             throw new InvalidDataException(
                 $"SavedState enum type-name length {typeNameLen} cannot be negative. The plan file is corrupt.");
         RequireRemaining(reader, typeNameLen, sizeof(byte), "enum type name", sizeof(long));
-        var nameBytes = reader.ReadBytes(typeNameLen);
-        if (nameBytes.Length != typeNameLen)
-            throw new InvalidDataException(
-                $"SavedState enum type-name payload was truncated: expected {typeNameLen} bytes, got {nameBytes.Length}.");
-        string typeName = Encoding.UTF8.GetString(nameBytes);
+        string typeName = ReadUtf8StringPayload(reader, typeNameLen, "enum type-name");
         long rawValue = reader.ReadInt64();
 
         var enumType = ResolveEnumType(typeName);
@@ -319,8 +328,16 @@ internal static class SavedStateSerializer
             throw new InvalidDataException($"SavedState int[] length {len} cannot be negative. The plan file is corrupt.");
         RequireRemaining(reader, len, sizeof(int), "int[]");
         var arr = new int[len];
-        for (int i = 0; i < len; i++)
-            arr[i] = reader.ReadInt32();
+        if (len == 0) return arr;
+        if (BitConverter.IsLittleEndian)
+        {
+            ReadLittleEndianBulk(reader, arr.AsSpan());
+        }
+        else
+        {
+            for (int i = 0; i < len; i++)
+                arr[i] = reader.ReadInt32();
+        }
         return arr;
     }
 
@@ -331,8 +348,16 @@ internal static class SavedStateSerializer
             throw new InvalidDataException($"SavedState long[] length {len} cannot be negative. The plan file is corrupt.");
         RequireRemaining(reader, len, sizeof(long), "long[]");
         var arr = new long[len];
-        for (int i = 0; i < len; i++)
-            arr[i] = reader.ReadInt64();
+        if (len == 0) return arr;
+        if (BitConverter.IsLittleEndian)
+        {
+            ReadLittleEndianBulk(reader, arr.AsSpan());
+        }
+        else
+        {
+            for (int i = 0; i < len; i++)
+                arr[i] = reader.ReadInt64();
+        }
         return arr;
     }
 
@@ -343,8 +368,28 @@ internal static class SavedStateSerializer
             throw new InvalidDataException($"SavedState bool[] length {len} cannot be negative. The plan file is corrupt.");
         RequireRemaining(reader, len, sizeof(byte), "bool[]");
         var arr = new bool[len];
-        for (int i = 0; i < len; i++)
-            arr[i] = reader.ReadBoolean();
+        if (len == 0) return arr;
+        int chunkLen = Math.Min(len, 65536);
+        byte[] chunk = ArrayPool<byte>.Shared.Rent(chunkLen);
+        try
+        {
+            int off = 0;
+            while (off < len)
+            {
+                int toRead = Math.Min(chunkLen, len - off);
+                int n = reader.Read(chunk, 0, toRead);
+                if (n == 0)
+                    throw new EndOfStreamException(
+                        $"SavedState bool[] payload was truncated: expected {len} bytes, got {off}.");
+                for (int j = 0; j < n; j++)
+                    arr[off + j] = chunk[j] != 0;
+                off += n;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk);
+        }
         return arr;
     }
 
@@ -371,7 +416,13 @@ internal static class SavedStateSerializer
         {
             RequireRemaining(reader, slopeLength, sizeof(float), "PReLU slope[]");
             slopes = new float[slopeLength];
-            for (int i = 0; i < slopeLength; i++) slopes[i] = reader.ReadSingle();
+            if (slopeLength > 0)
+            {
+                if (BitConverter.IsLittleEndian)
+                    ReadLittleEndianBulk(reader, slopes.AsSpan());
+                else
+                    for (int i = 0; i < slopeLength; i++) slopes[i] = reader.ReadSingle();
+            }
         }
         return new FusedActivationParams
         {
@@ -388,15 +439,169 @@ internal static class SavedStateSerializer
         if (len < 0)
             throw new InvalidDataException($"SavedState string length {len} cannot be negative. The plan file is corrupt.");
         RequireRemaining(reader, len, sizeof(byte), "string");
-        var bytes = reader.ReadBytes(len);
-        // BinaryReader.ReadBytes returns fewer bytes on truncated streams
-        // (silent short read) instead of throwing EndOfStreamException —
-        // treat the mismatch as corruption so the loader triggers its
-        // cache-miss fallback.
-        if (bytes.Length != len)
-            throw new InvalidDataException(
-                $"SavedState string payload was truncated: expected {len} bytes, got {bytes.Length}.");
-        return Encoding.UTF8.GetString(bytes);
+        return ReadUtf8StringPayload(reader, len, "string");
+    }
+
+    private static void WriteUtf8String(BinaryWriter writer, string value)
+    {
+        if (value.Length == 0)
+        {
+            writer.Write(0);
+            return;
+        }
+        int maxBytes = Encoding.UTF8.GetMaxByteCount(value.Length);
+        byte[] buf = ArrayPool<byte>.Shared.Rent(maxBytes);
+        try
+        {
+            int written = Encoding.UTF8.GetBytes(value, 0, value.Length, buf, 0);
+            writer.Write(written);
+            writer.Write(buf, 0, written);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+        }
+    }
+
+    private static string ReadUtf8StringPayload(BinaryReader reader, int len, string label)
+    {
+        if (len == 0) return string.Empty;
+        byte[] buf = ArrayPool<byte>.Shared.Rent(len);
+        try
+        {
+            int off = 0;
+            while (off < len)
+            {
+                int n = reader.Read(buf, off, len - off);
+                if (n == 0)
+                    throw new InvalidDataException(
+                        $"SavedState {label} payload was truncated: expected {len} bytes, got {off}.");
+                off += n;
+            }
+            return Encoding.UTF8.GetString(buf, 0, len);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+        }
+    }
+
+    private static void WriteInt32SpanBulk(BinaryWriter writer, ReadOnlySpan<int> span)
+    {
+        if (span.IsEmpty) return;
+        if (BitConverter.IsLittleEndian)
+            WriteLittleEndianBulk(writer, span);
+        else
+            for (int j = 0; j < span.Length; j++) writer.Write(span[j]);
+    }
+
+    private static void WriteInt64SpanBulk(BinaryWriter writer, ReadOnlySpan<long> span)
+    {
+        if (span.IsEmpty) return;
+        if (BitConverter.IsLittleEndian)
+            WriteLittleEndianBulk(writer, span);
+        else
+            for (int j = 0; j < span.Length; j++) writer.Write(span[j]);
+    }
+
+    private static void WriteSingleSpanBulk(BinaryWriter writer, ReadOnlySpan<float> span)
+    {
+        if (span.IsEmpty) return;
+        if (BitConverter.IsLittleEndian)
+            WriteLittleEndianBulk(writer, span);
+        else
+            for (int j = 0; j < span.Length; j++) writer.Write(span[j]);
+    }
+
+    private static void WriteBoolSpanBulk(BinaryWriter writer, ReadOnlySpan<bool> span)
+    {
+        if (span.IsEmpty) return;
+        int len = span.Length;
+        int chunkLen = Math.Min(len, 65536);
+        byte[] chunk = ArrayPool<byte>.Shared.Rent(chunkLen);
+        try
+        {
+            int off = 0;
+            while (off < len)
+            {
+                int n = Math.Min(chunkLen, len - off);
+                for (int j = 0; j < n; j++)
+                    chunk[j] = span[off + j] ? (byte)1 : (byte)0;
+                writer.Write(chunk, 0, n);
+                off += n;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk);
+        }
+    }
+
+    private static void WriteLittleEndianBulk<TPrim>(BinaryWriter writer, ReadOnlySpan<TPrim> span)
+        where TPrim : unmanaged
+    {
+        var bytes = MemoryMarshal.AsBytes(span);
+#if NET5_0_OR_GREATER
+        writer.Write(bytes);
+#else
+        int total = bytes.Length;
+        int chunkLen = Math.Min(total, 65536);
+        byte[] chunk = ArrayPool<byte>.Shared.Rent(chunkLen);
+        try
+        {
+            int off = 0;
+            while (off < total)
+            {
+                int n = Math.Min(chunkLen, total - off);
+                bytes.Slice(off, n).CopyTo(chunk.AsSpan(0, n));
+                writer.Write(chunk, 0, n);
+                off += n;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk);
+        }
+#endif
+    }
+
+    private static void ReadLittleEndianBulk<TPrim>(BinaryReader reader, Span<TPrim> span)
+        where TPrim : unmanaged
+    {
+        var dest = MemoryMarshal.AsBytes(span);
+        int total = dest.Length;
+#if NET5_0_OR_GREATER
+        int off = 0;
+        while (off < total)
+        {
+            int n = reader.Read(dest.Slice(off));
+            if (n == 0)
+                throw new EndOfStreamException(
+                    $"SavedState array payload was truncated: expected {total} bytes, got {off}.");
+            off += n;
+        }
+#else
+        int chunkLen = Math.Min(total, 65536);
+        byte[] chunk = ArrayPool<byte>.Shared.Rent(chunkLen);
+        try
+        {
+            int off = 0;
+            while (off < total)
+            {
+                int toRead = Math.Min(chunkLen, total - off);
+                int n = reader.Read(chunk, 0, toRead);
+                if (n == 0)
+                    throw new EndOfStreamException(
+                        $"SavedState array payload was truncated: expected {total} bytes, got {off}.");
+                chunk.AsSpan(0, n).CopyTo(dest.Slice(off, n));
+                off += n;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk);
+        }
+#endif
     }
 
     private static byte[] ReadByteArray(BinaryReader reader)

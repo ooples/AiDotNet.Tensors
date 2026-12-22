@@ -972,14 +972,9 @@ public static class CpuFusedOperations
         float epsilon,
         FusedActivationType activation)
     {
-        if (input.Length < batchSize * featureSize)
-            throw new ArgumentException("Input size mismatch", nameof(input));
-        if (gamma.Length < featureSize)
-            throw new ArgumentException("Gamma size mismatch", nameof(gamma));
-        if (beta.Length < featureSize)
-            throw new ArgumentException("Beta size mismatch", nameof(beta));
-        if (output.Length < batchSize * featureSize)
-            throw new ArgumentException("Output size mismatch", nameof(output));
+        ValidateRowBuffers(batchSize, featureSize, input, nameof(input), output, nameof(output));
+        ValidateParamBuffer(gamma, nameof(gamma), featureSize);
+        ValidateParamBuffer(beta, nameof(beta), featureSize);
 
         if (batchSize >= 4)
         {
@@ -1001,7 +996,7 @@ public static class CpuFusedOperations
     /// Performs LayerNorm + Activation for a single sample in one pass.
     /// Uses Welford's online algorithm for numerically stable mean/variance.
     /// </summary>
-    private static void FusedLayerNormSingleSample(
+    private static unsafe void FusedLayerNormSingleSample(
         float[] input,
         float[] gamma,
         float[] beta,
@@ -1012,29 +1007,118 @@ public static class CpuFusedOperations
         FusedActivationType activation)
     {
         int offset = batchIndex * featureSize;
+        if (featureSize <= 0) return;
 
-        // Pass 1: Compute mean
-        float sum = 0f;
-        for (int i = 0; i < featureSize; i++)
+        float mean;
+        float variance;
+        float invStd;
+
+#if NET5_0_OR_GREATER
+        if (Avx.IsSupported && featureSize >= 8)
         {
-            sum += input[offset + i];
-        }
-        float mean = sum / featureSize;
+            fixed (float* pInBase = input)
+            fixed (float* pGamma = gamma)
+            fixed (float* pBeta = beta)
+            fixed (float* pOutBase = output)
+            {
+                float* pIn = pInBase + offset;
+                float* pOut = pOutBase + offset;
+                int simdLen = featureSize & ~7;
+                int i = 0;
 
-        // Pass 1.5: Compute variance
-        float variance = 0f;
+                // Pass 1: Vectorized mean
+                var vSum = Vector256<float>.Zero;
+                for (; i < simdLen; i += 8)
+                    vSum = Avx.Add(vSum, Avx.LoadVector256(pIn + i));
+                float sum = Vector256.Sum(vSum);
+                for (; i < featureSize; i++)
+                    sum += pIn[i];
+                mean = sum / featureSize;
+
+                // Pass 1.5: Vectorized variance
+                var vMean = Vector256.Create(mean);
+                var vVar = Vector256<float>.Zero;
+                i = 0;
+                if (Fma.IsSupported)
+                {
+                    for (; i < simdLen; i += 8)
+                    {
+                        var diff = Avx.Subtract(Avx.LoadVector256(pIn + i), vMean);
+                        vVar = Fma.MultiplyAdd(diff, diff, vVar);
+                    }
+                }
+                else
+                {
+                    for (; i < simdLen; i += 8)
+                    {
+                        var diff = Avx.Subtract(Avx.LoadVector256(pIn + i), vMean);
+                        vVar = Avx.Add(vVar, Avx.Multiply(diff, diff));
+                    }
+                }
+                variance = Vector256.Sum(vVar);
+                for (; i < featureSize; i++)
+                {
+                    float diff = pIn[i] - mean;
+                    variance += diff * diff;
+                }
+                variance /= featureSize;
+                invStd = 1f / MathF.Sqrt(variance + epsilon);
+
+                // Pass 2: Vectorized normalize, scale, shift (and fuse ReLU inline)
+                var vInvStd = Vector256.Create(invStd);
+                bool fuseRelu = activation == FusedActivationType.ReLU;
+                var vZero = Vector256<float>.Zero;
+                i = 0;
+                if (Fma.IsSupported)
+                {
+                    for (; i < simdLen; i += 8)
+                    {
+                        var norm = Avx.Multiply(Avx.Subtract(Avx.LoadVector256(pIn + i), vMean), vInvStd);
+                        var scaled = Fma.MultiplyAdd(norm, Avx.LoadVector256(pGamma + i), Avx.LoadVector256(pBeta + i));
+                        if (fuseRelu) scaled = ReluNaNSafeAvx(scaled, vZero);
+                        Avx.Store(pOut + i, scaled);
+                    }
+                }
+                else
+                {
+                    for (; i < simdLen; i += 8)
+                    {
+                        var norm = Avx.Multiply(Avx.Subtract(Avx.LoadVector256(pIn + i), vMean), vInvStd);
+                        var scaled = Avx.Add(Avx.Multiply(norm, Avx.LoadVector256(pGamma + i)), Avx.LoadVector256(pBeta + i));
+                        if (fuseRelu) scaled = ReluNaNSafeAvx(scaled, vZero);
+                        Avx.Store(pOut + i, scaled);
+                    }
+                }
+                for (; i < featureSize; i++)
+                {
+                    float scaled = (pIn[i] - mean) * invStd * pGamma[i] + pBeta[i];
+                    pOut[i] = fuseRelu ? (scaled > 0f ? scaled : (float.IsNaN(scaled) ? scaled : 0f)) : scaled;
+                }
+
+                if (activation != FusedActivationType.None && !fuseRelu)
+                {
+                    ApplyVectorizedActivationInPlace(pOut, featureSize, activation);
+                }
+            }
+            return;
+        }
+#endif
+
+        // Scalar fallback
+        float sSum = 0f;
+        for (int i = 0; i < featureSize; i++)
+            sSum += input[offset + i];
+        mean = sSum / featureSize;
+
+        variance = 0f;
         for (int i = 0; i < featureSize; i++)
         {
             float diff = input[offset + i] - mean;
             variance += diff * diff;
         }
         variance /= featureSize;
+        invStd = 1f / MathF.Sqrt(variance + epsilon);
 
-        // Compute inverse standard deviation (1 / sqrt(variance + epsilon))
-        float invStd = 1f / MathF.Sqrt(variance + epsilon);
-
-        // Pass 2: Normalize, scale, shift, and apply activation (fused)
-        // Hoist delegate lookup outside the loop
         var activationFn = activation != FusedActivationType.None ? GetFloatActivation(activation) : null;
         for (int i = 0; i < featureSize; i++)
         {
@@ -1043,6 +1127,39 @@ public static class CpuFusedOperations
             output[offset + i] = activationFn != null ? activationFn(scaled) : scaled;
         }
     }
+
+#if NET5_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe void ApplyVectorizedActivationInPlace(float* data, int length, FusedActivationType activation)
+    {
+        switch (activation)
+        {
+            case FusedActivationType.GELU:
+                SimdKernels.GELUUnsafe(data, data, length);
+                return;
+            case FusedActivationType.Sigmoid:
+                SimdKernels.SigmoidUnsafe(data, data, length);
+                return;
+            case FusedActivationType.Tanh:
+                SimdKernels.TanhUnsafe(data, data, length);
+                return;
+            case FusedActivationType.Swish:
+                SimdKernels.FusedSwishUnsafe(data, data, length);
+                return;
+            case FusedActivationType.HardSwish:
+                SimdKernels.HardSwishUnsafe(data, data, length);
+                return;
+            case FusedActivationType.HardSigmoid:
+                SimdKernels.HardSigmoidUnsafe(data, data, length);
+                return;
+            default:
+                var fn = GetFloatActivation(activation);
+                for (int i = 0; i < length; i++)
+                    data[i] = fn(data[i]);
+                return;
+        }
+    }
+#endif
 
     #endregion
 
@@ -1070,6 +1187,12 @@ public static class CpuFusedOperations
         int featureSize,
         float epsilon)
     {
+        // The row kernels write through raw pointers, so every buffer is checked up front.
+        ValidateRowBuffers(batchSize, featureSize, input, nameof(input), output, nameof(output));
+        ValidateRowBuffers(batchSize, featureSize, residual, nameof(residual), output, nameof(output));
+        ValidateParamBuffer(gamma, nameof(gamma), featureSize);
+        ValidateParamBuffer(beta, nameof(beta), featureSize);
+
         if (batchSize >= 4)
         {
             CpuParallelSettings.ParallelForOrSerial(0, batchSize, (long)batchSize * featureSize, b =>
@@ -1086,7 +1209,7 @@ public static class CpuFusedOperations
         }
     }
 
-    private static void FusedResidualLayerNormSingle(
+    private static unsafe void FusedResidualLayerNormSingle(
         float[] input,
         float[] residual,
         float[] gamma,
@@ -1097,32 +1220,118 @@ public static class CpuFusedOperations
         float epsilon)
     {
         int offset = batchIndex * featureSize;
+        if (featureSize <= 0) return;
+
+#if NET5_0_OR_GREATER
+        if (Avx.IsSupported && featureSize >= 8)
+        {
+            fixed (float* pInBase = input)
+            fixed (float* pResBase = residual)
+            fixed (float* pGamma = gamma)
+            fixed (float* pBeta = beta)
+            fixed (float* pOutBase = output)
+            {
+                float* pIn = pInBase + offset;
+                float* pRes = pResBase + offset;
+                float* pOut = pOutBase + offset;
+                int simdLen = featureSize & ~7;
+                int i = 0;
+
+                var vSum = Vector256<float>.Zero;
+                for (; i < simdLen; i += 8)
+                {
+                    var val = Avx.Add(Avx.LoadVector256(pIn + i), Avx.LoadVector256(pRes + i));
+                    Avx.Store(pOut + i, val);
+                    vSum = Avx.Add(vSum, val);
+                }
+                float sum = Vector256.Sum(vSum);
+                for (; i < featureSize; i++)
+                {
+                    float val = pIn[i] + pRes[i];
+                    pOut[i] = val;
+                    sum += val;
+                }
+                float mean = sum / featureSize;
+
+                var vMean = Vector256.Create(mean);
+                var vVar = Vector256<float>.Zero;
+                i = 0;
+                if (Fma.IsSupported)
+                {
+                    for (; i < simdLen; i += 8)
+                    {
+                        var diff = Avx.Subtract(Avx.LoadVector256(pOut + i), vMean);
+                        vVar = Fma.MultiplyAdd(diff, diff, vVar);
+                    }
+                }
+                else
+                {
+                    for (; i < simdLen; i += 8)
+                    {
+                        var diff = Avx.Subtract(Avx.LoadVector256(pOut + i), vMean);
+                        vVar = Avx.Add(vVar, Avx.Multiply(diff, diff));
+                    }
+                }
+                float variance = Vector256.Sum(vVar);
+                for (; i < featureSize; i++)
+                {
+                    float diff = pOut[i] - mean;
+                    variance += diff * diff;
+                }
+                variance /= featureSize;
+                float invStd = 1f / MathF.Sqrt(variance + epsilon);
+
+                var vInvStd = Vector256.Create(invStd);
+                i = 0;
+                if (Fma.IsSupported)
+                {
+                    for (; i < simdLen; i += 8)
+                    {
+                        var norm = Avx.Multiply(Avx.Subtract(Avx.LoadVector256(pOut + i), vMean), vInvStd);
+                        Avx.Store(pOut + i, Fma.MultiplyAdd(norm, Avx.LoadVector256(pGamma + i), Avx.LoadVector256(pBeta + i)));
+                    }
+                }
+                else
+                {
+                    for (; i < simdLen; i += 8)
+                    {
+                        var norm = Avx.Multiply(Avx.Subtract(Avx.LoadVector256(pOut + i), vMean), vInvStd);
+                        Avx.Store(pOut + i, Avx.Add(Avx.Multiply(norm, Avx.LoadVector256(pGamma + i)), Avx.LoadVector256(pBeta + i)));
+                    }
+                }
+                for (; i < featureSize; i++)
+                {
+                    float normalized = (pOut[i] - mean) * invStd;
+                    pOut[i] = normalized * pGamma[i] + pBeta[i];
+                }
+            }
+            return;
+        }
+#endif
 
         // Compute residual sum and mean in single pass
-        float sum = 0f;
+        float sSum = 0f;
         for (int i = 0; i < featureSize; i++)
         {
             float val = input[offset + i] + residual[offset + i];
-            output[offset + i] = val; // Store intermediate for variance calculation
-            sum += val;
+            output[offset + i] = val;
+            sSum += val;
         }
-        float mean = sum / featureSize;
+        float sMean = sSum / featureSize;
 
-        // Compute variance
-        float variance = 0f;
+        float sVariance = 0f;
         for (int i = 0; i < featureSize; i++)
         {
-            float diff = output[offset + i] - mean;
-            variance += diff * diff;
+            float diff = output[offset + i] - sMean;
+            sVariance += diff * diff;
         }
-        variance /= featureSize;
+        sVariance /= featureSize;
 
-        float invStd = 1f / MathF.Sqrt(variance + epsilon);
+        float sInvStd = 1f / MathF.Sqrt(sVariance + epsilon);
 
-        // Final pass: normalize, scale, shift (fused)
         for (int i = 0; i < featureSize; i++)
         {
-            float normalized = (output[offset + i] - mean) * invStd;
+            float normalized = (output[offset + i] - sMean) * sInvStd;
             output[offset + i] = normalized * gamma[i] + beta[i];
         }
     }
@@ -1130,6 +1339,23 @@ public static class CpuFusedOperations
     #endregion
 
     #region Fused Softmax (Attention)
+
+    private static void ValidateRowBuffers(int rows, int cols, float[] input, string inputName, float[] output, string outputName)
+    {
+        if (input is null) throw new ArgumentNullException(inputName);
+        if (output is null) throw new ArgumentNullException(outputName);
+        if (rows < 0) throw new ArgumentOutOfRangeException(nameof(rows), "Row count must be non-negative.");
+        if (cols < 0) throw new ArgumentOutOfRangeException(nameof(cols), "Row length must be non-negative.");
+        long total = (long)rows * cols;
+        if (input.Length < total) throw new ArgumentException($"{inputName} must hold at least {total} elements.", inputName);
+        if (output.Length < total) throw new ArgumentException($"{outputName} must hold at least {total} elements.", outputName);
+    }
+
+    private static void ValidateParamBuffer(float[] parameter, string name, int featureSize)
+    {
+        if (parameter is null) throw new ArgumentNullException(name);
+        if (parameter.Length < featureSize) throw new ArgumentException($"{name} must hold at least {featureSize} elements.", name);
+    }
 
     /// <summary>
     /// Performs fused scaled softmax for attention: softmax(x / sqrt(d)).
@@ -1147,6 +1373,9 @@ public static class CpuFusedOperations
         int seqLen,
         float scale)
     {
+        // The row kernel writes through raw pointers, so both buffers are checked up front.
+        ValidateRowBuffers(batchSize, seqLen, input, nameof(input), output, nameof(output));
+
         if (batchSize >= 4)
         {
             CpuParallelSettings.ParallelForOrSerial(0, batchSize, (long)batchSize * seqLen * seqLen, b =>
@@ -1163,7 +1392,7 @@ public static class CpuFusedOperations
         }
     }
 
-    private static void FusedScaledSoftmaxRow(
+    private static unsafe void FusedScaledSoftmaxRow(
         float[] input,
         float[] output,
         int batchIndex,
@@ -1171,29 +1400,90 @@ public static class CpuFusedOperations
         float scale)
     {
         int offset = batchIndex * seqLen;
+        if (seqLen <= 0) return;
+
+#if NET5_0_OR_GREATER
+        if (Avx2.IsSupported && Fma.IsSupported && seqLen >= 8)
+        {
+            fixed (float* pInBase = input)
+            fixed (float* pOutBase = output)
+            {
+                float* pIn = pInBase + offset;
+                float* pOut = pOutBase + offset;
+                int simdLen = seqLen & ~7;
+                int i = 0;
+
+                // Pass 1: Find max of (x * scale)
+                var vScale = Vector256.Create(scale);
+                var vMax = Vector256.Create(float.NegativeInfinity);
+                for (; i < simdLen; i += 8)
+                    vMax = Avx.Max(vMax, Avx.Multiply(Avx.LoadVector256(pIn + i), vScale));
+                var vMaxHi = Avx.ExtractVector128(vMax, 1);
+                var vMax128 = Sse.Max(vMax.GetLower(), vMaxHi);
+                vMax128 = Sse.Max(vMax128, Sse.MoveHighToLow(vMax128, vMax128));
+                vMax128 = Sse.Max(vMax128, Sse.Shuffle(vMax128, vMax128, 0x55));
+                float maxVal = vMax128.ToScalar();
+                for (; i < seqLen; i++)
+                {
+                    float val = pIn[i] * scale;
+                    if (val > maxVal) maxVal = val;
+                }
+
+                // Pass 2: Compute exp(x * scale - maxVal) and sum. Round x * scale before subtracting, as the max
+                // pass and the scalar tail do; an FMA here shifts every lane by the rounding of x * scale.
+                var vMaxVal = Vector256.Create(maxVal);
+                var vSum = Vector256<float>.Zero;
+                i = 0;
+                for (; i < simdLen; i += 8)
+                {
+                    var shifted = Avx.Subtract(Avx.Multiply(Avx.LoadVector256(pIn + i), vScale), vMaxVal);
+                    var expV = SimdKernels.FastExp256ForSoftmax(shifted);
+                    Avx.Store(pOut + i, expV);
+                    vSum = Avx.Add(vSum, expV);
+                }
+                float sum = Vector256.Sum(vSum);
+                for (; i < seqLen; i++)
+                {
+                    float val = MathF.Exp(pIn[i] * scale - maxVal);
+                    pOut[i] = val;
+                    sum += val;
+                }
+
+                // Pass 3: Normalize
+                float invSum = 1f / sum;
+                var vInvSum = Vector256.Create(invSum);
+                i = 0;
+                for (; i < simdLen; i += 8)
+                    Avx.Store(pOut + i, Avx.Multiply(Avx.LoadVector256(pOut + i), vInvSum));
+                for (; i < seqLen; i++)
+                    pOut[i] *= invSum;
+            }
+            return;
+        }
+#endif
 
         // Find max for numerical stability
-        float maxVal = float.NegativeInfinity;
+        float sMaxVal = float.NegativeInfinity;
         for (int i = 0; i < seqLen; i++)
         {
             float val = input[offset + i] * scale;
-            if (val > maxVal) maxVal = val;
+            if (val > sMaxVal) sMaxVal = val;
         }
 
         // Compute exp(x * scale - max) and sum
-        float sum = 0f;
+        float sSum = 0f;
         for (int i = 0; i < seqLen; i++)
         {
-            float val = MathF.Exp(input[offset + i] * scale - maxVal);
+            float val = MathF.Exp(input[offset + i] * scale - sMaxVal);
             output[offset + i] = val;
-            sum += val;
+            sSum += val;
         }
 
         // Normalize
-        float invSum = 1f / sum;
+        float sInvSum = 1f / sSum;
         for (int i = 0; i < seqLen; i++)
         {
-            output[offset + i] *= invSum;
+            output[offset + i] *= sInvSum;
         }
     }
 
@@ -1261,11 +1551,37 @@ public static class CpuFusedOperations
     /// without delegate allocation.
     /// </summary>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-    private static void FusedBiasDropoutRow(
+    private static unsafe void FusedBiasDropoutRow(
         float[] input, float[] bias, float[] output, float[] dropoutMask,
         int rowOffset, int featureSize, float dropoutScale)
     {
-        for (int i = 0; i < featureSize; i++)
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (Avx.IsSupported && featureSize >= 8)
+        {
+            fixed (float* pInBase = input)
+            fixed (float* pBias = bias)
+            fixed (float* pOutBase = output)
+            fixed (float* pMaskBase = dropoutMask)
+            {
+                float* pIn = pInBase + rowOffset;
+                float* pOut = pOutBase + rowOffset;
+                float* pMask = pMaskBase + rowOffset;
+                var vScale = Vector256.Create(dropoutScale);
+                int simdLen = featureSize & ~7;
+                for (; i < simdLen; i += 8)
+                {
+                    var sum = Avx.Add(Avx.LoadVector256(pIn + i), Avx.LoadVector256(pBias + i));
+                    var masked = Avx.Multiply(sum, Avx.LoadVector256(pMask + i));
+                    Avx.Store(pOut + i, Avx.Multiply(masked, vScale));
+                }
+                for (; i < featureSize; i++)
+                    pOut[i] = (pIn[i] + pBias[i]) * pMask[i] * dropoutScale;
+            }
+            return;
+        }
+#endif
+        for (; i < featureSize; i++)
         {
             int idx = rowOffset + i;
             output[idx] = (input[idx] + bias[i]) * dropoutMask[idx] * dropoutScale;
@@ -2275,7 +2591,9 @@ public static class CpuFusedOperations
         // axis. Per-element invocation pays one virtual dispatch on the
         // delegate; the registry path is what FusedGemmBiasActivation,
         // FusedLayerNormActivation, etc. all use.
-        var activationFn = GetFloatActivation(activation);
+        var activationFn = (activation == FusedActivationType.None || activation == FusedActivationType.ReLU)
+            ? null
+            : GetFloatActivation(activation);
 
         // Per-(batch, output-row) work is `nnz_per_row` FMAs. We parallelise
         // over the FLAT (batch, outRow) index — not just batch — so that
@@ -2293,14 +2611,14 @@ public static class CpuFusedOperations
                 int b = idx / outFeat;
                 int j = idx - b * outFeat;
                 FusedSparseLinearOneRow(inArr, sparseRowOffsets, sparseColIndices,
-                    valArr, biasArr, outArr, b, j, inFeat, outFeat, activationFn);
+                    valArr, biasArr, outArr, b, j, inFeat, outFeat, activation, activationFn);
             });
         }
         else
         {
             for (int b = 0; b < batch; b++)
                 FusedSparseLinearProcessRow(inArr, sparseRowOffsets, sparseColIndices,
-                    valArr, biasArr, outArr, b, inFeat, outFeat, activationFn);
+                    valArr, biasArr, outArr, b, inFeat, outFeat, activation, activationFn);
         }
     }
 
@@ -2308,21 +2626,33 @@ public static class CpuFusedOperations
     private static void FusedSparseLinearProcessRow(
         float[] input, int[] rowOffsets, int[] colIndices, float[] values,
         float[]? bias, float[] output,
-        int batchIdx, int inFeat, int outFeat, Func<float, float> activationFn)
+        int batchIdx, int inFeat, int outFeat, FusedActivationType activation, Func<float, float>? activationFn)
     {
         int inputBase = batchIdx * inFeat;
         int outputBase = batchIdx * outFeat;
+        ref float inRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(input.AsSpan());
+        ref int rowRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(rowOffsets.AsSpan());
+        ref int colRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(colIndices.AsSpan());
+        ref float valRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(values.AsSpan());
+        ref float outRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(output.AsSpan());
+        bool hasBias = bias is not null;
+        bool isRelu = activation == FusedActivationType.ReLU;
+
         for (int j = 0; j < outFeat; j++)
         {
-            int start = rowOffsets[j];
-            int end = rowOffsets[j + 1];
-            float sum = bias is null ? 0f : bias[j];
+            int start = Unsafe.Add(ref rowRef, j);
+            int end = Unsafe.Add(ref rowRef, j + 1);
+            float sum = hasBias && bias is not null ? bias[j] : 0f;
             for (int p = start; p < end; p++)
             {
-                int col = colIndices[p];
-                sum += input[inputBase + col] * values[p];
+                int col = Unsafe.Add(ref colRef, p);
+                sum += Unsafe.Add(ref inRef, inputBase + col) * Unsafe.Add(ref valRef, p);
             }
-            output[outputBase + j] = activationFn(sum);
+            if (activationFn is not null)
+                sum = activationFn(sum);
+            else if (isRelu && sum < 0f)
+                sum = 0f;
+            Unsafe.Add(ref outRef, outputBase + j) = sum;
         }
     }
 
@@ -2330,19 +2660,26 @@ public static class CpuFusedOperations
     private static void FusedSparseLinearOneRow(
         float[] input, int[] rowOffsets, int[] colIndices, float[] values,
         float[]? bias, float[] output,
-        int batchIdx, int j, int inFeat, int outFeat, Func<float, float> activationFn)
+        int batchIdx, int j, int inFeat, int outFeat, FusedActivationType activation, Func<float, float>? activationFn)
     {
         int inputBase = batchIdx * inFeat;
         int outputBase = batchIdx * outFeat;
+        ref float inRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(input.AsSpan());
+        ref int colRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(colIndices.AsSpan());
+        ref float valRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(values.AsSpan());
         int start = rowOffsets[j];
         int end = rowOffsets[j + 1];
         float sum = bias is null ? 0f : bias[j];
         for (int p = start; p < end; p++)
         {
-            int col = colIndices[p];
-            sum += input[inputBase + col] * values[p];
+            int col = Unsafe.Add(ref colRef, p);
+            sum += Unsafe.Add(ref inRef, inputBase + col) * Unsafe.Add(ref valRef, p);
         }
-        output[outputBase + j] = activationFn(sum);
+        if (activationFn is not null)
+            sum = activationFn(sum);
+        else if (activation == FusedActivationType.ReLU && sum < 0f)
+            sum = 0f;
+        output[outputBase + j] = sum;
     }
 
     #endregion

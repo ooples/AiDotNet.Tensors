@@ -1514,10 +1514,10 @@ namespace AiDotNet.Tensors.Engines.Simd
                     var x1 = Avx.LoadVector256(input + i + 8);
                     var x2 = Avx.LoadVector256(input + i + 16);
                     var x3 = Avx.LoadVector256(input + i + 24);
-                    Avx.Store(output + i, Avx.Multiply(Avx.Multiply(x0, Avx.Min(Avx.Max(Avx.Add(x0, three), zero), six)), inv6));
-                    Avx.Store(output + i + 8, Avx.Multiply(Avx.Multiply(x1, Avx.Min(Avx.Max(Avx.Add(x1, three), zero), six)), inv6));
-                    Avx.Store(output + i + 16, Avx.Multiply(Avx.Multiply(x2, Avx.Min(Avx.Max(Avx.Add(x2, three), zero), six)), inv6));
-                    Avx.Store(output + i + 24, Avx.Multiply(Avx.Multiply(x3, Avx.Min(Avx.Max(Avx.Add(x3, three), zero), six)), inv6));
+                    Avx.Store(output + i, Avx.Multiply(x0, Avx.Multiply(Avx.Min(Avx.Max(Avx.Add(x0, three), zero), six), inv6)));
+                    Avx.Store(output + i + 8, Avx.Multiply(x1, Avx.Multiply(Avx.Min(Avx.Max(Avx.Add(x1, three), zero), six), inv6)));
+                    Avx.Store(output + i + 16, Avx.Multiply(x2, Avx.Multiply(Avx.Min(Avx.Max(Avx.Add(x2, three), zero), six), inv6)));
+                    Avx.Store(output + i + 24, Avx.Multiply(x3, Avx.Multiply(Avx.Min(Avx.Max(Avx.Add(x3, three), zero), six), inv6)));
                 }
             }
             if (Avx.IsSupported && length - i >= 8)
@@ -1530,7 +1530,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                 for (; i < simdLength; i += 8)
                 {
                     var x = Avx.LoadVector256(input + i);
-                    Avx.Store(output + i, Avx.Multiply(Avx.Multiply(x, Avx.Min(Avx.Max(Avx.Add(x, three), zero), six)), inv6));
+                    Avx.Store(output + i, Avx.Multiply(x, Avx.Multiply(Avx.Min(Avx.Max(Avx.Add(x, three), zero), six), inv6)));
                 }
             }
 #endif
@@ -1538,7 +1538,8 @@ namespace AiDotNet.Tensors.Engines.Simd
             {
                 float x = input[i];
                 float clip = MathF.Min(MathF.Max(x + 3f, 0f), 6f);
-                output[i] = x * clip * (1f / 6f);
+                // Scale the clip into [0, 1] before multiplying by x: x * 6 overflows for |x| near float.MaxValue.
+                output[i] = x * (clip * (1f / 6f));
             }
         }
 

@@ -184,6 +184,10 @@ internal static class DirectConv2DHelper
         var vk22 = Vector256.Create(k22);
 
         int vectorWidth = Vector256<float>.Count; // 8
+        bool useFma = Fma.IsSupported;
+        // Interior x range where [ow - padW, ow - padW + 2] is completely within [0, inputW).
+        int interiorStart = Math.Min(outputW, Math.Max(0, padW));
+        int interiorEnd = Math.Max(interiorStart, Math.Min(outputW, inputW + padW - 2));
 
         for (int oh = 0; oh < outputH; oh++)
         {
@@ -201,132 +205,108 @@ internal static class DirectConv2DHelper
 
             int ow = 0;
 
-            // Process 8 outputs at a time
-            for (; ow <= outputW - vectorWidth; ow += vectorWidth)
+            // Left border (typically 0 or 1 pixel)
+            for (; ow < interiorStart; ow++)
             {
                 int iw = ow - padW;
-                var acc = Avx.LoadVector256(outRow + ow);
-
-                // Row 0
+                float sum = outRow[ow];
                 if (row0Valid)
-                {
-                    if (iw >= 0 && iw + vectorWidth + 2 <= inputW)
-                    {
-                        // All inputs valid - fast path
-                        var v0 = Avx.LoadVector256(inRow0 + iw);
-                        var v1 = Avx.LoadVector256(inRow0 + iw + 1);
-                        var v2 = Avx.LoadVector256(inRow0 + iw + 2);
-                        acc = Avx.Add(acc, Avx.Multiply(v0, vk00));
-                        acc = Avx.Add(acc, Avx.Multiply(v1, vk01));
-                        acc = Avx.Add(acc, Avx.Multiply(v2, vk02));
-                    }
-                    else
-                    {
-                        // Boundary handling
-                        acc = AddRow3x3Boundary(acc, inRow0, inputW, iw, vk00, vk01, vk02);
-                    }
-                }
-
-                // Row 1
+                    sum += GetSafe(inRow0, inputW, iw) * k00 + GetSafe(inRow0, inputW, iw + 1) * k01 + GetSafe(inRow0, inputW, iw + 2) * k02;
                 if (row1Valid)
-                {
-                    if (iw >= 0 && iw + vectorWidth + 2 <= inputW)
-                    {
-                        var v0 = Avx.LoadVector256(inRow1 + iw);
-                        var v1 = Avx.LoadVector256(inRow1 + iw + 1);
-                        var v2 = Avx.LoadVector256(inRow1 + iw + 2);
-                        acc = Avx.Add(acc, Avx.Multiply(v0, vk10));
-                        acc = Avx.Add(acc, Avx.Multiply(v1, vk11));
-                        acc = Avx.Add(acc, Avx.Multiply(v2, vk12));
-                    }
-                    else
-                    {
-                        acc = AddRow3x3Boundary(acc, inRow1, inputW, iw, vk10, vk11, vk12);
-                    }
-                }
-
-                // Row 2
+                    sum += GetSafe(inRow1, inputW, iw) * k10 + GetSafe(inRow1, inputW, iw + 1) * k11 + GetSafe(inRow1, inputW, iw + 2) * k12;
                 if (row2Valid)
-                {
-                    if (iw >= 0 && iw + vectorWidth + 2 <= inputW)
-                    {
-                        var v0 = Avx.LoadVector256(inRow2 + iw);
-                        var v1 = Avx.LoadVector256(inRow2 + iw + 1);
-                        var v2 = Avx.LoadVector256(inRow2 + iw + 2);
-                        acc = Avx.Add(acc, Avx.Multiply(v0, vk20));
-                        acc = Avx.Add(acc, Avx.Multiply(v1, vk21));
-                        acc = Avx.Add(acc, Avx.Multiply(v2, vk22));
-                    }
-                    else
-                    {
-                        acc = AddRow3x3Boundary(acc, inRow2, inputW, iw, vk20, vk21, vk22);
-                    }
-                }
-
-                Avx.Store(outRow + ow, acc);
+                    sum += GetSafe(inRow2, inputW, iw) * k20 + GetSafe(inRow2, inputW, iw + 1) * k21 + GetSafe(inRow2, inputW, iw + 2) * k22;
+                outRow[ow] = sum;
             }
 
-            // Scalar tail
+            // Pure interior: zero boundary checks, 8 outputs per iteration with FMA.
+            int simdEnd = interiorEnd - vectorWidth;
+            if (row0Valid && row1Valid && row2Valid && useFma)
+            {
+                for (; ow <= simdEnd; ow += vectorWidth)
+                {
+                    int iw = ow - padW;
+                    var acc = Avx.LoadVector256(outRow + ow);
+                    acc = Fma.MultiplyAdd(Avx.LoadVector256(inRow0 + iw), vk00, acc);
+                    acc = Fma.MultiplyAdd(Avx.LoadVector256(inRow0 + iw + 1), vk01, acc);
+                    acc = Fma.MultiplyAdd(Avx.LoadVector256(inRow0 + iw + 2), vk02, acc);
+                    acc = Fma.MultiplyAdd(Avx.LoadVector256(inRow1 + iw), vk10, acc);
+                    acc = Fma.MultiplyAdd(Avx.LoadVector256(inRow1 + iw + 1), vk11, acc);
+                    acc = Fma.MultiplyAdd(Avx.LoadVector256(inRow1 + iw + 2), vk12, acc);
+                    acc = Fma.MultiplyAdd(Avx.LoadVector256(inRow2 + iw), vk20, acc);
+                    acc = Fma.MultiplyAdd(Avx.LoadVector256(inRow2 + iw + 1), vk21, acc);
+                    acc = Fma.MultiplyAdd(Avx.LoadVector256(inRow2 + iw + 2), vk22, acc);
+                    Avx.Store(outRow + ow, acc);
+                }
+            }
+            else
+            {
+                for (; ow <= simdEnd; ow += vectorWidth)
+                {
+                    int iw = ow - padW;
+                    var acc = Avx.LoadVector256(outRow + ow);
+                    if (useFma)
+                    {
+                        if (row0Valid)
+                        {
+                            acc = Fma.MultiplyAdd(Avx.LoadVector256(inRow0 + iw), vk00, acc);
+                            acc = Fma.MultiplyAdd(Avx.LoadVector256(inRow0 + iw + 1), vk01, acc);
+                            acc = Fma.MultiplyAdd(Avx.LoadVector256(inRow0 + iw + 2), vk02, acc);
+                        }
+                        if (row1Valid)
+                        {
+                            acc = Fma.MultiplyAdd(Avx.LoadVector256(inRow1 + iw), vk10, acc);
+                            acc = Fma.MultiplyAdd(Avx.LoadVector256(inRow1 + iw + 1), vk11, acc);
+                            acc = Fma.MultiplyAdd(Avx.LoadVector256(inRow1 + iw + 2), vk12, acc);
+                        }
+                        if (row2Valid)
+                        {
+                            acc = Fma.MultiplyAdd(Avx.LoadVector256(inRow2 + iw), vk20, acc);
+                            acc = Fma.MultiplyAdd(Avx.LoadVector256(inRow2 + iw + 1), vk21, acc);
+                            acc = Fma.MultiplyAdd(Avx.LoadVector256(inRow2 + iw + 2), vk22, acc);
+                        }
+                    }
+                    else
+                    {
+                        if (row0Valid)
+                        {
+                            acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(inRow0 + iw), vk00));
+                            acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(inRow0 + iw + 1), vk01));
+                            acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(inRow0 + iw + 2), vk02));
+                        }
+                        if (row1Valid)
+                        {
+                            acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(inRow1 + iw), vk10));
+                            acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(inRow1 + iw + 1), vk11));
+                            acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(inRow1 + iw + 2), vk12));
+                        }
+                        if (row2Valid)
+                        {
+                            acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(inRow2 + iw), vk20));
+                            acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(inRow2 + iw + 1), vk21));
+                            acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(inRow2 + iw + 2), vk22));
+                        }
+                    }
+                    Avx.Store(outRow + ow, acc);
+                }
+            }
+
+            // Right border / scalar tail
             for (; ow < outputW; ow++)
             {
                 int iw = ow - padW;
                 float sum = outRow[ow];
 
-                sum += GetSafe(inRow0, inputW, iw) * k00;
-                sum += GetSafe(inRow0, inputW, iw + 1) * k01;
-                sum += GetSafe(inRow0, inputW, iw + 2) * k02;
-                sum += GetSafe(inRow1, inputW, iw) * k10;
-                sum += GetSafe(inRow1, inputW, iw + 1) * k11;
-                sum += GetSafe(inRow1, inputW, iw + 2) * k12;
-                sum += GetSafe(inRow2, inputW, iw) * k20;
-                sum += GetSafe(inRow2, inputW, iw + 1) * k21;
-                sum += GetSafe(inRow2, inputW, iw + 2) * k22;
+                if (row0Valid)
+                    sum += GetSafe(inRow0, inputW, iw) * k00 + GetSafe(inRow0, inputW, iw + 1) * k01 + GetSafe(inRow0, inputW, iw + 2) * k02;
+                if (row1Valid)
+                    sum += GetSafe(inRow1, inputW, iw) * k10 + GetSafe(inRow1, inputW, iw + 1) * k11 + GetSafe(inRow1, inputW, iw + 2) * k12;
+                if (row2Valid)
+                    sum += GetSafe(inRow2, inputW, iw) * k20 + GetSafe(inRow2, inputW, iw + 1) * k21 + GetSafe(inRow2, inputW, iw + 2) * k22;
 
                 outRow[ow] = sum;
             }
         }
-    }
-
-    [MethodImpl(HotInline)]
-    private static unsafe Vector256<float> AddRow3x3Boundary(
-        Vector256<float> acc,
-        [ReadOnlyOperand] float* row,
-        int rowWidth,
-        int iw,
-        Vector256<float> k0,
-        Vector256<float> k1,
-        Vector256<float> k2)
-    {
-        if (row == null) return acc;
-
-        // Load with boundary checks
-        Span<float> v0 = stackalloc float[8];
-        Span<float> v1 = stackalloc float[8];
-        Span<float> v2 = stackalloc float[8];
-
-        for (int i = 0; i < 8; i++)
-        {
-            int idx0 = iw + i;
-            int idx1 = iw + i + 1;
-            int idx2 = iw + i + 2;
-            v0[i] = (idx0 >= 0 && idx0 < rowWidth) ? row[idx0] : 0f;
-            v1[i] = (idx1 >= 0 && idx1 < rowWidth) ? row[idx1] : 0f;
-            v2[i] = (idx2 >= 0 && idx2 < rowWidth) ? row[idx2] : 0f;
-        }
-
-        fixed (float* pv0 = v0)
-        fixed (float* pv1 = v1)
-        fixed (float* pv2 = v2)
-        {
-            var vec0 = Avx.LoadVector256(pv0);
-            var vec1 = Avx.LoadVector256(pv1);
-            var vec2 = Avx.LoadVector256(pv2);
-            acc = Avx.Add(acc, Avx.Multiply(vec0, k0));
-            acc = Avx.Add(acc, Avx.Multiply(vec1, k1));
-            acc = Avx.Add(acc, Avx.Multiply(vec2, k2));
-        }
-
-        return acc;
     }
 
     [MethodImpl(HotInline)]

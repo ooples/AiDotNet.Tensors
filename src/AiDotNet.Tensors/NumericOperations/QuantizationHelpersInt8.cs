@@ -1,6 +1,9 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 #if NET8_0_OR_GREATER
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
@@ -28,36 +31,154 @@ public static class QuantizationHelpersInt8
         int groups = (n + groupSize - 1) / groupSize;
         var scales = new float[groups];
 
+#if NET8_0_OR_GREATER
+        if (Avx2.IsSupported && n > 0)
+        {
+            unsafe
+            {
+                var signMask = Vector256.Create(-0.0f);
+                var absMask = Vector256.Create(0x7FFFFFFF).AsSingle();
+                var halfVec = Vector256.Create(0.5f);
+                var oneVec = Vector256.Create(1.0f);
+                var minQ = Vector256.Create(-127);
+                var maxQ = Vector256.Create(127);
+                fixed (float* pSrc = src)
+                fixed (sbyte* pDst = dst)
+                {
+                    for (int g = 0; g < groups; g++)
+                    {
+                        int start = g * groupSize;
+                        int end = Math.Min(start + groupSize, n);
+                        int len = end - start;
+
+                        float maxAbs = 0f;
+                        int i = start;
+                        int simd8End = start + (len & ~7);
+                        if (simd8End > start)
+                        {
+                            var vMax = Vector256<float>.Zero;
+                            for (; i < simd8End; i += 8)
+                            {
+                                var v = Avx.And(Avx.LoadVector256(pSrc + i), absMask);
+                                vMax = Avx.Max(vMax, v);
+                            }
+                            var hi = vMax.GetUpper();
+                            var lo = vMax.GetLower();
+                            var m128 = Sse.Max(lo, hi);
+                            m128 = Sse.Max(m128, Sse.Shuffle(m128, m128, 0x4E));
+                            m128 = Sse.Max(m128, Sse.Shuffle(m128, m128, 0xB1));
+                            maxAbs = m128.ToScalar();
+                        }
+                        for (; i < end; i++)
+                        {
+                            float a = MathF.Abs(pSrc[i]);
+                            if (a > maxAbs) maxAbs = a;
+                        }
+
+                        float scale = maxAbs / 127f;
+                        if (scale == 0f) scale = 1f;
+                        scales[g] = scale;
+                        float invScale = 1f / scale;
+                        var vInv = Vector256.Create(invScale);
+
+                        i = start;
+                        int simd32End = start + (len & ~31);
+                        for (; i < simd32End; i += 32)
+                        {
+                            var q0 = RoundAwayFromZeroClamped(Avx.Multiply(Avx.LoadVector256(pSrc + i), vInv), signMask, absMask, halfVec, oneVec, minQ, maxQ);
+                            var q1 = RoundAwayFromZeroClamped(Avx.Multiply(Avx.LoadVector256(pSrc + i + 8), vInv), signMask, absMask, halfVec, oneVec, minQ, maxQ);
+                            var q2 = RoundAwayFromZeroClamped(Avx.Multiply(Avx.LoadVector256(pSrc + i + 16), vInv), signMask, absMask, halfVec, oneVec, minQ, maxQ);
+                            var q3 = RoundAwayFromZeroClamped(Avx.Multiply(Avx.LoadVector256(pSrc + i + 24), vInv), signMask, absMask, halfVec, oneVec, minQ, maxQ);
+
+                            // Pack 32 x int32 -> 32 x sbyte in-lane then fix AVX2 lane permute
+                            var p01 = Avx2.PackSignedSaturate(q0, q1);
+                            var p23 = Avx2.PackSignedSaturate(q2, q3);
+                            p01 = Avx2.Permute4x64(p01.AsInt64(), 0xD8).AsInt16();
+                            p23 = Avx2.Permute4x64(p23.AsInt64(), 0xD8).AsInt16();
+                            var packed = Avx2.PackSignedSaturate(p01, p23);
+                            packed = Avx2.Permute4x64(packed.AsInt64(), 0xD8).AsSByte();
+                            Avx.Store(pDst + i, packed);
+                        }
+                        for (; i < end; i++)
+                        {
+                            int q = (int)MathF.Round(pSrc[i] * invScale, MidpointRounding.AwayFromZero);
+                            if (q < -127) q = -127;
+                            else if (q > 127) q = 127;
+                            pDst[i] = (sbyte)q;
+                        }
+                    }
+                }
+            }
+            return new QuantizationScale(scales, groupSize);
+        }
+#endif
+
+        int vecWidth = Vector<float>.Count;
+        ref float srcRef = ref MemoryMarshal.GetReference(src);
         for (int g = 0; g < groups; g++)
         {
             int start = g * groupSize;
             int end = Math.Min(start + groupSize, n);
             float maxAbs = 0f;
-            for (int i = start; i < end; i++)
+            int i = start;
+            if (Vector.IsHardwareAccelerated && end - start >= vecWidth)
             {
-                float a = Math.Abs(src[i]);
+                var vMax = Vector<float>.Zero;
+                int simdEnd = start + ((end - start) - ((end - start) % vecWidth));
+                for (; i < simdEnd; i += vecWidth)
+                {
+                    var v = Unsafe.ReadUnaligned<Vector<float>>(
+                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref srcRef, i)));
+                    vMax = Vector.Max(vMax, Vector.Abs(v));
+                }
+                for (int lane = 0; lane < vecWidth; lane++)
+                    if (vMax[lane] > maxAbs) maxAbs = vMax[lane];
+            }
+            for (; i < end; i++)
+            {
+                float a = Math.Abs(Unsafe.Add(ref srcRef, i));
                 if (a > maxAbs) maxAbs = a;
             }
-            // sbyte range is [-128, 127]; clamp denominator to 127 so
-            // the maxAbs element maps to ±127.
             float scale = maxAbs / 127f;
-            if (scale == 0f) scale = 1f; // avoid div-by-zero on all-zero group
+            if (scale == 0f) scale = 1f;
             scales[g] = scale;
             float invScale = 1f / scale;
-            for (int i = start; i < end; i++)
+            for (i = start; i < end; i++)
             {
-                // GGUF Q8_0 / llama.cpp use roundf (round-half-AWAY-from-zero),
-                // not Math.Round's default banker's-rounding. Mismatch here
-                // would produce off-by-one quant indices vs the reference
-                // and break GGUF interop on edge values like 0.5.
-                int q = (int)Math.Round(src[i] * invScale, MidpointRounding.AwayFromZero);
+#if NET5_0_OR_GREATER
+                int q = (int)MathF.Round(Unsafe.Add(ref srcRef, i) * invScale, MidpointRounding.AwayFromZero);
+#else
+                int q = (int)Math.Round(Unsafe.Add(ref srcRef, i) * invScale, MidpointRounding.AwayFromZero);
+#endif
                 if (q < -127) q = -127;
-                if (q > 127) q = 127;
+                else if (q > 127) q = 127;
                 dst[i] = (sbyte)q;
             }
         }
         return new QuantizationScale(scales, groupSize);
     }
+
+#if NET8_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<int> RoundAwayFromZeroClamped(
+        Vector256<float> x,
+        Vector256<float> signMask,
+        Vector256<float> absMask,
+        Vector256<float> halfVec,
+        Vector256<float> oneVec,
+        Vector256<int> minQ,
+        Vector256<int> maxQ)
+    {
+        var absX = Avx.And(x, absMask);
+        var trunc = Avx.Floor(absX);
+        var frac = Avx.Subtract(absX, trunc);
+        var bump = Avx.And(Avx.CompareGreaterThanOrEqual(frac, halfVec), oneVec);
+        var roundedAbs = Avx.Add(trunc, bump);
+        var signed = Avx.Or(roundedAbs, Avx.And(x, signMask));
+        var qi = Avx.ConvertToVector256Int32WithTruncation(signed);
+        return Avx2.Min(Avx2.Max(qi, minQ), maxQ);
+    }
+#endif
 
     /// <summary>Inverse of <see cref="QuantizeInt8"/>.</summary>
     public static void DequantizeInt8(

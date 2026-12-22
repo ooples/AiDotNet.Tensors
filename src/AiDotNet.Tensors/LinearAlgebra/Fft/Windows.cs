@@ -3,7 +3,9 @@
 // Parameters match torch.signal.windows / scipy.signal.windows.
 
 using System;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Helpers;
+using AiDotNet.Tensors.Interfaces;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Fft;
 
@@ -46,10 +48,13 @@ public static class Windows
         where T : unmanaged, IEquatable<T>, IComparable<T>
         => Cosine2Term<T>(length, periodic, a0: alpha, a1: -(1.0 - alpha));
 
+    private static readonly double[] s_blackmanCoeffs = { 0.42, -0.5, 0.08 };
+    private static readonly double[] s_nuttallCoeffs = { 0.3635819, -0.4891775, 0.1365995, -0.0106411 };
+
     /// <summary>Blackman window (3-term): <c>w[n] = 0.42 − 0.5·cos(2πn/M) + 0.08·cos(4πn/M)</c>.</summary>
     public static Tensor<T> Blackman<T>(int length, bool periodic = true)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => GeneralCosine<T>(length, new[] { 0.42, -0.5, 0.08 }, periodic);
+        => GeneralCosine<T>(length, s_blackmanCoeffs, periodic);
 
     /// <summary>
     /// Nuttall window (4-term, strong sidelobe rejection):
@@ -57,7 +62,7 @@ public static class Windows
     /// </summary>
     public static Tensor<T> Nuttall<T>(int length, bool periodic = true)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => GeneralCosine<T>(length, new[] { 0.3635819, -0.4891775, 0.1365995, -0.0106411 }, periodic);
+        => GeneralCosine<T>(length, s_nuttallCoeffs, periodic);
 
     /// <summary>
     /// Generalized cosine window: <c>w[n] = Σ_k a_k · cos(2πnk / M)</c>
@@ -79,14 +84,46 @@ public static class Windows
             return result;
         }
         int M = periodic ? length : length - 1;
+        double twoPiOverM = 2.0 * Math.PI / M;
+        int coeffLen = coefficients.Length;
+        double c0 = coeffLen > 0 ? coefficients[0] : 0.0;
         using var dataLease = result.LeaseArray();
         var data = dataLease.Array;
-        for (int i = 0; i < length; i++)
+        if (typeof(T) == typeof(float))
         {
-            double v = 0;
-            for (int k = 0; k < coefficients.Length; k++)
-                v += coefficients[k] * Math.Cos(2.0 * Math.PI * k * i / M);
-            data[i] = FromDouble<T>(v);
+            var dst = Unsafe.As<T[], float[]>(ref data);
+            for (int i = 0; i < length; i++)
+            {
+                double v = c0;
+                double baseAngle = twoPiOverM * i;
+                for (int k = 1; k < coeffLen; k++)
+                    v += coefficients[k] * Math.Cos(baseAngle * k);
+                dst[i] = (float)v;
+            }
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            var dst = Unsafe.As<T[], double[]>(ref data);
+            for (int i = 0; i < length; i++)
+            {
+                double v = c0;
+                double baseAngle = twoPiOverM * i;
+                for (int k = 1; k < coeffLen; k++)
+                    v += coefficients[k] * Math.Cos(baseAngle * k);
+                dst[i] = v;
+            }
+        }
+        else
+        {
+            var ops = MathHelper.GetNumericOperations<T>();
+            for (int i = 0; i < length; i++)
+            {
+                double v = c0;
+                double baseAngle = twoPiOverM * i;
+                for (int k = 1; k < coeffLen; k++)
+                    v += coefficients[k] * Math.Cos(baseAngle * k);
+                data[i] = ConvertFromDouble(ops, v);
+            }
         }
         return result;
     }
@@ -102,12 +139,26 @@ public static class Windows
         var result = new Tensor<T>(new[] { length });
         if (length == 1) { result[0] = FromDouble<T>(1.0); return result; }
         int M = periodic ? length : length - 1;
+        double invM = 1.0 / M;
         using var dataLease = result.LeaseArray();
         var data = dataLease.Array;
-        for (int i = 0; i < length; i++)
+        if (typeof(T) == typeof(float))
         {
-            double v = 1.0 - Math.Abs((2.0 * i - M) / M);
-            data[i] = FromDouble<T>(v);
+            var dst = Unsafe.As<T[], float[]>(ref data);
+            for (int i = 0; i < length; i++)
+                dst[i] = (float)(1.0 - Math.Abs((2.0 * i - M) * invM));
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            var dst = Unsafe.As<T[], double[]>(ref data);
+            for (int i = 0; i < length; i++)
+                dst[i] = 1.0 - Math.Abs((2.0 * i - M) * invM);
+        }
+        else
+        {
+            var ops = MathHelper.GetNumericOperations<T>();
+            for (int i = 0; i < length; i++)
+                data[i] = ConvertFromDouble(ops, 1.0 - Math.Abs((2.0 * i - M) * invM));
         }
         return result;
     }
@@ -123,15 +174,35 @@ public static class Windows
         var result = new Tensor<T>(new[] { length });
         if (length == 1) { result[0] = FromDouble<T>(1.0); return result; }
         int M = periodic ? length : length - 1;
+        double piOverM = Math.PI / M;
         using var dataLease = result.LeaseArray();
         var data = dataLease.Array;
-        for (int i = 0; i < length; i++)
+        if (typeof(T) == typeof(float))
         {
-            double v = Math.Sin(Math.PI * (i + 0.5) / M);
-            data[i] = FromDouble<T>(v);
+            var dst = Unsafe.As<T[], float[]>(ref data);
+            for (int i = 0; i < length; i++)
+                dst[i] = (float)Math.Sin(piOverM * (i + 0.5));
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            var dst = Unsafe.As<T[], double[]>(ref data);
+            for (int i = 0; i < length; i++)
+                dst[i] = Math.Sin(piOverM * (i + 0.5));
+        }
+        else
+        {
+            var ops = MathHelper.GetNumericOperations<T>();
+            for (int i = 0; i < length; i++)
+                data[i] = ConvertFromDouble(ops, Math.Sin(piOverM * (i + 0.5)));
         }
         return result;
     }
+
+    // offset * (1 / width), except when the reciprocal overflows (a subnormal width): then offset / width, so the
+    // zero offset at the center still gives 0 rather than 0 * Inf = NaN.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static double ScaleOffset(double offset, double inverseWidth, double width)
+        => double.IsInfinity(inverseWidth) ? offset / width : offset * inverseWidth;
 
     /// <summary>
     /// Gaussian window: <c>w[n] = exp(−½ · ((n − (M/2)) / std)²)</c>. The
@@ -146,13 +217,35 @@ public static class Windows
         var result = new Tensor<T>(new[] { length });
         if (length == 1) { result[0] = FromDouble<T>(1.0); return result; }
         double mid = (periodic ? length : length - 1) / 2.0;
+        double invStd = 1.0 / std;
         using var dataLease = result.LeaseArray();
         var data = dataLease.Array;
-        for (int i = 0; i < length; i++)
+        if (typeof(T) == typeof(float))
         {
-            double d = (i - mid) / std;
-            double v = Math.Exp(-0.5 * d * d);
-            data[i] = FromDouble<T>(v);
+            var dst = Unsafe.As<T[], float[]>(ref data);
+            for (int i = 0; i < length; i++)
+            {
+                double d = ScaleOffset(i - mid, invStd, std);
+                dst[i] = (float)Math.Exp(-0.5 * d * d);
+            }
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            var dst = Unsafe.As<T[], double[]>(ref data);
+            for (int i = 0; i < length; i++)
+            {
+                double d = ScaleOffset(i - mid, invStd, std);
+                dst[i] = Math.Exp(-0.5 * d * d);
+            }
+        }
+        else
+        {
+            var ops = MathHelper.GetNumericOperations<T>();
+            for (int i = 0; i < length; i++)
+            {
+                double d = ScaleOffset(i - mid, invStd, std);
+                data[i] = ConvertFromDouble(ops, Math.Exp(-0.5 * d * d));
+            }
         }
         return result;
     }
@@ -175,12 +268,26 @@ public static class Windows
         // by a redundant ternary (both branches computed length-1); we
         // unify them here without changing behavior.
         double c = center ?? (length - 1) / 2.0;
+        double negInvTau = -1.0 / tau;
         using var dataLease = result.LeaseArray();
         var data = dataLease.Array;
-        for (int i = 0; i < length; i++)
+        if (typeof(T) == typeof(float))
         {
-            double v = Math.Exp(-Math.Abs(i - c) / tau);
-            data[i] = FromDouble<T>(v);
+            var dst = Unsafe.As<T[], float[]>(ref data);
+            for (int i = 0; i < length; i++)
+                dst[i] = (float)Math.Exp(ScaleOffset(Math.Abs(i - c), negInvTau, -tau));
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            var dst = Unsafe.As<T[], double[]>(ref data);
+            for (int i = 0; i < length; i++)
+                dst[i] = Math.Exp(ScaleOffset(Math.Abs(i - c), negInvTau, -tau));
+        }
+        else
+        {
+            var ops = MathHelper.GetNumericOperations<T>();
+            for (int i = 0; i < length; i++)
+                data[i] = ConvertFromDouble(ops, Math.Exp(ScaleOffset(Math.Abs(i - c), negInvTau, -tau)));
         }
         return result;
     }
@@ -198,14 +305,39 @@ public static class Windows
         var result = new Tensor<T>(new[] { length });
         if (length == 1) { result[0] = FromDouble<T>(1.0); return result; }
         int M = periodic ? length : length - 1;
-        double i0Beta = BesselI0(beta);
+        double invM = 1.0 / M;
+        double invI0Beta = 1.0 / BesselI0(beta);
         using var dataLease = result.LeaseArray();
         var data = dataLease.Array;
-        for (int i = 0; i < length; i++)
+        if (typeof(T) == typeof(float))
         {
-            double r = (2.0 * i - M) / M; // −1 .. 1
-            double arg = beta * Math.Sqrt(Math.Max(0.0, 1.0 - r * r));
-            data[i] = FromDouble<T>(BesselI0(arg) / i0Beta);
+            var dst = Unsafe.As<T[], float[]>(ref data);
+            for (int i = 0; i < length; i++)
+            {
+                double r = (2.0 * i - M) * invM;
+                double arg = beta * Math.Sqrt(Math.Max(0.0, 1.0 - r * r));
+                dst[i] = (float)(BesselI0(arg) * invI0Beta);
+            }
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            var dst = Unsafe.As<T[], double[]>(ref data);
+            for (int i = 0; i < length; i++)
+            {
+                double r = (2.0 * i - M) * invM;
+                double arg = beta * Math.Sqrt(Math.Max(0.0, 1.0 - r * r));
+                dst[i] = BesselI0(arg) * invI0Beta;
+            }
+        }
+        else
+        {
+            var ops = MathHelper.GetNumericOperations<T>();
+            for (int i = 0; i < length; i++)
+            {
+                double r = (2.0 * i - M) * invM;
+                double arg = beta * Math.Sqrt(Math.Max(0.0, 1.0 - r * r));
+                data[i] = ConvertFromDouble(ops, BesselI0(arg) * invI0Beta);
+            }
         }
         return result;
     }
@@ -213,7 +345,38 @@ public static class Windows
     // ── Helpers ────────────────────────────────────────────────────────────
     private static Tensor<T> Cosine2Term<T>(int length, bool periodic, double a0, double a1)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => GeneralCosine<T>(length, new[] { a0, a1 }, periodic);
+    {
+        if (length <= 0) throw new ArgumentException("length must be positive.", nameof(length));
+        var result = new Tensor<T>(new[] { length });
+        if (length == 1)
+        {
+            result[0] = FromDouble<T>(a0 + a1);
+            return result;
+        }
+        int M = periodic ? length : length - 1;
+        double twoPiOverM = 2.0 * Math.PI / M;
+        using var dataLease = result.LeaseArray();
+        var data = dataLease.Array;
+        if (typeof(T) == typeof(float))
+        {
+            var dst = Unsafe.As<T[], float[]>(ref data);
+            for (int i = 0; i < length; i++)
+                dst[i] = (float)(a0 + a1 * Math.Cos(twoPiOverM * i));
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            var dst = Unsafe.As<T[], double[]>(ref data);
+            for (int i = 0; i < length; i++)
+                dst[i] = a0 + a1 * Math.Cos(twoPiOverM * i);
+        }
+        else
+        {
+            var ops = MathHelper.GetNumericOperations<T>();
+            for (int i = 0; i < length; i++)
+                data[i] = ConvertFromDouble(ops, a0 + a1 * Math.Cos(twoPiOverM * i));
+        }
+        return result;
+    }
 
     /// <summary>
     /// Modified Bessel function of the first kind, zero order, for real
@@ -236,6 +399,11 @@ public static class Windows
         }
         return sum;
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static T ConvertFromDouble<T>(INumericOperations<T> ops, double v)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => ops.FromDouble(v);
 
     private static T FromDouble<T>(double v)
         where T : unmanaged, IEquatable<T>, IComparable<T>
