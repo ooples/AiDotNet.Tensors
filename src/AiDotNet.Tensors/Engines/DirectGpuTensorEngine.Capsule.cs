@@ -29,6 +29,7 @@ public partial class DirectGpuTensorEngine
     /// </remarks>
     public Tensor<T> SquashGpu<T>(Tensor<T> input, int axis = -1, float epsilon = 1e-8f)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(SquashGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for SquashGpu");
@@ -117,6 +118,7 @@ public partial class DirectGpuTensorEngine
         int axis = -1,
         float epsilon = 1e-8f)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(SquashBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for SquashBackwardGpu");
@@ -206,6 +208,7 @@ public partial class DirectGpuTensorEngine
         int numIterations = 3,
         float epsilon = 1e-8f)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(DynamicRoutingGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for DynamicRoutingGpu");
@@ -308,6 +311,7 @@ public partial class DirectGpuTensorEngine
     /// </remarks>
     public Tensor<T> CapsulePredictionsGpu<T>(Tensor<T> input, Tensor<T> weights)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(CapsulePredictionsGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for CapsulePredictionsGpu");
@@ -366,6 +370,7 @@ public partial class DirectGpuTensorEngine
     /// <returns>GPU-resident predictions tensor [batch, inputCapsules, outputCapsules, outputDim].</returns>
     public Tensor<T> CapsulePredictionsGpu<T>(Tensor<T> input, IGpuBuffer weightsBuffer, int outputCapsules, int outputDim)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(CapsulePredictionsGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for CapsulePredictionsGpu");
@@ -411,6 +416,7 @@ public partial class DirectGpuTensorEngine
     /// </remarks>
     public Tensor<T> CapsuleTransformGpu<T>(Tensor<T> input, Tensor<T> weights)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(CapsuleTransformGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for CapsuleTransformGpu");
@@ -469,6 +475,7 @@ public partial class DirectGpuTensorEngine
     /// <returns>GPU-resident transformed tensor [batch, inputCapsules, numCapsules, capsuleDim].</returns>
     public Tensor<T> CapsuleTransformGpu<T>(Tensor<T> input, IGpuBuffer weightsBuffer, int numCapsules, int capsuleDim)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(CapsuleTransformGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for CapsuleTransformGpu");
@@ -514,6 +521,7 @@ public partial class DirectGpuTensorEngine
         int numIterations = 3,
         float epsilon = 1e-8f)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(CapsuleRoutingGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for CapsuleRoutingGpu");
