@@ -59,6 +59,7 @@ internal sealed class ChannelsLastSlot
 /// </summary>
 internal sealed class ChannelsLastConvolution
 {
+    private static readonly int[] s_defaultDilation = new[] { 1, 1 };
     private readonly ChannelsLastConvGeometry _g;
     private readonly bool _transposed;
     private readonly int[] _inputShape, _outputShape, _kernelShape;
@@ -85,7 +86,7 @@ internal sealed class ChannelsLastConvolution
         var zd = z.Shape._dims;
         if (conv.OpName == "Conv2D" && conv.OpType == LazyNodeType.Conv2D)
         {
-            int[] dilation = state.Length > 2 && state[2] is int[] { Length: 2 } d ? d : new[] { 1, 1 };
+            int[] dilation = state.Length > 2 && state[2] is int[] { Length: 2 } d ? d : s_defaultDilation;
             if (wd[1] != xd[1] || wd[0] != zd[1] || zd[0] != xd[0]) return null;
             return new ChannelsLastConvolution(new ChannelsLastConvGeometry(xd[0], xd[1], xd[2], xd[3], wd[0], wd[2], wd[3],
                     zd[2], zd[3], pad[0], pad[1], stride[0], stride[1], dilation[0], dilation[1]), false,
@@ -200,17 +201,20 @@ internal sealed class ChannelsLastLayoutPass : ILazyGraphOptimizationPass
             foreach (var node in _observableOutputs)
                 if (node is LazyNode<float> typed) observed.Add(typed.Output);
 
-        foreach (var node in nodes)
+        var readers = new List<ChannelsLastSlot>();
+        var chain = new List<Tensor<float>>();
+        for (int i = 0; i < nodes.Count; i++)
         {
+            var node = nodes[i];
             if (ChannelsLastSlot.Of(node) is not { OutputEligible: true } slot || node is not LazyNode<float> producer
                 || !producer.RecordingEngine.TryGet<DirectGpuTensorEngine>(out var gpu) || !gpu.PrefersChannelsLast
                 || !gpu.AcceptsChannelsLast(slot.Convolution.InputChannels, slot.Convolution.OutputChannels))
                 continue;
-            var readers = new List<ChannelsLastSlot>();
-            var chain = new List<Tensor<float>>();
+            readers.Clear();
+            chain.Clear();
             if (!ReadersAllChannelsLast(producer.Output, consumers, observed, readers, chain, 0)) continue;
             slot.OutputNhwc = true;
-            foreach (var reader in readers) reader.InputNhwc = true;
+            for (int r = 0; r < readers.Count; r++) readers[r].InputNhwc = true;
             System.Threading.Interlocked.Increment(ref ChannelsLastActivations);
         }
         return nodes;
