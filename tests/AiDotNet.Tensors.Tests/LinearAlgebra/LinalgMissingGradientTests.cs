@@ -162,24 +162,108 @@ public class LinalgMissingGradientTests
         }
     }
 
-    [Fact]
-    public void CompiledStep_ThrowsForMethodsWithAGradientToo()
+    [Theory]
+    [MemberData(nameof(DifferentiableIndices))]
+    public void CompiledStep_ComputesTheMethodAgain_WithTheGradientOfTheTape(int index)
     {
-        // The plan would hold their first result as a constant as well.
+        var engine = AiDotNetEngine.Current;
         var x = Spd();
         var trained = new[] { x };
-        foreach (var call in new Func<Tensor<double>, Tensor<double>>[]
+        var weights = Constant(Differentiable[index](x).Shape.ToArray());
+        Tensor<double> Loss() => Sum(engine.TensorMultiply(weights, Differentiable[index](engine.TensorMultiplyScalar(x, 2.0))));
+
+        using var scope = GraphMode.EnableTraining(trained);
+        Loss();
+        using var plan = scope.CompileTraining(trained);
+        for (int step = 0; step < 3; step++)
         {
-            a => Linalg.Cholesky(a), a => Linalg.CholeskyInverse(a), a => Linalg.Solve(a, Constant(4, 2)), a => Linalg.Inv(a),
-            a => Linalg.Det(a), a => Linalg.SlogDet(a).LogAbsDet, a => Linalg.MatrixPower(a, 2), a => Linalg.Norm(a),
-            a => Linalg.VectorNorm(a), a => Linalg.MatrixNorm(a), a => Linalg.QR(a).Q, a => Linalg.QR(a).R,
-            a => Linalg.Eigh(a).Eigenvectors, a => Linalg.Svd(a).U, a => Linalg.SvdVals(a),
-        })
-        {
-            using var scope = GraphMode.EnableTraining(trained);
-            Sum(call(AiDotNetEngine.Current.TensorMultiplyScalar(x, 2.0)));
-            Assert.Throws<NotSupportedException>(() => scope.CompileTraining(trained));
+            double loss = plan.Step().ReadFlattened().ToArray()[0];
+            double expectedLoss;
+            double[] expected;
+            using (var tape = new GradientTape<double>())
+            {
+                var value = Loss();
+                expectedLoss = value.ReadFlattened().ToArray()[0];
+                expected = tape.ComputeGradients(value, trained)[x].ReadFlattened().ToArray();
+            }
+
+            AssertClose(new[] { expectedLoss }, new[] { loss });
+            AssertClose(expected, plan.Gradients[0].AsSpan().ToArray());
+            // As an optimizer would; the matrix stays symmetric and positive definite.
+            for (int i = 0; i < 4; i++) x.GetDataArray()[i * 5] += 0.25 * (i + 1);
         }
+    }
+
+    [Theory]
+    [MemberData(nameof(Indices))]
+    public void CompiledStep_ComputesMethodsWithoutAGradientAgain(int index)
+    {
+        // The data changes between the steps, as a batch does.
+        var engine = AiDotNetEngine.Current;
+        Tensor<double> data = Spd(), y = Constant(4, 2);
+        var weight = Tensor<double>.CreateDefault(Cases[index].Call(data, y).Shape.ToArray(), 1.5);
+        var weights = new[] { weight };
+        using var scope = GraphMode.EnableTraining(weights);
+        Sum(engine.TensorMultiply(weight, Cases[index].Call(engine.TensorMultiplyScalar(data, 2.0), y)));
+        using var plan = scope.CompileTraining(weights);
+        for (int step = 0; step < 3; step++)
+        {
+            plan.Step();
+            AssertClose(
+                Cases[index].Call(engine.TensorMultiplyScalar(data, 2.0), y).ReadFlattened().ToArray(), plan.Gradients[0].AsSpan().ToArray());
+            for (int i = 0; i < 4; i++) data.GetDataArray()[i * 5] += 0.25 * (i + 1);
+        }
+    }
+
+    [Fact]
+    public void CompiledStep_UsesSeveralResultsOfOneCall_AndItsIntegers()
+    {
+        var engine = AiDotNetEngine.Current;
+        var x = Spd();
+        var trained = new[] { x };
+        Tensor<double> Loss()
+        {
+            var (u, s, vh) = Linalg.Svd(x);
+            var (lu, pivots) = Linalg.LuFactor(x);
+            var product = engine.TensorMatMul(engine.TensorMultiply(u, engine.Reshape(s, new[] { 1, 4 })), vh);
+            return Sum(engine.TensorMultiply(product, engine.TensorAdd(product, Linalg.LuSolve(lu, pivots, x))));
+        }
+
+        // Rows in the opposite order change the pivots between the steps.
+        using var scope = GraphMode.EnableTraining(trained);
+        Loss();
+        using var plan = scope.CompileTraining(trained);
+        for (int step = 0; step < 3; step++)
+        {
+            plan.Step();
+            using (var tape = new GradientTape<double>())
+                AssertClose(tape.ComputeGradients(Loss(), trained)[x].ReadFlattened().ToArray(), plan.Gradients[0].AsSpan().ToArray());
+            Array.Reverse(x.GetDataArray());
+            for (int j = 0; j < 4; j++) (x.GetDataArray()[j], x.GetDataArray()[12 + j]) = (x.GetDataArray()[12 + j], x.GetDataArray()[j]);
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(DifferentiableIndices))]
+    public void CompiledInference_ComputesTheMethodAgain(int index)
+    {
+        var x = Spd();
+        using var scope = GraphMode.EnableInference();
+        var output = Differentiable[index](AiDotNetEngine.Current.TensorMultiplyScalar(x, 2.0));
+        using var plan = scope.CompileInference(output);
+        for (int step = 0; step < 3; step++)
+        {
+            double[] actual = plan.Execute().ReadFlattened().ToArray();
+            AssertClose(Differentiable[index](AiDotNetEngine.Current.TensorMultiplyScalar(x, 2.0)).ReadFlattened().ToArray(), actual);
+            for (int i = 0; i < 4; i++) x.GetDataArray()[i * 5] += 0.25 * (i + 1);
+        }
+    }
+
+    private static void AssertClose(double[] expected, double[] actual)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        double scale = expected.Max(Math.Abs);
+        for (int i = 0; i < expected.Length; i++) Assert.InRange(actual[i] - expected[i], -1e-12 * scale, 1e-12 * scale);
     }
 
     private static readonly Func<Tensor<double>, Tensor<double>>[] Differentiable =
@@ -214,7 +298,8 @@ public class LinalgMissingGradientTests
         var x = Spd();
         using var tape = new GradientTape<double>(new GradientTapeOptions { Persistent = true });
         var result = Differentiable[index](x);
-        var gradient = tape.ComputeGradients(Sum(engine.TensorMultiply(result, result)), new[] { x }, createGraph: true)[x];
+        var weighted = engine.TensorMultiply(result, Constant(result.Shape.ToArray()));
+        var gradient = tape.ComputeGradients(Sum(weighted), new[] { x }, createGraph: true)[x];
         var loss = Sum(engine.TensorMultiply(gradient, gradient));
         var error = Assert.Throws<NotSupportedException>(() => tape.ComputeGradients(loss, new[] { x }));
         Assert.Contains("has no second derivative", error.Message, StringComparison.Ordinal);

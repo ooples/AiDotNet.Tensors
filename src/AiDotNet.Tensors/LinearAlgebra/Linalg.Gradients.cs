@@ -65,7 +65,7 @@ public static partial class Linalg
         return result;
     }
 
-    // These methods run at once, also while a training step is traced for compilation, which then has no node for them.
+    // Compiling a step that trains through this result throws: the method has no gradient, or the engine recorded no node.
     private static void NoteOutsideTrace<T>(string method, Tensor<T> result, params Tensor<T>[] inputs)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {

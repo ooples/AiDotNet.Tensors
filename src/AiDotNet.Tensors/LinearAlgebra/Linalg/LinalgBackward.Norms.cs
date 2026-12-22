@@ -52,7 +52,7 @@ internal static partial class LinalgBackward
     }
 
     /// <summary>Gradient of a matrix norm: 1, -1, 2, -2, the infinities or "nuc", over two dimensions.</summary>
-    internal static BackwardFunction<T> MatrixNormBackward<T>(object ord, int[] dim, SvdMethod method)
+    internal static BackwardFunction<T> MatrixNormBackward<T>(object ord, int[] dim, KeptFactors<T>? kept)
         where T : unmanaged, IEquatable<T>, IComparable<T>
         => (gradOutput, inputs, output, savedState, engine, grads) =>
         {
@@ -66,7 +66,9 @@ internal static partial class LinalgBackward
             {
                 for (int i = 0; i < m; i++)
                     for (int j = 0; j < n; j++) block[i * n + j] = a[starts[b] + i * down + j * along];
-                double[] slope = MatrixNormGradient(block, m, n, Order(ord), method, Rounding<T>());
+                double[] slope = Order(ord) is var order && Spectral(order)
+                    ? NormFromValues(Kept(kept, b), m, n, order, Rounding<T>())
+                    : NormFromSums(block, m, n, (double)order);
                 for (int i = 0; i < m; i++)
                     for (int j = 0; j < n; j++) result[starts[b] + i * down + j * along] = incoming[b] * slope[i * n + j];
             }
@@ -75,7 +77,7 @@ internal static partial class LinalgBackward
         };
 
     /// <summary>Gradient of the condition number.</summary>
-    internal static BackwardFunction<T> CondBackward<T>(object ord, SvdMethod method) where T : unmanaged, IEquatable<T>, IComparable<T>
+    internal static BackwardFunction<T> CondBackward<T>(object ord, KeptFactors<T>? kept) where T : unmanaged, IEquatable<T>, IComparable<T>
         => (gradOutput, inputs, output, savedState, engine, grads) =>
         {
             int rank = inputs[0].Rank, m = inputs[0].Shape[rank - 2], n = inputs[0].Shape[rank - 1];
@@ -89,9 +91,9 @@ internal static partial class LinalgBackward
                 var block = new double[m * n];
                 Array.Copy(a, b * m * n, block, 0, block.Length);
                 object order = Order(ord);
-                double[] slope = order is string or 2.0 or -2.0
-                    ? CondFromValues(block, m, n, order, method)
-                    : CondFromInverse(block, n, order, method);
+                double[] slope = Spectral(order)
+                    ? CondFromValues(Kept(kept, b), m, n, order)
+                    : CondFromInverse(block, n, (double)order);
                 for (int i = 0; i < slope.Length; i++) target[i] = incoming[b] * slope[i];
             }));
         };
@@ -100,16 +102,15 @@ internal static partial class LinalgBackward
     /// Gradient of the pseudoinverse P (Golub and Pereyra 1973):
     /// gradA = -Pᵀ G Pᵀ + (I - A P) Gᵀ P Pᵀ + Pᵀ P Gᵀ (I - P A).
     /// </summary>
-    internal static BackwardFunction<T> PinvBackward<T>(double? rcond, SvdMethod method) where T : unmanaged, IEquatable<T>, IComparable<T>
+    internal static BackwardFunction<T> PinvBackward<T>(double? rcond, KeptFactors<T>? kept) where T : unmanaged, IEquatable<T>, IComparable<T>
         => (gradOutput, inputs, output, savedState, engine, grads) =>
         {
             int rank = inputs[0].Rank, m = inputs[0].Shape[rank - 2], n = inputs[0].Shape[rank - 1], k = Math.Min(m, n);
             double[] a = ToDoubles(inputs[0]), pinv = ToDoubles(output), incoming = ToDoubles(gradOutput);
-            double[] values = ToDoubles(SvdWrapper.ValuesOnly(inputs[0], method));
             double cutoff = rcond ?? Math.Max(m, n) * Rounding<T>();
             Accumulate(grads, inputs[0], ForEachMatrix(inputs[0], (b, target) =>
             {
-                var s = values.AsSpan(b * k, k);
+                double[] s = Kept(kept, b).S;
                 if (s[k - 1] <= cutoff * s[0])
                     throw new InvalidOperationException(
                         $"The gradient of Linalg.Pinv does not exist for matrix {b} of the batch: its rank is less than {k}, and the " +
@@ -150,33 +151,25 @@ internal static partial class LinalgBackward
             }));
         };
 
-    private static double[] MatrixNormGradient(double[] a, int m, int n, object ord, SvdMethod method, double rounding)
+    // The orders that need singular values.
+    private static bool Spectral(object order) => order is string or 2.0 or -2.0;
+
+    private static (double[] U, double[] S, double[] Vh) Kept<T>(KeptFactors<T>? kept, int block)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => (kept ?? throw new InvalidOperationException("The singular vectors were not kept, because no tape recorded the call."))[block];
+
+    // The slopes are for "nuc", 2 and -2.
+    private static double[] NormFromValues((double[] U, double[] S, double[] Vh) factors, int m, int n, object ord, double rounding)
     {
-        if (ord is "fro")
-        {
-            double norm = DenseKernels.Norm(a, 0, a.Length);
-            return a.Select(v => norm == 0.0 ? 0.0 : v / norm).ToArray();
-        }
+        double[] s = factors.S;
+        // Of the possible slopes of a singular value of zero in "nuc", the one that does not depend on its vectors.
+        double tolerance = EqualWithin * rounding * s[0];
+        double[] slopes = ord is string ? s.Select(v => v > tolerance ? 1.0 : 0.0).ToArray() : Share(s, ord is 2.0);
+        return FromFactors(factors.U, slopes, factors.Vh, m, n);
+    }
 
-        if (ord is string or 2.0 or -2.0)
-        {
-            var (u, s, vh) = Factors(a, m, n, method);
-            double[] slopes;
-            if (ord is string)
-            {
-                // Of the possible slopes of a singular value of zero, the one that does not depend on its vectors.
-                double tolerance = EqualWithin * rounding * s[0];
-                slopes = s.Select(v => v > tolerance ? 1.0 : 0.0).ToArray();
-            }
-            else
-            {
-                slopes = Share(s, ord is 2.0);
-            }
-
-            return FromFactors(u, slopes, vh, m, n);
-        }
-
-        double p = (double)ord;
+    private static double[] NormFromSums(double[] a, int m, int n, double p)
+    {
         bool byColumn = Math.Abs(p) == 1.0;
         var sums = new double[byColumn ? n : m];
         for (int i = 0; i < m; i++)
@@ -188,9 +181,9 @@ internal static partial class LinalgBackward
         return result;
     }
 
-    private static double[] CondFromValues(double[] a, int m, int n, object ord, SvdMethod method)
+    private static double[] CondFromValues((double[] U, double[] S, double[] Vh) factors, int m, int n, object ord)
     {
-        var (u, s, vh) = Factors(a, m, n, method);
+        var (u, s, vh) = factors;
         double largest = s[0], smallest = s[s.Length - 1];
         double[] slopes;
         if (ord is string name)
@@ -215,23 +208,17 @@ internal static partial class LinalgBackward
     }
 
     // For ||A|| ||B|| with B the inverse of A: gradA = ||B|| N(A) - ||A|| Bᵀ N(B) Bᵀ, with N the gradient of the norm.
-    private static double[] CondFromInverse(double[] a, int n, object ord, SvdMethod method)
+    private static double[] CondFromInverse(double[] a, int n, double ord)
     {
         double[] inverse = ToDoubles(LinalgInverses.Inv(new Tensor<double>(a, new[] { n, n })));
         double Norm(double[] x) => ToDoubles(LinalgNorms.MatrixNorm(new Tensor<double>(x, new[] { n, n }), ord, null, false))[0];
         double normA = Norm(a), normB = Norm(inverse);
-        double[] result = MatrixNormGradient(a, n, n, ord, method, Rounding<double>()), inner = MatrixNormGradient(inverse, n, n, ord, method, Rounding<double>());
+        double[] result = NormFromSums(a, n, n, ord), inner = NormFromSums(inverse, n, n, ord);
         double[] half = new double[n * n], full = new double[n * n];
         Product(inverse, n, true, inner, n, false, half, n, n, n);
         Product(half, n, false, inverse, n, true, full, n, n, n);
         for (int i = 0; i < result.Length; i++) result[i] = normB * result[i] - normA * full[i];
         return result;
-    }
-
-    private static (double[] U, double[] S, double[] Vh) Factors(double[] a, int m, int n, SvdMethod method)
-    {
-        var (u, s, vh) = SvdWrapper.Full(new Tensor<double>(a, new[] { m, n }), false, method);
-        return (ToDoubles(u), ToDoubles(s), ToDoubles(vh));
     }
 
     private static double[] FromFactors(double[] u, double[] slopes, double[] vh, int m, int n)

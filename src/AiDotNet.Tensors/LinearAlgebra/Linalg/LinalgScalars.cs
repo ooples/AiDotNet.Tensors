@@ -171,7 +171,7 @@ internal static class LinalgScalars
         return result;
     }
 
-    internal static Tensor<T> Cond<T>(Tensor<T> input, object? p, SvdMethod method = SvdMethod.Auto)
+    internal static Tensor<T> Cond<T>(Tensor<T> input, object? p, SvdMethod method = SvdMethod.Auto, KeptFactors<T>? kept = null)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (input is null) throw new ArgumentNullException(nameof(input));
@@ -191,7 +191,7 @@ internal static class LinalgScalars
 
         if (useSvd)
         {
-            var singular = SvdWrapper.ValuesOnly(input, method);
+            var singular = KeptFactors<T>.Values(input, method, kept);
             int m = input.Shape[rank - 2];
             int n = input.Shape[rank - 1];
             int k = Math.Min(m, n);

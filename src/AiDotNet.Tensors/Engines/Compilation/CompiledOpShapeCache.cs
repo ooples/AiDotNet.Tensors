@@ -30,7 +30,8 @@ internal sealed class CompiledOpShapeCache
 
     // Explicit opt-in: a new recorder is unsafe until its output shape is audited. In particular,
     // ScatterAdd/ScatterMax can infer size from index VALUES and must never use a shape-only cache.
-    internal static bool Supports(string opName) => opName is
+    // The shapes of every Linalg result follow from the shapes of its operands, except Lstsq's residuals.
+    internal static bool Supports(string opName) => opName.StartsWith("Linalg.", System.StringComparison.Ordinal) && opName != "Linalg.Lstsq" || opName is
         "TensorMaskedFill" or "TensorWhere" or "TensorMax" or
         "FFTReal" or "FFTImag" or "IFFTReal" or "IFFTImag" or
         "FFT2DReal" or "FFT2DImag" or "IFFT2DReal" or "IFFT2DImag" or

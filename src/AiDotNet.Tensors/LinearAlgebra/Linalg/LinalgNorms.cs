@@ -13,7 +13,7 @@ namespace AiDotNet.Tensors.LinearAlgebra;
 internal static class LinalgNorms
 {
     internal static Tensor<T> Norm<T>(
-        Tensor<T> input, object? ord, int[]? dim, bool keepDim, SvdMethod method = SvdMethod.Auto)
+        Tensor<T> input, object? ord, int[]? dim, bool keepDim, SvdMethod method = SvdMethod.Auto, KeptFactors<T>? kept = null)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (input is null) throw new ArgumentNullException(nameof(input));
@@ -28,7 +28,7 @@ internal static class LinalgNorms
             return VectorNorm(input, p, dim!, keepDim);
         }
 
-        return MatrixNorm(input, ord, dim, keepDim, method);
+        return MatrixNorm(input, ord, dim, keepDim, method, kept);
     }
 
     internal static Tensor<T> VectorNorm<T>(Tensor<T> input, double ord, int[]? dim, bool keepDim)
@@ -101,7 +101,7 @@ internal static class LinalgNorms
     }
 
     internal static Tensor<T> MatrixNorm<T>(
-        Tensor<T> input, object? ord, int[]? dim, bool keepDim, SvdMethod method = SvdMethod.Auto)
+        Tensor<T> input, object? ord, int[]? dim, bool keepDim, SvdMethod method = SvdMethod.Auto, KeptFactors<T>? kept = null)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (input is null) throw new ArgumentNullException(nameof(input));
@@ -165,7 +165,7 @@ internal static class LinalgNorms
                 else if (s == "nuc")
                 {
                     var slice = SliceBatch(input, b, m, n);
-                    var sv = SvdWrapper.ValuesOnly(slice, method);
+                    var sv = KeptFactors<T>.Values(slice, method, kept);
                     double sum = 0;
                     using var svDLease = sv.LeaseReadMemory();
                     var svD = ReadOnlyKernelArray.Of(svDLease.Memory);
@@ -180,7 +180,7 @@ internal static class LinalgNorms
                 if (Math.Abs(p) == 2.0)
                 {
                     // The largest or the smallest singular value.
-                    var sv = SvdWrapper.ValuesOnly(SliceBatch(input, b, m, n), method);
+                    var sv = KeptFactors<T>.Values(SliceBatch(input, b, m, n), method, kept);
                     using var svLease = sv.LeaseReadMemory();
                     var svD = ReadOnlyKernelArray.Of(svLease.Memory);
                     val = sv.Length == 0 ? 0.0 : ToDouble(svD[p > 0.0 ? 0 : sv.Length - 1]);

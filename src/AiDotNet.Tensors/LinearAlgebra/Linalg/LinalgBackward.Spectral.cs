@@ -66,17 +66,11 @@ internal static partial class LinalgBackward
             }));
         };
 
-    /// <summary>
-    /// Gradient of the singular values; saved state: U and Vh, or nothing when only the values were computed.
-    /// </summary>
-    internal static BackwardFunction<T> SvdValuesBackward<T>(SvdMethod method = SvdMethod.Auto)
-        where T : unmanaged, IEquatable<T>, IComparable<T>
+    /// <summary>Gradient of the singular values; saved state: U and Vh.</summary>
+    internal static BackwardFunction<T> SvdValuesBackward<T>() where T : unmanaged, IEquatable<T>, IComparable<T>
         => (gradOutput, inputs, output, savedState, engine, grads) =>
         {
-            Tensor<T> u, vh;
-            if (savedState.Length > 0) (u, vh) = ((Tensor<T>)savedState[0], (Tensor<T>)savedState[1]);
-            else (u, _, vh) = SvdWrapper.Full(inputs[0], false, method);
-
+            Tensor<T> u = (Tensor<T>)savedState[0], vh = (Tensor<T>)savedState[1];
             var size = SvdSize.Of(inputs[0], u, vh);
             double[] left = ToDoubles(u), right = ToDoubles(vh), gradS = ToDoubles(gradOutput);
             Accumulate(grads, inputs[0], ForEachMatrix(inputs[0], (b, target) =>

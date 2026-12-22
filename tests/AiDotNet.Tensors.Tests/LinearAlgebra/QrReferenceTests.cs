@@ -163,11 +163,13 @@ public class QrReferenceTests
     {
         var dependent = new double[,] { { 0, 1 }, { 0, 2 }, { 0, 3 } };
         var ones = new double[,] { { 1, 1 }, { 1, 1 }, { 1, 1 } };
+        var corner = new double[5, 5];
+        corner[4, 4] = 1;
         Assert.Throws<InvalidOperationException>(() => Gradient(ToTensor(dependent, x => x), ones, null));
         Assert.Throws<InvalidOperationException>(
             () => Gradient(ToTensor(dependent, x => x), null, new double[,] { { 1, 1 }, { 1, 1 } }));
         Assert.Throws<NotSupportedException>(
-            () => Gradient(ToTensor(QrReferenceData.Gradients["Tall"].A, x => x), new double[5, 5], null, "complete"));
+            () => Gradient(ToTensor(QrReferenceData.Gradients["Tall"].A, x => x), corner, null, "complete"));
     }
 
     [Theory]

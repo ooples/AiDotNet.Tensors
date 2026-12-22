@@ -34,11 +34,12 @@ internal static class LinalgInverses
         return LinearSolvers.SolveEx(input, eye);
     }
 
-    internal static Tensor<T> Pinv<T>(Tensor<T> input, double? rcond, SvdMethod method = SvdMethod.Auto)
+    internal static Tensor<T> Pinv<T>(Tensor<T> input, double? rcond, SvdMethod method = SvdMethod.Auto, KeptFactors<T>? kept = null)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         // Pinv = V·Σ⁺·Uᵀ, where Σ⁺ is the reciprocal of singular values above threshold.
         var (U, S, Vh) = SvdWrapper.Full(input, fullMatrices: false, method);
+        kept?.Add(U, S, Vh);
         int rank = input.Rank;
         int m = input.Shape[rank - 2];
         int n = input.Shape[rank - 1];

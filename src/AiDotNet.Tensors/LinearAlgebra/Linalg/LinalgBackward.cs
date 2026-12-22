@@ -35,7 +35,7 @@ internal static partial class LinalgBackward
         where T : unmanaged, IEquatable<T>, IComparable<T>
         => (gradOutput, inputs, output, savedState, engine, grads) =>
         {
-            if (!DependsOnTrainedTensor(inputs, tape)) return;
+            if (!DependsOnTrainedTensor(inputs, tape) || TryPassZero(gradOutput, inputs, grads)) return;
             throw new NotSupportedException(
                 $"{method} has no {missing}, so the tensors its input is computed from cannot be trained through it. " +
                 "If its input is meant to be constant, call it inside a NoGradScope, or pass only the tensors you train " +
@@ -339,11 +339,9 @@ internal static partial class LinalgBackward
             var phiT = Transpose(tmp);
             var symm = ElementwiseAdd(tmp, phiT);
 
-            // gradA = ½ · L⁻ᵀ · symm · L⁻¹
-            var LInv = Linalg.Inv(L);
-            var LInvT = Transpose(LInv);
-            var step1 = MatMul(LInvT, symm);
-            var gradA = MatMul(step1, LInv);
+            // gradA = ½ · L⁻ᵀ · symm · L⁻¹, by two triangular solves: symm is symmetric, so the second is for the transposed.
+            var half = LinearSolvers.SolveTriangularInternal(L, symm, upper: false, transpose: true, unitDiagonal: false);
+            var gradA = LinearSolvers.SolveTriangularInternal(L, Transpose(half), upper: false, transpose: true, unitDiagonal: false);
             ScaleInPlace(gradA, 0.5);
             if (upper)
             {
@@ -411,11 +409,23 @@ internal static partial class LinalgBackward
                 backward(gradOutput, inputs, output, savedState, engine, grads);
             }
             catch (Exception error) when (
-                error is NotSupportedException or InvalidOperationException && !DependsOnTrainedTensor(inputs, tape))
+                error is NotSupportedException or InvalidOperationException
+                && (!DependsOnTrainedTensor(inputs, tape) || TryPassZero(gradOutput, inputs, grads)))
             {
-                // Nothing that is trained lies behind this input.
+                // Nothing that is trained lies behind this input, or the loss does not use this result.
             }
         });
+
+    // In a compiled step the results of one call share a node, and those the loss does not use get a gradient of zero.
+    // Then the inputs get zero as well, whatever the derivative would be.
+    private static bool TryPassZero<T>(Tensor<T> gradOutput, Tensor<T>[] inputs, Dictionary<Tensor<T>, Tensor<T>> grads)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        foreach (T value in gradOutput.ReadFlattened().Span)
+            if (!value.Equals(default)) return false;
+        foreach (var input in inputs) Accumulate(grads, input, new Tensor<T>((int[])input._shape.Clone()));
+        return true;
+    }
 
     /// <summary>Refuses the complete factors of a tall matrix: the added columns of Q are not a function of the input.</summary>
     internal static BackwardFunction<T> QrBackwardComplete<T>() where T : unmanaged, IEquatable<T>, IComparable<T>

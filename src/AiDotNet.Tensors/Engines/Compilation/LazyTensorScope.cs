@@ -1024,10 +1024,10 @@ internal sealed class LazyTensorScope : IDisposable
     /// optimizer retains their live backing arrays. Lazy/off-loss-path parameters are included:
     /// they are valid registered parameters even when this trace does not produce a gradient.
     /// </summary>
-    // Results computed while tracing without a node in the trace, by tensor and by storage (a view shares it).
+    // Results that no gradient passes through in a plan, by tensor and by storage (a view shares it).
     private Dictionary<object, (string Method, object[] Inputs)>? _untracedResults;
 
-    /// <summary>Records that <paramref name="output"/> was computed from <paramref name="inputs"/> outside the trace.</summary>
+    /// <summary>Records that no gradient passes from <paramref name="output"/> to <paramref name="inputs"/> in a plan.</summary>
     internal void NoteUntracedResult(string method, object output, object[] inputs)
     {
         _untracedResults ??= new Dictionary<object, (string, object[])>(Autodiff.ReferenceEqualityComparer<object>.Instance);
@@ -1071,8 +1071,8 @@ internal sealed class LazyTensorScope : IDisposable
             if (method is not null && (trained.Contains(tensor) || trained.Contains(storage)))
                 throw new NotSupportedException(
                     $"{method} cannot be part of a compiled training step when its input depends on a trained parameter: " +
-                    "the step would keep the result from the time it was compiled, and no gradient would pass through it. " +
-                    "Train without compilation, on a GradientTape.");
+                    "no gradient passes through it there, so the parameter would stay untrained. Compute it from tensors that " +
+                    "are not trained, or use a method that has a gradient.");
             if (producers.TryGetValue(tensor, out var writers))
             {
                 foreach (var producer in writers)
