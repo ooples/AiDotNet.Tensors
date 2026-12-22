@@ -19,6 +19,10 @@ internal static class DenseKernels
     internal const double SafeSmall = 1e-120;
     internal const double SafeLarge = 1e120;
 
+    // Below this a vector may have denormal entries; 2^300 lifts the smallest double, 5e-324, to 1e-233.
+    private const double NearlyDenormal = 1e-280;
+    private const double DenormalScale = 2.037035976334486e90;
+
     /// <summary>Reflectors that are collected into one matrix product.</summary>
     internal const int ReflectorBlock = 32;
 
@@ -279,6 +283,19 @@ internal static class DenseKernels
         }
 
         double norm = Hypot(alpha, below);
+        if (norm < NearlyDenormal)
+        {
+            // Denormal numbers have few digits, so the vector is formed from a scaled copy.
+            x[offset] = alpha;
+            for (int i = 0; i < length; i++)
+            {
+                x[offset + i] *= DenormalScale;
+            }
+
+            var (scaledBeta, factor) = MakeReflector(x, offset, length);
+            return (scaledBeta / DenormalScale, factor);
+        }
+
         double beta = alpha >= 0.0 ? -norm : norm;
         double head = alpha - beta;
         for (int i = 1; i < length; i++)
@@ -562,6 +579,59 @@ internal static class DenseKernels
         });
     }
 
+    /// <summary>result = A y for a rows x columns matrix A.</summary>
+    internal static void MatrixTimesVector(
+        double[] a, int aOffset, int lda, int rows, int columns, double[] y, int yOffset, double[] result, int target)
+    {
+        // A slice of rows stays in the first-level cache; the sums do not depend on how the slices are shared out.
+        const int slice = 512;
+        ForEach((rows + slice - 1) / slice, (long)slice * columns, part =>
+        {
+            int from = part * slice;
+            int length = Math.Min(slice, rows - from);
+            Array.Clear(result, target + from, length);
+            int j = 0;
+            for (; j <= columns - 4; j += 4)
+            {
+                AddFourScaled(a, aOffset + j * lda + from, lda, y, yOffset + j, result, target + from, length);
+            }
+
+            for (; j < columns; j++)
+            {
+                AddScaled(y[yOffset + j], a, aOffset + j * lda + from, result, target + from, length);
+            }
+        });
+    }
+
+    /// <summary>result becomes result plus four neighbouring columns of A times four entries of y.</summary>
+    private static void AddFourScaled(
+        double[] a, int column, int lda, double[] y, int yOffset, double[] result, int target, int length)
+    {
+        int width = VectorD.Count;
+        double y0 = y[yOffset], y1 = y[yOffset + 1], y2 = y[yOffset + 2], y3 = y[yOffset + 3];
+        int c1 = column + lda, c2 = c1 + lda, c3 = c2 + lda;
+        int i = 0;
+        if (length >= width)
+        {
+            VectorD v0 = new(y0), v1 = new(y1), v2 = new(y2), v3 = new(y3);
+            ref double p0 = ref a.AsSpan(column, length)[0];
+            ref double p1 = ref a.AsSpan(c1, length)[0];
+            ref double p2 = ref a.AsSpan(c2, length)[0];
+            ref double p3 = ref a.AsSpan(c3, length)[0];
+            ref double r = ref result.AsSpan(target, length)[0];
+            for (; i <= length - width; i += width)
+            {
+                Store(ref r, i, MultiplyAdd(v3, Load(ref p3, i), MultiplyAdd(
+                    v2, Load(ref p2, i), MultiplyAdd(v1, Load(ref p1, i), MultiplyAdd(v0, Load(ref p0, i), Load(ref r, i))))));
+            }
+        }
+
+        for (; i < length; i++)
+        {
+            result[target + i] += y0 * a[column + i] + y1 * a[c1 + i] + y2 * a[c2 + i] + y3 * a[c3 + i];
+        }
+    }
+
     /// <summary>y becomes y + factor x.</summary>
     internal static void AddScaled(double factor, double[] x, int xOffset, double[] y, int yOffset, int length)
     {
@@ -638,6 +708,18 @@ internal static class DenseKernels
         for (; i < length; i++)
         {
             y[yOffset + i] += a * x[xOffset + i] + b * z[zOffset + i];
+        }
+    }
+
+    /// <summary>Columns x and y become c x + s y and c y - s x.</summary>
+    internal static void Rotate(double[] q, int x, int y, double c, double s, int length)
+    {
+        for (int i = 0; i < length; i++)
+        {
+            double p = q[x + i];
+            double r = q[y + i];
+            q[x + i] = c * p + s * r;
+            q[y + i] = c * r - s * p;
         }
     }
 

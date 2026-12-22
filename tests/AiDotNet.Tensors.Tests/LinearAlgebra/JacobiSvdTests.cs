@@ -81,6 +81,33 @@ public class JacobiSvdTests
         }
     }
 
+    /// <summary>
+    /// A[i, j] = (7 i + 3 (j / step)) mod modulus has a low rank. Rounding errors in the dependent columns shrank to
+    /// numbers with almost no digits, on which the rotations never converged.
+    /// </summary>
+    [Theory]
+    [InlineData(96, 2, 2)]
+    [InlineData(100, 2, 2)]
+    [InlineData(100, 11, 2)]
+    [InlineData(128, 5, 3)]
+    [InlineData(200, 2, 1)]
+    public void Double_LowRankPattern_Converges(int n, int modulus, int step)
+    {
+        var a = new double[n * n];
+        for (int i = 0; i < n; i++)
+        {
+            for (int j = 0; j < n; j++)
+            {
+                a[i * n + j] = (7 * i + 3 * (j / step)) % modulus;
+            }
+        }
+
+        var (u, s, vh) = Linalg.Svd(FromValues(n, n, a), false);
+        double[] values = s.GetDataArray();
+        Check(n, n, a.Select(value => value / values[0]).ToArray(), values.Select(value => value / values[0]).ToArray(),
+            u.GetDataArray(), values.Select(value => value / values[0]).ToArray(), vh.GetDataArray(), false, 1e-13);
+    }
+
     [Theory]
     [InlineData(20, 5)]
     [InlineData(5, 20)]

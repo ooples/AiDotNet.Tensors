@@ -455,7 +455,7 @@ internal static class TridiagonalDivideAndConquer
     }
 
     /// <summary>shift plus the root of c y^2 - a y + b = 0 that puts it strictly inside the bracket, or NaN.</summary>
-    private static double RootInside(double c, double a, double b, double shift, double low, double high)
+    internal static double RootInside(double c, double a, double b, double shift, double low, double high)
     {
         double discriminant = Math.Sqrt(Math.Max(0.0, a * a - 4.0 * b * c));
         double q = 0.5 * (a >= 0.0 ? a + discriminant : a - discriminant);
@@ -500,17 +500,5 @@ internal static class TridiagonalDivideAndConquer
         }
 
         return (total, totalSlope);
-    }
-
-    /// <summary>Columns x and y become c x + s y and c y - s x.</summary>
-    private static void Rotate(double[] q, int x, int y, double c, double s, int length)
-    {
-        for (int i = 0; i < length; i++)
-        {
-            double p = q[x + i];
-            double r = q[y + i];
-            q[x + i] = c * p + s * r;
-            q[y + i] = c * r - s * p;
-        }
     }
 }

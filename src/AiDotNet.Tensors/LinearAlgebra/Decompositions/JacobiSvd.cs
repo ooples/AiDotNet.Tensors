@@ -30,6 +30,10 @@ internal static class JacobiSvd
     // Order from which an approximate set of right singular vectors pays for itself.
     private const int PreconditionedOrder = 32;
 
+    // Rounding errors of a dependent column can shrink from step to step down to numbers with few digits, which no
+    // rotation makes orthogonal; from here on they count as zero.
+    private const double Vanishing = 1e-280;
+
     // Ratio of the last to the first pivot above which the second factorization is skipped.
     private const double DirectCondition = 1e-5;
 
@@ -64,11 +68,12 @@ internal static class JacobiSvd
             return (Filled(m * uColumns, double.NaN), Filled(n, double.NaN), Filled(n * n, double.NaN));
         }
 
-        // A power of two, so scaling is exact; only used when squares could overflow or all vanish.
+        // The largest entry becomes about 2^180: its square is far from overflow, and what falls below Vanishing
+        // is smaller than any double next to an entry of 1. A power of two keeps the scaling exact.
         double scale = 1.0;
-        if (largest != 0.0 && (largest > SafeLarge || largest < SafeSmall))
+        if (largest != 0.0)
         {
-            int exponent = (int)Math.Floor(Math.Log(largest, 2.0));
+            int exponent = (int)Math.Floor(Math.Log(largest, 2.0)) - 180;
             scale = Math.Pow(2.0, Math.Max(-1000, Math.Min(1000, exponent)));
             for (int i = 0; i < a.Length; i++)
             {
@@ -261,7 +266,7 @@ internal static class JacobiSvd
                     }
                 }
 
-                if (norms[pivot] == 0.0)
+                if (norms[pivot] <= Vanishing)
                 {
                     for (int p = 0; p < done; p++)
                     {
@@ -381,7 +386,7 @@ internal static class JacobiSvd
         return n;
     }
 
-    private static void PlainQr(double[] a, int m, int n, double[] tau)
+    internal static void PlainQr(double[] a, int m, int n, double[] tau)
     {
         for (int first = 0; first < n; first += ReflectorBlock)
         {
@@ -736,7 +741,7 @@ internal static class JacobiSvd
         }
     }
 
-    private static double[] Transpose(double[] a, int m, int n)
+    internal static double[] Transpose(double[] a, int m, int n)
     {
         var result = new double[a.Length];
         for (int j = 0; j < n; j++)
