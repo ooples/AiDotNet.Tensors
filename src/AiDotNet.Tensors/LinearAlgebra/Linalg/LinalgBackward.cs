@@ -29,6 +29,61 @@ namespace AiDotNet.Tensors.LinearAlgebra;
 /// </summary>
 internal static class LinalgBackward
 {
+    /// <summary>
+    /// The backward of a method without a gradient. It throws when the gradient would go on to a tensor that is trained,
+    /// and does nothing for constants. <paramref name="tape"/> is the tape the method was recorded on.
+    /// </summary>
+    internal static BackwardFunction<T> NoGradient<T>(string method, GradientTape<T>? tape)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => (gradOutput, inputs, output, savedState, engine, grads) =>
+        {
+            if (!DependsOnTrainedTensor(inputs, tape)) return;
+            throw new NotSupportedException(
+                $"{method} has no gradient, so the tensors its input is computed from cannot be trained through it. " +
+                "If its input is meant to be constant, call it inside a NoGradScope, or pass only the tensors you train " +
+                "as the sources of ComputeGradients.");
+        };
+
+    private static bool DependsOnTrainedTensor<T>(Tensor<T>[] inputs, GradientTape<T>? tape)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        // The caller named its sources: the tape knows what leads to them.
+        if (DifferentiableOps.CurrentGradientRelevance<T>() is not null || DifferentiableOps.CurrentGradientLeafSources<T>() is not null)
+        {
+            foreach (var input in inputs)
+                if (DifferentiableOps.IsGradientRequired(input)) return true;
+            return false;
+        }
+
+        // It did not, so every tensor gets a gradient. A model that registered its parameters means those.
+        if (tape is null) return true;
+        var trained = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
+        for (int i = 0; i < tape.Entries.Count; i++)
+        {
+            var entry = tape.Entries[i];
+            if (entry.Output is null) continue;
+            bool depends = false;
+            if (entry.InputsOverflow is not null)
+            {
+                foreach (var input in entry.InputsOverflow) depends |= IsTrained(input);
+            }
+            else
+            {
+                depends = IsTrained(entry.Input0) || (entry.InputCount >= 2 && IsTrained(entry.Input1))
+                    || (entry.InputCount >= 3 && IsTrained(entry.Input2));
+            }
+
+            if (depends) trained.Add(entry.Output);
+        }
+
+        if (trained.Count == 0) return true;
+        foreach (var input in inputs)
+            if (IsTrained(input)) return true;
+        return false;
+
+        bool IsTrained(Tensor<T>? tensor) => tensor is not null && (tensor._isTrainedParameter || trained.Contains(tensor));
+    }
+
     // ═══════════════════════════════════════════════════════════════════════
     // Det / SlogDet — Jacobi's formula: d det(A) = det(A) · tr(A⁻¹·dA)
     //                                 = det(A) · A⁻ᵀ
@@ -496,31 +551,55 @@ internal static class LinalgBackward
     //   fro (matrix): grad = A / ||A||_fro
     // ═══════════════════════════════════════════════════════════════════════
 
-    internal static BackwardFunction<T> VectorNormL2Backward<T>() where T : unmanaged, IEquatable<T>, IComparable<T>
+    /// <summary>Gradient of the root of the sum of squares over dimensions (null for all): x / norm, and 0 where the norm is 0.</summary>
+    internal static BackwardFunction<T> RootOfSquaresBackward<T>(int[]? dim) where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         return (gradOutput, inputs, output, savedState, engine, grads) =>
         {
             var a = inputs[0];
-            var norm = output; // scalar tensor
-            double normVal = ToD(ReadOnlyKernelArray.Of(norm.ReadFlattened())[0]);
-            if (normVal == 0) return;
-            double gradVal = ToD(ReadOnlyKernelArray.Of(gradOutput.ReadFlattened())[0]);
-            double scale = gradVal / normVal;
+            int rank = a.Rank;
+            var reduced = new bool[rank];
+            if (dim is null)
+            {
+                for (int i = 0; i < rank; i++) reduced[i] = true;
+            }
+            else
+            {
+                foreach (int axis in dim) reduced[axis < 0 ? axis + rank : axis] = true;
+            }
 
+            // The step in the flattened norms for one step along each dimension of the input.
+            var steps = new int[rank];
+            for (int i = rank - 1, step = 1; i >= 0; i--)
+            {
+                if (reduced[i]) continue;
+                steps[i] = step;
+                step *= a._shape[i];
+            }
+
+            var norms = ReadOnlyKernelArray.Of(output.ReadFlattened());
+            var incoming = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
+            var values = ReadOnlyKernelArray.Of(a.ReadFlattened());
             var gradA = new Tensor<T>((int[])a._shape.Clone());
-            using var aDataLease = a.LeaseReadMemory();
-            var aData = ReadOnlyKernelArray.Of(aDataLease.Memory);
-            using var gDataLease = gradA.LeaseArray();
-            var gData = gDataLease.Array;
-            for (int i = 0; i < a.Length; i++) gData[i] = FromD<T>(scale * ToD(aData[i]));
+            using var lease = gradA.LeaseArray();
+            var target = lease.Array;
+            var position = new int[rank];
+            int group = 0;
+            for (int i = 0; i < a.Length; i++)
+            {
+                double norm = ToD(norms[group]);
+                if (norm != 0.0) target[i] = FromD<T>(ToD(incoming[group]) / norm * ToD(values[i]));
+                for (int axis = rank - 1; axis >= 0; axis--)
+                {
+                    group += steps[axis];
+                    if (++position[axis] < a._shape[axis]) break;
+                    group -= steps[axis] * position[axis];
+                    position[axis] = 0;
+                }
+            }
+
             Accumulate(grads, a, gradA);
         };
-    }
-
-    internal static BackwardFunction<T> FroNormBackward<T>() where T : unmanaged, IEquatable<T>, IComparable<T>
-    {
-        // Same functional form as L2 vector norm — matrix treated as a flat vector.
-        return VectorNormL2Backward<T>();
     }
 
     // ═══════════════════════════════════════════════════════════════════════
