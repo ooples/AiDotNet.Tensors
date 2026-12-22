@@ -107,7 +107,14 @@ public class PooledArrayDerivedWeightCacheTests
         }
     }
 
-    public static TheoryData<string> PackedGemmRoutes => new() { "float", "int8" };
+    // The int8 packed route is compiled for .NET 5 and later only.
+    public static TheoryData<string> PackedGemmRoutes => new()
+    {
+        "float",
+#if NET5_0_OR_GREATER
+        "int8",
+#endif
+    };
 
     [Theory]
     [MemberData(nameof(PackedGemmRoutes))]
@@ -120,8 +127,15 @@ public class PooledArrayDerivedWeightCacheTests
         {
             void Gemm(float[] a, float[] b, float[] c)
             {
-                if (route == "int8") SimdGemm.SgemmWithInt8CachedB(a, b, c, m, k, n);
-                else SimdGemm.SgemmWithCachedB(a, b, c, m, k, n);
+#if NET5_0_OR_GREATER
+                if (route == "int8")
+                {
+                    SimdGemm.SgemmWithInt8CachedB(a, b, c, m, k, n);
+                    return;
+                }
+#endif
+                Assert.Equal("float", route);
+                SimdGemm.SgemmWithCachedB(a, b, c, m, k, n);
             }
 
             var a = Pattern(m * k, 4);
