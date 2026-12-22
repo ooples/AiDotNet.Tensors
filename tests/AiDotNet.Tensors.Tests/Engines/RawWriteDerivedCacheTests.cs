@@ -2,6 +2,7 @@ using System;
 using System.Reflection;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Compilation;
+using AiDotNet.Tensors.Engines.DirectGpu;
 using AiDotNet.Tensors.Engines.Simd;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -229,5 +230,58 @@ public class RawWriteDerivedCacheTests
             }
         }
         finally { AiDotNetEngine.Current = prior; }
+    }
+
+    [Fact]
+    public void ConvWeightIdentity_ChangesWhenThePooledArrayIsReusedOrWritten()
+    {
+        // The identity a backend caches a Winograd filter transform under. The new owner's storage starts at the same
+        // version the previous owner's transform was recorded at, so the array's own version must tell them apart.
+        static long Version(object key)
+        {
+            using var scope = ConvWeightIdentity.Enter(key, 0);
+            Assert.True(ConvWeightIdentity.TryGet(out var seen, out long version));
+            Assert.Same(key, seen);
+            return version;
+        }
+
+        var array = Pattern(KernelLength, 2);
+        long first = Version(array);
+        Assert.Equal(first, Version(array)); // an unchanged weight keeps its transform
+        PooledArrayRecycling.Notify(array);
+        long reused = Version(array);
+        Assert.NotEqual(first, reused);
+        Vector<float>.WrapMemory(array)[0] = 7f;
+        Assert.NotEqual(reused, Version(array));
+    }
+
+    [Fact]
+    public void AutoTensorCache_ReuseMovesTheVersionDeviceCopiesAreStampedWith()
+    {
+        // The double-precision residency table is keyed by the data vector, and the pool hands the same tensor, vector
+        // and storage back: only the version can tell the new owner's values from the previous owner's.
+        AutoTensorCache.Clear();
+        try
+        {
+            var first = AutoTensorCache.RentOrAllocate<double>(new[] { 64, 64 });
+            var vector = first.DataVector;
+            int version = first.GpuCacheVersion;
+            AutoTensorCache.Return(first);
+            var second = AutoTensorCache.RentOrAllocate<double>(new[] { 64, 64 });
+            Assert.Same(vector, second.DataVector);
+            Assert.NotEqual(version, second.GpuCacheVersion);
+        }
+        finally { AutoTensorCache.Clear(); }
+    }
+
+    [Fact]
+    public void StreamingPoolHandles_AreNotReusedByALaterPool()
+    {
+        // A bf16 device copy is validated by its weight's handle. A pool made after a reset that counted from 1 again
+        // would give a re-registered weight the handle its old copy was made under.
+        long first, second;
+        using (var pool = new StreamingTensorPool(new GpuOffloadOptions())) first = pool.Register(new byte[64]);
+        using (var pool = new StreamingTensorPool(new GpuOffloadOptions())) second = pool.Register(new byte[64]);
+        Assert.NotEqual(first, second);
     }
 }

@@ -292,6 +292,9 @@ internal static class AutoTensorCache
                 tensor.UniformFillValue = null;
                 // A new owner: no derived cache built from the previous owner's values may serve it.
                 Engines.Simd.SimdGemm.NoteArrayReused(tensor.GetBackingArrayForCacheLookupUnsafe());
+                // The same storage and data vector come back, so device copies keyed by them (and stamped with the
+                // storage's version) would still look current to the new owner.
+                tensor._storage.IncrementGpuCacheVersionIfTracked();
                 return tensor;
             }
             if (ownWritable)
