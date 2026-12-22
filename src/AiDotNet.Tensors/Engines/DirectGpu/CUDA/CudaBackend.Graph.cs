@@ -209,6 +209,14 @@ public sealed partial class CudaBackend
         if (backend is CudaBackend cuda && cuda.IsAvailable) cuda.PrepareGemmLibrariesForCapture();
     }
 
+    /// <summary>
+    /// The gate a capture begun outside this backend's capture scope must hold until it ends, as <see cref="EnterCapture"/>
+    /// does; null for a non-CUDA backend. Without it, work that synchronizes the device from another thread (the cuBLAS
+    /// handle the first upload of a new backend creates in the background) ran inside the capture and invalidated it (901).
+    /// </summary>
+    internal static object? ExternalCaptureGate(IDirectGpuBackend backend)
+        => backend is CudaBackend cuda && cuda.IsAvailable ? CaptureGateFor(cuda._cudaContext) : null;
+
     // All or nothing: a stream without its order event would pass the `_captureStream == 0` check next time and record on
     // a null event.
     private void CreateCaptureStream()
