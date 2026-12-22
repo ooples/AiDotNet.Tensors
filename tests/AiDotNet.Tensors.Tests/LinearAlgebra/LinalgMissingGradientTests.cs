@@ -311,13 +311,40 @@ public class LinalgMissingGradientTests
         }
     }
 
-    [Fact]
-    public void FrobeniusNorm_OverOtherDimensions_HasTheRightValue()
+    public static IEnumerable<object[]> OrdersAndDimensions =>
+        from order in new object[] { "fro", "nuc", 1.0, -1.0, double.PositiveInfinity, double.NegativeInfinity }
+        from dimensions in new[] { "0,1", "1,0", "0,2", "2,0", "1,2", "2,1", "-1,-2" }
+        from traced in new[] { false, true }
+        select new object[] { order, dimensions, traced };
+
+    [Theory]
+    [MemberData(nameof(OrdersAndDimensions))]
+    public void MatrixNorm_OverAnyDimensions_IsTheNormOfEachMatrix(object order, string dimensions, bool traced)
     {
         var x = Constant(2, 3, 4);
-        double[] data = x.GetDataArray(), norms = Linalg.MatrixNorm(x, "fro", new[] { 0, 1 }).GetDataArray();
-        for (int k = 0; k < 4; k++)
-            Assert.Equal(Math.Sqrt(Enumerable.Range(0, 6).Sum(i => data[i * 4 + k] * data[i * 4 + k])), norms[k], 14);
+        int[] shape = { 2, 3, 4 }, steps = { 12, 4, 1 };
+        int[] dim = dimensions.Split(',').Select(int.Parse).ToArray();
+        int rows = (dim[0] + 3) % 3, columns = (dim[1] + 3) % 3, rest = 3 - rows - columns;
+        double[] data = x.GetDataArray(), norms;
+        using (traced ? GraphMode.EnableTraining(new[] { x }) : null)
+            norms = Linalg.MatrixNorm(x, order, dim).ReadFlattened().ToArray();
+
+        Assert.Equal(shape[rest], norms.Length);
+        for (int k = 0; k < norms.Length; k++)
+        {
+            var matrix = new Tensor<double>(new[] { shape[rows], shape[columns] });
+            for (int i = 0; i < shape[rows]; i++)
+                for (int j = 0; j < shape[columns]; j++)
+                    matrix.GetDataArray()[i * shape[columns] + j] = data[k * steps[rest] + i * steps[rows] + j * steps[columns]];
+            Assert.Equal(Linalg.MatrixNorm(matrix, order).GetDataArray()[0], norms[k], 13);
+        }
+    }
+
+    [Fact]
+    public void MatrixNorm_RefusesDimensionsThatAreNoMatrix()
+    {
+        foreach (int[] dim in new[] { new[] { 1, 1 }, new[] { 0, 3 }, new[] { -4, 1 } })
+            Assert.Throws<ArgumentException>(() => Linalg.MatrixNorm(Constant(2, 3, 4), "fro", dim));
     }
 
     [Fact]
