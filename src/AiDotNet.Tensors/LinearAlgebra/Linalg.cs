@@ -82,7 +82,37 @@ public static partial class Linalg
         => EigDecomposition.Compute(input).EigenvaluesReIm;
 
     /// <summary>QR factorization. Supports <paramref name="mode"/> = "reduced" | "complete" | "r".</summary>
+    /// <remarks>
+    /// The signs are LAPACK's, as in numpy.linalg.qr and torch.linalg.qr. Gradients flow through Q and R. Going
+    /// backwards throws when the first min(rows, columns) columns are linearly dependent, and in mode "complete"
+    /// when there are more rows than columns, because no gradient exists there.
+    /// </remarks>
     public static (Tensor<T> Q, Tensor<T> R) QR<T>(Tensor<T> input, string mode = "reduced")
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        var (q, r) = QrFactors(input, mode);
+        if (mode == "complete" && input.Shape[input.Rank - 2] > input.Shape[input.Rank - 1])
+        {
+            DifferentiableOps.RecordUnary("Linalg.QR.Q", q, input, LinalgBackward.QrBackwardComplete<T>());
+            DifferentiableOps.RecordUnary("Linalg.QR.R", r, input, LinalgBackward.QrBackwardComplete<T>());
+        }
+        else if (mode == "r")
+        {
+            DifferentiableOps.RecordUnary(
+                "Linalg.QR.R", r, input, LinalgBackward.QrBackwardFromR<T>(), Array.Empty<object>());
+        }
+        else
+        {
+            DifferentiableOps.RecordUnary(
+                "Linalg.QR.Q", q, input, LinalgBackward.QrBackwardFromQ<T>(), new object[] { r });
+            DifferentiableOps.RecordUnary(
+                "Linalg.QR.R", r, input, LinalgBackward.QrBackwardFromR<T>(), new object[] { q });
+        }
+
+        return (q, r);
+    }
+
+    private static (Tensor<T> Q, Tensor<T> R) QrFactors<T>(Tensor<T> input, string mode)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         // For the admitted square 4x4 specialization complete and reduced QR

@@ -1,18 +1,21 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
 
 namespace AiDotNet.Tensors.Tests.LinearAlgebra;
 
 /// <summary>
-/// <see cref="Linalg.QR"/> against NumPy (LAPACK). The reference values come from
-/// tools/reference-data/generate_qr_reference.py.
+/// <see cref="Linalg.QR"/> against NumPy (LAPACK) and its gradient against PyTorch and central differences. The
+/// reference values come from tools/reference-data/generate_qr_reference.py.
 /// </summary>
 public class QrReferenceTests
 {
     public static IEnumerable<object[]> FactorCases => QrReferenceData.Factors.Keys.Select(name => new object[] { name });
+
+    public static IEnumerable<object[]> GradientCases => QrReferenceData.Gradients.Keys.Select(name => new object[] { name });
 
     [Theory]
     [MemberData(nameof(FactorCases))]
@@ -100,6 +103,115 @@ public class QrReferenceTests
             }
     }
 
+    [Theory]
+    [MemberData(nameof(GradientCases))]
+    public void Gradient_MatchesTorch(string name)
+    {
+        var (a, wq, wr, fromQ, fromR) = QrReferenceData.Gradients[name];
+        AssertClose(fromQ, Gradient(ToTensor(a, x => x), wq, null), x => x, 1e-11);
+        AssertClose(fromR, Gradient(ToTensor(a, x => x), null, wr), x => x, 1e-11);
+        AssertClose(fromR, Gradient(ToTensor(a, x => x), null, wr, "r"), x => x, 1e-11);
+        AssertClose(Sum(fromQ, fromR), Gradient(ToTensor(a, x => x), wq, wr), x => x, 1e-11);
+        AssertClose(Sum(fromQ, fromR), Gradient(ToTensor(a, x => (float)x), wq, wr), x => x, 1e-4);
+    }
+
+    [Theory]
+    [MemberData(nameof(GradientCases))]
+    public void Gradient_MatchesCentralDifferences(string name)
+    {
+        var (a, wq, wr, _, _) = QrReferenceData.Gradients[name];
+        const double Step = 1e-6;
+        var expected = new double[a.GetLength(0), a.GetLength(1)];
+        for (int i = 0; i < a.GetLength(0); i++)
+            for (int j = 0; j < a.GetLength(1); j++)
+            {
+                var shifted = (double[,])a.Clone();
+                shifted[i, j] = a[i, j] + Step;
+                double above = Loss(shifted, wq, wr);
+                shifted[i, j] = a[i, j] - Step;
+                expected[i, j] = (above - Loss(shifted, wq, wr)) / (2 * Step);
+            }
+
+        AssertClose(expected, Gradient(ToTensor(a, x => x), wq, wr), x => x, 1e-7);
+    }
+
+    [Fact]
+    public void Gradient_OfABatch_IsThatOfEachMatrix()
+    {
+        var (a, wq, wr, fromQ, fromR) = QrReferenceData.Gradients["Tall"];
+        var single = ToTensor(a, x => x).GetDataArray();
+        var batch = new Tensor<double>(new[] { 2, 5, 3 });
+        for (int i = 0; i < 15; i++)
+        {
+            batch.GetDataArray()[i] = single[i];
+            batch.GetDataArray()[15 + i] = 2.0 * single[i];
+        }
+
+        double[] actual = Gradient(batch, wq, wr).GetDataArray();
+        for (int i = 0; i < 15; i++)
+        {
+            // Q(2A) = Q(A) and R(2A) = 2 R(A), so their gradients are divided by 2 and unchanged.
+            double q = fromQ[i / 3, i % 3], r = fromR[i / 3, i % 3];
+            Assert.Equal(q + r, actual[i], 10);
+            Assert.Equal(q / 2 + r, actual[15 + i], 10);
+        }
+    }
+
+    [Fact]
+    public void Gradient_ThrowsWhereNoneExists()
+    {
+        var dependent = new double[,] { { 0, 1 }, { 0, 2 }, { 0, 3 } };
+        var ones = new double[,] { { 1, 1 }, { 1, 1 }, { 1, 1 } };
+        Assert.Throws<InvalidOperationException>(() => Gradient(ToTensor(dependent, x => x), ones, null));
+        Assert.Throws<InvalidOperationException>(
+            () => Gradient(ToTensor(dependent, x => x), null, new double[,] { { 1, 1 }, { 1, 1 } }));
+        Assert.Throws<NotSupportedException>(
+            () => Gradient(ToTensor(QrReferenceData.Gradients["Tall"].A, x => x), new double[5, 5], null, "complete"));
+    }
+
+    private static double Loss(double[,] a, double[,] wq, double[,] wr)
+    {
+        var (q, r) = Linalg.QR(ToTensor(a, x => x));
+        double sum = 0;
+        for (int i = 0; i < wq.Length; i++) sum += wq[i / wq.GetLength(1), i % wq.GetLength(1)] * q.GetDataArray()[i];
+        for (int i = 0; i < wr.Length; i++) sum += wr[i / wr.GetLength(1), i % wr.GetLength(1)] * r.GetDataArray()[i];
+        return sum;
+    }
+
+    private static Tensor<T> Gradient<T>(Tensor<T> a, double[,]? wq, double[,]? wr, string mode = "reduced")
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        var engine = AiDotNet.Tensors.Engines.AiDotNetEngine.Current;
+        using var tape = new GradientTape<T>();
+        var (q, r) = Linalg.QR(a, mode);
+        Tensor<T>? loss = null;
+        if (wq is not null) loss = engine.ReduceSum(engine.TensorMultiply(q, Weights(wq, q)));
+        if (wr is not null)
+        {
+            var part = engine.ReduceSum(engine.TensorMultiply(r, Weights(wr, r)));
+            loss = loss is null ? part : engine.TensorAdd(loss, part);
+        }
+
+        Assert.NotNull(loss);
+        return tape.ComputeGradients(loss ?? a, new[] { a })[a];
+    }
+
+    /// <summary>The weights, repeated for every matrix of the batch.</summary>
+    private static Tensor<T> Weights<T>(double[,] weights, Tensor<T> like)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        var result = new Tensor<T>(like.Shape.ToArray());
+        T[] data = result.GetDataArray();
+        int columns = weights.GetLength(1);
+        for (int i = 0; i < result.Length; i++)
+        {
+            int entry = i % weights.Length;
+            data[i] = (T)Convert.ChangeType(weights[entry / columns, entry % columns], typeof(T));
+        }
+
+        return result;
+    }
+
     private static Tensor<T> ToTensor<T>(double[,] a, Func<double, T> convert)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
@@ -109,6 +221,14 @@ public class QrReferenceTests
         for (int i = 0; i < m; i++)
             for (int j = 0; j < n; j++) data[i * n + j] = convert(a[i, j]);
         return result;
+    }
+
+    private static double[,] Sum(double[,] a, double[,] b)
+    {
+        var sum = (double[,])a.Clone();
+        for (int i = 0; i < a.GetLength(0); i++)
+            for (int j = 0; j < a.GetLength(1); j++) sum[i, j] += b[i, j];
+        return sum;
     }
 
     /// <summary>Every entry within <paramref name="tolerance"/> of the reference, relative to the largest entry.</summary>

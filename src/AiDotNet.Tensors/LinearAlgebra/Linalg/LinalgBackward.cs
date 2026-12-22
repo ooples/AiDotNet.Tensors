@@ -16,7 +16,7 @@ namespace AiDotNet.Tensors.LinearAlgebra;
 /// <para>Most formulas come from the standard references:
 /// <list type="bullet">
 ///   <item>Cholesky — Murray (2016), <i>Differentiation of the Cholesky decomposition</i>, Stan formulation.</item>
-///   <item>QR — Seeger, Hetzel et al. (2017), <i>Auto-differentiating linear algebra</i>.</item>
+///   <item>QR — Seeger, Hetzel et al. (2017), <i>Auto-differentiating linear algebra</i>, and for wide matrices torch.linalg.qr.</item>
 ///   <item>Eigh — standard (Giles 2008) with the <c>F</c> matrix trick for degeneracies.</item>
 ///   <item>SVD — Townsend (2016), with a small-<c>sigma</c> regularizer for degenerate modes.</item>
 ///   <item>Solve / Inv / Det / MatrixPower / MatrixExp — follow Giles (2008), <i>An extended collection of matrix derivative results</i>.</item>
@@ -330,43 +330,102 @@ internal static class LinalgBackward
     }
 
     // ═══════════════════════════════════════════════════════════════════════
-    // QR — Seeger/Hetzel formula for the reduced mode (m ≥ n):
-    //   gradA = (gradQ + Q · copyltu(Mᵀ·Qᵀ·gradQ - ?)) · R⁻ᵀ + ...
-    // For a reasonable v1 we implement only the rectangular-QR subset and route
-    // through Solve for the triangular back-solves. Full QR backward is
-    // non-trivial; we ship a numerically-correct-but-unoptimized version.
+    // QR — with M = gradR·Rᵀ − Qᵀ·gradQ, as torch.linalg.qr:
+    //   m ≥ n:  gradA = (gradQ + Q·S)·R⁻ᵀ, S the symmetric matrix with the upper triangle of M
+    //   m < n:  gradA = [Q·K·R₁⁻ᵀ, 0] + Q·gradR, K the strict lower triangle of Mᵀ − M, R₁ the leading m×m block
+    // Both are linear in (gradQ, gradR), so Q and R are recorded separately and their contributions add up.
     // ═══════════════════════════════════════════════════════════════════════
 
-    internal static BackwardFunction<T> QrBackward<T>() where T : unmanaged, IEquatable<T>, IComparable<T>
-    {
-        return (gradOutput, inputs, output, savedState, engine, grads) =>
-        {
-            // gradOutput = gradR. gradQ is taken from savedState[0].
-            // Formula (for m ≥ n, reduced):
-            //   gradA = Q · (gradR + copyltu(M)), where M = Rᵀ·gradRᵀ - ..., then ·R⁻¹.
-            // Simpler working formulation:
-            //   gradA = Q · gradR  +  (I - Q·Qᵀ) · gradQ · R⁻ᵀ
-            //         = Q · gradR  + gradQ_perp · R⁻ᵀ
-            var A = inputs[0];
-            var Q = savedState.Length > 0 && savedState[0] is Tensor<T> Qt ? Qt : null;
-            var gradQ = savedState.Length > 1 && savedState[1] is Tensor<T> gq ? gq : null;
-            if (Q is null) return;
+    /// <summary>Gradient of the reduced Q; saved state: R.</summary>
+    internal static BackwardFunction<T> QrBackwardFromQ<T>() where T : unmanaged, IEquatable<T>, IComparable<T>
+        => (gradOutput, inputs, output, savedState, engine, grads) =>
+            Accumulate(grads, inputs[0], QrGradient(output, (Tensor<T>)savedState[0], gradOutput, null));
 
-            var R = output;
-            // Term 1: Q · gradR
-            var term1 = MatMul(Q, gradOutput);
-            // Term 2: gradQ · R⁻ᵀ (only if gradQ present)
-            Tensor<T>? term2 = null;
-            if (gradQ is not null)
+    /// <summary>Gradient of R; saved state: the reduced Q, or nothing when only R was computed.</summary>
+    internal static BackwardFunction<T> QrBackwardFromR<T>() where T : unmanaged, IEquatable<T>, IComparable<T>
+        => (gradOutput, inputs, output, savedState, engine, grads) =>
+        {
+            var (q, r) = savedState.Length > 0
+                ? ((Tensor<T>)savedState[0], output)
+                : QrDecomposition.Compute(inputs[0], "reduced");
+            Accumulate(grads, inputs[0], QrGradient(q, r, null, gradOutput));
+        };
+
+    /// <summary>Refuses the complete factors of a tall matrix: the added columns of Q are not a function of the input.</summary>
+    internal static BackwardFunction<T> QrBackwardComplete<T>() where T : unmanaged, IEquatable<T>, IComparable<T>
+        => (gradOutput, inputs, output, savedState, engine, grads) => throw new NotSupportedException(
+            "QR in mode 'complete' has no gradient for a matrix with more rows than columns, because the extra " +
+            "columns of Q are not determined by the input. Use mode 'reduced'.");
+
+    private static Tensor<T> QrGradient<T>(Tensor<T> q, Tensor<T> r, Tensor<T>? gradQ, Tensor<T>? gradR)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        int rank = q.Rank;
+        int m = q.Shape[rank - 2], k = q.Shape[rank - 1], n = r.Shape[rank - 1];
+        var shape = (int[])q._shape.Clone();
+        shape[rank - 1] = n;
+        var result = new Tensor<T>(shape);
+        int batch = 1;
+        for (int i = 0; i < rank - 2; i++) batch *= shape[i];
+
+        using var resultLease = result.LeaseArray();
+        for (int b = 0; b < batch; b++)
+        {
+            double[] qD = ReadBlock(q, b, m, k);
+            double[] rD = ReadBlock(r, b, k, n);
+            for (int i = 0; i < k; i++)
+                if (rD[i * n + i] == 0.0)
+                    throw new InvalidOperationException(
+                        "QR has no gradient here: the first min(rows, columns) columns of the input are linearly " +
+                        $"dependent (R[{i}, {i}] is zero).");
+
+            // Entries of gradR below the diagonal belong to constant zeros of R.
+            var gR = gradR is null ? new double[k * n] : ReadBlock(gradR, b, k, n);
+            for (int i = 0; i < k; i++) Array.Clear(gR, i * n, i);
+            double[] gQ = gradQ is null ? new double[m * k] : ReadBlock(gradQ, b, m, k);
+
+            double[] first = MatMulD(gR, TransposeD(rD, k, n), k, n, k);
+            double[] second = MatMulD(TransposeD(qD, m, k), gQ, k, m, k);
+            var inner = new double[k * k];
+            for (int i = 0; i < k; i++)
+                for (int j = 0; j < k; j++)
+                {
+                    int upper = Math.Min(i, j) * k + Math.Max(i, j);
+                    int lower = Math.Max(i, j) * k + Math.Min(i, j);
+                    double atUpper = first[upper] - second[upper];
+                    if (m >= n) inner[i * k + j] = atUpper;
+                    else if (i > j) inner[i * k + j] = atUpper - (first[lower] - second[lower]);
+                }
+
+            // left·R₁ᵀ = Q·inner (+ gradQ when tall), row by row from the last column.
+            double[] left = MatMulD(qD, inner, m, k, k);
+            for (int row = 0; row < m; row++)
             {
-                var Rt = Transpose(R);
-                var gradQ_Rinv = Linalg.Solve(Rt, Transpose(gradQ));
-                term2 = Transpose(gradQ_Rinv);
+                for (int c = k - 1; c >= 0; c--)
+                {
+                    double sum = left[row * k + c] + (m >= n ? gQ[row * k + c] : 0.0);
+                    for (int l = c + 1; l < k; l++) sum -= left[row * k + l] * rD[c * n + l];
+                    left[row * k + c] = sum / rD[c * n + c];
+                }
             }
 
-            var gradA = term2 is null ? term1 : ElementwiseAdd(term1, term2);
-            Accumulate(grads, A, gradA);
-        };
+            double[] added = m >= n ? new double[m * n] : MatMulD(qD, gR, m, k, n);
+            for (int row = 0; row < m; row++)
+                for (int c = 0; c < n; c++)
+                    resultLease.Array[(b * m + row) * n + c] =
+                        FromD<T>(added[row * n + c] + (c < k ? left[row * k + c] : 0.0));
+        }
+
+        return result;
+    }
+
+    private static double[] ReadBlock<T>(Tensor<T> source, int block, int rows, int columns)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        var data = ReadOnlyKernelArray.Of(source.ReadFlattened());
+        var copy = new double[rows * columns];
+        for (int i = 0; i < copy.Length; i++) copy[i] = ToD(data[block * copy.Length + i]);
+        return copy;
     }
 
     // ═══════════════════════════════════════════════════════════════════════
