@@ -262,15 +262,16 @@ internal static class LinalgScalars
         else
         {
             // Norm-based cond (||A||_p · ||A⁻¹||_p). Expensive but correct for p ∈ {1, inf, -1, -inf}.
-            var inv = LinalgInverses.Inv(input);
+            var (inv, info) = LinalgInverses.InvEx(input);
             var aNorm = LinalgNorms.MatrixNorm(input, pOrd, null!, false);
             var iNorm = LinalgNorms.MatrixNorm(inv, pOrd, null!, false);
             using var anDataLease = aNorm.LeaseReadMemory();
             var anData = ReadOnlyKernelArray.Of(anDataLease.Memory);
             using var inDataLease = iNorm.LeaseReadMemory();
             var inData = ReadOnlyKernelArray.Of(inDataLease.Memory);
+            var singular = ReadOnlyKernelArray.Of(info.ReadFlattened());
             for (int b = 0; b < rData.Length; b++)
-                rData[b] = FromDouble<T>(ToDouble(anData[b]) * ToDouble(inData[b]));
+                rData[b] = FromDouble<T>(singular[b] != 0 ? double.PositiveInfinity : ToDouble(anData[b]) * ToDouble(inData[b]));
         }
 
         return result;
