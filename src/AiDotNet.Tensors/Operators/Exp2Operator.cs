@@ -21,7 +21,7 @@ public readonly struct Exp2OperatorDouble : IUnaryOperator<double, double>
 #if NET8_0_OR_GREATER
     private const double Ln2 = 0.693147180559945309417232121458;
     private const double MaxInput = 1024.0;
-    private const double MinInput = -1074.0;
+    private const double MinInput = -1075.0;
 
     /// <summary>
     /// Computes 2^x for a Vector128 of doubles (2 values).
@@ -29,7 +29,7 @@ public readonly struct Exp2OperatorDouble : IUnaryOperator<double, double>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector128<double> Invoke(Vector128<double> x)
     {
-        var clamped = Vector128.Min(Vector128.Max(x, Vector128.Create(MinInput)), Vector128.Create(1023.999999999999));
+        var clamped = Vector128.Min(Vector128.Max(x, Vector128.Create(MinInput)), Vector128.Create(MaxInput));
         var k = Vector128.Floor(clamped + Vector128.Create(0.5));
         var r = (clamped - k) * Vector128.Create(Ln2);
 
@@ -54,7 +54,7 @@ public readonly struct Exp2OperatorDouble : IUnaryOperator<double, double>
         var res = (p * s1) * s2;
 
         res = Vector128.ConditionalSelect(Vector128.GreaterThanOrEqual(x, Vector128.Create(MaxInput)), Vector128.Create(double.PositiveInfinity), res);
-        res = Vector128.ConditionalSelect(Vector128.LessThan(x, Vector128.Create(MinInput)), Vector128<double>.Zero, res);
+        res = Vector128.ConditionalSelect(Vector128.LessThanOrEqual(x, Vector128.Create(MinInput)), Vector128<double>.Zero, res);
         return Vector128.ConditionalSelect(Vector128.Equals(x, x), res, x);
     }
 
@@ -64,7 +64,7 @@ public readonly struct Exp2OperatorDouble : IUnaryOperator<double, double>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector256<double> Invoke(Vector256<double> x)
     {
-        var clamped = Vector256.Min(Vector256.Max(x, Vector256.Create(MinInput)), Vector256.Create(1023.999999999999));
+        var clamped = Vector256.Min(Vector256.Max(x, Vector256.Create(MinInput)), Vector256.Create(MaxInput));
         var k = Vector256.Floor(clamped + Vector256.Create(0.5));
         var r = (clamped - k) * Vector256.Create(Ln2);
 
@@ -89,7 +89,7 @@ public readonly struct Exp2OperatorDouble : IUnaryOperator<double, double>
         var res = (p * s1) * s2;
 
         res = Vector256.ConditionalSelect(Vector256.GreaterThanOrEqual(x, Vector256.Create(MaxInput)), Vector256.Create(double.PositiveInfinity), res);
-        res = Vector256.ConditionalSelect(Vector256.LessThan(x, Vector256.Create(MinInput)), Vector256<double>.Zero, res);
+        res = Vector256.ConditionalSelect(Vector256.LessThanOrEqual(x, Vector256.Create(MinInput)), Vector256<double>.Zero, res);
         return Vector256.ConditionalSelect(Vector256.Equals(x, x), res, x);
     }
 
@@ -142,7 +142,7 @@ public readonly struct Exp2OperatorFloat : IUnaryOperator<float, float>
 #if NET8_0_OR_GREATER
     private const float Ln2 = 0.6931471805599453f;
     private const float MaxInput = 128.0f;
-    private const float MinInput = -149.0f;
+    private const float MinInput = -150.0f;
 
     /// <summary>
     /// Computes 2^x for a Vector128 of floats (4 values).
@@ -150,7 +150,7 @@ public readonly struct Exp2OperatorFloat : IUnaryOperator<float, float>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector128<float> Invoke(Vector128<float> x)
     {
-        var clamped = Vector128.Min(Vector128.Max(x, Vector128.Create(MinInput)), Vector128.Create(127.99999f));
+        var clamped = Vector128.Min(Vector128.Max(x, Vector128.Create(MinInput)), Vector128.Create(MaxInput));
         var k = Vector128.Floor(clamped + Vector128.Create(0.5f));
         var r = (clamped - k) * Vector128.Create(Ln2);
 
@@ -170,7 +170,7 @@ public readonly struct Exp2OperatorFloat : IUnaryOperator<float, float>
         var res = (p * s1) * s2;
 
         res = Vector128.ConditionalSelect(Vector128.GreaterThanOrEqual(x, Vector128.Create(MaxInput)), Vector128.Create(float.PositiveInfinity), res);
-        res = Vector128.ConditionalSelect(Vector128.LessThan(x, Vector128.Create(MinInput)), Vector128<float>.Zero, res);
+        res = Vector128.ConditionalSelect(Vector128.LessThanOrEqual(x, Vector128.Create(MinInput)), Vector128<float>.Zero, res);
         return Vector128.ConditionalSelect(Vector128.Equals(x, x), res, x);
     }
 
@@ -180,7 +180,7 @@ public readonly struct Exp2OperatorFloat : IUnaryOperator<float, float>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector256<float> Invoke(Vector256<float> x)
     {
-        var clamped = Vector256.Min(Vector256.Max(x, Vector256.Create(MinInput)), Vector256.Create(127.99999f));
+        var clamped = Vector256.Min(Vector256.Max(x, Vector256.Create(MinInput)), Vector256.Create(MaxInput));
         var k = Vector256.Floor(clamped + Vector256.Create(0.5f));
         var r = (clamped - k) * Vector256.Create(Ln2);
 
@@ -200,7 +200,7 @@ public readonly struct Exp2OperatorFloat : IUnaryOperator<float, float>
         var res = (p * s1) * s2;
 
         res = Vector256.ConditionalSelect(Vector256.GreaterThanOrEqual(x, Vector256.Create(MaxInput)), Vector256.Create(float.PositiveInfinity), res);
-        res = Vector256.ConditionalSelect(Vector256.LessThan(x, Vector256.Create(MinInput)), Vector256<float>.Zero, res);
+        res = Vector256.ConditionalSelect(Vector256.LessThanOrEqual(x, Vector256.Create(MinInput)), Vector256<float>.Zero, res);
         return Vector256.ConditionalSelect(Vector256.Equals(x, x), res, x);
     }
 

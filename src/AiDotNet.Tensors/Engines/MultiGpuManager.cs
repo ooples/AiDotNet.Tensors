@@ -252,11 +252,13 @@ public class MultiGpuManager : IDisposable
         var numOps = Helpers.MathHelper.GetNumericOperations<T>();
         var resultSpan = result.AsWritableSpan();
 
-        // Sum all gradients using SIMD-accelerated span addition
+        // Sum all gradients using SIMD-accelerated span addition; Lease() handles both
+        // contiguous (zero-copy) and non-contiguous/transposed views in logical order.
         bool copiedFirst = false;
         foreach (var grad in gradients.Values)
         {
-            var gradSpan = grad.AsSpan();
+            using var gradLease = grad.Lease();
+            var gradSpan = gradLease.Span;
             if (!copiedFirst)
             {
                 gradSpan.CopyTo(resultSpan);
@@ -396,6 +398,8 @@ public class MultiGpuManager : IDisposable
     public int SelectBestDevice()
     {
         var memoryInfo = GetMemoryUsage();
+        if (memoryInfo.Count == 0)
+            throw new InvalidOperationException("No devices available.");
         int bestDevice = 0;
         long bestFree = -1;
         foreach (var kvp in memoryInfo)

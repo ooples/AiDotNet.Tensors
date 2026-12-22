@@ -31,6 +31,9 @@ public readonly struct Log2OperatorDouble : IUnaryOperator<double, double>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector128<double> Invoke(Vector128<double> x)
     {
+        if (!Vector128.EqualsAll(Vector128.LessThanOrEqual(x, Vector128<double>.Zero), Vector128<double>.Zero))
+            throw new ArgumentOutOfRangeException(nameof(x), "Logarithm is undefined for zero or negative values.");
+
         var isSubnormal = Vector128.BitwiseAnd(Vector128.GreaterThan(x, Vector128<double>.Zero), Vector128.LessThan(x, Vector128.Create(MinNormal)));
         var adjX = Vector128.ConditionalSelect(isSubnormal, x * Vector128.Create(SubnormalScale), x);
         var expBias = Vector128.ConditionalSelect(isSubnormal, Vector128.Create(1075.0), Vector128.Create(1023.0));
@@ -69,6 +72,9 @@ public readonly struct Log2OperatorDouble : IUnaryOperator<double, double>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector256<double> Invoke(Vector256<double> x)
     {
+        if (!Vector256.EqualsAll(Vector256.LessThanOrEqual(x, Vector256<double>.Zero), Vector256<double>.Zero))
+            throw new ArgumentOutOfRangeException(nameof(x), "Logarithm is undefined for zero or negative values.");
+
         var isSubnormal = Vector256.BitwiseAnd(Vector256.GreaterThan(x, Vector256<double>.Zero), Vector256.LessThan(x, Vector256.Create(MinNormal)));
         var adjX = Vector256.ConditionalSelect(isSubnormal, x * Vector256.Create(SubnormalScale), x);
         var expBias = Vector256.ConditionalSelect(isSubnormal, Vector256.Create(1075.0), Vector256.Create(1023.0));
@@ -159,6 +165,9 @@ public readonly struct Log2OperatorFloat : IUnaryOperator<float, float>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector128<float> Invoke(Vector128<float> x)
     {
+        if (!Vector128.EqualsAll(Vector128.LessThanOrEqual(x, Vector128<float>.Zero), Vector128<float>.Zero))
+            throw new ArgumentOutOfRangeException(nameof(x), "Logarithm is undefined for zero or negative values.");
+
         var isSubnormal = Vector128.BitwiseAnd(Vector128.GreaterThan(x, Vector128<float>.Zero), Vector128.LessThan(x, Vector128.Create(MinNormal)));
         var adjX = Vector128.ConditionalSelect(isSubnormal, x * Vector128.Create(SubnormalScale), x);
         var expBias = Vector128.ConditionalSelect(isSubnormal, Vector128.Create(151.0f), Vector128.Create(127.0f));
@@ -192,6 +201,9 @@ public readonly struct Log2OperatorFloat : IUnaryOperator<float, float>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector256<float> Invoke(Vector256<float> x)
     {
+        if (!Vector256.EqualsAll(Vector256.LessThanOrEqual(x, Vector256<float>.Zero), Vector256<float>.Zero))
+            throw new ArgumentOutOfRangeException(nameof(x), "Logarithm is undefined for zero or negative values.");
+
         var isSubnormal = Vector256.BitwiseAnd(Vector256.GreaterThan(x, Vector256<float>.Zero), Vector256.LessThan(x, Vector256.Create(MinNormal)));
         var adjX = Vector256.ConditionalSelect(isSubnormal, x * Vector256.Create(SubnormalScale), x);
         var expBias = Vector256.ConditionalSelect(isSubnormal, Vector256.Create(151.0f), Vector256.Create(127.0f));

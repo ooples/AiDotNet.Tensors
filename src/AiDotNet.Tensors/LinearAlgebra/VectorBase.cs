@@ -1645,6 +1645,7 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
     public override string ToString()
     {
         EnsureMaterialized();
+        using var keepThis = new KeepAliveScope(this);
         var span = _memory.Span;
         if (span.Length == 0) return "[]";
 #if NET6_0_OR_GREATER

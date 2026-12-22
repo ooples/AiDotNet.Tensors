@@ -25,7 +25,7 @@ public readonly struct Exp10OperatorDouble : IUnaryOperator<double, double>
     private const double Ln2Hi = 0.6931471803691238;
     private const double Ln2Lo = 1.9082149292705877e-10;
     private const double MaxInput = 308.2547155599167;
-    private const double MinInput = -307.6526555685888;
+    private const double MinInput = -323.6072453387797;
     private const double C2 = 0.5;
     private const double C3 = 0.16666666666666666;
     private const double C4 = 0.041666666666666664;
@@ -69,8 +69,11 @@ public readonly struct Exp10OperatorDouble : IUnaryOperator<double, double>
         poly = poly * r + Vector128.Create(1.0);
 
         var ki = Vector128.ConvertToInt64(k);
-        var pow2k = Vector128.ShiftLeft(ki + Vector128.Create(1023L), 52).AsDouble();
-        var result = poly * pow2k;
+        var k1 = Vector128.ShiftRightArithmetic(ki, 1);
+        var k2 = ki - k1;
+        var s1 = Vector128.ShiftLeft(k1 + Vector128.Create(1023L), 52).AsDouble();
+        var s2 = Vector128.ShiftLeft(k2 + Vector128.Create(1023L), 52).AsDouble();
+        var result = (poly * s1) * s2;
 
         result = Vector128.ConditionalSelect(isUnderflow, Vector128<double>.Zero, result);
         result = Vector128.ConditionalSelect(isOverflow, Vector128.Create(double.PositiveInfinity), result);
@@ -108,8 +111,11 @@ public readonly struct Exp10OperatorDouble : IUnaryOperator<double, double>
         poly = poly * r + Vector256.Create(1.0);
 
         var ki = Vector256.ConvertToInt64(k);
-        var pow2k = Vector256.ShiftLeft(ki + Vector256.Create(1023L), 52).AsDouble();
-        var result = poly * pow2k;
+        var k1 = Vector256.ShiftRightArithmetic(ki, 1);
+        var k2 = ki - k1;
+        var s1 = Vector256.ShiftLeft(k1 + Vector256.Create(1023L), 52).AsDouble();
+        var s2 = Vector256.ShiftLeft(k2 + Vector256.Create(1023L), 52).AsDouble();
+        var result = (poly * s1) * s2;
 
         result = Vector256.ConditionalSelect(isUnderflow, Vector256<double>.Zero, result);
         result = Vector256.ConditionalSelect(isOverflow, Vector256.Create(double.PositiveInfinity), result);
@@ -170,7 +176,7 @@ public readonly struct Exp10OperatorFloat : IUnaryOperator<float, float>
     private const float Ln2Hi = 0.693115234375f;
     private const float Ln2Lo = 3.194618329871446e-5f;
     private const float MaxInput = 38.531839f;
-    private const float MinInput = -37.929779f;
+    private const float MinInput = -45.154499f;
     private const float C2 = 0.5f;
     private const float C3 = 0.16666667f;
     private const float C4 = 0.041666668f;
@@ -200,8 +206,11 @@ public readonly struct Exp10OperatorFloat : IUnaryOperator<float, float>
         poly = poly * r + Vector128.Create(1.0f);
 
         var ki = Vector128.ConvertToInt32(k);
-        var pow2k = Vector128.ShiftLeft(ki + Vector128.Create(127), 23).AsSingle();
-        var result = poly * pow2k;
+        var k1 = Vector128.ShiftRightArithmetic(ki, 1);
+        var k2 = ki - k1;
+        var s1 = Vector128.ShiftLeft(k1 + Vector128.Create(127), 23).AsSingle();
+        var s2 = Vector128.ShiftLeft(k2 + Vector128.Create(127), 23).AsSingle();
+        var result = (poly * s1) * s2;
 
         result = Vector128.ConditionalSelect(isUnderflow, Vector128<float>.Zero, result);
         result = Vector128.ConditionalSelect(isOverflow, Vector128.Create(float.PositiveInfinity), result);
@@ -232,8 +241,11 @@ public readonly struct Exp10OperatorFloat : IUnaryOperator<float, float>
         poly = poly * r + Vector256.Create(1.0f);
 
         var ki = Vector256.ConvertToInt32(k);
-        var pow2k = Vector256.ShiftLeft(ki + Vector256.Create(127), 23).AsSingle();
-        var result = poly * pow2k;
+        var k1 = Vector256.ShiftRightArithmetic(ki, 1);
+        var k2 = ki - k1;
+        var s1 = Vector256.ShiftLeft(k1 + Vector256.Create(127), 23).AsSingle();
+        var s2 = Vector256.ShiftLeft(k2 + Vector256.Create(127), 23).AsSingle();
+        var result = (poly * s1) * s2;
 
         result = Vector256.ConditionalSelect(isUnderflow, Vector256<float>.Zero, result);
         result = Vector256.ConditionalSelect(isOverflow, Vector256.Create(float.PositiveInfinity), result);

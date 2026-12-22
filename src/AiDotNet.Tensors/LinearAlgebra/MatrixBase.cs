@@ -371,7 +371,7 @@ public abstract class MatrixBase<T> : Helpers.IHostSyncOwner
             if (v is null) throw new ArgumentException("Row cannot be null.", nameof(values));
             if (v is T[] existingArr)
             {
-                valuesList.Add(existingArr);
+                valuesList.Add((T[])existingArr.Clone());
             }
             else if (v is ICollection<T> col)
             {

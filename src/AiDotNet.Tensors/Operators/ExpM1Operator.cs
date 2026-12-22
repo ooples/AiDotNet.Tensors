@@ -74,8 +74,11 @@ public readonly struct ExpM1OperatorDouble : IUnaryOperator<double, double>
         var smallRes = r * (Vector128<double>.One + r * poly);
 
         var ki = Vector128.ConvertToInt64(k);
-        var pow2k = Vector128.ShiftLeft(ki + Vector128.Create(1023L), 52).AsDouble();
-        var largeRes = (Vector128<double>.One + smallRes) * pow2k - Vector128<double>.One;
+        var k1 = Vector128.ShiftRightArithmetic(ki, 1);
+        var k2 = ki - k1;
+        var s1 = Vector128.ShiftLeft(k1 + Vector128.Create(1023L), 52).AsDouble();
+        var s2 = Vector128.ShiftLeft(k2 + Vector128.Create(1023L), 52).AsDouble();
+        var largeRes = ((Vector128<double>.One + smallRes) * s1) * s2 - Vector128<double>.One;
 
         var result = Vector128.ConditionalSelect(isSmall, smallRes, largeRes);
         result = Vector128.ConditionalSelect(isUnderflow, Vector128.Create(-1.0), result);
@@ -113,8 +116,11 @@ public readonly struct ExpM1OperatorDouble : IUnaryOperator<double, double>
         var smallRes = r * (Vector256<double>.One + r * poly);
 
         var ki = Vector256.ConvertToInt64(k);
-        var pow2k = Vector256.ShiftLeft(ki + Vector256.Create(1023L), 52).AsDouble();
-        var largeRes = (Vector256<double>.One + smallRes) * pow2k - Vector256<double>.One;
+        var k1 = Vector256.ShiftRightArithmetic(ki, 1);
+        var k2 = ki - k1;
+        var s1 = Vector256.ShiftLeft(k1 + Vector256.Create(1023L), 52).AsDouble();
+        var s2 = Vector256.ShiftLeft(k2 + Vector256.Create(1023L), 52).AsDouble();
+        var largeRes = ((Vector256<double>.One + smallRes) * s1) * s2 - Vector256<double>.One;
 
         var result = Vector256.ConditionalSelect(isSmall, smallRes, largeRes);
         result = Vector256.ConditionalSelect(isUnderflow, Vector256.Create(-1.0), result);
@@ -232,8 +238,11 @@ public readonly struct ExpM1OperatorFloat : IUnaryOperator<float, float>
         var smallRes = r * (Vector128<float>.One + r * poly);
 
         var ki = Vector128.ConvertToInt32(k);
-        var pow2k = Vector128.ShiftLeft(ki + Vector128.Create(127), 23).AsSingle();
-        var largeRes = (Vector128<float>.One + smallRes) * pow2k - Vector128<float>.One;
+        var k1 = Vector128.ShiftRightArithmetic(ki, 1);
+        var k2 = ki - k1;
+        var s1 = Vector128.ShiftLeft(k1 + Vector128.Create(127), 23).AsSingle();
+        var s2 = Vector128.ShiftLeft(k2 + Vector128.Create(127), 23).AsSingle();
+        var largeRes = ((Vector128<float>.One + smallRes) * s1) * s2 - Vector128<float>.One;
 
         var result = Vector128.ConditionalSelect(isSmall, smallRes, largeRes);
         result = Vector128.ConditionalSelect(isUnderflow, Vector128.Create(-1.0f), result);
@@ -264,8 +273,11 @@ public readonly struct ExpM1OperatorFloat : IUnaryOperator<float, float>
         var smallRes = r * (Vector256<float>.One + r * poly);
 
         var ki = Vector256.ConvertToInt32(k);
-        var pow2k = Vector256.ShiftLeft(ki + Vector256.Create(127), 23).AsSingle();
-        var largeRes = (Vector256<float>.One + smallRes) * pow2k - Vector256<float>.One;
+        var k1 = Vector256.ShiftRightArithmetic(ki, 1);
+        var k2 = ki - k1;
+        var s1 = Vector256.ShiftLeft(k1 + Vector256.Create(127), 23).AsSingle();
+        var s2 = Vector256.ShiftLeft(k2 + Vector256.Create(127), 23).AsSingle();
+        var largeRes = ((Vector256<float>.One + smallRes) * s1) * s2 - Vector256<float>.One;
 
         var result = Vector256.ConditionalSelect(isSmall, smallRes, largeRes);
         result = Vector256.ConditionalSelect(isUnderflow, Vector256.Create(-1.0f), result);

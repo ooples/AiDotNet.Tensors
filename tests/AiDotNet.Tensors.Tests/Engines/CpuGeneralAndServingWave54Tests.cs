@@ -85,20 +85,20 @@ public class CpuGeneralAndServingWave54Tests
             var v128 = Vector128.Create(FloatInputs[i], FloatInputs[i + 1], FloatInputs[i + 2], FloatInputs[i + 3]);
             var r128 = opF.Invoke(v128);
             for (int j = 0; j < 4; j++)
-                AssertCloseFloat(opF.Invoke(v128.GetElement(j)), r128.GetElement(j), 2e-6f, 1e-37f, $"ExpF128[{i + j}]");
+                AssertCloseFloat(opF.Invoke(v128.GetElement(j)), r128.GetElement(j), 2e-6f, 4.0f * float.Epsilon, $"ExpF128[{i + j}]");
         }
         for (int i = 0; i + 8 <= FloatInputs.Length; i += 8)
         {
             var v256 = Vector256.Create(FloatInputs, i);
             var r256 = opF.Invoke(v256);
             for (int j = 0; j < 8; j++)
-                AssertCloseFloat(opF.Invoke(v256.GetElement(j)), r256.GetElement(j), 2e-6f, 1e-37f, $"ExpF256[{i + j}]");
+                AssertCloseFloat(opF.Invoke(v256.GetElement(j)), r256.GetElement(j), 2e-6f, 4.0f * float.Epsilon, $"ExpF256[{i + j}]");
         }
         {
             var v512 = Vector512.Create(FloatInputs, 0);
             var r512 = opF.Invoke(v512);
             for (int j = 0; j < 16; j++)
-                AssertCloseFloat(opF.Invoke(v512.GetElement(j)), r512.GetElement(j), 2e-6f, 1e-37f, $"ExpF512[{j}]");
+                AssertCloseFloat(opF.Invoke(v512.GetElement(j)), r512.GetElement(j), 2e-6f, 4.0f * float.Epsilon, $"ExpF512[{j}]");
         }
         var edgeF = Vector128.Create(float.NaN, float.PositiveInfinity, float.NegativeInfinity, 0.0f);
         var edgeFR = opF.Invoke(edgeF);
@@ -113,20 +113,20 @@ public class CpuGeneralAndServingWave54Tests
             var v128 = Vector128.Create(DoubleInputs[i], DoubleInputs[i + 1]);
             var r128 = opD.Invoke(v128);
             for (int j = 0; j < 2; j++)
-                AssertCloseDouble(opD.Invoke(v128.GetElement(j)), r128.GetElement(j), 1e-13, 1e-307, $"ExpD128[{i + j}]");
+                AssertCloseDouble(opD.Invoke(v128.GetElement(j)), r128.GetElement(j), 1e-13, 4.0 * double.Epsilon, $"ExpD128[{i + j}]");
         }
         for (int i = 0; i + 4 <= DoubleInputs.Length; i += 4)
         {
             var v256 = Vector256.Create(DoubleInputs, i);
             var r256 = opD.Invoke(v256);
             for (int j = 0; j < 4; j++)
-                AssertCloseDouble(opD.Invoke(v256.GetElement(j)), r256.GetElement(j), 1e-13, 1e-307, $"ExpD256[{i + j}]");
+                AssertCloseDouble(opD.Invoke(v256.GetElement(j)), r256.GetElement(j), 1e-13, 4.0 * double.Epsilon, $"ExpD256[{i + j}]");
         }
         {
             var v512 = Vector512.Create(DoubleInputs, 0);
             var r512 = opD.Invoke(v512);
             for (int j = 0; j < 8; j++)
-                AssertCloseDouble(opD.Invoke(v512.GetElement(j)), r512.GetElement(j), 1e-13, 1e-307, $"ExpD512[{j}]");
+                AssertCloseDouble(opD.Invoke(v512.GetElement(j)), r512.GetElement(j), 1e-13, 4.0 * double.Epsilon, $"ExpD512[{j}]");
         }
         var edgeD = Vector256.Create(double.NaN, double.PositiveInfinity, double.NegativeInfinity, 0.0);
         var edgeDR = opD.Invoke(edgeD);
@@ -145,21 +145,26 @@ public class CpuGeneralAndServingWave54Tests
             var v128 = Vector128.Create(FloatInputs[i], FloatInputs[i + 1], FloatInputs[i + 2], FloatInputs[i + 3]);
             var r128 = opF.Invoke(v128);
             for (int j = 0; j < 4; j++)
-                AssertCloseFloat(opF.Invoke(v128.GetElement(j)), r128.GetElement(j), 2e-6f, 1e-37f, $"Exp2F128[{i + j}]");
+                AssertCloseFloat(opF.Invoke(v128.GetElement(j)), r128.GetElement(j), 2e-6f, 4.0f * float.Epsilon, $"Exp2F128[{i + j}]");
         }
         for (int i = 0; i + 8 <= FloatInputs.Length; i += 8)
         {
             var v256 = Vector256.Create(FloatInputs, i);
             var r256 = opF.Invoke(v256);
             for (int j = 0; j < 8; j++)
-                AssertCloseFloat(opF.Invoke(v256.GetElement(j)), r256.GetElement(j), 2e-6f, 1e-37f, $"Exp2F256[{i + j}]");
+                AssertCloseFloat(opF.Invoke(v256.GetElement(j)), r256.GetElement(j), 2e-6f, 4.0f * float.Epsilon, $"Exp2F256[{i + j}]");
         }
         {
             var v512 = Vector512.Create(FloatInputs, 0);
             var r512 = opF.Invoke(v512);
             for (int j = 0; j < 16; j++)
-                AssertCloseFloat(opF.Invoke(v512.GetElement(j)), r512.GetElement(j), 2e-6f, 1e-37f, $"Exp2F512[{j}]");
+                AssertCloseFloat(opF.Invoke(v512.GetElement(j)), r512.GetElement(j), 2e-6f, 4.0f * float.Epsilon, $"Exp2F512[{j}]");
         }
+        var subF = opF.Invoke(Vector128.Create(-149.5f, -150.0f, 127.99999f, 128.0f));
+        Assert.True(subF.GetElement(0) > 0f);
+        Assert.Equal(0.0f, subF.GetElement(1));
+        Assert.True(float.IsFinite(subF.GetElement(2)));
+        Assert.True(float.IsPositiveInfinity(subF.GetElement(3)));
         var edgeF = Vector128.Create(float.NaN, float.PositiveInfinity, float.NegativeInfinity, 3.0f);
         var edgeFR = opF.Invoke(edgeF);
         Assert.True(float.IsNaN(edgeFR.GetElement(0)));
@@ -173,14 +178,19 @@ public class CpuGeneralAndServingWave54Tests
             var v256 = Vector256.Create(DoubleInputs, i);
             var r256 = opD.Invoke(v256);
             for (int j = 0; j < 4; j++)
-                AssertCloseDouble(opD.Invoke(v256.GetElement(j)), r256.GetElement(j), 1e-13, 1e-307, $"Exp2D256[{i + j}]");
+                AssertCloseDouble(opD.Invoke(v256.GetElement(j)), r256.GetElement(j), 1e-13, 4.0 * double.Epsilon, $"Exp2D256[{i + j}]");
         }
         {
             var v512 = Vector512.Create(DoubleInputs, 0);
             var r512 = opD.Invoke(v512);
             for (int j = 0; j < 8; j++)
-                AssertCloseDouble(opD.Invoke(v512.GetElement(j)), r512.GetElement(j), 1e-13, 1e-307, $"Exp2D512[{j}]");
+                AssertCloseDouble(opD.Invoke(v512.GetElement(j)), r512.GetElement(j), 1e-13, 4.0 * double.Epsilon, $"Exp2D512[{j}]");
         }
+        var subD = opD.Invoke(Vector256.Create(-1074.5, -1075.0, 1023.9999999999995, 1024.0));
+        Assert.True(subD.GetElement(0) > 0.0);
+        Assert.Equal(0.0, subD.GetElement(1));
+        Assert.True(double.IsFinite(subD.GetElement(2)));
+        Assert.True(double.IsPositiveInfinity(subD.GetElement(3)));
         var edgeD = Vector256.Create(double.NaN, double.PositiveInfinity, double.NegativeInfinity, 10.0);
         var edgeDR = opD.Invoke(edgeD);
         Assert.True(double.IsNaN(edgeDR.GetElement(0)));
@@ -199,21 +209,26 @@ public class CpuGeneralAndServingWave54Tests
             var v128 = Vector128.Create(exp10F[i], exp10F[i + 1], exp10F[i + 2], exp10F[i + 3]);
             var r128 = opF.Invoke(v128);
             for (int j = 0; j < 4; j++)
-                AssertCloseFloat(opF.Invoke(v128.GetElement(j)), r128.GetElement(j), 5e-6f, 1e-37f, $"Exp10F128[{i + j}]");
+                AssertCloseFloat(opF.Invoke(v128.GetElement(j)), r128.GetElement(j), 5e-6f, 4.0f * float.Epsilon, $"Exp10F128[{i + j}]");
         }
         for (int i = 0; i + 8 <= exp10F.Length; i += 8)
         {
             var v256 = Vector256.Create(exp10F, i);
             var r256 = opF.Invoke(v256);
             for (int j = 0; j < 8; j++)
-                AssertCloseFloat(opF.Invoke(v256.GetElement(j)), r256.GetElement(j), 5e-6f, 1e-37f, $"Exp10F256[{i + j}]");
+                AssertCloseFloat(opF.Invoke(v256.GetElement(j)), r256.GetElement(j), 5e-6f, 4.0f * float.Epsilon, $"Exp10F256[{i + j}]");
         }
         {
             var v512 = Vector512.Create(exp10F, 0);
             var r512 = opF.Invoke(v512);
             for (int j = 0; j < 16; j++)
-                AssertCloseFloat(opF.Invoke(v512.GetElement(j)), r512.GetElement(j), 5e-6f, 1e-37f, $"Exp10F512[{j}]");
+                AssertCloseFloat(opF.Invoke(v512.GetElement(j)), r512.GetElement(j), 5e-6f, 4.0f * float.Epsilon, $"Exp10F512[{j}]");
         }
+        var exp10EdgeF = opF.Invoke(Vector128.Create(-40f, 38.5f, 40f, float.NaN));
+        Assert.True(exp10EdgeF.GetElement(0) > 0f);
+        AssertCloseFloat(opF.Invoke(38.5f), exp10EdgeF.GetElement(1), 5e-6f, 0f, "Exp10F(38.5)");
+        Assert.True(float.IsPositiveInfinity(exp10EdgeF.GetElement(2)));
+        Assert.True(float.IsNaN(exp10EdgeF.GetElement(3)));
 
         double[] exp10D = { -310.0, -200.0, -10.0, -0.5, 0.0, 0.5, 2.0, 10.0, 100.0, 200.0, 300.0, 310.0 };
         var opD = new Exp10OperatorDouble();
@@ -222,14 +237,19 @@ public class CpuGeneralAndServingWave54Tests
             var v256 = Vector256.Create(exp10D, i);
             var r256 = opD.Invoke(v256);
             for (int j = 0; j < 4; j++)
-                AssertCloseDouble(opD.Invoke(v256.GetElement(j)), r256.GetElement(j), 1e-12, 1e-307, $"Exp10D256[{i + j}]");
+                AssertCloseDouble(opD.Invoke(v256.GetElement(j)), r256.GetElement(j), 1e-12, 4.0 * double.Epsilon, $"Exp10D256[{i + j}]");
         }
         {
             var v512 = Vector512.Create(exp10D, 0);
             var r512 = opD.Invoke(v512);
             for (int j = 0; j < 8; j++)
-                AssertCloseDouble(opD.Invoke(v512.GetElement(j)), r512.GetElement(j), 1e-12, 1e-307, $"Exp10D512[{j}]");
+                AssertCloseDouble(opD.Invoke(v512.GetElement(j)), r512.GetElement(j), 1e-12, 4.0 * double.Epsilon, $"Exp10D512[{j}]");
         }
+        var exp10EdgeD = opD.Invoke(Vector256.Create(-310.0, 308.2, 310.0, double.NaN));
+        Assert.True(exp10EdgeD.GetElement(0) > 0.0);
+        AssertCloseDouble(opD.Invoke(308.2), exp10EdgeD.GetElement(1), 1e-12, 0.0, "Exp10D(308.2)");
+        Assert.True(double.IsPositiveInfinity(exp10EdgeD.GetElement(2)));
+        Assert.True(double.IsNaN(exp10EdgeD.GetElement(3)));
     }
 
     [Fact]
@@ -316,10 +336,12 @@ public class CpuGeneralAndServingWave54Tests
             for (int j = 0; j < 16; j++)
                 AssertCloseFloat(opF.Invoke(v512.GetElement(j)), r512.GetElement(j), 2e-6f, 1e-6f, $"Log2F512[{j}]");
         }
-        var edgeF = Vector128.Create(0.0f, -2.0f, float.PositiveInfinity, 8.0f);
+        Assert.Throws<ArgumentOutOfRangeException>(() => opF.Invoke(Vector128.Create(0.0f, 1.0f, 2.0f, 8.0f)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => opF.Invoke(Vector128.Create(1.0f, -2.0f, 2.0f, 8.0f)));
+        var edgeF = Vector128.Create(float.NaN, 1.0f, float.PositiveInfinity, 8.0f);
         var edgeFR = opF.Invoke(edgeF);
-        Assert.True(float.IsNegativeInfinity(edgeFR.GetElement(0)));
-        Assert.True(float.IsNaN(edgeFR.GetElement(1)));
+        Assert.True(float.IsNaN(edgeFR.GetElement(0)));
+        AssertCloseFloat(0.0f, edgeFR.GetElement(1), 1e-6f, 1e-6f, "Log2F(1)");
         Assert.True(float.IsPositiveInfinity(edgeFR.GetElement(2)));
         AssertCloseFloat(3.0f, edgeFR.GetElement(3), 1e-6f, 1e-6f, "Log2F(8)");
 
@@ -337,10 +359,12 @@ public class CpuGeneralAndServingWave54Tests
             for (int j = 0; j < 8; j++)
                 AssertCloseDouble(opD.Invoke(v512.GetElement(j)), r512.GetElement(j), 1e-13, 1e-14, $"Log2D512[{j}]");
         }
-        var edgeD = Vector256.Create(0.0, -2.0, double.PositiveInfinity, 1024.0);
+        Assert.Throws<ArgumentOutOfRangeException>(() => opD.Invoke(Vector256.Create(0.0, 1.0, 2.0, 1024.0)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => opD.Invoke(Vector256.Create(1.0, -2.0, 2.0, 1024.0)));
+        var edgeD = Vector256.Create(double.NaN, 1.0, double.PositiveInfinity, 1024.0);
         var edgeDR = opD.Invoke(edgeD);
-        Assert.True(double.IsNegativeInfinity(edgeDR.GetElement(0)));
-        Assert.True(double.IsNaN(edgeDR.GetElement(1)));
+        Assert.True(double.IsNaN(edgeDR.GetElement(0)));
+        AssertCloseDouble(0.0, edgeDR.GetElement(1), 1e-14, 1e-14, "Log2D(1)");
         Assert.True(double.IsPositiveInfinity(edgeDR.GetElement(2)));
         AssertCloseDouble(10.0, edgeDR.GetElement(3), 1e-14, 1e-14, "Log2D(1024)");
     }

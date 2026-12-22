@@ -170,7 +170,7 @@ public readonly struct AtanhOperatorFloat : IUnaryOperator<float, float>
 #else
         if (Math.Abs(x) >= 1f)
             return Math.Abs(x) == 1f ? (x > 0 ? float.PositiveInfinity : float.NegativeInfinity) : float.NaN;
-        return 0.5f * (float)Math.Log((1f + x) / (1f - x));
+        return (float)(0.5 * Math.Log((1.0 + x) / (1.0 - x)));
 #endif
     }
 

@@ -35,41 +35,34 @@ namespace AiDotNet.Tensors.Engines.Optimization
                 TotalMemoryBytes = memoryBytes;
             }
 
+            private readonly object _sync = new object();
+
             public void Record(long elapsedTicks, long memoryBytes)
             {
-                System.Threading.Interlocked.Increment(ref CallCount);
-                System.Threading.Interlocked.Add(ref TotalTicks, elapsedTicks);
-                if (memoryBytes != 0)
-                    System.Threading.Interlocked.Add(ref TotalMemoryBytes, memoryBytes);
-
-                long curMin = System.Threading.Interlocked.Read(ref MinTicks);
-                while (elapsedTicks < curMin)
+                lock (_sync)
                 {
-                    long prev = System.Threading.Interlocked.CompareExchange(ref MinTicks, elapsedTicks, curMin);
-                    if (prev == curMin) break;
-                    curMin = prev;
-                }
-
-                long curMax = System.Threading.Interlocked.Read(ref MaxTicks);
-                while (elapsedTicks > curMax)
-                {
-                    long prev = System.Threading.Interlocked.CompareExchange(ref MaxTicks, elapsedTicks, curMax);
-                    if (prev == curMax) break;
-                    curMax = prev;
+                    CallCount++;
+                    TotalTicks += elapsedTicks;
+                    TotalMemoryBytes += memoryBytes;
+                    if (elapsedTicks < MinTicks) MinTicks = elapsedTicks;
+                    if (elapsedTicks > MaxTicks) MaxTicks = elapsedTicks;
                 }
             }
 
             public OperationStats Snapshot()
             {
-                return new OperationStats
+                lock (_sync)
                 {
-                    OperationName = OperationName,
-                    CallCount = System.Threading.Interlocked.Read(ref CallCount),
-                    TotalTicks = System.Threading.Interlocked.Read(ref TotalTicks),
-                    MinTicks = System.Threading.Interlocked.Read(ref MinTicks),
-                    MaxTicks = System.Threading.Interlocked.Read(ref MaxTicks),
-                    TotalMemoryBytes = System.Threading.Interlocked.Read(ref TotalMemoryBytes)
-                };
+                    return new OperationStats
+                    {
+                        OperationName = OperationName,
+                        CallCount = CallCount,
+                        TotalTicks = TotalTicks,
+                        MinTicks = MinTicks,
+                        MaxTicks = MaxTicks,
+                        TotalMemoryBytes = TotalMemoryBytes
+                    };
+                }
             }
         }
 

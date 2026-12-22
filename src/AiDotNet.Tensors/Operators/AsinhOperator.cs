@@ -47,6 +47,7 @@ public readonly struct AsinhOperatorDouble : IUnaryOperator<double, double>
     private const double L7 = 0.06666666666666666667;
     private const double L8 = 0.05882352941176470588;
     private const double L9 = 0.05263157894736842105;
+    private const double S9 = -12155.0 / (65536.0 * 19.0);
 
     /// <summary>
     /// Computes asinh(x) for a Vector128 of doubles (2 values).
@@ -62,7 +63,8 @@ public readonly struct AsinhOperatorDouble : IUnaryOperator<double, double>
         var isLarge = Vector128.GreaterThan(ax, Vector128.Create(LargeThreshold));
 
         var x2 = ax * ax;
-        var sp = Vector128.Create(S8) * x2 + Vector128.Create(S7);
+        var sp = Vector128.Create(S9) * x2 + Vector128.Create(S8);
+        sp = sp * x2 + Vector128.Create(S7);
         sp = sp * x2 + Vector128.Create(S6);
         sp = sp * x2 + Vector128.Create(S5);
         sp = sp * x2 + Vector128.Create(S4);
@@ -111,7 +113,8 @@ public readonly struct AsinhOperatorDouble : IUnaryOperator<double, double>
         var isLarge = Vector256.GreaterThan(ax, Vector256.Create(LargeThreshold));
 
         var x2 = ax * ax;
-        var sp = Vector256.Create(S8) * x2 + Vector256.Create(S7);
+        var sp = Vector256.Create(S9) * x2 + Vector256.Create(S8);
+        sp = sp * x2 + Vector256.Create(S7);
         sp = sp * x2 + Vector256.Create(S6);
         sp = sp * x2 + Vector256.Create(S5);
         sp = sp * x2 + Vector256.Create(S4);

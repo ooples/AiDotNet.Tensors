@@ -8,6 +8,7 @@ using Xunit;
 
 namespace AiDotNet.Tensors.Tests.Engines;
 
+[Collection("PerformanceProfilerInstance")]
 public sealed class CpuGeneralAndServingWave65Tests
 {
     [Fact]

@@ -256,10 +256,16 @@ public class GpuTimingDiagnostics
             if (r.Operation == null || !r.Operation.StartsWith(operationName, StringComparison.Ordinal)) continue;
             if (statsByCat.TryGetValue(r.Category, out var s))
             {
+                double newMin = double.IsNaN(s.Min) || double.IsNaN(r.ElapsedMs)
+                    ? double.NaN
+                    : (r.ElapsedMs < s.Min ? r.ElapsedMs : s.Min);
+                double newMax = double.IsNaN(s.Max)
+                    ? r.ElapsedMs
+                    : (r.ElapsedMs > s.Max ? r.ElapsedMs : s.Max);
                 statsByCat[r.Category] = (
                     s.Total + r.ElapsedMs,
-                    r.ElapsedMs < s.Min ? r.ElapsedMs : s.Min,
-                    r.ElapsedMs > s.Max ? r.ElapsedMs : s.Max,
+                    newMin,
+                    newMax,
                     s.Count + 1,
                     s.DataBytes + r.DataSizeBytes);
             }

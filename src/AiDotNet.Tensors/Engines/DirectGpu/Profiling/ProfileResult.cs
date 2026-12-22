@@ -163,7 +163,7 @@ public sealed class ProfileResult
             for (int i = 1; i < entries.Count; i++)
             {
                 double v = entries[i].Gflops;
-                if (v > best) best = v;
+                if (double.IsNaN(best) || v > best) best = v;
             }
             return best;
         }
@@ -180,7 +180,7 @@ public sealed class ProfileResult
             for (int i = 1; i < entries.Count; i++)
             {
                 double v = entries[i].EfficiencyPercent;
-                if (v > best) best = v;
+                if (double.IsNaN(best) || v > best) best = v;
             }
             return best;
         }
@@ -196,7 +196,7 @@ public sealed class ProfileResult
             var best = entries[0];
             for (int i = 1; i < entries.Count; i++)
             {
-                if (entries[i].Gflops > best.Gflops) best = entries[i];
+                if (double.IsNaN(best.Gflops) || entries[i].Gflops > best.Gflops) best = entries[i];
             }
             return (best.M, best.N, best.K);
         }

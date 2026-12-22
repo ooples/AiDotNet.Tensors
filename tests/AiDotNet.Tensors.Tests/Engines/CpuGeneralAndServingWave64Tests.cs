@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using System.Threading;
 using AiDotNet.Tensors.Engines.DirectGpu.CUDA.Ptx;
 using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
@@ -12,17 +14,26 @@ public sealed class CpuGeneralAndServingWave64Tests
     [Fact]
     public void VectorBase_CtorAndToString_MatchExpectedFormattingAndIsolation()
     {
-        var src = new double[] { 1.0, 2.5, -3.0 };
-        var v = new Vector<double>((IEnumerable<double>)src);
-        src[0] = 999.0; // verify copy isolation
-        Assert.Equal(1.0, v[0]);
-        Assert.Equal("[1, 2.5, -3]", v.ToString());
+        var previousCulture = Thread.CurrentThread.CurrentCulture;
+        Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
+        try
+        {
+            var src = new double[] { 1.0, 2.5, -3.0 };
+            var v = new Vector<double>((IEnumerable<double>)src);
+            src[0] = 999.0; // verify copy isolation
+            Assert.Equal(1.0, v[0]);
+            Assert.Equal("[1, 2.5, -3]", v.ToString());
 
-        var fromList = new Vector<int>((IEnumerable<int>)new List<int> { 4, 5, 6 });
-        Assert.Equal("[4, 5, 6]", fromList.ToString());
+            var fromList = new Vector<int>((IEnumerable<int>)new List<int> { 4, 5, 6 });
+            Assert.Equal("[4, 5, 6]", fromList.ToString());
 
-        var empty = new Vector<int>(0);
-        Assert.Equal("[]", empty.ToString());
+            var empty = new Vector<int>(0);
+            Assert.Equal("[]", empty.ToString());
+        }
+        finally
+        {
+            Thread.CurrentThread.CurrentCulture = previousCulture;
+        }
     }
 
     [Fact]

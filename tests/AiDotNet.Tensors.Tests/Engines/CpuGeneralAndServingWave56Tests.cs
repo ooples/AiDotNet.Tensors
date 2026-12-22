@@ -28,8 +28,8 @@ public class CpuGeneralAndServingWave56Tests
 
     private static readonly double[] SignedDoubles =
     {
-        -1e10, -100.0, -5.0, -2.5, -1.0, -0.5, -0.1, -1e-9,
-        0.0, 1e-9, 0.1, 0.5, 1.0, 2.5, 100.0, 1e10
+        -1e10, -100.0, -5.0, -2.5, -1.0, -0.5, -0.25, -0.249, -0.1, -1e-9,
+        0.0, 1e-9, 0.1, 0.249, 0.25, 0.5, 1.0, 2.5, 100.0, 1e10
     };
 
     private static void AssertCloseFloat(float expected, float actual, float relTol, float absTol, string ctx)

@@ -62,7 +62,11 @@ public readonly struct CoshOperatorDouble : IUnaryOperator<double, double>
         ep = ep * r + Vector128<double>.One;
 
         var ki = Vector128.ConvertToInt64(k);
-        var eHalf = ep * Vector128.ShiftLeft(ki + Vector128.Create(1023L), 52).AsDouble();
+        var k1 = Vector128.ShiftRightArithmetic(ki, 1);
+        var k2 = ki - k1;
+        var s1 = Vector128.ShiftLeft(k1 + Vector128.Create(1023L), 52).AsDouble();
+        var s2 = Vector128.ShiftLeft(k2 + Vector128.Create(1023L), 52).AsDouble();
+        var eHalf = (ep * s1) * s2;
         var result = eHalf + Vector128.Create(0.25) / eHalf;
 
         result = Vector128.ConditionalSelect(isOverflow, Vector128.Create(double.PositiveInfinity), result);
@@ -96,7 +100,11 @@ public readonly struct CoshOperatorDouble : IUnaryOperator<double, double>
         ep = ep * r + Vector256<double>.One;
 
         var ki = Vector256.ConvertToInt64(k);
-        var eHalf = ep * Vector256.ShiftLeft(ki + Vector256.Create(1023L), 52).AsDouble();
+        var k1 = Vector256.ShiftRightArithmetic(ki, 1);
+        var k2 = ki - k1;
+        var s1 = Vector256.ShiftLeft(k1 + Vector256.Create(1023L), 52).AsDouble();
+        var s2 = Vector256.ShiftLeft(k2 + Vector256.Create(1023L), 52).AsDouble();
+        var eHalf = (ep * s1) * s2;
         var result = eHalf + Vector256.Create(0.25) / eHalf;
 
         result = Vector256.ConditionalSelect(isOverflow, Vector256.Create(double.PositiveInfinity), result);
@@ -183,7 +191,11 @@ public readonly struct CoshOperatorFloat : IUnaryOperator<float, float>
         ep = ep * r + Vector128<float>.One;
 
         var ki = Vector128.ConvertToInt32(k);
-        var eHalf = ep * Vector128.ShiftLeft(ki + Vector128.Create(127), 23).AsSingle();
+        var k1 = Vector128.ShiftRightArithmetic(ki, 1);
+        var k2 = ki - k1;
+        var s1 = Vector128.ShiftLeft(k1 + Vector128.Create(127), 23).AsSingle();
+        var s2 = Vector128.ShiftLeft(k2 + Vector128.Create(127), 23).AsSingle();
+        var eHalf = (ep * s1) * s2;
         var result = eHalf + Vector128.Create(0.25f) / eHalf;
 
         result = Vector128.ConditionalSelect(isOverflow, Vector128.Create(float.PositiveInfinity), result);
@@ -212,7 +224,11 @@ public readonly struct CoshOperatorFloat : IUnaryOperator<float, float>
         ep = ep * r + Vector256<float>.One;
 
         var ki = Vector256.ConvertToInt32(k);
-        var eHalf = ep * Vector256.ShiftLeft(ki + Vector256.Create(127), 23).AsSingle();
+        var k1 = Vector256.ShiftRightArithmetic(ki, 1);
+        var k2 = ki - k1;
+        var s1 = Vector256.ShiftLeft(k1 + Vector256.Create(127), 23).AsSingle();
+        var s2 = Vector256.ShiftLeft(k2 + Vector256.Create(127), 23).AsSingle();
+        var eHalf = (ep * s1) * s2;
         var result = eHalf + Vector256.Create(0.25f) / eHalf;
 
         result = Vector256.ConditionalSelect(isOverflow, Vector256.Create(float.PositiveInfinity), result);

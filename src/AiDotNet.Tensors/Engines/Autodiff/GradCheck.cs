@@ -305,14 +305,18 @@ public static class GradCheck
         var tally = new Tally(absoluteTolerance, relativeTolerance);
         if (typeof(T) == typeof(float))
         {
-            var aSpan = ((Tensor<float>)(object)analytical).Contiguous().AsSpan();
-            var nSpan = ((Tensor<float>)(object)numerical).Contiguous().AsSpan();
+            using var aLease = ((Tensor<float>)(object)analytical).Lease();
+            using var nLease = ((Tensor<float>)(object)numerical).Lease();
+            var aSpan = aLease.Span;
+            var nSpan = nLease.Span;
             for (int i = 0; i < aSpan.Length; i++) tally.Add(1, 0, i, aSpan[i], nSpan[i]);
         }
         else if (typeof(T) == typeof(double))
         {
-            var aSpan = ((Tensor<double>)(object)analytical).Contiguous().AsSpan();
-            var nSpan = ((Tensor<double>)(object)numerical).Contiguous().AsSpan();
+            using var aLease = ((Tensor<double>)(object)analytical).Lease();
+            using var nLease = ((Tensor<double>)(object)numerical).Lease();
+            var aSpan = aLease.Span;
+            var nSpan = nLease.Span;
             for (int i = 0; i < aSpan.Length; i++) tally.Add(1, 0, i, aSpan[i], nSpan[i]);
         }
         else
@@ -338,13 +342,15 @@ public static class GradCheck
         double sum = 0;
         if (typeof(T) == typeof(float))
         {
-            var span = ((Tensor<float>)(object)output).Contiguous().AsSpan();
+            using var lease = ((Tensor<float>)(object)output).Lease();
+            var span = lease.Span;
             for (int i = 0; i < span.Length; i++) sum += span[i] * weight[i];
             return sum;
         }
         if (typeof(T) == typeof(double))
         {
-            var span = ((Tensor<double>)(object)output).Contiguous().AsSpan();
+            using var lease = ((Tensor<double>)(object)output).Lease();
+            var span = lease.Span;
             for (int i = 0; i < span.Length; i++) sum += span[i] * weight[i];
             return sum;
         }

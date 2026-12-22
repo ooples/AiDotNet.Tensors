@@ -20,6 +20,7 @@ public readonly struct TanOperatorDouble : IUnaryOperator<double, double>
 
 #if NET8_0_OR_GREATER
     private const double TwoOverPi = 0.63661977236758134308;
+    private const double MaxRangeReduce = 1048576.0;
     private const double PiOver2Hi = 1.57079632673412561417;
     private const double PiOver2Lo = 6.07710050650619224932e-11;
     private const double S1 = -0.16666666666666666;
@@ -44,6 +45,9 @@ public readonly struct TanOperatorDouble : IUnaryOperator<double, double>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector128<double> Invoke(Vector128<double> x)
     {
+        if (!Vector128.EqualsAll(Vector128.GreaterThan(Vector128.Abs(x), Vector128.Create(MaxRangeReduce)), Vector128<double>.Zero))
+            return InvokeLargeFallback(x);
+
         var isNonFinite = ~Vector128.Equals(x - x, Vector128<double>.Zero);
         var n = Vector128.Floor(x * Vector128.Create(TwoOverPi) + Vector128.Create(0.5));
         var r = (x - n * Vector128.Create(PiOver2Hi)) - n * Vector128.Create(PiOver2Lo);
@@ -78,6 +82,9 @@ public readonly struct TanOperatorDouble : IUnaryOperator<double, double>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector256<double> Invoke(Vector256<double> x)
     {
+        if (!Vector256.EqualsAll(Vector256.GreaterThan(Vector256.Abs(x), Vector256.Create(MaxRangeReduce)), Vector256<double>.Zero))
+            return InvokeLargeFallback(x);
+
         var isNonFinite = ~Vector256.Equals(x - x, Vector256<double>.Zero);
         var n = Vector256.Floor(x * Vector256.Create(TwoOverPi) + Vector256.Create(0.5));
         var r = (x - n * Vector256.Create(PiOver2Hi)) - n * Vector256.Create(PiOver2Lo);
@@ -113,6 +120,24 @@ public readonly struct TanOperatorDouble : IUnaryOperator<double, double>
     public Vector512<double> Invoke(Vector512<double> x)
     {
         return Vector512.Create(Invoke(x.GetLower()), Invoke(x.GetUpper()));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Vector128<double> InvokeLargeFallback(Vector128<double> x)
+    {
+        Span<double> values = stackalloc double[Vector128<double>.Count];
+        x.CopyTo(values);
+        for (int i = 0; i < values.Length; i++) values[i] = Math.Tan(values[i]);
+        return Vector128.Create(values);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Vector256<double> InvokeLargeFallback(Vector256<double> x)
+    {
+        Span<double> values = stackalloc double[Vector256<double>.Count];
+        x.CopyTo(values);
+        for (int i = 0; i < values.Length; i++) values[i] = Math.Tan(values[i]);
+        return Vector256.Create(values);
     }
 #elif NET5_0_OR_GREATER
     public Vector128<double> Invoke(Vector128<double> x)
@@ -154,6 +179,7 @@ public readonly struct TanOperatorFloat : IUnaryOperator<float, float>
 
 #if NET8_0_OR_GREATER
     private const float TwoOverPi = 0.63661977f;
+    private const float MaxRangeReduce = 4096.0f;
     private const float PiOver2Hi = 1.5703125f;
     private const float PiOver2Lo = 4.83751297e-4f;
     private const float PiOver2Lo2 = 7.54978995e-8f;
@@ -172,6 +198,9 @@ public readonly struct TanOperatorFloat : IUnaryOperator<float, float>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector128<float> Invoke(Vector128<float> x)
     {
+        if (!Vector128.EqualsAll(Vector128.GreaterThan(Vector128.Abs(x), Vector128.Create(MaxRangeReduce)), Vector128<float>.Zero))
+            return InvokeLargeFallback(x);
+
         var isNonFinite = ~Vector128.Equals(x - x, Vector128<float>.Zero);
         var n = Vector128.Floor(x * Vector128.Create(TwoOverPi) + Vector128.Create(0.5f));
         var r = ((x - n * Vector128.Create(PiOver2Hi)) - n * Vector128.Create(PiOver2Lo)) - n * Vector128.Create(PiOver2Lo2);
@@ -199,6 +228,9 @@ public readonly struct TanOperatorFloat : IUnaryOperator<float, float>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector256<float> Invoke(Vector256<float> x)
     {
+        if (!Vector256.EqualsAll(Vector256.GreaterThan(Vector256.Abs(x), Vector256.Create(MaxRangeReduce)), Vector256<float>.Zero))
+            return InvokeLargeFallback(x);
+
         var isNonFinite = ~Vector256.Equals(x - x, Vector256<float>.Zero);
         var n = Vector256.Floor(x * Vector256.Create(TwoOverPi) + Vector256.Create(0.5f));
         var r = ((x - n * Vector256.Create(PiOver2Hi)) - n * Vector256.Create(PiOver2Lo)) - n * Vector256.Create(PiOver2Lo2);
@@ -227,6 +259,24 @@ public readonly struct TanOperatorFloat : IUnaryOperator<float, float>
     public Vector512<float> Invoke(Vector512<float> x)
     {
         return Vector512.Create(Invoke(x.GetLower()), Invoke(x.GetUpper()));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Vector128<float> InvokeLargeFallback(Vector128<float> x)
+    {
+        Span<float> values = stackalloc float[Vector128<float>.Count];
+        x.CopyTo(values);
+        for (int i = 0; i < values.Length; i++) values[i] = MathF.Tan(values[i]);
+        return Vector128.Create(values);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Vector256<float> InvokeLargeFallback(Vector256<float> x)
+    {
+        Span<float> values = stackalloc float[Vector256<float>.Count];
+        x.CopyTo(values);
+        for (int i = 0; i < values.Length; i++) values[i] = MathF.Tan(values[i]);
+        return Vector256.Create(values);
     }
 #elif NET5_0_OR_GREATER
     public Vector128<float> Invoke(Vector128<float> x)

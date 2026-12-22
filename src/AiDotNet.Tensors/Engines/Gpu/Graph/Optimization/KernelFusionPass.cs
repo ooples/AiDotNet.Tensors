@@ -30,6 +30,12 @@ public sealed class KernelFusionPass : IGraphOptimizationPass
         var processedNodeIds = new HashSet<int>();
         int fusionCount = 0;
 
+        var inputNodeIds = new HashSet<int>();
+        for (int i = 0; i < nodes.Count; i++)
+        {
+            inputNodeIds.Add(nodes[i].NodeId);
+        }
+
         for (int i = 0; i < nodes.Count; i++)
         {
             var node = nodes[i];
@@ -40,7 +46,7 @@ public sealed class KernelFusionPass : IGraphOptimizationPass
             }
 
             // Try to find fusion opportunities starting from this node
-            var fusionResult = TryFuseFromNode(node, nodes, processedNodeIds, context);
+            var fusionResult = TryFuseFromNode(node, nodes, inputNodeIds, processedNodeIds, context);
 
             if (fusionResult != null)
             {
@@ -72,6 +78,7 @@ public sealed class KernelFusionPass : IGraphOptimizationPass
     private FusionResult? TryFuseFromNode(
         ExecutionNode node,
         List<ExecutionNode> allNodes,
+        HashSet<int> inputNodeIds,
         HashSet<int> processed,
         OptimizationContext context)
     {
@@ -83,9 +90,9 @@ public sealed class KernelFusionPass : IGraphOptimizationPass
         // Try different fusion patterns
         return kernelNode.KernelType switch
         {
-            KernelType.Gemm => TryFuseGemm(kernelNode, allNodes, processed, context),
-            KernelType.Conv2D => TryFuseConv(kernelNode, allNodes, processed, context),
-            KernelType.LayerNorm => TryFuseLayerNorm(kernelNode, allNodes, processed, context),
+            KernelType.Gemm => TryFuseGemm(kernelNode, allNodes, inputNodeIds, processed, context),
+            KernelType.Conv2D => TryFuseConv(kernelNode, allNodes, inputNodeIds, processed, context),
+            KernelType.LayerNorm => TryFuseLayerNorm(kernelNode, allNodes, inputNodeIds, processed, context),
             _ => null
         };
     }
@@ -93,6 +100,7 @@ public sealed class KernelFusionPass : IGraphOptimizationPass
     private FusionResult? TryFuseGemm(
         KernelNode gemmNode,
         List<ExecutionNode> allNodes,
+        HashSet<int> inputNodeIds,
         HashSet<int> processed,
         OptimizationContext context)
     {
@@ -106,6 +114,7 @@ public sealed class KernelFusionPass : IGraphOptimizationPass
         for (int i = 0; i < gemmDeps.Count; i++)
         {
             if (gemmDeps[i] is KernelNode kn &&
+                inputNodeIds.Contains(kn.NodeId) &&
                 !processed.Contains(kn.NodeId) &&
                 kn.KernelType == KernelType.ElementWise &&
                 kn.Parameters.TryGetValue("Operation", out var op) &&
@@ -128,6 +137,7 @@ public sealed class KernelFusionPass : IGraphOptimizationPass
             for (int i = 0; i < biasDeps.Count; i++)
             {
                 if (biasDeps[i] is KernelNode kn &&
+                    inputNodeIds.Contains(kn.NodeId) &&
                     !processed.Contains(kn.NodeId) &&
                     kn.KernelType == KernelType.Activation)
                 {
@@ -209,6 +219,7 @@ public sealed class KernelFusionPass : IGraphOptimizationPass
     private FusionResult? TryFuseConv(
         KernelNode convNode,
         List<ExecutionNode> allNodes,
+        HashSet<int> inputNodeIds,
         HashSet<int> processed,
         OptimizationContext context)
     {
@@ -222,6 +233,7 @@ public sealed class KernelFusionPass : IGraphOptimizationPass
         for (int i = 0; i < convDeps.Count; i++)
         {
             if (convDeps[i] is KernelNode kn &&
+                inputNodeIds.Contains(kn.NodeId) &&
                 !processed.Contains(kn.NodeId) &&
                 kn.KernelType == KernelType.BatchNorm)
             {
@@ -242,6 +254,7 @@ public sealed class KernelFusionPass : IGraphOptimizationPass
             for (int i = 0; i < bnDeps.Count; i++)
             {
                 if (bnDeps[i] is KernelNode kn &&
+                    inputNodeIds.Contains(kn.NodeId) &&
                     !processed.Contains(kn.NodeId) &&
                     kn.KernelType == KernelType.Activation)
                 {
@@ -306,6 +319,7 @@ public sealed class KernelFusionPass : IGraphOptimizationPass
     private FusionResult? TryFuseLayerNorm(
         KernelNode layerNormNode,
         List<ExecutionNode> allNodes,
+        HashSet<int> inputNodeIds,
         HashSet<int> processed,
         OptimizationContext context)
     {
@@ -319,6 +333,7 @@ public sealed class KernelFusionPass : IGraphOptimizationPass
         for (int i = 0; i < lnDeps.Count; i++)
         {
             if (lnDeps[i] is KernelNode kn &&
+                inputNodeIds.Contains(kn.NodeId) &&
                 !processed.Contains(kn.NodeId) &&
                 kn.KernelType == KernelType.Activation)
             {
