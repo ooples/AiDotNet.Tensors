@@ -1,5 +1,5 @@
 using System;
-using System.Buffers;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
@@ -11,8 +11,8 @@ namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
 /// approximation; this wrapper provides the full <c>(U, S, Vᵀ)</c> surface that
 /// PyTorch callers expect.
 ///
-/// <para>The managed implementation is the one-sided Jacobi SVD for every element type (float iterates in
-/// double). It never forms AᵀA, so small singular values keep their relative accuracy.</para>
+/// <para>The managed implementation is a one-sided Jacobi SVD for every element type, so small singular
+/// values keep their relative accuracy. float and double run <see cref="JacobiSvd"/> in double.</para>
 /// </summary>
 internal static class SvdWrapper
 {
@@ -62,34 +62,14 @@ internal static class SvdWrapper
         if (batch == 0 || (k == 0 && !fullMatrices))
             return (U, S, Vh);
 
-        if (k > 0 && inData is float[] srcF && uData is float[] uF && sData is float[] sF && vhData is float[] vhF)
+        if (k > 0 && (typeof(T) == typeof(float) || typeof(T) == typeof(double)))
         {
-            var a = ArrayPool<double>.Shared.Rent(inStride);
-            var uD = ArrayPool<double>.Shared.Rent(uStride);
-            var sD = ArrayPool<double>.Shared.Rent(sStride);
-            var vhD = ArrayPool<double>.Shared.Rent(vhStride);
-            try
+            for (int b = 0; b < batch; b++)
             {
-                for (int b = 0; b < batch; b++)
-                {
-                    int offSrc = b * inStride, offU = b * uStride, offS = b * sStride, offVh = b * vhStride;
-                    for (int i = 0; i < inStride; i++) a[i] = srcF[offSrc + i];
-                    Array.Clear(uD, 0, uStride);
-                    Array.Clear(sD, 0, sStride);
-                    Array.Clear(vhD, 0, vhStride);
-                    GenericLinalg<double>.Svd(a, 0, uD, 0, sD, 0, vhD, 0, m, n, uCols, vRows);
-                    for (int i = 0; i < uStride; i++) uF[offU + i] = (float)uD[i];
-                    for (int i = 0; i < k; i++) sF[offS + i] = (float)sD[i];
-                    for (int i = 0; i < vhStride; i++) vhF[offVh + i] = (float)vhD[i];
-                }
+                FullSingle(inData, b * inStride, uData, b * uStride,
+                    sData, b * sStride, vhData, b * vhStride, m, n, uCols, vRows);
             }
-            finally
-            {
-                ArrayPool<double>.Shared.Return(a);
-                ArrayPool<double>.Shared.Return(uD);
-                ArrayPool<double>.Shared.Return(sD);
-                ArrayPool<double>.Shared.Return(vhD);
-            }
+
             return (U, S, Vh);
         }
 
@@ -100,6 +80,54 @@ internal static class SvdWrapper
         }
 
         return (U, S, Vh);
+    }
+
+    /// <summary>One float or double matrix, in double precision and rounded once at the end.</summary>
+    private static void FullSingle<T>(
+        [ReadOnlyOperand] T[] src, int offSrc, T[] u, int offU, T[] s, int offS, T[] vh, int offVh,
+        int m, int n, int uCols, int vRows)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        var a = new double[m * n];
+        for (int i = 0; i < m; i++)
+        {
+            for (int j = 0; j < n; j++)
+            {
+                a[j * m + i] = ToDouble(src[offSrc + i * n + j]);
+            }
+        }
+
+        var (left, values, right) = JacobiSvd.Compute(a, m, n, full: uCols == m && vRows == n);
+        for (int i = 0; i < m; i++)
+        {
+            for (int j = 0; j < uCols; j++)
+            {
+                u[offU + i * uCols + j] = FromDouble<T>(left[j * m + i]);
+            }
+        }
+
+        for (int i = 0; i < values.Length; i++)
+        {
+            s[offS + i] = FromDouble<T>(values[i]);
+        }
+
+        // V stored by column is Vh stored by row.
+        for (int i = 0; i < vRows * n; i++)
+        {
+            vh[offVh + i] = FromDouble<T>(right[i]);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static double ToDouble<T>(T value)
+        => typeof(T) == typeof(float) ? Unsafe.As<T, float>(ref value) : Unsafe.As<T, double>(ref value);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static T FromDouble<T>(double value)
+    {
+        if (typeof(T) == typeof(double)) return Unsafe.As<double, T>(ref value);
+        float single = (float)value;
+        return Unsafe.As<float, T>(ref single);
     }
 
     internal static Tensor<T> ValuesOnly<T>(Tensor<T> input)
