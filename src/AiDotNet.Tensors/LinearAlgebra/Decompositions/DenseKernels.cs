@@ -714,7 +714,22 @@ internal static class DenseKernels
     /// <summary>Columns x and y become c x + s y and c y - s x.</summary>
     internal static void Rotate(double[] q, int x, int y, double c, double s, int length)
     {
-        for (int i = 0; i < length; i++)
+        int width = VectorD.Count;
+        int i = 0;
+        if (length >= width)
+        {
+            VectorD cosine = new(c), sine = new(s), minus = new(-s);
+            ref double first = ref q.AsSpan(x, length)[0];
+            ref double second = ref q.AsSpan(y, length)[0];
+            for (; i <= length - width; i += width)
+            {
+                VectorD p = Load(ref first, i), r = Load(ref second, i);
+                Store(ref first, i, MultiplyAdd(cosine, p, sine * r));
+                Store(ref second, i, MultiplyAdd(cosine, r, minus * p));
+            }
+        }
+
+        for (; i < length; i++)
         {
             double p = q[x + i];
             double r = q[y + i];
