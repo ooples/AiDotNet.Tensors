@@ -33,7 +33,9 @@ public readonly struct Exp2OperatorDouble : IUnaryOperator<double, double>
         var k = Vector128.Floor(clamped + Vector128.Create(0.5));
         var r = (clamped - k) * Vector128.Create(Ln2);
 
-        var p = Vector128.Create(1.0 / 39916800.0);
+        var p = Vector128.Create(1.0 / 6227020800.0);
+        p = p * r + Vector128.Create(1.0 / 479001600.0);
+        p = p * r + Vector128.Create(1.0 / 39916800.0);
         p = p * r + Vector128.Create(1.0 / 3628800.0);
         p = p * r + Vector128.Create(1.0 / 362880.0);
         p = p * r + Vector128.Create(1.0 / 40320.0);
@@ -68,7 +70,9 @@ public readonly struct Exp2OperatorDouble : IUnaryOperator<double, double>
         var k = Vector256.Floor(clamped + Vector256.Create(0.5));
         var r = (clamped - k) * Vector256.Create(Ln2);
 
-        var p = Vector256.Create(1.0 / 39916800.0);
+        var p = Vector256.Create(1.0 / 6227020800.0);
+        p = p * r + Vector256.Create(1.0 / 479001600.0);
+        p = p * r + Vector256.Create(1.0 / 39916800.0);
         p = p * r + Vector256.Create(1.0 / 3628800.0);
         p = p * r + Vector256.Create(1.0 / 362880.0);
         p = p * r + Vector256.Create(1.0 / 40320.0);

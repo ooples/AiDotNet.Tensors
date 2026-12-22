@@ -143,8 +143,8 @@ public readonly struct ExpOperatorFloat : IUnaryOperator<float, float>
 
 #if NET8_0_OR_GREATER
     private const float InvLn2 = 1.4426950408889634f;
-    private const float Ln2Hi = 0.693359375f;
-    private const float Ln2Lo = -2.12194440e-4f;
+    private const float Ln2Hi = 0.693145751953125f;
+    private const float Ln2Lo = 1.4286068203094172e-6f;
     private const float MaxInput = 88.722839f;
     private const float MinInput = -103.972077f;
 
@@ -158,13 +158,13 @@ public readonly struct ExpOperatorFloat : IUnaryOperator<float, float>
         var k = Vector128.Floor(clamped * Vector128.Create(InvLn2) + Vector128.Create(0.5f));
         var r = (clamped - k * Vector128.Create(Ln2Hi)) - k * Vector128.Create(Ln2Lo);
 
-        var p = Vector128.Create(1.0f / 720.0f);
+        var p = Vector128.Create(1.0f / 5040.0f);
+        p = p * r + Vector128.Create(1.0f / 720.0f);
         p = p * r + Vector128.Create(1.0f / 120.0f);
         p = p * r + Vector128.Create(1.0f / 24.0f);
         p = p * r + Vector128.Create(1.0f / 6.0f);
         p = p * r + Vector128.Create(0.5f);
-        p = p * r + Vector128.Create(1.0f);
-        p = p * r + Vector128.Create(1.0f);
+        p = (Vector128.Create(1.0f) + r) + (r * r) * p;
 
         var ki = Vector128.ConvertToInt32(k);
         var k1 = Vector128.ShiftRightArithmetic(ki, 1);
@@ -188,13 +188,13 @@ public readonly struct ExpOperatorFloat : IUnaryOperator<float, float>
         var k = Vector256.Floor(clamped * Vector256.Create(InvLn2) + Vector256.Create(0.5f));
         var r = (clamped - k * Vector256.Create(Ln2Hi)) - k * Vector256.Create(Ln2Lo);
 
-        var p = Vector256.Create(1.0f / 720.0f);
+        var p = Vector256.Create(1.0f / 5040.0f);
+        p = p * r + Vector256.Create(1.0f / 720.0f);
         p = p * r + Vector256.Create(1.0f / 120.0f);
         p = p * r + Vector256.Create(1.0f / 24.0f);
         p = p * r + Vector256.Create(1.0f / 6.0f);
         p = p * r + Vector256.Create(0.5f);
-        p = p * r + Vector256.Create(1.0f);
-        p = p * r + Vector256.Create(1.0f);
+        p = (Vector256.Create(1.0f) + r) + (r * r) * p;
 
         var ki = Vector256.ConvertToInt32(k);
         var k1 = Vector256.ShiftRightArithmetic(ki, 1);
