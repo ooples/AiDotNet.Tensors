@@ -197,6 +197,8 @@ public readonly struct CoshOperatorFloat : IUnaryOperator<float, float>
         var s2 = Vector128.ShiftLeft(k2 + Vector128.Create(127), 23).AsSingle();
         var eHalf = (ep * s1) * s2;
         var result = eHalf + Vector128.Create(0.25f) / eHalf;
+        var isFiniteOverflow = Vector128.Equals(result, Vector128.Create(float.PositiveInfinity)) & ~isOverflow;
+        result = Vector128.ConditionalSelect(isFiniteOverflow, Vector128.Create(float.MaxValue), result);
 
         result = Vector128.ConditionalSelect(isOverflow, Vector128.Create(float.PositiveInfinity), result);
         return Vector128.ConditionalSelect(isNan, x, result);
@@ -230,6 +232,8 @@ public readonly struct CoshOperatorFloat : IUnaryOperator<float, float>
         var s2 = Vector256.ShiftLeft(k2 + Vector256.Create(127), 23).AsSingle();
         var eHalf = (ep * s1) * s2;
         var result = eHalf + Vector256.Create(0.25f) / eHalf;
+        var isFiniteOverflow = Vector256.Equals(result, Vector256.Create(float.PositiveInfinity)) & ~isOverflow;
+        result = Vector256.ConditionalSelect(isFiniteOverflow, Vector256.Create(float.MaxValue), result);
 
         result = Vector256.ConditionalSelect(isOverflow, Vector256.Create(float.PositiveInfinity), result);
         return Vector256.ConditionalSelect(isNan, x, result);

@@ -195,6 +195,30 @@ public class CpuGeneralAndServingWave55Tests
         Assert.True(float.IsPositiveInfinity(edgeCF.GetElement(2)));
         AssertCloseFloat(1.0f, edgeCF.GetElement(3), 1e-6f, 1e-6f, "CoshF(0)");
 
+        // Verify finite inputs just below float overflow boundary do not spuriously return +Inf/-Inf
+        var nearMaxF = Vector128.Create(89.415986f, -89.415986f, 89.0f, -89.0f);
+        var nearMaxC128 = coshF.Invoke(nearMaxF);
+        var nearMaxS128 = sinhF.Invoke(nearMaxF);
+        for (int j = 0; j < 4; j++)
+        {
+            float xv = nearMaxF.GetElement(j);
+            Assert.True(float.IsFinite(nearMaxC128.GetElement(j)), $"CoshF128({xv}) should be finite");
+            AssertCloseFloat(MathF.Cosh(xv), nearMaxC128.GetElement(j), 5e-6f, 0f, $"CoshF128({xv})");
+            Assert.True(float.IsFinite(nearMaxS128.GetElement(j)), $"SinhF128({xv}) should be finite");
+            AssertCloseFloat(MathF.Sinh(xv), nearMaxS128.GetElement(j), 5e-6f, 0f, $"SinhF128({xv})");
+        }
+        var nearMaxF256 = Vector256.Create(89.415986f, -89.415986f, 89.0f, -89.0f, 89.415986f, -89.415986f, 89.0f, -89.0f);
+        var nearMaxC256 = coshF.Invoke(nearMaxF256);
+        var nearMaxS256 = sinhF.Invoke(nearMaxF256);
+        for (int j = 0; j < 8; j++)
+        {
+            float xv = nearMaxF256.GetElement(j);
+            Assert.True(float.IsFinite(nearMaxC256.GetElement(j)), $"CoshF256({xv}) should be finite");
+            AssertCloseFloat(MathF.Cosh(xv), nearMaxC256.GetElement(j), 5e-6f, 0f, $"CoshF256({xv})");
+            Assert.True(float.IsFinite(nearMaxS256.GetElement(j)), $"SinhF256({xv}) should be finite");
+            AssertCloseFloat(MathF.Sinh(xv), nearMaxS256.GetElement(j), 5e-6f, 0f, $"SinhF256({xv})");
+        }
+
         var sinhD = new SinhOperatorDouble();
         var coshD = new CoshOperatorDouble();
         for (int i = 0; i < SignedDoubles.Length; i += 4)

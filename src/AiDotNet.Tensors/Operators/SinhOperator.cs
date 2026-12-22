@@ -233,6 +233,8 @@ public readonly struct SinhOperatorFloat : IUnaryOperator<float, float>
         var s2 = Vector128.ShiftLeft(k2 + Vector128.Create(127), 23).AsSingle();
         var eHalf = (ep * s1) * s2;
         var largeAbs = eHalf - Vector128.Create(0.25f) / eHalf;
+        var isFiniteOverflow = Vector128.Equals(largeAbs, Vector128.Create(float.PositiveInfinity)) & ~isOverflow;
+        largeAbs = Vector128.ConditionalSelect(isFiniteOverflow, Vector128.Create(float.MaxValue), largeAbs);
 
         var absRes = Vector128.ConditionalSelect(isSmall, smallAbs, largeAbs);
         absRes = Vector128.ConditionalSelect(isOverflow, Vector128.Create(float.PositiveInfinity), absRes);
@@ -273,6 +275,8 @@ public readonly struct SinhOperatorFloat : IUnaryOperator<float, float>
         var s2 = Vector256.ShiftLeft(k2 + Vector256.Create(127), 23).AsSingle();
         var eHalf = (ep * s1) * s2;
         var largeAbs = eHalf - Vector256.Create(0.25f) / eHalf;
+        var isFiniteOverflow = Vector256.Equals(largeAbs, Vector256.Create(float.PositiveInfinity)) & ~isOverflow;
+        largeAbs = Vector256.ConditionalSelect(isFiniteOverflow, Vector256.Create(float.MaxValue), largeAbs);
 
         var absRes = Vector256.ConditionalSelect(isSmall, smallAbs, largeAbs);
         absRes = Vector256.ConditionalSelect(isOverflow, Vector256.Create(float.PositiveInfinity), absRes);
