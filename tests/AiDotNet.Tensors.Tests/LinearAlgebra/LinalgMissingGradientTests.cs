@@ -218,6 +218,53 @@ public class LinalgMissingGradientTests
         }
     }
 
+    private static readonly Func<Tensor<double>, Tensor<double>>[] Differentiable =
+    {
+        a => Linalg.Cholesky(a), a => Linalg.CholeskyInverse(a), a => Linalg.Solve(a, Constant(4, 2)), a => Linalg.Inv(a),
+        a => Linalg.Det(a), a => Linalg.SlogDet(a).LogAbsDet, a => Linalg.MatrixPower(a, 2), a => Linalg.Norm(a),
+        a => Linalg.VectorNorm(a), a => Linalg.MatrixNorm(a), a => Linalg.SolveTriangular(a, Constant(4, 2), false),
+        a => Linalg.CholeskySolve(Constant(4, 2), a), a => Linalg.SolveEx(a, Constant(4, 2)).Solution, a => Linalg.InvEx(a).Inverse,
+    };
+
+    public static IEnumerable<object[]> DifferentiableIndices
+        => Enumerable.Range(0, Differentiable.Length).Select(i => new object[] { i });
+
+    [Theory]
+    [MemberData(nameof(DifferentiableIndices))]
+    public void SecondDerivative_ThrowsInsteadOfStayingZero(int index)
+    {
+        var engine = AiDotNetEngine.Current;
+        var x = Spd();
+        using var tape = new GradientTape<double>(new GradientTapeOptions { Persistent = true });
+        var result = Differentiable[index](x);
+        var gradient = tape.ComputeGradients(Sum(engine.TensorMultiply(result, result)), new[] { x }, createGraph: true)[x];
+        var loss = Sum(engine.TensorMultiply(gradient, gradient));
+        var error = Assert.Throws<NotSupportedException>(() => tape.ComputeGradients(loss, new[] { x }));
+        Assert.Contains("has no second derivative", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [MemberData(nameof(DifferentiableIndices))]
+    public void SecondDerivative_OfTheRest_SurvivesNextToAConstantResult(int index)
+    {
+        // d/dw of (d/dw sum(w^3 c))^2 / 2 = 18 w^3 c^2, with c a result of the method that does not depend on w.
+        var engine = AiDotNetEngine.Current;
+        var constant = Differentiable[index](Spd());
+        var w = Tensor<double>.CreateDefault(constant.Shape.ToArray(), 2.0);
+        using var tape = new GradientTape<double>(new GradientTapeOptions { Persistent = true });
+        var c = Differentiable[index](Spd());
+        var cube = engine.TensorMultiply(w, engine.TensorMultiply(w, w));
+        var gradient = tape.ComputeGradients(Sum(engine.TensorMultiply(cube, c)), new[] { w }, createGraph: true)[w];
+        var loss = engine.TensorMultiplyScalar(Sum(engine.TensorMultiply(gradient, gradient)), 0.5);
+        double[] actual = tape.ComputeGradients(loss, new[] { w })[w].ReadFlattened().ToArray();
+        double[] values = constant.ReadFlattened().ToArray();
+        for (int i = 0; i < values.Length; i++)
+        {
+            double expected = 18 * 8 * values[i] * values[i];
+            Assert.InRange(actual[i], expected * (1 - 1e-12), expected * (1 + 1e-12));
+        }
+    }
+
     public static IEnumerable<object[]> Norms => Enumerable.Range(0, 12).Select(i => new object[] { i });
 
     [Theory]

@@ -29,7 +29,7 @@ public static partial class Linalg
         var solution = CholeskySolveCore(Computed(b), Computed(factor), upper);
         NoteOutsideTrace("Linalg.CholeskySolve", solution, b, factor);
         if (DifferentiableOps.IsRecording<T>())
-            DifferentiableOps.RecordBinary("Linalg.CholeskySolve", solution, b, factor, LinalgBackward.CholeskySolveBackward<T>(upper));
+            DifferentiableOps.RecordBinary("Linalg.CholeskySolve", solution, b, factor, LinalgBackward.FirstOrder("Linalg.CholeskySolve", LinalgBackward.CholeskySolveBackward<T>(upper)));
         return solution;
     }
 
@@ -56,7 +56,7 @@ public static partial class Linalg
         using (new NoGradScope<T>())
             inverse = CholeskyInverseUnrecorded(Computed(factor), upper);
         NoteOutsideTrace("Linalg.CholeskyInverse", inverse, factor);
-        DifferentiableOps.RecordUnary("Linalg.CholeskyInverse", inverse, factor, LinalgBackward.CholeskyInverseBackward<T>(),
+        DifferentiableOps.RecordUnary("Linalg.CholeskyInverse", inverse, factor, LinalgBackward.FirstOrder("Linalg.CholeskyInverse", LinalgBackward.CholeskyInverseBackward<T>()),
             savedState: new object[] { upper });
         return inverse;
     }
