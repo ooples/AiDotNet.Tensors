@@ -391,7 +391,7 @@ internal static class LinalgNorms
         }
     }
 
-    private static double ToDoubleOrd(object? ord, double defaultValue)
+    internal static double ToDoubleOrd(object? ord, double defaultValue)
     {
         if (ord is null) return defaultValue;
         if (ord is double d) return d;

@@ -46,11 +46,23 @@ public static partial class Linalg
     private static void RecordWhereItExists<T>(
         string method, Tensor<T> result, Tensor<T> input, BackwardFunction<T> backward, params object[] saved)
         where T : unmanaged, IEquatable<T>, IComparable<T>
+        => RecordWhereItExists(method, result, new[] { input }, backward, saved);
+
+    private static void RecordWhereItExists<T>(
+        string method, Tensor<T> result, Tensor<T>[] inputs, BackwardFunction<T> backward, params object[] saved)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        NoteOutsideTrace(method, result, input);
+        NoteOutsideTrace(method, result, inputs);
         if (DifferentiableOps.IsRecording<T>())
-            DifferentiableOps.RecordUnary(
-                method, result, input, LinalgBackward.WhereItExists(method, GradientTape<T>.Current, backward), saved);
+            DifferentiableOps.RecordIfActive(
+                method, result, inputs, LinalgBackward.WhereItExists(method, GradientTape<T>.Current, backward), saved);
+    }
+
+    private static Tensor<T> WithGradient<T>(string method, Tensor<T> result, BackwardFunction<T> backward, params Tensor<T>[] inputs)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        RecordWhereItExists(method, result, inputs, backward);
+        return result;
     }
 
     // These methods run at once, also while a training step is traced for compilation, which then has no node for them.

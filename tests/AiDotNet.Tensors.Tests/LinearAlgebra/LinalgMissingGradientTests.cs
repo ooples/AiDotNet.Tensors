@@ -35,30 +35,10 @@ public class LinalgMissingGradientTests
         new("LdlSolve", (x, y) => Linalg.LdlSolve(x, Pivots(), y), true),
         new("SvdLowRank", (x, y) => Linalg.SvdLowRank(x, 2).S),
         new("Lstsq", (x, y) => Linalg.Lstsq(x, y).SingularValues),
-        new("Pinv", (x, y) => Linalg.Pinv(x)),
-        new("Pinv", (x, y) => Linalg.Pinv(x, SvdMethod.Jacobi)),
-        new("Cond", (x, y) => Linalg.Cond(x)),
-        new("Cond", (x, y) => Linalg.Cond(x, SvdMethod.Jacobi)),
-        new("Norm", (x, y) => Linalg.Norm(x, SvdMethod.Jacobi, "nuc")),
-        new("MatrixNorm", (x, y) => Linalg.MatrixNorm(x, SvdMethod.Jacobi, 2.0)),
-        new("Norm", (x, y) => Linalg.Norm(x, "nuc")),
-        new("Norm", (x, y) => Linalg.Norm(x, 1.0, new[] { 0 })),
-        new("VectorNorm", (x, y) => Linalg.VectorNorm(x, 1.0)),
-        new("VectorNorm", (x, y) => Linalg.VectorNorm(x, 3.0, new[] { 0 })),
-        new("MatrixNorm", (x, y) => Linalg.MatrixNorm(x, 1.0)),
-        new("MatrixNorm", (x, y) => Linalg.MatrixNorm(x, "nuc")),
-        new("MatrixExp", (x, y) => Linalg.MatrixExp(x)),
-        new("MultiDot", (x, y) => Linalg.MultiDot(new[] { x, x, y }), true),
-        new("Cross", (x, y) => Linalg.Cross(Three(x), Three(x))),
-        new("Vander", (x, y) => Linalg.Vander(Column(x))),
         new("HouseholderProduct", (x, y) => Linalg.HouseholderProduct(x, Constant(4))),
         new("Geqrf", (x, y) => Linalg.Geqrf(x).A),
         new("Geqrf", (x, y) => Linalg.Geqrf(x).Tau),
         new("Ormqr", (x, y) => Linalg.Ormqr(x, Constant(4), y), true),
-        new("Diagonal", (x, y) => Linalg.Diagonal(x)),
-        new("VecDot", (x, y) => Linalg.VecDot(x, x)),
-        new("TensorInv", (x, y) => Linalg.TensorInv(AiDotNetEngine.Current.Reshape(x, new[] { 2, 2, 2, 2 }))),
-        new("TensorSolve", (x, y) => Linalg.TensorSolve(x, Column(y)), true),
         new("CG", (x, y) => Linalg.CG(x, Column(y)), true),
         new("GMRES", (x, y) => Linalg.GMRES(x, Column(y)), true),
         new("BiCGSTAB", (x, y) => Linalg.BiCGSTAB(x, Column(y)), true),
@@ -69,6 +49,8 @@ public class LinalgMissingGradientTests
     {
         "Cholesky", "CholeskyEx", "CholeskyInverse", "Solve", "Inv", "Det", "SlogDet", "Logdet", "MatrixPower", "MatrixRank",
         "SolveEx", "SolveTriangular", "CholeskySolve", "InvEx", "QR", "Eigh", "Eigvalsh", "Svd", "SvdVals",
+        "Pinv", "Cond", "Norm", "VectorNorm", "MatrixNorm", "MatrixExp", "MultiDot", "Cross", "Vander", "Diagonal", "VecDot",
+        "TensorInv", "TensorSolve",
     };
 
     public static IEnumerable<object[]> Indices => Enumerable.Range(0, Cases.Length).Select(i => new object[] { i });
@@ -146,7 +128,7 @@ public class LinalgMissingGradientTests
         var x = Spd();
         AiDotNetEngine.Current.RegisterPersistentTensor(x, PersistentTensorRole.Weights);
         using var tape = new GradientTape<double>();
-        var loss = Sum(Linalg.Pinv(AiDotNetEngine.Current.TensorMultiplyScalar(x, 2.0)));
+        var loss = Sum(Linalg.Geqrf(AiDotNetEngine.Current.TensorMultiplyScalar(x, 2.0)).A);
         Assert.Throws<NotSupportedException>(() => tape.ComputeGradients(loss));
     }
 
@@ -156,11 +138,11 @@ public class LinalgMissingGradientTests
         // The same step often enough for the tape's backward compiler to take over.
         var x = Spd();
         var weight = Tensor<double>.CreateDefault(new[] { 4, 4 }, 1.5);
-        double[] expected = Linalg.Pinv(x).ReadFlattened().ToArray();
+        double[] expected = Linalg.Geqrf(x).A.ReadFlattened().ToArray();
         for (int step = 0; step < 8; step++)
         {
             using var tape = new GradientTape<double>(new GradientTapeOptions { Persistent = true });
-            var loss = Sum(AiDotNetEngine.Current.TensorMultiply(weight, Linalg.Pinv(x)));
+            var loss = Sum(AiDotNetEngine.Current.TensorMultiply(weight, Linalg.Geqrf(x).A));
             for (int pass = 0; pass < 4; pass++)
                 Assert.Equal(expected, tape.ComputeGradients(loss, new[] { weight })[weight].ReadFlattened().ToArray());
             Assert.Throws<NotSupportedException>(() => tape.ComputeGradients(loss, new[] { x }));
@@ -224,6 +206,11 @@ public class LinalgMissingGradientTests
         a => Linalg.Eigh(a).Eigenvalues, a => Linalg.Eigh(a).Eigenvectors, a => Linalg.Eigvalsh(a),
         a => Linalg.Svd(a).U, a => Linalg.Svd(a).S, a => Linalg.Svd(a).Vh, a => Linalg.SvdVals(a),
         a => Linalg.Lstsq(a, Constant(4, 2)).Solution, a => Linalg.Lstsq(Spd(), a).Solution,
+        a => Linalg.Pinv(a), a => Linalg.Pinv(a, SvdMethod.Jacobi), a => Linalg.Cond(a), a => Linalg.Cond(a, 1.0),
+        a => Linalg.Norm(a, "nuc"), a => Linalg.MatrixNorm(a, 1.0), a => Linalg.VectorNorm(a, 3.0, new[] { 0 }),
+        a => Linalg.MatrixExp(a), a => Linalg.MultiDot(new[] { a, a, Constant(4, 2) }), a => Linalg.Cross(Three(a), Three(Spd())),
+        a => Linalg.Vander(Column(a)), a => Linalg.Diagonal(a), a => Linalg.VecDot(a, a),
+        a => Linalg.TensorInv(AiDotNetEngine.Current.Reshape(a, new[] { 2, 2, 2, 2 })), a => Linalg.TensorSolve(a, Column(Constant(4, 2))),
     };
 
     public static IEnumerable<object[]> DifferentiableIndices

@@ -585,7 +585,7 @@ public static partial class Linalg
     /// <summary>Moore–Penrose pseudoinverse via SVD.</summary>
     public static Tensor<T> Pinv<T>(Tensor<T> input, double? rcond = null)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.Pinv", PinvCore(Computed(input), rcond), input);
+        => WithGradient("Linalg.Pinv", PinvCore(Computed(input), rcond), LinalgBackward.PinvBackward<T>(rcond, SvdMethod.Auto), input);
 
     private static Tensor<T> PinvCore<T>(Tensor<T> input, double? rcond)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -597,7 +597,7 @@ public static partial class Linalg
     /// <param name="rcond">Singular values up to this fraction of the largest count as zero; null for max(M, N) times the machine epsilon.</param>
     public static Tensor<T> Pinv<T>(Tensor<T> input, SvdMethod method, double? rcond = null)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.Pinv", LinalgInverses.Pinv(Computed(input), rcond, method), input);
+        => WithGradient("Linalg.Pinv", LinalgInverses.Pinv(Computed(input), rcond, method), LinalgBackward.PinvBackward<T>(rcond, method), input);
 
     // ═══════════════════════════════════════════════════════════════════════
     // SCALAR SUMMARIES
@@ -647,7 +647,7 @@ public static partial class Linalg
     /// <summary>Condition number. <paramref name="p"/> ∈ {1, 2, ∞, -1, -2, -∞, "fro", "nuc"}.</summary>
     public static Tensor<T> Cond<T>(Tensor<T> input, object p = null!)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.Cond", CondCore(Computed(input), p), input);
+        => WithGradient("Linalg.Cond", CondCore(Computed(input), p), LinalgBackward.CondBackward<T>(p ?? 2.0, SvdMethod.Auto), input);
 
     private static Tensor<T> CondCore<T>(Tensor<T> input, object p)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -659,7 +659,7 @@ public static partial class Linalg
     /// <param name="p">One of 1, 2, ∞, -1, -2, -∞, "fro" and "nuc"; null for 2.</param>
     public static Tensor<T> Cond<T>(Tensor<T> input, SvdMethod method, object p = null!)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.Cond", LinalgScalars.Cond(Computed(input), p, method), input);
+        => WithGradient("Linalg.Cond", LinalgScalars.Cond(Computed(input), p, method), LinalgBackward.CondBackward<T>(p ?? 2.0, method), input);
 
     // ═══════════════════════════════════════════════════════════════════════
     // NORMS
@@ -687,19 +687,17 @@ public static partial class Linalg
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         var result = LinalgNorms.Norm(Computed(input), ord, dim, keepDim, method);
-        RecordNorm(result, input, ord, dim);
+        RecordNorm(result, input, ord, dim, method);
         return result;
     }
 
-    private static void RecordNorm<T>(Tensor<T> result, Tensor<T> input, object? ord, int[]? dim)
+    private static void RecordNorm<T>(Tensor<T> result, Tensor<T> input, object? ord, int[]? dim, SvdMethod method = SvdMethod.Auto)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        if (input.Rank == 1 || dim is { Length: 1 })
-            RecordEntryNorm("Linalg.Norm", result, input, ord is null || ord is 2.0 or 2 or 2f, dim);
-        else if (ord is null && dim is null)
-            RecordEntryNorm("Linalg.Norm", result, input, true, null);
+        if (input.Rank == 1 || dim is { Length: 1 } || ord is null && dim is null)
+            RecordVectorNorm("Linalg.Norm", result, input, LinalgNorms.ToDoubleOrd(ord, 2.0), dim);
         else
-            RecordEntryNorm("Linalg.Norm", result, input, ord is null or "fro", dim ?? LastTwo);
+            RecordMatrixNorm("Linalg.Norm", result, input, ord, dim, method);
     }
 
     /// <summary>Vector norm along specified dimension(s).</summary>
@@ -707,7 +705,7 @@ public static partial class Linalg
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         var result = LinalgNorms.VectorNorm(Computed(input), ord, dim, keepDim);
-        RecordEntryNorm("Linalg.VectorNorm", result, input, ord == 2.0, dim);
+        RecordVectorNorm("Linalg.VectorNorm", result, input, ord, dim);
         return result;
     }
 
@@ -716,7 +714,7 @@ public static partial class Linalg
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         var result = LinalgNorms.MatrixNorm(Computed(input), ord, dim, keepDim);
-        RecordEntryNorm("Linalg.MatrixNorm", result, input, ord is null or "fro", dim ?? LastTwo);
+        RecordMatrixNorm("Linalg.MatrixNorm", result, input, ord, dim);
         return result;
     }
 
@@ -731,26 +729,23 @@ public static partial class Linalg
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         var result = LinalgNorms.MatrixNorm(Computed(input), ord, dim, keepDim, method);
-        RecordEntryNorm("Linalg.MatrixNorm", result, input, ord is null or "fro", dim ?? LastTwo);
+        RecordMatrixNorm("Linalg.MatrixNorm", result, input, ord, dim, method);
         return result;
     }
 
     private static readonly int[] LastTwo = { -2, -1 };
 
-    // The 2-norm of a vector and the Frobenius norm of a matrix are both the root of a sum of squares over dimensions.
-    private static void RecordEntryNorm<T>(string method, Tensor<T> result, Tensor<T> input, bool sumOfSquares, int[]? dim)
+    private static void RecordVectorNorm<T>(string method, Tensor<T> result, Tensor<T> input, double ord, int[]? dim)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-    {
-        if (!sumOfSquares)
-        {
-            WithoutGradient(method, result, input);
-            return;
-        }
+        => RecordWhereItExists(method, result, input, LinalgBackward.EntryNormBackward<T>(ord, dim));
 
-        NoteOutsideTrace(method, result, input);
-        if (DifferentiableOps.IsRecording<T>())
-            DifferentiableOps.RecordUnary(method, result, input, LinalgBackward.FirstOrder(method, LinalgBackward.RootOfSquaresBackward<T>(dim)));
-    }
+    // The Frobenius norm of a matrix is the 2-norm of its entries.
+    private static void RecordMatrixNorm<T>(
+        string method, Tensor<T> result, Tensor<T> input, object? ord, int[]? dim, SvdMethod svd = SvdMethod.Auto)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => RecordWhereItExists(method, result, input, ord is null or "fro"
+            ? LinalgBackward.EntryNormBackward<T>(2.0, dim ?? LastTwo)
+            : LinalgBackward.MatrixNormBackward<T>(ord, dim ?? LastTwo, svd));
 
     // ═══════════════════════════════════════════════════════════════════════
     // STRUCTURAL
@@ -770,7 +765,7 @@ public static partial class Linalg
     /// <summary>Matrix exponential via Padé scaling-and-squaring.</summary>
     public static Tensor<T> MatrixExp<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.MatrixExp", MatrixExpCore(Computed(input)), input);
+        => WithGradient("Linalg.MatrixExp", MatrixExpCore(Computed(input)), LinalgBackward.MatrixExpBackward<T>(), input);
 
     private static Tensor<T> MatrixExpCore<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -779,7 +774,7 @@ public static partial class Linalg
     /// <summary>Multiple matrix multiplication with optimal parenthesization (dynamic programming).</summary>
     public static Tensor<T> MultiDot<T>(IReadOnlyList<Tensor<T>> matrices)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.MultiDot", MultiDotCore(Computed(matrices)), ToArray(matrices));
+        => WithGradient("Linalg.MultiDot", MultiDotCore(Computed(matrices)), LinalgBackward.MultiDotBackward<T>(), ToArray(matrices));
 
     private static Tensor<T> MultiDotCore<T>(IReadOnlyList<Tensor<T>> matrices)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -788,7 +783,7 @@ public static partial class Linalg
     /// <summary>3D cross product along <paramref name="dim"/>.</summary>
     public static Tensor<T> Cross<T>(Tensor<T> a, Tensor<T> b, int dim = -1)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.Cross", CrossCore(Computed(a), Computed(b), dim), a, b);
+        => WithGradient("Linalg.Cross", CrossCore(Computed(a), Computed(b), dim), LinalgBackward.CrossBackward<T>(dim), a, b);
 
     private static Tensor<T> CrossCore<T>(Tensor<T> a, Tensor<T> b, int dim)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -797,7 +792,7 @@ public static partial class Linalg
     /// <summary>Vandermonde matrix.</summary>
     public static Tensor<T> Vander<T>(Tensor<T> x, int? n = null, bool increasing = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.Vander", VanderCore(Computed(x), n, increasing), x);
+        => WithGradient("Linalg.Vander", VanderCore(Computed(x), n, increasing), LinalgBackward.VanderBackward<T>(increasing), x);
 
     private static Tensor<T> VanderCore<T>(Tensor<T> x, int? n, bool increasing)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -815,7 +810,7 @@ public static partial class Linalg
     /// <summary>Extract diagonal along specified axes.</summary>
     public static Tensor<T> Diagonal<T>(Tensor<T> input, int offset = 0, int dim1 = -2, int dim2 = -1)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.Diagonal", DiagonalCore(Computed(input), offset, dim1, dim2), input);
+        => WithGradient("Linalg.Diagonal", DiagonalCore(Computed(input), offset, dim1, dim2), LinalgBackward.DiagonalBackward<T>(offset, dim1, dim2), input);
 
     private static Tensor<T> DiagonalCore<T>(Tensor<T> input, int offset, int dim1, int dim2)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -824,7 +819,7 @@ public static partial class Linalg
     /// <summary>Dot product along a specified dimension.</summary>
     public static Tensor<T> VecDot<T>(Tensor<T> a, Tensor<T> b, int dim = -1)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.VecDot", VecDotCore(Computed(a), Computed(b), dim), a, b);
+        => WithGradient("Linalg.VecDot", VecDotCore(Computed(a), Computed(b), dim), LinalgBackward.VecDotBackward<T>(dim), a, b);
 
     private static Tensor<T> VecDotCore<T>(Tensor<T> a, Tensor<T> b, int dim)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -833,7 +828,7 @@ public static partial class Linalg
     /// <summary>Multilinear-tensor inverse under a specified number of trailing axes.</summary>
     public static Tensor<T> TensorInv<T>(Tensor<T> input, int ind = 2)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.TensorInv", TensorInvCore(Computed(input), ind), input);
+        => WithGradient("Linalg.TensorInv", TensorInvCore(Computed(input), ind), LinalgBackward.TensorInvBackward<T>(), input);
 
     private static Tensor<T> TensorInvCore<T>(Tensor<T> input, int ind)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -845,7 +840,7 @@ public static partial class Linalg
     /// <summary>Solve a multilinear-tensor equation.</summary>
     public static Tensor<T> TensorSolve<T>(Tensor<T> a, Tensor<T> b, int[] dims = null!)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.TensorSolve", TensorSolveCore(Computed(a), Computed(b), dims), a, b);
+        => WithGradient("Linalg.TensorSolve", TensorSolveCore(Computed(a), Computed(b), dims), LinalgBackward.VectorSolveBackward<T>(), a, b);
 
     private static Tensor<T> TensorSolveCore<T>(Tensor<T> a, Tensor<T> b, int[] dims)
         where T : unmanaged, IEquatable<T>, IComparable<T>
