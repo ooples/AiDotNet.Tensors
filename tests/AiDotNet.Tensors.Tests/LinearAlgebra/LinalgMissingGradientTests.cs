@@ -34,7 +34,7 @@ public class LinalgMissingGradientTests
         new("LdlFactor", (x, y) => Linalg.LdlFactor(x).LD),
         new("LdlSolve", (x, y) => Linalg.LdlSolve(x, Pivots(), y), true),
         new("SvdLowRank", (x, y) => Linalg.SvdLowRank(x, 2).S),
-        new("Lstsq", (x, y) => Linalg.Lstsq(x, y).Solution, true),
+        new("Lstsq", (x, y) => Linalg.Lstsq(x, y).SingularValues),
         new("Pinv", (x, y) => Linalg.Pinv(x)),
         new("Pinv", (x, y) => Linalg.Pinv(x, SvdMethod.Jacobi)),
         new("Cond", (x, y) => Linalg.Cond(x)),
@@ -223,6 +223,7 @@ public class LinalgMissingGradientTests
         a => Linalg.QR(a).Q, a => Linalg.QR(a).R, a => Linalg.QR(a, "r").R,
         a => Linalg.Eigh(a).Eigenvalues, a => Linalg.Eigh(a).Eigenvectors, a => Linalg.Eigvalsh(a),
         a => Linalg.Svd(a).U, a => Linalg.Svd(a).S, a => Linalg.Svd(a).Vh, a => Linalg.SvdVals(a),
+        a => Linalg.Lstsq(a, Constant(4, 2)).Solution, a => Linalg.Lstsq(Spd(), a).Solution,
     };
 
     public static IEnumerable<object[]> DifferentiableIndices

@@ -605,6 +605,10 @@ internal static partial class LinalgBackward
     // Helpers
     // ═══════════════════════════════════════════════════════════════════════
 
+    internal static void AddGradient<T>(Dictionary<Tensor<T>, Tensor<T>> grads, Tensor<T> input, Tensor<T> gradInput)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => Accumulate(grads, input, gradInput);
+
     private static void Accumulate<T>(Dictionary<Tensor<T>, Tensor<T>> grads, Tensor<T> input, Tensor<T> gradInput)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {

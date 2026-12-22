@@ -30,16 +30,17 @@ internal static class DivideAndConquerSvd
     /// <param name="m">The number of rows.</param>
     /// <param name="n">The number of columns.</param>
     /// <param name="full">True for square U and V, false for min(m, n) columns in each.</param>
+    /// <param name="divide">False to use QR sweeps at every size, as LAPACK's gesvd.</param>
     /// <returns>U and V by column, and the singular values.</returns>
     /// <exception cref="ArithmeticException">Thrown when an iteration does not converge.</exception>
-    internal static (double[] U, double[] S, double[] V) Compute(double[] a, int m, int n, bool full)
+    internal static (double[] U, double[] S, double[] V) Compute(double[] a, int m, int n, bool full, bool divide = true)
     {
         if (m >= n)
         {
-            return ComputeTall(a, m, n, full ? m : n);
+            return ComputeTall(a, m, n, full ? m : n, divide);
         }
 
-        var (v, s, u) = ComputeTall(JacobiSvd.Transpose(a, m, n), n, m, full ? n : m);
+        var (v, s, u) = ComputeTall(JacobiSvd.Transpose(a, m, n), n, m, full ? n : m, divide);
         return (u, s, v);
     }
 
@@ -78,7 +79,7 @@ internal static class DivideAndConquerSvd
         return d;
     }
 
-    private static (double[] U, double[] S, double[] V) ComputeTall(double[] a, int m, int n, int uColumns)
+    private static (double[] U, double[] S, double[] V) ComputeTall(double[] a, int m, int n, int uColumns, bool divide)
     {
         if (!Scale(a, out double scale))
         {
@@ -102,7 +103,7 @@ internal static class DivideAndConquerSvd
         var tauRight = new double[n];
         var rightReflectors = new double[n * n];
         Bidiagonalize(reduced, rows, n, d, e, tauLeft, tauRight, rightReflectors);
-        var (small, v) = Decompose(d, e, n);
+        var (small, v) = Decompose(d, e, n, divide);
 
         // The vectors of the bidiagonal matrix, extended by unit vectors when U has more columns.
         int inner = triangular ? n : uColumns;
@@ -131,7 +132,7 @@ internal static class DivideAndConquerSvd
     }
 
     /// <summary>Divides by a power of two near the largest entry; false when an entry is not finite.</summary>
-    private static bool Scale(double[] a, out double scale)
+    internal static bool Scale(double[] a, out double scale)
     {
         double largest = 0.0;
         for (int i = 0; i < a.Length; i++)
@@ -183,9 +184,9 @@ internal static class DivideAndConquerSvd
         }
     }
 
-    private static (double[] U, double[] V) Decompose(double[] d, double[] e, int n)
+    private static (double[] U, double[] V) Decompose(double[] d, double[] e, int n, bool divide)
     {
-        if (n >= DivideOrder)
+        if (divide && n >= DivideOrder)
         {
             return BidiagonalDivideAndConquer.Solve(d, e, n);
         }

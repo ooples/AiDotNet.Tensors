@@ -68,7 +68,7 @@ public sealed class DirectGpuLinalgRoutingTests
                 0, 0, 0, 5);
             AssertSolves(upper, Linalg.SolveTriangular(upper, rhs, upper: true), rhs);
 
-            var leastSquares = Linalg.Lstsq(matrix, rhs, driver: "gelsd");
+            var leastSquares = Linalg.Lstsq(matrix, rhs, driver: "gels");
             AssertSolves(matrix, leastSquares.Solution, rhs);
             Assert.Equal(4, leastSquares.Rank.GetDataArray()[0]);
             Assert.Throws<ArgumentException>(() => Linalg.Lstsq(matrix, rhs, driver: "invalid"));

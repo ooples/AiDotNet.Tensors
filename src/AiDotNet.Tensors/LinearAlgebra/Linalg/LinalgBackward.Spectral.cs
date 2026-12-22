@@ -228,7 +228,7 @@ internal static partial class LinalgBackward
         => BlasManaged.Gemm<double>(a, lda, transposeA, b, ldb, transposeB, c.AsSpan(), n, m, n, k);
 
     // The distance from 1 to the next number of the element type, at least that of double, which the factors are computed in.
-    private static double Rounding<T>()
+    internal static double Rounding<T>()
     {
         double distance = 1.0;
         while (distance > 2.3e-16 && ToD(FromD<T>(1.0 + distance / 2)) != 1.0) distance /= 2;

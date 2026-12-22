@@ -495,11 +495,43 @@ public static partial class Linalg
         return LinearSolvers.SolveTriangular(a, b, upper, unitDiagonal);
     }
 
-    /// <summary>Least-squares solve. <paramref name="driver"/> ∈ {"gels","gelsy","gelsd","gelss"}.</summary>
+    /// <summary>
+    /// The X with the smallest ||A X - B||, and among several the one with the smallest norm, as torch.linalg.lstsq.
+    /// </summary>
+    /// <param name="a">Matrices of shape (..., M, N).</param>
+    /// <param name="b">Right-hand sides of shape (..., M, K), or one vector per matrix, (..., M).</param>
+    /// <param name="rcond">
+    /// Singular values up to this factor times the largest one count as zero; null for max(M, N) times the machine epsilon.
+    /// "gelsy" compares estimates of them, and "gels" does not use it.
+    /// </param>
+    /// <param name="driver">
+    /// "gelsd": singular values by divide and conquer; the default. "gelss": the same by QR sweeps, slower for large
+    /// matrices. "gelsy": QR with column pivoting, faster, with an estimated rank. "gels": QR without pivoting, the fastest;
+    /// needs a matrix of full rank, throws when it finds a zero on the diagonal of R, and is inaccurate near that.
+    /// </param>
+    /// <returns>
+    /// The solution; the sum of squared residuals for each right-hand side, empty unless M is larger than N and every matrix
+    /// has rank N; the rank; and the singular values, which are empty for "gels" and "gelsy".
+    /// </returns>
+    /// <remarks>
+    /// Gradients flow through the solution. Going backwards throws for a matrix that has not full rank, because the solution
+    /// jumps there. The residuals and singular values have no gradient; compute them from the solution or with
+    /// SvdVals to train on them.
+    /// </remarks>
     public static (Tensor<T> Solution, Tensor<T> Residuals, Tensor<int> Rank, Tensor<T> SingularValues)
         Lstsq<T>(Tensor<T> a, Tensor<T> b, double? rcond = null, string driver = "gelsd")
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.Lstsq", LstsqCore(Computed(a), Computed(b), rcond, driver), a, b);
+    {
+        var result = LstsqCore(Computed(a), Computed(b), rcond, driver);
+        NoteOutsideTrace("Linalg.Lstsq", result.Solution, a, b);
+        if (DifferentiableOps.IsRecording<T>())
+            DifferentiableOps.RecordBinary(
+                "Linalg.Lstsq", result.Solution, a, b,
+                LinalgBackward.WhereItExists("Linalg.Lstsq", GradientTape<T>.Current, LeastSquares.Backward<T>()), new object[] { result.Rank });
+        WithoutGradient("Linalg.Lstsq", result.Residuals, a, b);
+        WithoutGradient("Linalg.Lstsq", result.SingularValues, a, b);
+        return result;
+    }
 
     private static (Tensor<T> Solution, Tensor<T> Residuals, Tensor<int> Rank, Tensor<T> SingularValues)
         LstsqCore<T>(Tensor<T> a, Tensor<T> b, double? rcond, string driver)
@@ -507,28 +539,19 @@ public static partial class Linalg
     {
         if (driver != "gels" && driver != "gelsy" && driver != "gelsd" && driver != "gelss")
             throw new ArgumentException($"Unknown Lstsq driver '{driver}'.", nameof(driver));
-        if (typeof(T) == typeof(float) && AiDotNetEngine.Current.TryGet<DirectGpuTensorEngine>(out var gpu))
+        // The kernel solves by elimination and does not measure the rank, so it can stand in for gels only.
+        if (driver == "gels" && typeof(T) == typeof(float) && AiDotNetEngine.Current.TryGet<DirectGpuTensorEngine>(out var gpu))
         {
-            var (solution, info) = gpu.TryGpuSolveVector(
-                (Tensor<float>)(object)a, (Tensor<float>)(object)b);
+            var (solution, info) = gpu.TryGpuSolveVector((Tensor<float>)(object)a, (Tensor<float>)(object)b);
             if (solution is not null && info is not null &&
                 Array.TrueForAll(ReadOnlyKernelArray.Of(info.ReadFlattened()), value => value == 0))
             {
-                var (_, r) = gpu.TryGpuQrReduced((Tensor<float>)(object)a, directOnly: true);
-                if (r is not null)
-                {
-                    var residuals = new Tensor<float>(new[] { 1 });
-                    var rankResult = new Tensor<int>(new[] { 1 });
-                    rankResult.GetDataArray()[0] = 4;
-                    var singularValues = new Tensor<float>(new[] { 4 });
-                    float[] rData = ReadOnlyKernelArray.Of(r.ReadFlattened()), sData = singularValues.GetDataArray();
-                    for (int i = 0; i < 4; i++) sData[i] = Math.Abs(rData[i * 5]);
-                    return ((Tensor<T>)(object)solution, (Tensor<T>)(object)residuals,
-                        rankResult, (Tensor<T>)(object)singularValues);
-                }
+                var rank = Tensor<int>.CreateDefault(info.Shape.ToArray(), a.Shape[a.Rank - 1]);
+                return ((Tensor<T>)(object)solution, new Tensor<T>(new[] { 0 }), rank, new Tensor<T>(new[] { 0 }));
             }
         }
-        return LinearSolvers.Lstsq(a, b, rcond, driver);
+
+        return LeastSquares.Solve(a, b, rcond, driver);
     }
 
     // ═══════════════════════════════════════════════════════════════════════

@@ -234,7 +234,7 @@ internal static class JacobiSvd
     /// Within a block only the pivot column and pivot row are updated; f collects the products with the
     /// reflectors, so the rest of the matrix is updated once per block.
     /// </remarks>
-    private static int PivotedQr(double[] a, int m, int n, double[] tau, int[] permutation)
+    internal static int PivotedQr(double[] a, int m, int n, double[] tau, int[] permutation)
     {
         var norms = new double[n];
         var reference = new double[n];
