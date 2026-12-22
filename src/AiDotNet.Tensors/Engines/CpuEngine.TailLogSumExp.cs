@@ -32,7 +32,7 @@ public partial class CpuEngine
         var result = new Tensor<T>(new[] { rows, 1 });
         var x = ReadableBacking(lsm, out int xOff);
         var ids = ReadableBacking(idx, out int idOff);
-        var outArr = result.GetDataArray();
+        var outArr = result.GetDataArrayForWrite();
         if (typeof(T) == typeof(float))
             TailLogSumExpRowsFloat((float[])(object)x, xOff, ids, idOff, (float[])(object)outArr, rows, cols, k);
         else

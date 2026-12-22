@@ -93,13 +93,13 @@ public partial class CpuEngine
             RgLruForwardDouble(
                 (double[])(object)value.GetDataArray()!, (double[])(object)recGate.GetDataArray()!,
                 (double[])(object)inpGate.GetDataArray()!, (double[])(object)decay.GetDataArray()!,
-                (double[])(object)output.GetDataArray()!, batch, seqLen, recDim);
+                (double[])(object)output.GetDataArrayForWrite(), batch, seqLen, recDim);
         }
         else
         {
             RgLruForwardGeneric<T>(
                 value.GetDataArray()!, recGate.GetDataArray()!, inpGate.GetDataArray()!,
-                decay.GetDataArray()!, output.GetDataArray()!, batch, seqLen, recDim);
+                decay.GetDataArray(), output.GetDataArrayForWrite(), batch, seqLen, recDim);
         }
 
         if (DifferentiableOps.IsRecording<T>())

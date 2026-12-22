@@ -56,7 +56,7 @@ public partial class CpuEngine
         var output = new Tensor<T>(new[] { m, n });   // zero-initialized: rows past the last offset stay zero
         if (output.Length > 0)
         {
-            var y = output.GetDataArray();
+            var y = output.GetDataArrayForWrite();
             if (k > 0)
             {
                 var x = HostArray(a, out int aOff);
@@ -93,7 +93,7 @@ public partial class CpuEngine
         {
             var x = HostArray(a, out int aOff);
             var y = HostArray(c, out int cOff);
-            GroupedWeightGradHost(x, aOff, y, cOff, output.GetDataArray(), ends, k, n);
+            GroupedWeightGradHost(x, aOff, y, cOff, output.GetDataArrayForWrite(), ends, k, n);
         }
         RecordGroupedWeightGrad(output, a, c, ends);
         return output;

@@ -45,7 +45,7 @@ public partial class CpuEngine
         {
             var x = HostArray(input, out int xOff);
             var w = HostArray(kernel, out int wOff);
-            CausalConvForwardHost(x, xOff, w, wOff, output.GetDataArray(), rows, seqLen, channels, taps);
+            CausalConvForwardHost(x, xOff, w, wOff, output.GetDataArrayForWrite(), rows, seqLen, channels, taps);
         }
         DifferentiableOps.RecordBinary("CausalDepthwiseConv1D", output, input, kernel, CausalDepthwiseConv1DBackward<T>);
         return output;
@@ -61,7 +61,7 @@ public partial class CpuEngine
         {
             var g = HostArray(gradOutput, out int gOff);
             var w = HostArray(kernel, out int wOff);
-            CausalConvBackwardInputHost(g, gOff, w, wOff, gradInput.GetDataArray(), rows, seqLen, channels, taps);
+            CausalConvBackwardInputHost(g, gOff, w, wOff, gradInput.GetDataArrayForWrite(), rows, seqLen, channels, taps);
         }
         return gradInput;
     }
@@ -83,7 +83,7 @@ public partial class CpuEngine
         {
             var g = HostArray(gradOutput, out int gOff);
             var x = HostArray(input, out int xOff);
-            CausalConvBackwardKernelHost(g, gOff, x, xOff, gradKernel.GetDataArray(), rows, seqLen, channels, taps);
+            CausalConvBackwardKernelHost(g, gOff, x, xOff, gradKernel.GetDataArrayForWrite(), rows, seqLen, channels, taps);
         }
         return gradKernel;
     }

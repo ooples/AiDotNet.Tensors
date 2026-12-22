@@ -7353,6 +7353,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (rawArr is not null) Helpers.HostSync.Remove(rawArr);
 
         destinationArray = destination.GetLiveBackingArrayOrNull()!;
+        if (destinationArray is not null) Simd.SimdGemm.NoteArrayWritten(destinationArray); // the caller fills it
         return destinationArray is not null;
     }
 
@@ -24600,7 +24601,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // We will download to keep consistency for now, or assume layer manages it.
         // Given UpdateParameters returns void, we should update the CPU tensor too.
 
-        backend.DownloadBuffer(weightsBuffer.Buffer, DirectGpuEngine.ToFloatArray(weights.GetDataArray()));
+        backend.DownloadBuffer(weightsBuffer.Buffer, DirectGpuEngine.ToFloatArray(weights.GetDataArrayForWrite()));
     }
 
     #endregion

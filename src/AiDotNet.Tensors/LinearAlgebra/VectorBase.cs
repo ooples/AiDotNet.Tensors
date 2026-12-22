@@ -128,7 +128,8 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
     internal void SyncHostFromDevice()
     {
         if (!Helpers.HostSync.AnyExists) return;
-        ((Helpers.IHostSyncOwner)this).FindHostSync()?.MakeHostCurrent();
+        // A download rewrites the host elements: a form derived from the previous ones is stale.
+        if (((Helpers.IHostSyncOwner)this).FindHostSync()?.MakeHostCurrent() == true) NoteDerivedCacheWrite();
     }
 
     /// <inheritdoc/>
@@ -173,6 +174,7 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
     /// <summary>Runs the write notification, if any, after a write that bypasses this class's write paths.</summary>
     private protected void NotifyWritten()
     {
+        NoteDerivedCacheWrite();
         if (_onWrite is not null)
         {
             _onWrite.Invoke();
@@ -185,6 +187,24 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
             TensorStorage<T>.InvalidateExternalArrayEpoch(array);
         }
     }
+
+    /// <summary>
+    /// Invalidates CPU caches of forms derived from the backing array (transposed convolution kernels, packed GEMM
+    /// panels), which are keyed by its identity. Every accessor that hands the elements out writable calls it, so a
+    /// write through a raw array, span or memory is seen like an in-place op. One read while no such cache exists.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void NoteDerivedCacheWrite()
+    {
+        if (Engines.Simd.SimdGemm.VersionEntriesCreated != 0) NoteDerivedCacheWriteSlow();
+    }
+
+    private void NoteDerivedCacheWriteSlow()
+    {
+        if (TryGetBackingArrayIdentity(out var array, out _) && array is not null)
+            Engines.Simd.SimdGemm.NoteArrayWritten(array);
+    }
+
     /// <summary>
     /// Runs the write notification after a write through a span from <see cref="LeaseWritable"/>, whose acquisition
     /// notifies before the write: a reader between the two would cache the old elements under the new version.
@@ -600,6 +620,7 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
         _beforeWriteOwner?.EnsureDataVectorWriteAllowed();
         _onWrite?.Invoke();
         EnsureMaterialized();
+        NoteDerivedCacheWrite();
         return _memory.Span;
     }
 
@@ -677,6 +698,7 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
     {
         ResultOwner?.MarkEscaped(); // raw access: see AsSpan
         _beforeWriteOwner?.EnsureDataVectorWriteAllowed();
+        NoteDerivedCacheWrite();
         return TryGetBackingArraySegmentForReadOnlyAccess(out array, out offset);
     }
 
@@ -755,6 +777,7 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
 
         // One sync for every shape of backing (whole array, offset-0 segment, or an offset segment copied below).
         SyncHostFromDevice();
+        NoteDerivedCacheWrite();
         if (_cachedArray is not null)
             return _cachedArray;
 
@@ -880,6 +903,7 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
         _beforeWriteOwner?.EnsureDataVectorWriteAllowed();
         _onWrite?.Invoke();
         EnsureMaterialized();
+        NoteDerivedCacheWrite();
         return _memory;
     }
 
@@ -892,6 +916,7 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
         _beforeWriteOwner?.EnsureDataVectorWriteAllowed();
         _onWrite?.Invoke();
         EnsureMaterialized();
+        NoteDerivedCacheWrite();
         return _memory;
     }
 

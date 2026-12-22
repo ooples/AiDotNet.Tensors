@@ -108,14 +108,14 @@ public partial class CpuEngine
             AbcForwardDouble(
                 (double[])(object)qProj.GetDataArray()!, (double[])(object)kProj.GetDataArray()!,
                 (double[])(object)vProj.GetDataArray()!, (double[])(object)forgetGate.GetDataArray()!,
-                (double[])(object)slotKeys.GetDataArray()!, (double[])(object)output.GetDataArray()!,
+                (double[])(object)slotKeys.GetDataArray(), (double[])(object)output.GetDataArrayForWrite(),
                 batch, seqLen, modelDim, numHeads, headDim, numSlots, slotInitScale);
         }
         else
         {
             AbcForwardGeneric<T>(
                 qProj.GetDataArray()!, kProj.GetDataArray()!, vProj.GetDataArray()!,
-                forgetGate.GetDataArray()!, slotKeys.GetDataArray()!, output.GetDataArray()!,
+                forgetGate.GetDataArray(), slotKeys.GetDataArray(), output.GetDataArrayForWrite(),
                 batch, seqLen, modelDim, numHeads, headDim, numSlots, slotInitScale);
         }
 

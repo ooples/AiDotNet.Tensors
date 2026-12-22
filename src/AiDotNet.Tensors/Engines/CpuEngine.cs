@@ -10318,7 +10318,7 @@ public partial class CpuEngine : ITensorLevelEngine
             var dstF = (Tensor<float>)(object)result;
             dstF.Layout = LinearAlgebra.TensorLayout.Nchwc8;
             Simd.NchwcPool.MaxPoolNchwc8(
-                srcF.GetDataArray(), dstF.GetDataArray(),
+                srcF.GetDataArray(), dstF.GetDataArrayForWrite(),
                 batch, channels, height, width, outputHeight, outputWidth,
                 poolSize, poolSize, stride, stride, padding, padding);
             return result;
@@ -10508,7 +10508,7 @@ public partial class CpuEngine : ITensorLevelEngine
             var dstF = (Tensor<float>)(object)output;
             dstF.Layout = LinearAlgebra.TensorLayout.Nchwc8;
             Simd.NchwcPool.MaxPoolNchwc8(
-                srcF.GetDataArray(), dstF.GetDataArray(),
+                srcF.GetDataArray(), dstF.GetDataArrayForWrite(),
                 batch, channels, height, width, outputHeight, outputWidth,
                 poolSize, poolSize, stride, stride, padding, padding);
             return;
@@ -10632,7 +10632,7 @@ public partial class CpuEngine : ITensorLevelEngine
             var dstF = (Tensor<float>)(object)output;
             dstF.Layout = LinearAlgebra.TensorLayout.Nchwc8;
             Simd.NchwcPool.AvgPoolNchwc8(
-                srcF.GetDataArray(), dstF.GetDataArray(),
+                srcF.GetDataArray(), dstF.GetDataArrayForWrite(),
                 batch, channels, height, width, outputHeight, outputWidth,
                 poolSize, poolSize, stride, stride, padding, padding,
                 countIncludePad: countIncludePad);
@@ -11623,7 +11623,7 @@ public partial class CpuEngine : ITensorLevelEngine
             && UseBatchedConvForward(batch, inChannels, kernelHeight, kernelWidth, strideH, strideW, outputHeight, outputWidth, outChannels))
         {
             Conv2DForwardBatchedFloat(
-                inputData ?? ReadOnlyKernelArray.Of(input.ReadRealized()), kernelData ?? ReadOnlyKernelArray.Of(kernel.ReadRealized()), outputData ?? output.GetDataArray(),
+                inputData ?? ReadOnlyKernelArray.Of(input.ReadRealized()), kernelData ?? ReadOnlyKernelArray.Of(kernel.ReadRealized()), outputData ?? output.GetDataArrayForWrite(),
                 batch, inChannels, height, width, outChannels, kernelHeight, kernelWidth,
                 strideH, strideW, padH, padW, dilationH, dilationW, outputHeight, outputWidth);
             return;
@@ -11644,7 +11644,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         var im2colInput = inputData ?? ReadOnlyKernelArray.Of(input.ReadRealized());
         var im2colKernel = kernelData ?? ReadOnlyKernelArray.Of(kernel.ReadRealized());
-        outputData ??= output.GetDataArray();
+        outputData ??= output.GetDataArrayForWrite();
         Conv2DIm2colGemm(
             im2colInput, im2colKernel, outputData,
             batch, inChannels, height, width,
@@ -20052,7 +20052,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (input == null) throw new ArgumentNullException(nameof(input));
         if (kernel == null) throw new ArgumentNullException(nameof(kernel));
         ValidateDepthwiseGeometry(input._shape, kernel._shape, output._shape, stride, padding, nameof(output));
-        DepthwiseConv2DComputeIntoOutput(input, kernel, stride, padding, output.GetDataArray());
+        DepthwiseConv2DComputeIntoOutput(input, kernel, stride, padding, output.GetDataArrayForWrite());
     }
 
     /// <summary>
@@ -20146,7 +20146,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (typeof(T) == typeof(float))
         {
             dwConvResult = TensorAllocator.RentUninitialized<T>(outputShape0);
-            DepthwiseConv2DComputeIntoOutput(input, kernel, stride, padding, dwConvResult.GetDataArray());
+            DepthwiseConv2DComputeIntoOutput(input, kernel, stride, padding, dwConvResult.GetDataArrayForWrite());
         }
         else
         {
@@ -42128,6 +42128,7 @@ public partial class CpuEngine : ITensorLevelEngine
         int totalElements = destination.Length;
 
         var liveBacking = destination.GetLiveBackingArrayOrNull();
+        if (liveBacking is not null) Simd.SimdGemm.NoteArrayWritten(liveBacking); // filled directly below
         if (liveBacking is not null && totalElements > ParallelThreshold)
         {
             FillRandomNormalArray(liveBacking, totalElements, numOps, meanD, stdD);
@@ -42208,6 +42209,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var random = RandomHelper.ThreadSafeRandom;
 
         var liveBacking = destination.GetLiveBackingArrayOrNull();
+        if (liveBacking is not null) Simd.SimdGemm.NoteArrayWritten(liveBacking); // filled directly below
         if (liveBacking is not null && totalElements > 10000)
         {
             // Chunk-based parallel fill. Each chunk gets a deterministic
@@ -47467,8 +47469,8 @@ public partial class CpuEngine : ITensorLevelEngine
         // generic contract is arbitrary length, so every row takes the exact n-point transform (Bluestein when needed).
         var outputReal = new Tensor<float>(componentShape);
         var outputImaginary = new Tensor<float>(componentShape);
-        float[] rowReal = outputReal.GetDataArray();
-        float[] rowImaginary = outputImaginary.GetDataArray();
+        float[] rowReal = outputReal.GetDataArrayForWrite();
+        float[] rowImaginary = outputImaginary.GetDataArrayForWrite();
         float scale = inverse ? 1f / n : 1f;
         for (int row = 0; row < real.Length / n; row++)
         {
@@ -51309,7 +51311,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 var srcF = (Tensor<float>)(object)input;
                 var dstF = (Tensor<float>)(object)output;
-                Simd.NchwcPool.GlobalAvgPoolNchwc8(srcF.GetDataArray(), dstF.GetDataArray(),
+                Simd.NchwcPool.GlobalAvgPoolNchwc8(srcF.GetDataArray(), dstF.GetDataArrayForWrite(),
                     batch, channels, inHeight, inWidth);
                 dstF.Layout = LinearAlgebra.TensorLayout.Nchw;
                 return;

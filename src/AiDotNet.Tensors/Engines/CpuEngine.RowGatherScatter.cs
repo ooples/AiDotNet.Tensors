@@ -20,7 +20,7 @@ public partial class CpuEngine
         {
             using var source = table.Lease();
             var src = source.Span;
-            var dst = result.GetDataArray().AsSpan();
+            var dst = result.GetDataArrayForWrite().AsSpan();
             for (int k = 0; k < ids.Length; k++)
             {
                 long row = ids[k];

@@ -32,7 +32,7 @@ public partial class CpuEngine
         unsafe
         {
             fixed (byte* p = data)
-                DecodeBytesInto(result.GetDataArray(), (IntPtr)p, count, sourceType, littleEndian);
+                DecodeBytesInto(result.GetDataArrayForWrite(), (IntPtr)p, count, sourceType, littleEndian);
         }
         return result;
     }
@@ -248,7 +248,7 @@ public partial class CpuEngine
         int count = ValidateParseShape(tokens.Count, shape);
         var result = new Tensor<T>((int[])shape.Clone());
         if (count == 0) return result;
-        var destination = result.GetDataArray();
+        var destination = result.GetDataArrayForWrite();
         int chunks = (count + DataOpChunk - 1) / DataOpChunk;
         CpuParallelSettings.ParallelForOrSerial(0, chunks, (long)count * 32, chunk =>
         {
@@ -273,7 +273,7 @@ public partial class CpuEngine
             int count = ValidateParseShape(fields, shape);
             var result = new Tensor<T>((int[])shape.Clone());
             if (count == 0) return result;
-            var destination = result.GetDataArray();
+            var destination = result.GetDataArrayForWrite();
             int fastMask = NumericTextFastPath.StyleMask(styles, provider);
             unsafe
             {
@@ -441,7 +441,7 @@ public partial class CpuEngine
         if (shape is null) throw new ArgumentNullException(nameof(shape));
         ElementCountOf(shape);
         var result = new Tensor<T>((int[])shape.Clone());
-        FillUniformFromGenerator(generator, result.GetDataArray().AsSpan(0, result.Length), min, max);
+        FillUniformFromGenerator(generator, result.GetDataArrayForWrite().AsSpan(0, result.Length), min, max);
         return result;
     }
 
