@@ -101,24 +101,20 @@ public static class SpecialFunctions
     /// <summary>Complementary error function erfc(x) = 1 − erf(x), computed directly.</summary>
     public static float Erfc(float x) => (float)ErrorFunction.Erfc(x);
 
-    /// <summary>Inverse error function erf⁻¹(p) for p ∈ (-1, 1). Winitzki rational approximation.</summary>
-    public static float ErfInv(float p)
-    {
-        if (p <= -1f) return float.NegativeInfinity;
-        if (p >= 1f) return float.PositiveInfinity;
-        float ln1mp2 = MathF.Log(1f - p * p);
-        float a = 0.147f;
-        float twoOverPiA = 2f / (MathF.PI * a);
-        float term = twoOverPiA + ln1mp2 * 0.5f;
-        float sign = p < 0 ? -1f : 1f;
-        return sign * MathF.Sqrt(MathF.Sqrt(term * term - ln1mp2 / a) - term);
-    }
+    /// <summary>
+    /// Inverse error function erf⁻¹(p), evaluated in double precision (Wichura's AS 241) and rounded to float.
+    /// ±∞ at ±1 and NaN outside [-1, 1], as torch.erfinv.
+    /// </summary>
+    public static float ErfInv(float p) => (float)AiDotNet.Tensors.Helpers.SpecialFunctions.ErfInv(p);
 
-    /// <summary>Standard-normal CDF Φ(x).</summary>
-    public static float NormalCdf(float x) => 0.5f * (1f + Erf(x * 0.70710678f));
+    /// <summary>Standard-normal CDF Φ(x), accurate in both tails.</summary>
+    public static float NormalCdf(float x) => (float)AiDotNet.Tensors.Helpers.SpecialFunctions.Ndtr(x);
 
-    /// <summary>Standard-normal inverse CDF Φ⁻¹(p) for p ∈ (0, 1).</summary>
-    public static float NormalIcdf(float p) => 1.41421356f * ErfInv(2f * p - 1f);
+    /// <summary>
+    /// Standard-normal inverse CDF Φ⁻¹(p), evaluated in double precision (Wichura's AS 241) and rounded to float.
+    /// ∓∞ at 0 and 1 and NaN outside [0, 1].
+    /// </summary>
+    public static float NormalIcdf(float p) => (float)AiDotNet.Tensors.Helpers.SpecialFunctions.Ndtri(p);
 
     /// <summary>Regularised lower incomplete gamma P(s, x). Series + continued-fraction switching.</summary>
     public static float GammaP(float s, float x)
