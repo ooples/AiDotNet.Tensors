@@ -25829,7 +25829,9 @@ public partial class CpuEngine : ITensorLevelEngine
             }
         });
 
-        DifferentiableOps.RecordBinary("LocallyConnectedConv2D", result, inputOrig, weightsOrig, BackwardFunctions<T>.LocallyConnectedConv2DBackward, new object[] { stride });
+        DifferentiableOps.RecordIfActive("LocallyConnectedConv2D", result,
+            bias is null ? new[] { inputOrig, weightsOrig } : new[] { inputOrig, weightsOrig, bias },
+            BackwardFunctions<T>.LocallyConnectedConv2DBackward, new object[] { stride });
         { var ca = input; var cb = weights; var cc = bias; var cs = stride; AutoTracer.RecordOp("LocallyConnectedConv2D", result, eng => eng.LocallyConnectedConv2D(ca, cb, cc, cs)); }
         return result;
     }
@@ -47359,7 +47361,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
         TensorArena.Current?.PinExistingTensor(tensor);
         tensor._isTrainedParameter = role is PersistentTensorRole.Weights or PersistentTensorRole.Biases
-            or PersistentTensorRole.NormalizationParams or PersistentTensorRole.Embeddings;
+            or PersistentTensorRole.NormalizationParams or PersistentTensorRole.Embeddings or PersistentTensorRole.ScaleParameters;
     }
 
     /// <inheritdoc/>

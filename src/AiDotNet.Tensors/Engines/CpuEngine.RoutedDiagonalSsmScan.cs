@@ -45,7 +45,7 @@ public partial class CpuEngine
         var output = new Tensor<T>(new[] { batch, time, experts, model });
         RoutedDiagonalSsmForwardCore(
             input.GetDataArray()!, activeMask.GetDataArray()!, transition.GetDataArray()!,
-            inputMap.GetDataArray(), outputMap.GetDataArrayForWrite(), skip.GetDataArrayForWrite(),
+            inputMap.GetDataArray(), outputMap.GetDataArray(), skip.GetDataArray(),
             output.GetDataArrayForWrite(), batch, time, model, experts, state, null);
         if (DifferentiableOps.IsRecording<T>())
         {
@@ -173,14 +173,14 @@ public partial class CpuEngine
             Array.Clear(trajectory, 0, trajLen);
             RoutedDiagonalSsmForwardCore(
                 input.GetDataArray(), mask.GetDataArray(), transition.GetDataArray(),
-                inputMap.GetDataArray(), outputMap.GetDataArrayForWrite(), skip.GetDataArrayForWrite(),
+                inputMap.GetDataArray(), outputMap.GetDataArray(), skip.GetDataArray(),
                 // The backward replays the forward only to rebuild `trajectory`; the
                 // outputs are discarded, so do not allocate a batch*time*experts*model
                 // array to throw away.
                 null, batch, time, model, experts, state, trajectory);
             RoutedDiagonalSsmBackwardCore(
                 gradOutput.GetDataArray(), input.GetDataArray(), mask.GetDataArray(), transition.GetDataArray(),
-                inputMap.GetDataArray(), outputMap.GetDataArrayForWrite(), skip.GetDataArrayForWrite(), trajectory,
+                inputMap.GetDataArray(), outputMap.GetDataArray(), skip.GetDataArray(), trajectory,
                 dx.GetDataArray(), dm.GetDataArray(), da.GetDataArray(), db.GetDataArray(), dc.GetDataArray(), dd.GetDataArray(),
                 batch, time, model, experts, state);
         }

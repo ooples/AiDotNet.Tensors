@@ -8341,6 +8341,12 @@ internal static partial class BackwardFunctions<T>
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
         var stride = (int[])savedState[0];
+        if (inputs.Length > 2 && DifferentiableOps.IsGradientRequired(inputs[2])) // one bias per output channel
+        {
+            var biasGrad = engine.ReduceSum(gradOutput, new[] { 0, 2, 3 });
+            if (inputs[2].Rank != 1) biasGrad = engine.Reshape(biasGrad, inputs[2]._shape);
+            DifferentiableOps.AccumulateGrad(grads, inputs[2], biasGrad, engine);
+        }
         if (CreatesGraph && LocallyConnectedConv2DBackwardCreateGraph(gradOutput, inputs, output, savedState, engine, grads, stride))
             return;
         var inputGrad = engine.LocallyConnectedConv2DBackwardInput(gradOutput, inputs[1], inputs[0]._shape, stride);
@@ -8358,7 +8364,9 @@ internal static partial class BackwardFunctions<T>
             IEngine engine,
             Dictionary<Tensor<T>, Tensor<T>> grads,
             int[] stride)
-        => TryMultilinearBackward("LocallyConnectedConv2D", LocallyConnectedConv2DBackward, gradOutput, inputs, output, savedState, engine, grads,
+        // Without the bias: the op is a product of the first two inputs only.
+        => TryMultilinearBackward("LocallyConnectedConv2D", LocallyConnectedConv2DBackward, gradOutput,
+            new[] { inputs[0], inputs[1] }, output, savedState, engine, grads,
             (e, x) => e.LocallyConnectedConv2D(x[0], x[1], null, stride));
 
     /// <summary>RBFKernel backward via engine</summary>

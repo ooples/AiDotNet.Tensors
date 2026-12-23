@@ -63,7 +63,7 @@ public partial class CpuEngine
         ComplexDiagonalSsmScanForwardCore(
             input.GetDataArray()!, transitionReal.GetDataArray()!, transitionImag.GetDataArray()!,
             inputMapReal.GetDataArray()!, inputMapImag.GetDataArray()!,
-            outputMapReal.GetDataArrayForWrite(), outputMapImag.GetDataArrayForWrite(), skip.GetDataArrayForWrite(),
+            outputMapReal.GetDataArray(), outputMapImag.GetDataArray(), skip.GetDataArray(),
             output.GetDataArrayForWrite(), batch, time, groups, width, state);
 
         if (DifferentiableOps.IsRecording<T>())

@@ -14146,8 +14146,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 // RECORD, and keep the GPU result. Returning raw left this op off the
                 // tape, so the forward stayed correct and neither the input nor the
                 // per-location weights received gradient. Mirrors the CpuEngine call.
-                Autodiff.DifferentiableOps.RecordBinary(
-                    "LocallyConnectedConv2D", result, input, weights,
+                Autodiff.DifferentiableOps.RecordIfActive(
+                    "LocallyConnectedConv2D", result,
+                    bias is null ? new[] { input, weights } : new[] { input, weights, bias },
                     Autodiff.BackwardFunctions<T>.LocallyConnectedConv2DBackward,
                     new object[] { stride });
                 return result;
@@ -21655,7 +21656,6 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>Result tensor with bias added and dropout applied.</returns>
     public Tensor<T> FusedBiasDropout<T>(Tensor<T> input, Tensor<T> bias, double dropoutRate, bool training, out Tensor<T> mask)
     {
-        ThrowIfDoubleHasNoCpuVersion<T>(nameof(FusedBiasDropout));
         using var __gpuOp = EnterGpuOp();
         if (input.Shape._dims.Length == 0)
             throw new ArgumentException("Input tensor must have at least one dimension.", nameof(input));
@@ -21666,7 +21666,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (dropoutRate < 0.0 || dropoutRate >= 1.0)
             throw new ArgumentOutOfRangeException(nameof(dropoutRate), dropoutRate, "Dropout rate must be in [0, 1).");
 
-        if (!TryGetBackend(out var backend))
+        // The kernel computes in single precision, so a preserved double takes the CPU version too.
+        if (RefusesDoubleNarrowing<T>() || !TryGetBackend(out var backend))
         {
             // No GPU — fall back to CPU: add bias element-wise then dropout
             return CpuFallbackBiasDropout(input, bias, dropoutRate, training, out mask);

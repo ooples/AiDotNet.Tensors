@@ -384,7 +384,7 @@ public partial class DifferentiableOpsGradCheckSweep
         // ("Calculated output dimensions (2x2) do not match weights dimensions (3x2)"). A 4x4 input
         // with a 3x3 kernel at stride 1 gives outH = outW = 2.
         ["LocallyConnectedConv2D"] = r => [SafeTensor([1, 2, 4, 4], r), SafeTensor([2, 2, 3, 2, 3, 3], r),
-                                           null!, new[] { 1, 1 }],
+                                           SafeTensor([3], r), new[] { 1, 1 }],
         // Trilinear: grid is [D, H, W, C] and positions are [N, 3].
         ["TensorTrilinearInterpolate"] = r => [SafeTensor([2, 2, 2, 1], r), TrilinearPositions()],
         // IndexPut takes ONE index tensor PER DIMENSION (indices.Length == rank), so a rank-2 target
