@@ -109,7 +109,7 @@ public sealed class AutotuneCacheLongPathTests : IDisposable
     [InlineData("/var/cache")]
     public void CacheSubPath_KeepsPathCombineSemanticsForTheRoot(string root)
     {
-        // A drive-relative root ("C:") must stay beneath that drive's current directory, as Path.Combine had it.
+        // Follow this runtime's Path.Combine rules, including for a bare drive ("C:").
         Assert.Equal(Path.Combine(root, "fp", "entry.json"), AutotuneCache.CacheSubPath(root, "fp", "entry.json"));
     }
 
