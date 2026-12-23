@@ -162,6 +162,18 @@ internal interface IGraphStepIo : IDisposable
     void CaptureGlobalNormClip(float maxNorm, Gpu.NonFiniteGradientPolicy policy);
 
     /// <summary>
+    /// Allocates, before the capture, the scratch of a <see cref="Compilation.GradientClipKind.NormPerTensor"/> clip.
+    /// Requires <see cref="PrepareOptimizer"/>.
+    /// </summary>
+    void PrepareTensorNormClip();
+
+    /// <summary>
+    /// Records, inside the capture and ahead of the update, the clip of each gradient <see cref="PrepareOptimizer"/> named
+    /// on its own: every tensor by its norm, or every element. NaN and infinite elements stay as they are.
+    /// </summary>
+    void CaptureGradientClip(Compilation.GradientClipKind kind, double limit);
+
+    /// <summary>
     /// Records, inside the capture and ahead of the update, a gate: when <paramref name="flag"/>'s first float is nonzero
     /// at replay time the step's update is discarded, as for non-finite gradients (the applied count does not advance
     /// and the replay's sum of squares reads non-finite). Requires <see cref="PrepareOptimizer"/>.

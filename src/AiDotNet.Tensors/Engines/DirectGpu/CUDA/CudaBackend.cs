@@ -21457,6 +21457,10 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                 _normPartials = null;
                 _normTicket?.Dispose();
                 _normTicket = null;
+                _tensorNormPartials?.Dispose();
+                _tensorNormPartials = null;
+                _tensorClipScales?.Dispose();
+                _tensorClipScales = null;
             }
             lock (_adamTableSync)
             {
