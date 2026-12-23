@@ -15,6 +15,42 @@ public class LinalgEdgeCaseTests
     private static IEngine Engine => AiDotNetEngine.Current;
 
     [Fact]
+    public void Eigh_NegligibleCouplingsIsolateASmallBlockAtTheDividePoint()
+    {
+        const int n = 48;
+        var a = new double[n * n];
+        for (int i = 0; i < n; i++)
+        {
+            a[i * n + i] = i == 23 || i == 24 ? 2e-300 : 1e-140;
+            if (i + 1 < n)
+                a[i * n + i + 1] = a[(i + 1) * n + i] = i == 23 ? 1e-300 : 1e-310;
+        }
+        var values = HouseholderEigen.Eigh(a, n).Values;
+        Assert.InRange(values[0] / 1e-300, 1 - 1e-12, 1 + 1e-12);
+        Assert.InRange(values[1] / 3e-300, 1 - 1e-12, 1 + 1e-12);
+    }
+
+    [Fact]
+    public void Svd_PreservesSmallRowWhenReflectorTailWouldUnderflow()
+    {
+        // Column major. The product of the two singular values is the absolute determinant.
+        var s = JacobiSvd.Compute(new[] { 1e300, 1e-25, 1e300, 0.0 }, 2, 2, full: false).S;
+        Assert.InRange(s[0] / (Math.Sqrt(2) * 1e300), 1 - 1e-12, 1 + 1e-12);
+        Assert.InRange(s[1] / (1e-25 / Math.Sqrt(2)), 1 - 1e-12, 1 + 1e-12);
+    }
+
+    [Fact]
+    public void MatrixExp_RetainsDirectionScaleThroughSquaringWithoutBalancing()
+    {
+        double tiny = Math.Pow(2, -1040);
+        var a = new[] { 700.0, 0, 0, 700.0 };
+        var direction = new[] { 1.0, 0, 0, tiny };
+        var derivative = MatrixExponential.Compute(a, 2, direction).Derivative!;
+        Assert.InRange(derivative[0] / Math.Exp(700), 1 - 1e-11, 1 + 1e-11);
+        Assert.InRange(derivative[3] / (Math.Exp(700) * tiny), 1 - 1e-11, 1 + 1e-11);
+    }
+
+    [Fact]
     public void Svd_OfAnEmptyMatrix_CanBeTraced()
     {
         var empty = new Tensor<double>(new[] { 0, 3 });

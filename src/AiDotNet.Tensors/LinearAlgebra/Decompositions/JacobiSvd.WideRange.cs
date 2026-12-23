@@ -9,11 +9,11 @@ namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
 internal static partial class JacobiSvd
 {
     private const double TwoTo500 = 3.273390607896142e150;
-    private const double TwoTo600 = 4.149515568880993e180;
 
-    // Scaled to a largest entry of 2^180, numbers down to about 2^-1110 of it survive. The limit of 2^-1100 is no double, so
-    // it is split between the two sides.
-    private static bool NeedsWideRange(double smallest, double largest) => smallest * TwoTo500 < largest / TwoTo600;
+    // Scaling the matrix cannot change the ratio in a Householder tail. Below
+    // 2^-1000 use wide arithmetic to keep the division by |alpha| + norm normal,
+    // including the extra factor of up to 2 * sqrt(m) in the denominator.
+    private static bool NeedsWideRange(double smallest, double largest) => smallest * TwoTo500 < largest / TwoTo500;
 
     private static (double[] U, double[] S, double[] V) ComputeWide(double[] a, int m, int n, int uColumns)
     {

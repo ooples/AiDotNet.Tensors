@@ -145,8 +145,10 @@ internal static class MatrixExponential
             Solve(lu, pivots, derivative, n);
         }
 
-        if (balance is not null)
-            return SquareBalanced(value, derivative, n, squarings, balance, directionPower);
+        // A scaled direction can overflow or underflow during squaring even
+        // when the final derivative is finite and no similarity was needed.
+        if (balance is not null || directionPower != 0)
+            return SquareBalanced(value, derivative, n, squarings, balance ?? new int[n], directionPower);
 
         for (int s = 0; s < squarings; s++)
         {
@@ -154,7 +156,6 @@ internal static class MatrixExponential
             value = Times(value, value, n);
         }
 
-        for (int i = 0; i < derivative?.Length; i++) derivative[i] = Shift(derivative[i], directionPower);
         return (value, derivative);
     }
 

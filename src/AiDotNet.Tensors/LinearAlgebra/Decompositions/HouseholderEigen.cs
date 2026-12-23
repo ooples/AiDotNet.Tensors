@@ -80,10 +80,10 @@ internal static class HouseholderEigen
 
         double[] vectors;
         // The secular solver compares the diagonal to unit-vector components during
-        // deflation, so its tridiagonal input must be normalized. An exact split can
-        // separate blocks of unrelated scale. QL handles those at their own scale.
+        // deflation, so its tridiagonal input must be normalized. Even a nonzero
+        // coupling can separate blocks that QL must solve at their own scales.
         double normalizer = largest / scale;
-        if (n >= DivideOrder && Array.IndexOf(e, 0.0, 0, n - 1) < 0
+        if (n >= DivideOrder && !HasLocalSplit(d, e)
             && CanNormalize(d, normalizer) && CanNormalize(e, normalizer))
         {
             Divide(d, normalizer);
@@ -105,6 +105,16 @@ internal static class HouseholderEigen
         // Reflector k acts on rows k+1..n-1 and is stored below the subdiagonal of column k.
         ApplyReflectors(a, n, 1, tau, n - 2, vectors, n, n);
         return (d, vectors);
+    }
+
+    private static double LocalTolerance(double[] d, int i)
+        => Epsilon * (Math.Abs(d[i]) + Math.Abs(d[i + 1]));
+
+    private static bool HasLocalSplit(double[] d, double[] e)
+    {
+        for (int i = 0; i < d.Length - 1; i++)
+            if (Math.Abs(e[i]) <= LocalTolerance(d, i)) return true;
+        return false;
     }
 
     private static bool IsTridiagonal(double[] a, int n)
@@ -291,7 +301,7 @@ internal static class HouseholderEigen
                 double negligible = sweep < LocalSweeps ? 0.0 : Epsilon * largest;
                 int m = l;
                 while (m < n - 1
-                    && Math.Abs(e[m]) > negligible + Epsilon * (Math.Abs(d[m]) + Math.Abs(d[m + 1])))
+                    && Math.Abs(e[m]) > negligible + LocalTolerance(d, m))
                 {
                     m++;
                 }
