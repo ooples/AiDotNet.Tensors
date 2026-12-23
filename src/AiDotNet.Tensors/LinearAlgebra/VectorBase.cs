@@ -40,6 +40,10 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
     // has nothing to invalidate while the count stays there. Back to 0 whenever the array changes.
     private long _noVersionEntryAsOf;
 
+    // Built over memory without an array. Version entries and external epochs belong to arrays, so an element write only
+    // has the notification to run. Read only while _cachedArray is null: an array installed later sets that.
+    private readonly bool _overNativeMemory;
+
     /// <summary>
     /// The logical length of this vector. For GPU-resident vectors where _memory is empty,
     /// this stores the actual element count. For CPU-backed vectors, equals _memory.Length.
@@ -388,10 +392,13 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
         _logicalLength = memory.Length;
         // A zero-copy wrap of a tracked result's array (of any type, at any offset) shares that result's owner.
         ResultOwner = Helpers.ResultBufferTracker.Find((ReadOnlyMemory<T>)memory);
-        if (MemoryMarshal.TryGetArray((ReadOnlyMemory<T>)memory, out var segment)
-            && segment.Array is not null && segment.Offset == 0)
+        if (MemoryMarshal.TryGetArray((ReadOnlyMemory<T>)memory, out var segment) && segment.Array is not null)
         {
-            _cachedArray = segment.Array;
+            if (segment.Offset == 0) _cachedArray = segment.Array;
+        }
+        else
+        {
+            _overNativeMemory = true;
         }
     }
 
@@ -538,6 +545,12 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
             ValidateIndex(index);
             _beforeWriteOwner?.EnsureDataVectorWriteAllowed();
             EnsureMaterialized();
+            if (_cachedArray is null && _overNativeMemory)
+            {
+                _memory.Span[index] = value;
+                _onWrite?.Invoke();
+                return;
+            }
             StoreElement(index, value);
             NotifyWritten();
         }

@@ -982,6 +982,45 @@ public class CompiledPlanFollowsWeightsTests
         }
     }
 
+    /// <summary>A vector over memory without an array skips the array's version check, not the tensor's notification.</summary>
+    [Fact]
+    public void AnElementWriteOverNativeMemory_ReachesEagerCallsAndPlans()
+    {
+        int[] shape = { 64, 56 };
+        using var memory = new NativeFloats(64 * 56);
+        Random<float>(2, shape).ToArray().CopyTo(memory.GetSpan());
+        var weight = Tensor<float>.FromMemory(memory.Memory, shape);
+        var input = Random<float>(1, 48, 64);
+        using var plan = Compile(() => Engine.TensorMatMul(input, weight));
+        for (int round = 0; round < 3; round++)
+        {
+            plan.Execute();
+            for (int i = 0; i < weight.Length; i++) weight.DataVector[i] = i % 7 - round;
+            var expected = Engine.TensorMatMul(input, new Tensor<float>(weight.ToArray(), shape)).ToArray();
+            AssertSame(expected, Engine.TensorMatMul(input, weight).ToArray());
+            AssertSame(expected, plan.Execute().ToArray());
+        }
+    }
+
+    private sealed unsafe class NativeFloats : System.Buffers.MemoryManager<float>
+    {
+        private readonly int _length;
+        private IntPtr _address;
+        internal NativeFloats(int length)
+        {
+            _length = length;
+            _address = System.Runtime.InteropServices.Marshal.AllocHGlobal(length * sizeof(float));
+        }
+        public override Span<float> GetSpan() => new((void*)_address, _length);
+        public override System.Buffers.MemoryHandle Pin(int elementIndex = 0) => new((float*)_address + elementIndex);
+        public override void Unpin() { }
+        protected override void Dispose(bool disposing)
+        {
+            System.Runtime.InteropServices.Marshal.FreeHGlobal(_address);
+            _address = IntPtr.Zero;
+        }
+    }
+
     [Theory]
     [InlineData("optimizer")]
     [InlineData("span")]
@@ -1108,6 +1147,42 @@ public class CompiledPlanFollowsWeightsTests
         Assert.True(first.IsCowShared && second.IsCowShared, "the plan copied a weight it only reads");
         Assert.Same(first.StorageIdentity, firstCopy.StorageIdentity);
         Assert.Same(second.StorageIdentity, secondCopy.StorageIdentity);
+    }
+
+    /// <summary>
+    /// A plan compiled without naming its input takes the first tensor its steps read, here the key weight, as the
+    /// replaceable one. Its results must still follow every write to the weights and to the real input, and the copy
+    /// that shared the weights' storage must keep its values.
+    /// </summary>
+    [Theory]
+    [InlineData("span")]
+    [InlineData("copy")]
+    [InlineData("newStorage")]
+    public void APlanWithoutANamedInput_FollowsWeightsAndInput(string how)
+    {
+        Tensor<float> input = Random<float>(1, 6, 40), key = Random<float>(2, 7, 40), value = Random<float>(4, 7, 12);
+        Tensor<float> keyCopy = (Tensor<float>)key.CloneShared(), valueCopy = (Tensor<float>)value.CloneShared();
+        float[] keyBefore = key.ToArray(), valueBefore = value.ToArray();
+        Tensor<float> Forward()
+        {
+            var scores = Engine.TensorMultiplyScalar(Engine.TensorMatMul(input, Engine.TensorTranspose(key)), 0.158113883f);
+            return Lengthen(Engine.TensorMatMul(Engine.Softmax(scores, -1), value));
+        }
+
+        using var plan = Compile(Forward);
+        Assert.Contains("FlashAttention", StepNames(plan));
+        AssertSame(Forward().ToArray(), plan.Execute().ToArray(), 1e-3);
+        int seed = 100;
+        foreach (var changed in new[] { key, input, value, key })
+        {
+            var before = Forward().ToArray();
+            Change(how, changed, Random<float>(seed++, changed._shape).ToArray());
+            var expected = Forward().ToArray();
+            Assert.NotEqual(before, expected);
+            for (int run = 0; run < 2; run++) AssertSame(expected, plan.Execute().ToArray(), 1e-3);
+        }
+        Assert.Equal(keyBefore, keyCopy.ToArray());
+        Assert.Equal(valueBefore, valueCopy.ToArray());
     }
 
     /// <summary>
