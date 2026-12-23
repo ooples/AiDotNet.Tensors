@@ -151,9 +151,9 @@ public static class CpuFusedOperations
     private const int SmallMGemmCutover = 1024;
 
     internal static void FusedGemmBiasActivationUnchecked(
-        float[] A,
-        float[] B,
-        float[]? bias,
+        [ReadOnlyOperand] float[] A,
+        [ReadOnlyOperand] float[] B,
+        [ReadOnlyOperand] float[]? bias,
         float[] output,
         int M, int N, int K,
         FusedActivationType activation,

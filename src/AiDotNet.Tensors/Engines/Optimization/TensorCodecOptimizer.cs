@@ -22,7 +22,7 @@ internal static class TensorCodecOptimizer
     /// Analyzes a weight matrix and returns spectral factors if decomposition is beneficial.
     /// Returns null if the matrix is full-rank or compression ratio is insufficient.
     /// </summary>
-    internal static SpectralFactors? TrySpectralDecompose(float[] weights, int m, int n)
+    internal static SpectralFactors? TrySpectralDecompose([ReadOnlyOperand] float[] weights, int m, int n)
     {
         var options = TensorCodecOptions.Current;
         if (!options.EnableSpectralDecomposition)

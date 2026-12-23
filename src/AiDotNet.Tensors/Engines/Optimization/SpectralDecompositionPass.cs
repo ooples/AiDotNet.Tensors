@@ -132,8 +132,8 @@ internal sealed class SpectralDecompositionPass : ICpuOptimizationPass
         // Only worthwhile for matrices large enough
         if (m < 32 || n < 32) return null;
 
-        using var weightDataLease = weight.LeaseArray();
-        var weightData = (float[])(object)weightDataLease.Array;
+        using var weightDataLease = weight.LeaseReadMemory();
+        var weightData = (float[])(object)ReadOnlyKernelArray.Of(weightDataLease.Memory);
         var factors = TensorCodecOptimizer.TrySpectralDecompose(weightData, m, n);
 
         if (!factors.HasValue) return null;
@@ -146,8 +146,8 @@ internal sealed class SpectralDecompositionPass : ICpuOptimizationPass
             "SpectralMatMul",
             (eng, output) =>
             {
-                using var inArrLease = capturedInput.LeaseArray();
-                var inArr = (float[])(object)inArrLease.Array;
+                using var inArrLease = capturedInput.LeaseReadMemory();
+                var inArr = (float[])(object)ReadOnlyKernelArray.Of(inArrLease.Memory);
                 using var outArrLease = output.LeaseArray();
                 var outArr = (float[])(object)outArrLease.Array;
                 int rows = capturedInput._shape.Length >= 2 ? capturedInput._shape[0] : 1;

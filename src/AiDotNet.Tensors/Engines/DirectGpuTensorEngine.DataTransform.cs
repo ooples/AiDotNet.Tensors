@@ -320,7 +320,7 @@ public partial class DirectGpuTensorEngine
         }
         var values = DownloadFloats(backend, rounded.Buffer, count);
         var result = new Tensor<TOut>((int[])input._shape.Clone());
-        var destination = result.GetDataArrayForWrite();
+        var destination = result.GetDataArray();
         for (int i = 0; i < count; i++) StoreRounded(destination, i, values[i], overflow);
         return result;
     }

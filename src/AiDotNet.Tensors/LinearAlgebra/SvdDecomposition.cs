@@ -31,7 +31,7 @@ internal static class SvdDecomposition
     /// <param name="energyThreshold">Fraction of total energy to retain (e.g., 0.999 = 99.9%)</param>
     /// <returns>Spectral factors or null if decomposition not beneficial</returns>
     internal static SpectralFactors? Decompose(
-        float[] matrix, int m, int n,
+        [ReadOnlyOperand] float[] matrix, int m, int n,
         int maxRank = 0,
         double energyThreshold = 0.9999)
     {
@@ -113,7 +113,7 @@ internal static class SvdDecomposition
     /// One-sided Jacobi SVD: numerically stable, good for small-medium matrices.
     /// Computes W = U @ diag(σ) @ V^T.
     /// </summary>
-    private static void JacobiSVD(float[] matrix, int m, int n, float[] u, float[] sigma, float[] vt)
+    private static void JacobiSVD([ReadOnlyOperand] float[] matrix, int m, int n, float[] u, float[] sigma, float[] vt)
     {
         int minDim = Math.Min(m, n);
 
@@ -249,7 +249,7 @@ internal static class SvdDecomposition
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static void SpectralMatMul(
-        float[] x, int xRows, int xCols,
+        [ReadOnlyOperand] float[] x, int xRows, int xCols,
         SpectralFactors factors,
         float[] output,
         float[]? workspace = null)

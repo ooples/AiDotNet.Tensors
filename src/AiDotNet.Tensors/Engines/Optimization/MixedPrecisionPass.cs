@@ -82,11 +82,14 @@ internal sealed class MixedPrecisionPass : ICpuOptimizationPass
                     int inputCount = capturedStep.Inputs.Length;
                     if (backups is null || backups.Length < inputCount)
                         _backupBuffers = backups = new float[inputCount][];
+                    var rounded = new bool[inputCount];
 
                     // Save originals and quantize in-place
                     for (int j = 0; j < inputCount; j++)
                     {
-                        if (capturedStep.Inputs[j] is Tensor<float> floatInp)
+                        // The values are rounded in place. A tensor shared with a copy is not this plan's to write, so
+                        // it keeps full precision.
+                        if (capturedStep.Inputs[j] is Tensor<float> { IsCowShared: false } floatInp)
                         {
                             using var floatInpDataKeep1 = new KeepAliveScope(floatInp);
                             var src = floatInp.DataUnmarked.Span;
@@ -96,6 +99,7 @@ internal sealed class MixedPrecisionPass : ICpuOptimizationPass
                             src.CopyTo(backups[j].AsSpan(0, len));
                             for (int k = 0; k < len; k++)
                                 src[k] = (float)(Half)src[k];
+                            rounded[j] = true;
                         }
                     }
 
@@ -108,8 +112,7 @@ internal sealed class MixedPrecisionPass : ICpuOptimizationPass
                         // Always restore original fp32 values
                         for (int j = 0; j < inputCount; j++)
                         {
-                            if (capturedStep.Inputs[j] is Tensor<float> floatInp
-                                && backups[j] is not null)
+                            if (rounded[j] && capturedStep.Inputs[j] is Tensor<float> floatInp)
                             {
                                 using var floatInpDataKeep2 = new KeepAliveScope(floatInp);
                                 var src = floatInp.DataUnmarked.Span;

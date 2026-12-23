@@ -13557,55 +13557,91 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             private readonly SpecializedForwards _owner;
             private readonly CompiledStep<T> _step;
             private readonly bool _allowCachedB;
-            private readonly object[] _inputStorages;
-            private readonly List<GCHandle> _pins = new();
-            private object? _outputStorage;
-            private Action<IEngine>? _run;
+            private Binding? _binding;
 
             internal Bound(SpecializedForwards owner, CompiledStep<T> step, bool allowCachedB)
             {
                 _owner = owner;
                 _step = step;
                 _allowCachedB = allowCachedB;
-                _inputStorages = new object[step.Inputs.Length];
             }
 
             internal bool Build()
             {
-                Release();
-                _run = TryBuildSpecializedForward(_step, _pins, _allowCachedB);
-                for (int i = 0; i < _inputStorages.Length; i++) _inputStorages[i] = _step.Inputs[i].StorageIdentity;
-                _outputStorage = _step.OutputBuffer.StorageIdentity;
-                return _run is not null;
+                var binding = new Binding(_step, _allowCachedB);
+                Volatile.Write(ref _binding, binding);
+                return binding.Forward is not null;
             }
 
             internal void Run(IEngine engine)
             {
-                if (StorageReplaced())
+                var binding = Volatile.Read(ref _binding);
+                if (binding is null || !binding.IsCurrent(_step)) binding = Rebuild();
+                if (binding?.Forward is { } forward) forward(engine);
+                else _step.Execute(engine, _step.OutputBuffer);
+                GC.KeepAlive(binding); // its pins hold the arrays the forward addresses
+            }
+
+            // The replaced binding is not released here: another thread may be inside its forward, whose addresses need
+            // the pins. Its finalizer frees them once no thread uses it.
+            private Binding? Rebuild()
+            {
+                lock (_owner)
                 {
+                    if (_binding is { } current && current.IsCurrent(_step)) return current;
                     Build();
                     CompiledStep<T>.MarkRewrittenEveryExecution(_step.OutputBuffer);
                     _owner.Rebuilt?.Invoke();
+                    return _binding;
                 }
-                if (_run is { } run) run(engine);
-                else _step.Execute(engine, _step.OutputBuffer);
             }
 
             internal void Release()
             {
+                _binding?.Dispose();
+                _binding = null;
+            }
+        }
+
+        // One build of a step: the forward, the pins it addresses, and the storages it was built from.
+        private sealed class Binding : IDisposable
+        {
+            private readonly List<GCHandle> _pins = new();
+            private readonly object[] _inputStorages;
+            private readonly object _outputStorage;
+
+            internal Binding(CompiledStep<T> step, bool allowCachedB)
+            {
+                // Read before the arrays are: a replacement in between is then noticed at the next run.
+                _inputStorages = Array.ConvertAll(step.Inputs, input => input.StorageIdentity);
+                _outputStorage = step.OutputBuffer.StorageIdentity;
+                Forward = TryBuildSpecializedForward(step, _pins, allowCachedB);
+            }
+
+            ~Binding() => FreePins();
+
+            internal Action<IEngine>? Forward { get; }
+
+            internal bool IsCurrent(CompiledStep<T> step)
+            {
+                if (!ReferenceEquals(_outputStorage, step.OutputBuffer.StorageIdentity)) return false;
+                var inputs = step.Inputs;
+                for (int i = 0; i < inputs.Length; i++)
+                    if (!ReferenceEquals(_inputStorages[i], inputs[i].StorageIdentity)) return false;
+                return true;
+            }
+
+            public void Dispose()
+            {
+                FreePins();
+                GC.SuppressFinalize(this);
+            }
+
+            private void FreePins()
+            {
                 foreach (var pin in _pins)
                     if (pin.IsAllocated) pin.Free();
                 _pins.Clear();
-                _run = null;
-            }
-
-            private bool StorageReplaced()
-            {
-                if (!ReferenceEquals(_outputStorage, _step.OutputBuffer.StorageIdentity)) return true;
-                var inputs = _step.Inputs;
-                for (int i = 0; i < inputs.Length; i++)
-                    if (!ReferenceEquals(_inputStorages[i], inputs[i].StorageIdentity)) return true;
-                return false;
             }
         }
     }

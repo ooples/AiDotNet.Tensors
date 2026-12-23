@@ -317,7 +317,7 @@ public partial class CpuEngine
         var result = new Tensor<TOut>((int[])input._shape.Clone());
         int count = input.Length;
         if (count == 0) return result;
-        var destination = result.GetDataArrayForWrite();
+        var destination = result.GetDataArray();
         if (IsIntegral(typeof(TOut)))
         {
             if (IsIntegral(typeof(TIn)))

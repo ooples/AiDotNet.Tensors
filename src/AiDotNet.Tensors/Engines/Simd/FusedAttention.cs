@@ -44,7 +44,7 @@ internal static class FusedAttention
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
     internal static unsafe void FlashAttentionForward(
-        float[] q, float[] k, float[] v, float[] output,
+        [ReadOnlyOperand] float[] q, [ReadOnlyOperand] float[] k, [ReadOnlyOperand] float[] v, float[] output,
         int seqQ, int seqK, int headDim,
         float scale, bool isCausal = false)
     {
@@ -99,7 +99,7 @@ internal static class FusedAttention
     /// <summary>AVX2 FMA dot product for score tile computation.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
     private static unsafe void ComputeScoreTileSimd(
-        float* q, float* k, float* scores,
+        [ReadOnlyOperand] float* q, [ReadOnlyOperand] float* k, float* scores,
         int qi, int kj, int br, int bc, int headDim, float scale)
     {
         for (int r = 0; r < br; r++)
@@ -164,7 +164,7 @@ internal static class FusedAttention
     /// <summary>Online softmax with AVX2 exp + V accumulation via FMA.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
     private static unsafe void OnlineSoftmaxAndAccumulate(
-        float* scores, float* v, float* output,
+        float* scores, [ReadOnlyOperand] float* v, float* output,
         float* rowMax, float* rowSum,
         int qi, int kj, int br, int bc, int headDim)
     {
@@ -298,7 +298,7 @@ internal static class FusedAttention
     /// Q, K, V are [batchHeads, seq, headDim].
     /// </summary>
     internal static void BatchedFlashAttention(
-        float[] q, float[] k, float[] v, float[] output,
+        [ReadOnlyOperand] float[] q, [ReadOnlyOperand] float[] k, [ReadOnlyOperand] float[] v, float[] output,
         int batchHeads, int seqQ, int seqK, int headDim,
         float scale, bool isCausal = false)
     {
@@ -336,7 +336,7 @@ internal static class FusedAttention
     /// </summary>
     [MethodImpl(Hot)]
     internal static unsafe void FlashAttentionForwardPtr(
-        float* pQ, float* pK, float* pV, float* pO,
+        [ReadOnlyOperand] float* pQ, [ReadOnlyOperand] float* pK, [ReadOnlyOperand] float* pV, float* pO,
         int seqQ, int seqK, int headDim,
         float scale, bool isCausal = false)
     {

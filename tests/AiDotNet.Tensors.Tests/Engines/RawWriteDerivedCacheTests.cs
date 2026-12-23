@@ -997,4 +997,85 @@ public class CompiledPlanFollowsWeightsTests
         }
         finally { AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions.SetCurrent(null); }
     }
+
+    [Theory]
+    [InlineData("FusedTwoLayer")]
+    [InlineData("FlashAttention")]
+    [InlineData("SpectralMatMul")]
+    [InlineData("MixedPrecision")]
+    public void ARewrittenPlan_DoesNotDetachASharedWeight(string pass)
+    {
+        var input = Random<float>(1, 6, 40);
+        var first = pass == "SpectralMatMul"
+            ? new Tensor<float>(Engine.TensorMatMul(Random<float>(2, 40, 2), Random<float>(3, 2, 36)).ToArray(), new[] { 40, 36 })
+            : Random<float>(2, pass == "FlashAttention" ? 7 : 40, pass == "FlashAttention" ? 40 : 36);
+        var second = Random<float>(4, pass == "FlashAttention" ? 7 : 36, 12);
+        _ = first.DataVector; // training does this; a write through a shared weight then throws
+        _ = second.DataVector;
+        Tensor<float> firstCopy = (Tensor<float>)first.CloneShared(), secondCopy = (Tensor<float>)second.CloneShared();
+        Tensor<float> Forward()
+        {
+            Tensor<float> h;
+            if (pass == "FlashAttention")
+            {
+                var scores = Engine.TensorMultiplyScalar(Engine.TensorMatMul(input, Engine.TensorTranspose(first)), (float)(1 / Math.Sqrt(40)));
+                h = Engine.TensorMatMul(Engine.Softmax(scores, -1), second);
+            }
+            else
+            {
+                h = Engine.TensorMatMul(Engine.ReLU(Engine.TensorMatMul(input, first)), second);
+            }
+            for (int i = 0; i < 7; i++) h = Engine.TensorMultiplyScalar(Engine.Tanh(h), 1.5f); // passes need eight steps
+            return h;
+        }
+
+        AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions.SetCurrent(new AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions
+        {
+            EnableDataflowFusion = pass == "FusedTwoLayer",
+            EnableSpectralDecomposition = pass == "SpectralMatMul",
+            EnableMixedPrecision = pass == "MixedPrecision",
+        });
+        try
+        {
+            using var plan = Compile(Forward);
+            if (pass != "MixedPrecision") Assert.Contains(pass, StepNames(plan)); // that pass keeps the step names
+            for (int run = 0; run < 2; run++) AssertSame(Forward().ToArray(), plan.Execute().ToArray(), 2e-2);
+        }
+        finally { AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions.SetCurrent(null); }
+
+        Assert.True(first.IsCowShared && second.IsCowShared, "the plan copied a weight it only reads");
+        Assert.Same(first.StorageIdentity, firstCopy.StorageIdentity);
+        Assert.Same(second.StorageIdentity, secondCopy.StorageIdentity);
+    }
+
+    /// <summary>
+    /// Two threads that share a plan already overwrite each other's result, but the first run after a weight got other
+    /// storage must not free the arrays the other thread is computing with.
+    /// </summary>
+    [Fact]
+    public void TwoThreadsRunningAPlanWhoseWeightWasReplaced_LeaveItUsable()
+    {
+        var input = Random<float>(1, 48, 64);
+        var weight = Random<float>(2, 64, 56);
+        using var plan = Compile(() => Engine.ReLU(Engine.TensorMatMul(input, weight)));
+        for (int round = 0; round < 50; round++)
+        {
+            using var copy = (Tensor<float>)weight.CloneShared();
+            weight.CopyFromArray(Random<float>(100 + round, 64, 56).ToArray()); // new storage
+            Exception? failure = null;
+            var threads = new Thread[2];
+            for (int i = 0; i < threads.Length; i++)
+            {
+                threads[i] = new Thread(() =>
+                {
+                    try { for (int run = 0; run < 5; run++) plan.Execute(); }
+                    catch (Exception e) { Volatile.Write(ref failure, e); }
+                });
+            }
+            foreach (var thread in threads) thread.Start();
+            foreach (var thread in threads) thread.Join();
+            Assert.True(failure is null, failure?.ToString());
+            AssertSame(Engine.ReLU(Engine.TensorMatMul(input, weight)).ToArray(), plan.Execute().ToArray());
+        }
+    }
 }
