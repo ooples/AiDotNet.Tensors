@@ -807,7 +807,7 @@ internal static partial class LinalgBackward
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static double ToD<T>(T v)
+    internal static double ToD<T>(T v)
     {
         if (typeof(T) == typeof(float)) return Unsafe.As<T, float>(ref v);
         if (typeof(T) == typeof(double)) return Unsafe.As<T, double>(ref v);
@@ -816,7 +816,7 @@ internal static partial class LinalgBackward
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static T FromD<T>(double v)
+    internal static T FromD<T>(double v)
     {
         if (typeof(T) == typeof(float))
         {

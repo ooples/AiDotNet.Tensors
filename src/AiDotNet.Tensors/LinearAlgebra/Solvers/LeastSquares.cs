@@ -56,7 +56,6 @@ internal static class LeastSquares
         using var solutionLease = solution.LeaseArray();
         using var rankLease = ranks.LeaseArray();
         using var singularLease = singular.LeaseArray();
-        var ops = MathHelper.GetNumericOperations<T>();
         bool fullRank = true;
         for (int index = 0; index < batch; index++)
         {
@@ -73,8 +72,8 @@ internal static class LeastSquares
             fullRank &= rank == size.N;
             for (int i = 0; i < size.N; i++)
                 for (int c = 0; c < size.Columns; c++)
-                    solutionLease.Array[(index * size.N + i) * size.Columns + c] = ops.FromDouble(x[c * size.N + i]);
-            for (int i = 0; values && i < size.K; i++) singularLease.Array[index * size.K + i] = ops.FromDouble(s[i]);
+                    solutionLease.Array[(index * size.N + i) * size.Columns + c] = LinalgBackward.FromD<T>(x[c * size.N + i]);
+            for (int i = 0; values && i < size.K; i++) singularLease.Array[index * size.K + i] = LinalgBackward.FromD<T>(s[i]);
             if (size.M > size.N) SquaredResiduals(matrices, targets, index, x, size, squares);
         }
 
@@ -82,7 +81,7 @@ internal static class LeastSquares
         if (size.M <= size.N || !fullRank) return (solution, new Tensor<T>(new[] { 0 }), ranks, singular);
         var residuals = new Tensor<T>(vector ? (batchShape.Length == 0 ? new[] { 1 } : batchShape) : Append(batchShape, size.Columns));
         using var residualLease = residuals.LeaseArray();
-        for (int i = 0; i < squares.Length; i++) residualLease.Array[i] = ops.FromDouble(squares[i]);
+        for (int i = 0; i < squares.Length; i++) residualLease.Array[i] = LinalgBackward.FromD<T>(squares[i]);
         return (solution, residuals, ranks, singular);
     }
 
@@ -110,7 +109,6 @@ internal static class LeastSquares
             double[] solutions = ToDoubles(output, "solution"), incoming = ToDoubles(gradOutput, "gradient");
             using var aLease = gradA.LeaseArray();
             using var bLease = gradB.LeaseArray();
-            var ops = MathHelper.GetNumericOperations<T>();
             for (int index = 0; index < batch; index++)
             {
                 double[] matrix = ByColumn(matrices, index, size.M, size.N);
@@ -118,8 +116,8 @@ internal static class LeastSquares
                 var (ga, gb) = Gradient(matrix, ByColumn(targets, index, size.M, size.Columns), x, g, size);
                 for (int i = 0; i < size.M; i++)
                 {
-                    for (int j = 0; j < size.N; j++) aLease.Array[(index * size.M + i) * size.N + j] = ops.FromDouble(ga[j * size.M + i]);
-                    for (int c = 0; c < size.Columns; c++) bLease.Array[(index * size.M + i) * size.Columns + c] = ops.FromDouble(gb[c * size.M + i]);
+                    for (int j = 0; j < size.N; j++) aLease.Array[(index * size.M + i) * size.N + j] = LinalgBackward.FromD<T>(ga[j * size.M + i]);
+                    for (int c = 0; c < size.Columns; c++) bLease.Array[(index * size.M + i) * size.Columns + c] = LinalgBackward.FromD<T>(gb[c * size.M + i]);
                 }
             }
 
@@ -407,12 +405,11 @@ internal static class LeastSquares
 
     private static double[] ToDoubles<T>(Tensor<T> source, string name) where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        var ops = MathHelper.GetNumericOperations<T>();
         var data = ReadOnlyKernelArray.Of(source.ReadFlattened());
         var result = new double[source.Length];
         for (int i = 0; i < result.Length; i++)
         {
-            result[i] = ops.ToDouble(data[i]);
+            result[i] = LinalgBackward.ToD(data[i]);
             if (double.IsNaN(result[i]) || double.IsInfinity(result[i]))
                 throw new ArgumentException("Linalg.Lstsq needs finite numbers, and its input contains NaN or infinity.", name);
         }
