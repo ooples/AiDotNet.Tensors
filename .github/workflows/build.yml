@@ -519,6 +519,8 @@ jobs:
       run: python scripts/ci/summarize-test-skips.py --title "CpuJit (Windows x64)" --fail-on-skip "${{ runner.temp }}/trx/*.trx"
 
   netfx-tests:
+    env:
+      HEAP_TEST: AiDotNet.Tensors.Tests.Engines.Autodiff.GradientTapeLeakTests.TrainStep_LongRun_1000Iters_StaysUnder10KB_PerCall
     # The build job compiles the net471 test project on ubuntu but cannot run .NET Framework tests there, and no other
     # lane ran them, so net471-only failures (a MAX_PATH-length autotune cache path, DispatchProxy mocks, signed-zero
     # min/max) accumulated unseen. This runs the same suite as the net10.0 coverage run, on the .NET Framework test
@@ -541,10 +543,21 @@ jobs:
     - name: Build tests (net471)
       run: dotnet build tests/AiDotNet.Tensors.Tests/AiDotNet.Tensors.Tests.csproj --configuration Release --framework net471
 
-    - name: Test (net471)
+    # GC.GetTotalMemory measures the entire testhost. Keep the 1,000-step retention test
+    # away from caches and background work left over from the rest of the suite.
+    - name: Test training heap retention in a fresh process (net471)
+      run: |
+        dotnet test tests/AiDotNet.Tensors.Tests/AiDotNet.Tensors.Tests.csproj --configuration Release --no-build --framework net471 `
+          --filter "FullyQualifiedName=$env:HEAP_TEST" --blame-hang --blame-hang-timeout 600s --blame-crash `
+          --results-directory "${{ runner.temp }}/netfx" --logger "trx;LogFileName=heap.trx"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        [xml]$trx = Get-Content -Raw "${{ runner.temp }}/netfx/heap.trx"
+        if ($trx.TestRun.ResultSummary.Counters.passed -ne '1') { throw "Expected one passing heap test" }
+
+    - name: Test remaining suite (net471)
       run: |
         dotnet test tests/AiDotNet.Tensors.Tests/AiDotNet.Tensors.Tests.csproj --configuration Release --no-build --verbosity normal --framework net471 `
-          --filter "Category!=Benchmark&Category!=Performance&Category!=PyTorchParity&Category!=PyTorchParityGpu&Category!=PyTorchParityGpuTarget&Category!=RequiresOpenCL" `
+          --filter "Category!=Benchmark&Category!=Performance&Category!=PyTorchParity&Category!=PyTorchParityGpu&Category!=PyTorchParityGpuTarget&Category!=RequiresOpenCL&FullyQualifiedName!=$env:HEAP_TEST" `
           --blame-hang --blame-hang-timeout 600s --blame-crash `
           --results-directory "${{ runner.temp }}/netfx" --logger "trx;LogFileName=net471.trx"
 

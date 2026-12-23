@@ -242,8 +242,7 @@ public sealed class LicensingOfflineModeTests : IDisposable
                     try
                     {
                         var stream = client.GetStream();
-                        var buffer = new byte[8192];
-                        await stream.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
+                        if (!await ReadPostAsync(stream).ConfigureAwait(false)) continue;
                         byte[] body = Encoding.UTF8.GetBytes("{\"valid\":true,\"tier\":\"professional\"}");
                         byte[] head = Encoding.ASCII.GetBytes(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + body.Length +
@@ -253,10 +252,49 @@ public sealed class LicensingOfflineModeTests : IDisposable
                     }
                     catch (IOException)
                     {
-                        // The client may close first; only the connection count matters.
+                        // The client may close first.
                     }
                 }
             }
+        }
+
+        // HttpWebRequest can send the headers separately and wait for 100 Continue. Closing with
+        // unread POST bytes can reset the socket and turn a valid response into an apparent outage.
+        private static async Task<bool> ReadPostAsync(NetworkStream stream)
+        {
+            var buffer = new byte[8192];
+            int used = 0;
+            while (used < buffer.Length)
+            {
+                int count = await stream.ReadAsync(buffer, used, buffer.Length - used).ConfigureAwait(false);
+                if (count == 0) return false;
+                used += count;
+                string headers = Encoding.ASCII.GetString(buffer, 0, used);
+                int end = headers.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                if (end < 0) continue;
+
+                int length = -1;
+                foreach (string line in headers.Substring(0, end).Split('\n'))
+                {
+                    if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                        length = int.Parse(line.Substring("Content-Length:".Length), System.Globalization.CultureInfo.InvariantCulture);
+                    if (line.Trim().Equals("Expect: 100-continue", StringComparison.OrdinalIgnoreCase))
+                    {
+                        byte[] ack = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n");
+                        await stream.WriteAsync(ack, 0, ack.Length).ConfigureAwait(false);
+                    }
+                }
+                if (length < 0) return false;
+                int remaining = length - (used - end - 4);
+                while (remaining > 0)
+                {
+                    count = await stream.ReadAsync(buffer, 0, Math.Min(remaining, buffer.Length)).ConfigureAwait(false);
+                    if (count == 0) return false;
+                    remaining -= count;
+                }
+                return true;
+            }
+            return false;
         }
 
         public void Dispose()

@@ -5,6 +5,9 @@ namespace AiDotNet.Tensors.Tests.TestHelpers;
 
 internal static class ManagedAllocationCounter
 {
+    // For synchronous work use the narrowest counter the runtime provides.
+    internal static long SynchronousBytes() => SupportsCurrentThread ? CurrentThread() : AllThreads();
+
 #if NET5_0_OR_GREATER
     internal static bool SupportsCurrentThread => true;
     internal static long CurrentThread() => GC.GetAllocatedBytesForCurrentThread();
