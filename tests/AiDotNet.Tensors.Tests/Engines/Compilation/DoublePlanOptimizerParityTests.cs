@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Compilation;
+using AiDotNet.Tensors.Engines.Compilation.Serialization;
 using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
 
@@ -303,6 +304,44 @@ public class DoublePlanOptimizerParityTests
         float zf = 1.5f, xf = 1.25f, gf = 2;
         Assert.Equal(0f, FusedOptimizer.ScheduleFreeSgdUpdateSimd(&zf, &xf, &gf, 1, 0f, 0f));
         Assert.Equal((1.5f, 1.25f), (zf, xf));
+    }
+
+    [Fact]
+    public void Lbfgs_RejectsUnstreamableDepthBeforeReplacingAnOptimizer()
+    {
+        var (_, plan) = Compile(Init);
+        using (plan)
+        {
+            plan.ConfigureOptimizer(OptimizerType.Adam, Rate);
+            plan.Step();
+            var before = plan.ExportOptimizerState();
+            var oversized = new FusedOptimizerExtras { LbfgsMemorySize = 2_097_153 };
+            Assert.Throws<ArgumentOutOfRangeException>(() => plan.ConfigureOptimizer(OptimizerType.LBFGS, Rate, extras: oversized));
+            Assert.Equal(before, plan.ExportOptimizerState());
+        }
+    }
+
+    [Theory]
+    [InlineData(OptimizerType.LBFGS, 7, 16)]
+    [InlineData(OptimizerType.Adam, 6, 15)]
+    public async System.Threading.Tasks.Task CheckpointHeaders_IdentifyOnlyDoublePlanWideState(
+        OptimizerType type, int stateVersion, int planVersion)
+    {
+        var (weights, plan) = Compile(Init);
+        using (plan)
+        using (var stream = new MemoryStream())
+        {
+            plan.ConfigureOptimizer(type, Rate, B1, B2, Eps, 0.0, Extras(type));
+            plan.Step();
+            byte[] state = plan.ExportOptimizerState() ?? throw new InvalidOperationException("no state");
+            Assert.Equal(stateVersion, BitConverter.ToInt32(state, 4));
+            await plan.SaveAsync(stream);
+            Assert.Equal(planVersion, (int)BitConverter.ToUInt16(stream.ToArray(), 4));
+            stream.Position = 0;
+            using var loaded = await CompiledPlanLoader.LoadTrainingAsync<double>(stream, new CpuEngine(), weights);
+            Assert.NotNull(loaded);
+            Assert.Equal(state, loaded!.ExportOptimizerState());
+        }
     }
 
     [Fact]

@@ -7327,6 +7327,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         }
         if (typeof(T) == typeof(double))
         {
+            if (optimizerType == OptimizerType.LBFGS && ex.LbfgsMemorySize > FusedOptimizerCheckpointSerializer.MaxDoubleHistoryDepth)
+                throw new ArgumentOutOfRangeException(nameof(extras),
+                    $"Double L-BFGS supports at most {FusedOptimizerCheckpointSerializer.MaxDoubleHistoryDepth} history pairs for streamed checkpoints.");
             ConfigureOptimizerDouble(optimizerType, schedule, beta1, beta2, eps, weightDecay, ex);
             _fixedActiveDomainMask = RequiresFixedActiveDomain(optimizerType)
                 ? (bool[])_optimizerGradientMembership.Clone() : null;
@@ -11225,7 +11228,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         using (var writer = new BinaryWriter(destination, System.Text.Encoding.UTF8, leaveOpen: true))
         {
             writer.Write(OptimizerStateMagic);
-            writer.Write(OptimizerStateVersion);
+            writer.Write(checkpoint.DoublePlan is null ? OptimizerStateVersion : DoublePlanOptimizerStateVersion);
             FusedOptimizerCheckpointSerializer.Write(writer, checkpoint);
         }
         return true;
@@ -11257,12 +11260,13 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             if (reader.ReadInt32() != OptimizerStateMagic)
                 throw new InvalidDataException("The payload is not compiled optimizer state (bad magic).");
             version = reader.ReadInt32();
-            if (version != OptimizerStateVersion
+            if (version != DoublePlanOptimizerStateVersion
+                && version != OptimizerStateVersion
                 && version != PreEnrollmentOptimizerStateVersion
                 && version != NoVelocityFlagOptimizerStateVersion
                 && version != SingleHyperparameterOptimizerStateVersion)
                 throw new InvalidDataException(
-                    $"Compiled optimizer state version {version} is not supported (expected {OptimizerStateVersion}).");
+                    $"Compiled optimizer state version {version} is not supported (latest {DoublePlanOptimizerStateVersion}).");
             checkpoint = FusedOptimizerCheckpointSerializer.Read(
                 reader,
                 doubleHyperparameters: version >= NoVelocityFlagOptimizerStateVersion,
@@ -11277,6 +11281,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
 
         if (checkpoint is null)
             throw new InvalidDataException("Compiled optimizer state payload contains no optimizer.");
+        if (version == DoublePlanOptimizerStateVersion && checkpoint.DoublePlan is null)
+            throw new InvalidDataException("The optimizer state header requires double plan-wide state.");
         if (version < OptimizerStateVersion)
         {
             if (RequiresFixedActiveDomain(checkpoint.OptimizerType) || !_graphGradientMembership.All(static active => active))
@@ -11296,6 +11302,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     // 5: the extras gained VelocityIncludesLearningRate (format 14).
     // 6: per-parameter accepted-update ages and fixed coupled-optimizer enrollment domain.
     // Versions 3-5 remain readable for uncoupled full-enrollment plans; coupled or partial-enrollment plans require v6.
+    // Use the new header only for marker 2. Older readers can still load all other checkpoints.
+    private const int DoublePlanOptimizerStateVersion = 7;
     private const int OptimizerStateVersion = 6;
     private const int PreEnrollmentOptimizerStateVersion = 5;
     private const int NoVelocityFlagOptimizerStateVersion = 4;

@@ -111,7 +111,9 @@ internal static class TrainingPlanReader
         // ── Compatibility check ─────────────────────────────────────────
         var compat = new PlanCompatibilityInfo
         {
-            FormatVersion = formatVersion,
+            // Only the training reader understands the extra double optimizer payload.
+            FormatVersion = formatVersion == PlanFormatConstants.DoubleOptimizerFormatVersion && typeof(T) == typeof(double)
+                ? PlanFormatConstants.CurrentFormatVersion : formatVersion,
             TensorCodecVersion = codecVersion,
             HardwareFingerprint = hwFingerprint,
             ElementTypeName = InferencePlanReaderHelper.ElementTypeCodeToName(elementTypeCode),
@@ -182,6 +184,8 @@ internal static class TrainingPlanReader
         var expectedParamLengths = new int[paramCount];
         for (int i = 0; i < paramCount; i++) expectedParamLengths[i] = callerParameters[i].Length;
         var optimizerCheckpoint = FusedOptimizerCheckpointSerializer.Read(reader, expectedParameterLengths: expectedParamLengths);
+        if (formatVersion == PlanFormatConstants.DoubleOptimizerFormatVersion && optimizerCheckpoint?.DoublePlan is null)
+            throw new InvalidDataException("The training plan header requires double plan-wide state.");
         if (optimizerCheckpoint is not null && optimizerCheckpoint.Parameters.Length != paramCount)
             throw new InvalidDataException("Optimizer parameter-state count does not match the canonical parameter count.");
 
