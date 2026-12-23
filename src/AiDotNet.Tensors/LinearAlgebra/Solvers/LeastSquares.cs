@@ -34,7 +34,7 @@ internal static class LeastSquares
     }
 
     internal static (Tensor<T> Solution, Tensor<T> Residuals, Tensor<int> Rank, Tensor<T> SingularValues) Solve<T>(
-        Tensor<T> a, Tensor<T> b, double? rcond, string driver)
+        Tensor<T> a, Tensor<T> b, double? rcond, string driver, bool computeResiduals = true)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         bool vector = Check(a, b, out var size, out int[] batchShape);
@@ -46,7 +46,7 @@ internal static class LeastSquares
         var solution = new Tensor<T>(vector ? Append(batchShape, size.N) : Append(batchShape, size.N, size.Columns));
         var ranks = new Tensor<int>(batchShape.Length == 0 ? new[] { 1 } : batchShape);
         var singular = new Tensor<T>(values ? Append(batchShape, size.K) : new[] { 0 });
-        var squares = new double[batch * size.Columns];
+        var squares = computeResiduals && size.M > size.N ? new double[batch * size.Columns] : null;
 
         double[] matrices = ToDoubles(a, nameof(a)), targets = ToDoubles(b, nameof(b));
         double cutoff = rcond ?? Math.Max(size.M, size.N) * Rounding<T>();
@@ -74,11 +74,11 @@ internal static class LeastSquares
                 for (int c = 0; c < size.Columns; c++)
                     solutionLease.Array[(index * size.N + i) * size.Columns + c] = LinalgBackward.FromD<T>(x[c * size.N + i]);
             for (int i = 0; values && i < size.K; i++) singularLease.Array[index * size.K + i] = LinalgBackward.FromD<T>(s[i]);
-            if (size.M > size.N) SquaredResiduals(matrices, targets, index, x, size, squares);
+            if (squares is not null) SquaredResiduals(matrices, targets, index, x, size, squares);
         }
 
         // As NumPy and PyTorch: no residuals unless every matrix has more rows than columns and full rank.
-        if (size.M <= size.N || !fullRank) return (solution, new Tensor<T>(new[] { 0 }), ranks, singular);
+        if (squares is null || !fullRank) return (solution, new Tensor<T>(new[] { 0 }), ranks, singular);
         var residuals = new Tensor<T>(vector ? (batchShape.Length == 0 ? new[] { 1 } : batchShape) : Append(batchShape, size.Columns));
         using var residualLease = residuals.LeaseArray();
         for (int i = 0; i < squares.Length; i++) residualLease.Array[i] = LinalgBackward.FromD<T>(squares[i]);

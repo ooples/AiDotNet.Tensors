@@ -354,6 +354,30 @@ public class LinalgMissingGradientTests
     }
 
     [Theory]
+    [InlineData(0.0)]
+    [InlineData(1.0)]
+    public void CompiledInference_LstsqSolutionFollowsRankChanges(double initial)
+    {
+        var a = new Tensor<double>(new[] { 3, 2 });
+        a[0] = 1.0;
+        a[3] = initial;
+        var b = new Tensor<double>(new[] { 3 });
+        b[0] = 2.0;
+        b[1] = 3.0;
+        b[2] = 4.0;
+        using var scope = GraphMode.EnableInference();
+        var solve = Linalg.Lstsq(AiDotNetEngine.Current.TensorMultiplyScalar(a, 1.0), b, null, "gelsd", computeResiduals: false);
+        Assert.Equal(0, solve.Residuals.Length);
+        using var plan = scope.CompileInference(solve.Solution);
+        foreach (double diagonal in new[] { 1.0, 0.0, 2.0 })
+        {
+            a[3] = diagonal;
+            AssertClose(new[] { 2.0, diagonal == 0 ? 0.0 : 3.0 / diagonal }, plan.Execute().ReadFlattened().ToArray());
+            Assert.Equal(diagonal == 0 ? 1 : 2, solve.Rank[0]);
+        }
+    }
+
+    [Theory]
     [MemberData(nameof(DifferentiableIndices))]
     public void CompiledInference_ComputesTheMethodAgain(int index)
     {
