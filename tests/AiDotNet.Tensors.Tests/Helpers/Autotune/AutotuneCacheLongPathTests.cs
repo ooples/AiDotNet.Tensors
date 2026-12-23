@@ -56,6 +56,13 @@ public sealed class AutotuneCacheLongPathTests : IDisposable
     private void UseRoot(string root) => Environment.SetEnvironmentVariable(EnvVar, root);
 
     [Fact]
+    public void Lookup_InvalidCacheRoot_IsACacheMiss()
+    {
+        UseRoot(Path.Combine(_tempRoot, "cache") + "|invalid");
+        Assert.Null(AutotuneCache.Lookup(LongKernel, LongShape));
+    }
+
+    [Fact]
     public void LongKey_UnderTempRoot_RoundTrips()
     {
         // _tempRoot + fingerprint + the full-stem name is ~262 characters: the exact net471 failure.

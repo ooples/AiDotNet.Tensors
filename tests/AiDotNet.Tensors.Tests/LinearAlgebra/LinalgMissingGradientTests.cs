@@ -249,6 +249,48 @@ public class LinalgMissingGradientTests
     }
 
     [Fact]
+    public void CompiledLdlSolve_GradientsRespectNoGradOnFactorsOrSolve()
+    {
+        var engine = AiDotNetEngine.Current;
+        foreach (bool suppressSolve in new[] { false, true })
+        {
+            var x = Spd();
+            var b = Constant(4, 4);
+            var trained = new[] { x, b };
+            Tensor<double> Loss()
+            {
+                Tensor<double> solve;
+                if (suppressSolve)
+                {
+                    using (new NoGradScope<double>()) solve = Linalg.LdlSolve(x, Pivots(), b);
+                }
+                else
+                {
+                    (Tensor<double> LD, Tensor<int> Pivots) factor;
+                    using (new NoGradScope<double>()) factor = Linalg.LdlFactor(x);
+                    solve = Linalg.LdlSolve(factor.LD, factor.Pivots, b);
+                }
+                return Sum(engine.TensorAdd(engine.TensorAdd(x, b), solve));
+            }
+
+            using var scope = GraphMode.EnableTraining(trained);
+            Loss();
+            using var plan = scope.CompileTraining(trained);
+            for (int step = 0; step < 2; step++)
+            {
+                double loss = plan.Step().ReadFlattened().ToArray()[0];
+                using var tape = new GradientTape<double>();
+                var value = Loss();
+                var expected = tape.ComputeGradients(value, trained);
+                AssertClose(value.ReadFlattened().ToArray(), new[] { loss });
+                for (int i = 0; i < trained.Length; i++)
+                    AssertClose(expected[trained[i]].ReadFlattened().ToArray(), plan.Gradients[i].AsSpan().ToArray());
+                x.GetDataArray()[0] += 1.0;
+            }
+        }
+    }
+
+    [Fact]
     public void CompiledStep_ReplaysLdlFactorInsideAnExplicitNoGradScope()
     {
         var engine = AiDotNetEngine.Current;
@@ -411,7 +453,7 @@ public class LinalgMissingGradientTests
         a => Linalg.Svd(a).U, a => Linalg.Svd(a).S, a => Linalg.Svd(a).Vh, a => Linalg.SvdVals(a),
         a => Linalg.Lstsq(a, Constant(4, 2)).Solution, a => Linalg.Lstsq(Spd(), a).Solution,
         a => Linalg.LstsqWithoutResiduals(a, Constant(4, 2)).Solution, a => Linalg.LstsqWithoutResiduals(Spd(), a).Solution,
-        a => Linalg.Pinv(a), a => Linalg.Pinv(a, SvdMethod.Jacobi), a => Linalg.Cond(a), a => Linalg.Cond(a, 1.0),
+        a => Linalg.Pinv(a), a => Linalg.Pinv(SvdMethod.Jacobi, a), a => Linalg.Cond(a), a => Linalg.Cond(a, 1.0),
         a => Linalg.Norm(a, "nuc"), a => Linalg.MatrixNorm(a, 1.0), a => Linalg.VectorNorm(a, 3.0, new[] { 0 }),
         a => Linalg.MatrixExp(a), a => Linalg.MultiDot(new[] { a, a, Constant(4, 2) }), a => Linalg.Cross(Three(a), Three(Spd())),
         a => Linalg.Vander(Column(a)), a => Linalg.Diagonal(a), a => Linalg.VecDot(a, a),

@@ -7,7 +7,8 @@ using AiDotNet.Tensors.LinearAlgebra.Decompositions;
 using AiDotNet.Tensors.LinearAlgebra.Solvers;
 using AiDotNet.Tensors.Helpers;
 
-// RS0026: the overloads that take an SvdMethod differ from the others in that required parameter, so no call is ambiguous.
+// RS0026: put SvdMethod before the tensor where an existing numeric order or cutoff
+// could otherwise bind a literal zero to the enum instead.
 #pragma warning disable RS0026
 
 namespace AiDotNet.Tensors.LinearAlgebra;
@@ -835,13 +836,13 @@ public static partial class Linalg
     /// <param name="input">Matrices of shape (..., M, N).</param>
     /// <param name="method">The algorithm, computed on the CPU. <see cref="SvdMethod.Jacobi"/> keeps the digits of singular values far below the largest one.</param>
     /// <param name="rcond">Singular values up to this fraction of the largest count as zero; null for max(M, N) times the machine epsilon.</param>
-    public static Tensor<T> Pinv<T>(Tensor<T> input, SvdMethod method, double? rcond = null)
+    public static Tensor<T> Pinv<T>(SvdMethod method, Tensor<T> input, double? rcond = null)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (GraphMode.IsActive)
         {
             var (input0, method0, rcond0) = (input, method, rcond);
-            if (Traced("Linalg.Pinv", _ => Pinv(input0, method0, rcond0), out var traced, input0)) return traced;
+            if (Traced("Linalg.Pinv", _ => Pinv(method0, input0, rcond0), out var traced, input0)) return traced;
         }
 
         var kept = KeptFactors<T>.WhileRecording();
@@ -920,13 +921,13 @@ public static partial class Linalg
     /// <param name="rtol">Relative tolerance; null for max(M, N) times the machine epsilon, or 0 when atol is positive.</param>
     /// <param name="hermitian">True for symmetric matrices: reads the lower triangle and uses the eigenvalues instead of the method.</param>
     public static Tensor<int> MatrixRank<T>(
-        Tensor<T> input, SvdMethod method, double? atol = null, double? rtol = null, bool hermitian = false)
+        SvdMethod method, Tensor<T> input, double? atol = null, double? rtol = null, bool hermitian = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (GraphMode.IsActive)
         {
             var (input0, method0, atol0, rtol0, hermitian0) = (input, method, atol, rtol, hermitian);
-            if (TracedWithInfoWithoutGradient("Linalg.MatrixRank", _ => (new Tensor<T>(new[] { 1 }), MatrixRank(input0, method0, atol0, rtol0, hermitian0)), out Tensor<T>? _, out var info, input0)) return info;
+            if (TracedWithInfoWithoutGradient("Linalg.MatrixRank", _ => (new Tensor<T>(new[] { 1 }), MatrixRank(method0, input0, atol0, rtol0, hermitian0)), out Tensor<T>? _, out var info, input0)) return info;
         }
 
         return LinalgScalars.MatrixRank(Computed(input), atol, rtol, hermitian, method);
@@ -951,13 +952,13 @@ public static partial class Linalg
     /// <param name="input">Matrices of shape (..., M, N).</param>
     /// <param name="method">The algorithm, computed on the CPU. <see cref="SvdMethod.Jacobi"/> keeps the digits of singular values far below the largest one.</param>
     /// <param name="p">One of 1, 2, ∞, -1, -2, -∞, "fro" and "nuc"; null for 2.</param>
-    public static Tensor<T> Cond<T>(Tensor<T> input, SvdMethod method, object p = null!)
+    public static Tensor<T> Cond<T>(SvdMethod method, Tensor<T> input, object p = null!)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (GraphMode.IsActive)
         {
             var (input0, method0, p0) = (input, method, p);
-            if (Traced("Linalg.Cond", _ => Cond(input0, method0, p0), out var traced, input0)) return traced;
+            if (Traced("Linalg.Cond", _ => Cond(method0, input0, p0), out var traced, input0)) return traced;
         }
 
         var kept = KeptFactors<T>.WhileRecording();
@@ -994,13 +995,13 @@ public static partial class Linalg
     /// <param name="dim">One dimension for a vector norm, two for a matrix norm.</param>
     /// <param name="keepDim">True to keep the reduced dimensions with size 1.</param>
     public static Tensor<T> Norm<T>(
-        Tensor<T> input, SvdMethod method, object ord = null!, int[] dim = null!, bool keepDim = false)
+        SvdMethod method, Tensor<T> input, object ord = null!, int[] dim = null!, bool keepDim = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (GraphMode.IsActive)
         {
             var (input0, method0, ord0, dim0, keepDim0) = (input, method, ord, Copy(dim), keepDim);
-            if (Traced("Linalg.Norm", _ => Norm(input0, method0, ord0, dim0, keepDim0), out var traced, input0)) return traced;
+            if (Traced("Linalg.Norm", _ => Norm(method0, input0, ord0, dim0, keepDim0), out var traced, input0)) return traced;
         }
 
         var kept = KeptFactors<T>.WhileRecording();
@@ -1056,13 +1057,13 @@ public static partial class Linalg
     /// <param name="dim">The two dimensions of the matrices; null for the last two.</param>
     /// <param name="keepDim">True to keep the reduced dimensions with size 1.</param>
     public static Tensor<T> MatrixNorm<T>(
-        Tensor<T> input, SvdMethod method, object ord = null!, int[] dim = null!, bool keepDim = false)
+        SvdMethod method, Tensor<T> input, object ord = null!, int[] dim = null!, bool keepDim = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (GraphMode.IsActive)
         {
             var (input0, method0, ord0, dim0, keepDim0) = (input, method, ord, Copy(dim), keepDim);
-            if (Traced("Linalg.MatrixNorm", _ => MatrixNorm(input0, method0, ord0, dim0, keepDim0), out var traced, input0)) return traced;
+            if (Traced("Linalg.MatrixNorm", _ => MatrixNorm(method0, input0, ord0, dim0, keepDim0), out var traced, input0)) return traced;
         }
 
         var kept = KeptFactors<T>.WhileRecording();
@@ -1290,7 +1291,7 @@ public static partial class Linalg
             if (Traced("Linalg.CG", _ => CG(a0, b0, maxIter0, tol0, preconditioner0), out var traced, a0, b0)) return traced;
         }
 
-        return WithGradient("Linalg.CG", CGCore(Computed(a), Computed(b), maxIter, tol, preconditioner), LinalgBackward.VectorSolveBackward<T>(), a, b);
+        return WithGradient("Linalg.CG", CGCore(Computed(a), Computed(b), maxIter, tol, preconditioner), LinalgBackward.VectorSolveBackward<T>(tol), a, b);
     }
 
     private static Tensor<T> CGCore<T>(Tensor<T> a, Tensor<T> b, int maxIter, double tol, Func<Tensor<T>, Tensor<T>>? preconditioner)
@@ -1311,7 +1312,7 @@ public static partial class Linalg
             if (Traced("Linalg.GMRES", _ => GMRES(a0, b0, maxIter0, restart0, tol0, preconditioner0), out var traced, a0, b0)) return traced;
         }
 
-        return WithGradient("Linalg.GMRES", GMRESCore(Computed(a), Computed(b), maxIter, restart, tol, preconditioner), LinalgBackward.VectorSolveBackward<T>(), a, b);
+        return WithGradient("Linalg.GMRES", GMRESCore(Computed(a), Computed(b), maxIter, restart, tol, preconditioner), LinalgBackward.VectorSolveBackward<T>(tol), a, b);
     }
 
     private static Tensor<T> GMRESCore<T>(Tensor<T> a, Tensor<T> b, int maxIter, int restart, double tol, Func<Tensor<T>, Tensor<T>>? preconditioner)
@@ -1332,7 +1333,7 @@ public static partial class Linalg
             if (Traced("Linalg.BiCGSTAB", _ => BiCGSTAB(a0, b0, maxIter0, tol0, preconditioner0), out var traced, a0, b0)) return traced;
         }
 
-        return WithGradient("Linalg.BiCGSTAB", BiCGSTABCore(Computed(a), Computed(b), maxIter, tol, preconditioner), LinalgBackward.VectorSolveBackward<T>(), a, b);
+        return WithGradient("Linalg.BiCGSTAB", BiCGSTABCore(Computed(a), Computed(b), maxIter, tol, preconditioner), LinalgBackward.VectorSolveBackward<T>(tol), a, b);
     }
 
     private static Tensor<T> BiCGSTABCore<T>(Tensor<T> a, Tensor<T> b, int maxIter, double tol, Func<Tensor<T>, Tensor<T>>? preconditioner)

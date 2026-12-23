@@ -1133,17 +1133,19 @@ internal sealed class LazyTensorScope : IDisposable
         // Backwards from the loss; Method names the untraced result nearest to the loss on the way. A value read when only
         // the nodes up to Before were recorded depends on no write recorded after them. A tensor is looked at again only
         // when a later read of it is found.
-        var visited = new Dictionary<(IdentityKey Tensor, bool Untraced, bool Trains), long>();
-        var pending = new Stack<(object Tensor, string? Method, long Before, bool Trains)>();
-        if (loss is not null) pending.Push((loss, null, long.MaxValue, true));
+        // A missing derivative matters only along a gradient path. A value with no replay
+        // producer would be frozen even if a later operation stops the gradient.
+        var visited = new Dictionary<(IdentityKey Tensor, bool Untraced, bool Trains, bool Frozen), long>();
+        var pending = new Stack<(object Tensor, string? Method, long Before, bool Trains, bool Frozen)>();
+        if (loss is not null) pending.Push((loss, null, long.MaxValue, true, false));
         while (pending.Count > 0)
         {
-            var (tensor, method, before, trains) = pending.Pop();
+            var (tensor, method, before, trains, frozen) = pending.Pop();
             object storage = tensor is ISignatureTensor signature ? signature.SignatureStorageIdentity : tensor;
-            var visit = (new IdentityKey(tensor), method is not null, trains);
+            var visit = (new IdentityKey(tensor), method is not null, trains, frozen);
             if (visited.TryGetValue(visit, out long seen) && seen >= before) continue;
             visited[visit] = before;
-            if (method is not null && (trained.Contains(tensor) || trained.Contains(storage)))
+            if (method is not null && (trains || frozen) && (trained.Contains(tensor) || trained.Contains(storage)))
                 throw new NotSupportedException(
                     $"{method} cannot be part of a compiled training step when its input depends on a trained parameter: " +
                     "the result would be frozen at compile time or no gradient would pass through it. " +
@@ -1158,12 +1160,15 @@ internal sealed class LazyTensorScope : IDisposable
                 {
                     if (producer.RecordOrder > before) continue;
                     // A comparison or StopGradient needs the value again, but no derivative.
-                    bool passes = trains && producer.BackwardDelegate is not null;
+                    // A write to shared storage can introduce a trained value without a
+                    // separate backward delegate. Only an explicit no-grad write stops it.
+                    bool passes = trains && (producer.BackwardDelegate is not null
+                        || producer is LazyNode<T> { WritesInPlace: true, RecordedUnderNoGrad: false });
                     int[]? differentiable = passes ? producer.DifferentiableInputIndices : null;
                     for (int i = 0; i < producer.SignatureInputCount; i++)
                         if (producer.GetSignatureInput(i) is { } input)
                             pending.Push((input, method, producer.RecordOrder - 1,
-                                passes && (differentiable is null || Array.IndexOf(differentiable, i) >= 0)));
+                                passes && (differentiable is null || Array.IndexOf(differentiable, i) >= 0), frozen));
                 }
             }
 
@@ -1171,8 +1176,10 @@ internal sealed class LazyTensorScope : IDisposable
                 foreach (var untraced in notes)
                 {
                     if (untraced.After > before) continue;
-                    if (!trains && producers.ContainsKey(untraced.Output)) continue;
-                    foreach (object input in untraced.Inputs) pending.Push((input, method ?? untraced.Method, untraced.After, trains));
+                    bool replays = producers.ContainsKey(untraced.Output);
+                    if (!trains && replays) continue;
+                    foreach (object input in untraced.Inputs)
+                        pending.Push((input, method ?? untraced.Method, untraced.After, trains, frozen || !replays));
                 }
         }
     }

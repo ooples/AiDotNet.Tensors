@@ -256,7 +256,7 @@ internal static partial class JacobiSvd
     }
 
     /// <summary>A number with the 53 bits of a double and an exponent of its own: mantissa * 2^exponent, 1 &lt;= |mantissa| &lt; 2, or 0.</summary>
-    private readonly struct WideNumber
+    internal readonly struct WideNumber
     {
         private const long ExponentBits = 0x7FF0000000000000L;
 

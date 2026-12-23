@@ -69,13 +69,16 @@ public static partial class Linalg
     private static Tensor<T>? TracedLdlSolve<T>(Tensor<T> ld, Tensor<int> pivots, Tensor<T> b, bool upper)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        BackwardFunction<T> backward = (gradOutput, inputs, _, _, _, grads) =>
-            LinalgBackward.AddGradient(grads, inputs[1], LdlSolveCore(inputs[0], pivots, gradOutput, upper));
+        // The plan's other writers hold references to the original gradient buffer.
+        // Accumulate into that buffer so each replay starts with a fresh gradient.
+        BackwardFunction<T> backward = (gradOutput, inputs, _, _, engine, grads) =>
+            DifferentiableOps.AccumulateGrad(grads, inputs[1], LdlSolveCore(inputs[0], pivots, gradOutput, upper), engine);
         if (!TracedWithInfo(
                 "Linalg.LdlSolve", _ => (LdlSolve(ld, pivots, b, upper), new Tensor<int>(new[] { 1 })), out var result, out var _,
                 backward, new[] { ld, b }))
             return null;
-        NoteOutsideTrace("Linalg.LdlSolve", result, ld);
+        // RecordMaterializedVariadic drops the backward via GradientEdge in a no-grad scope.
+        if (!NoGradScope<T>.IsSuppressed) NoteOutsideTrace("Linalg.LdlSolve", result, ld);
         return result;
     }
 

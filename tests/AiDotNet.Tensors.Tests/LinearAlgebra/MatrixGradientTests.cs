@@ -40,9 +40,9 @@ public class MatrixGradientTests
             string[] parts = name.Split(' ');
             Func<Tensor<double>, Tensor<double>>? call = parts[0] switch
             {
-                "pinv" => x => Linalg.Pinv(x, method),
-                "cond" => x => Linalg.Cond(x, method, Order(parts[1])),
-                "matrix" => x => Linalg.MatrixNorm(x, method, Order(parts[1]), Dimensions(parts[2])),
+                "pinv" => x => Linalg.Pinv(method, x),
+                "cond" => x => Linalg.Cond(method, x, Order(parts[1])),
+                "matrix" => x => Linalg.MatrixNorm(method, x, Order(parts[1]), Dimensions(parts[2])),
                 _ => null,
             };
             if (call is null) continue;

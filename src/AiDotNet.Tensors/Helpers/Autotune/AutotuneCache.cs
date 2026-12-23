@@ -119,9 +119,10 @@ public static class AutotuneCache
         // Stat-validated memo (see _memo): one FileInfo stat replaces the per-call read+parse on a
         // cache hit, while re-reading whenever the on-disk file changes (or disappears).
         string key = CacheKey(kernelId, shape);
-        string path = ResolvePath(key);
+        string? path = null;
         try
         {
+            path = ResolvePath(key);
             var fi = new FileInfo(path);
             if (!fi.Exists)
             {
@@ -141,7 +142,7 @@ public static class AutotuneCache
         catch
         {
             // Stat failure (permissions, race) — fall back to a direct disk read, don't memoize.
-            return LookupFromDisk(path, key);
+            return path is null ? null : LookupFromDisk(path, key);
         }
     }
 

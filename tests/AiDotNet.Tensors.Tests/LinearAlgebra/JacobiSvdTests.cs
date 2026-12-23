@@ -140,13 +140,16 @@ public class JacobiSvdTests
 
     /// <summary>
     /// A[i, j] = (7 i + 3 (j / step)) mod modulus has a low rank. Rounding errors in the dependent columns shrank to
-    /// numbers with almost no digits, on which the rotations never converged.
+    /// numbers with almost no digits, on which the rotations never converged. When the lengths of
+    /// those columns differ greatly, a tiny rotation can also stop refinement too early.
     /// </summary>
     [Theory]
     [InlineData(96, 2, 2)]
     [InlineData(100, 2, 2)]
     [InlineData(100, 11, 2)]
     [InlineData(128, 5, 3)]
+    [InlineData(160, 11, 1)]
+    [InlineData(168, 5, 4)]
     [InlineData(200, 2, 1)]
     public void Double_LowRankPattern_Converges(int n, int modulus, int step)
     {

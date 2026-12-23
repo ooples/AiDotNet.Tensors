@@ -650,8 +650,10 @@ internal static partial class JacobiSvd
             Multiply(height, n, n, work, 0, height, false, _angles, 0, n, false, _update, 0, height);
             ForEach(n, height, j => AddScaled(1.0, _update, j * height, work, j * height, height));
 
-            // What is left is of second order; no new test is needed when its bound is below the tolerance.
-            return Math.Sqrt(total * cosineTotal) + total <= 0.1 * tolerance ? Progress.Finished : Progress.Improved;
+            // For columns of very different lengths even a large correlation can give a tiny
+            // rotation angle. The relative update of the shorter column scales with the cosine,
+            // so include its square in the second-order bound before skipping the next sweep.
+            return cosineTotal + total <= 0.1 * tolerance ? Progress.Finished : Progress.Improved;
         }
     }
 

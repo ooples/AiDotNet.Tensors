@@ -78,9 +78,10 @@ internal static class HouseholderEigen
         // The secular solver compares the diagonal to unit-vector components during
         // deflation, so its tridiagonal input must be normalized. An exact split can
         // separate blocks of unrelated scale. QL handles those at their own scale.
-        if (n >= DivideOrder && Array.IndexOf(e, 0.0, 0, n - 1) < 0)
+        double normalizer = largest / scale;
+        if (n >= DivideOrder && Array.IndexOf(e, 0.0, 0, n - 1) < 0
+            && CanNormalize(d, normalizer) && CanNormalize(e, normalizer))
         {
-            double normalizer = largest / scale;
             Divide(d, normalizer);
             Divide(e, normalizer);
             scale = largest;
@@ -100,6 +101,16 @@ internal static class HouseholderEigen
         // Reflector k acts on rows k+1..n-1 and is stored below the subdiagonal of column k.
         ApplyReflectors(a, n, 1, tau, n - 2, vectors, n, n);
         return (d, vectors);
+    }
+
+    // Use QL if normalization would erase entries or lose precision in the subnormal range.
+    private static bool CanNormalize(double[] entries, double normalizer)
+    {
+        const double minNormal = 2.2250738585072014e-308;
+        if (normalizer <= 1.0) return true;
+        foreach (double entry in entries)
+            if (entry != 0 && Math.Abs(entry) < normalizer * minNormal) return false;
+        return true;
     }
 
     /// <summary>

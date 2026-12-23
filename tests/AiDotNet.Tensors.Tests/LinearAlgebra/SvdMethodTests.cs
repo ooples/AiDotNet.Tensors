@@ -12,6 +12,21 @@ namespace AiDotNet.Tensors.Tests.LinearAlgebra;
 /// </summary>
 public class SvdMethodTests
 {
+    [Fact]
+    public void LiteralZeroIsANumericOrderOrCutoff()
+    {
+        var v = new Tensor<double>(new[] { 2 });
+        v.GetDataArray()[0] = 3;
+        v.GetDataArray()[1] = 4;
+        Assert.Equal(2.0, Linalg.Norm(v, 0).GetDataArray()[0]);
+        var a = new Tensor<double>(new[] { 2, 2 });
+        a.GetDataArray()[0] = 1;
+        a.GetDataArray()[3] = 1e-20;
+        Assert.Equal(2, Linalg.MatrixRank(a, 0, 0).GetDataArray()[0]);
+        Assert.Equal(Linalg.MatrixRank(a, atol: 0).GetDataArray()[0], Linalg.MatrixRank(a, 0).GetDataArray()[0]);
+        Assert.Equal(1.0, Linalg.Pinv(a, 0).GetDataArray()[3] / 1e20, 13);
+    }
+
     public static IEnumerable<object[]> Cases =>
         from index in Enumerable.Range(0, SvdReferenceData.Cases.Count)
         from method in new[] { SvdMethod.Auto, SvdMethod.Jacobi, SvdMethod.DivideAndConquer }
@@ -30,13 +45,13 @@ public class SvdMethodTests
             Close(expected.Values[i], values[i], tolerance);
         }
 
-        Assert.Equal(expected.Rank, Linalg.MatrixRank(a, method).GetDataArray()[0]);
-        Close(expected.Two, Linalg.MatrixNorm(a, method, 2.0).GetDataArray()[0], tolerance);
-        Close(expected.MinusTwo, Linalg.MatrixNorm(a, method, -2).GetDataArray()[0], tolerance);
-        Close(expected.Nuclear, Linalg.Norm(a, method, "nuc").GetDataArray()[0], 1e-13 * expected.Nuclear);
+        Assert.Equal(expected.Rank, Linalg.MatrixRank(method, a).GetDataArray()[0]);
+        Close(expected.Two, Linalg.MatrixNorm(method, a, 2.0).GetDataArray()[0], tolerance);
+        Close(expected.MinusTwo, Linalg.MatrixNorm(method, a, -2).GetDataArray()[0], tolerance);
+        Close(expected.Nuclear, Linalg.Norm(method, a, "nuc").GetDataArray()[0], 1e-13 * expected.Nuclear);
         if (expected.Condition != 0.0)
         {
-            Close(expected.Condition, Linalg.Cond(a, method).GetDataArray()[0], 1e-13 * expected.Condition * expected.Condition);
+            Close(expected.Condition, Linalg.Cond(method, a).GetDataArray()[0], 1e-13 * expected.Condition * expected.Condition);
         }
     }
 
@@ -52,7 +67,7 @@ public class SvdMethodTests
             Close(expected.Values[i], values[i], 1e-6 * expected.Two);
         }
 
-        Assert.Equal(expected.Rank, Linalg.MatrixRank(a, method).GetDataArray()[0]);
+        Assert.Equal(expected.Rank, Linalg.MatrixRank(method, a).GetDataArray()[0]);
     }
 
     [Theory]
@@ -94,7 +109,7 @@ public class SvdMethodTests
     {
         // P is the pseudoinverse exactly when A P A = A, P A P = P, and A P and P A are symmetric.
         var a = Matrix<double>(index);
-        var p = Linalg.Pinv(a, method);
+        var p = Linalg.Pinv(method, a);
         var ap = Product(a, p);
         var pa = Product(p, a);
         double largest = SvdReferenceData.Cases[index].Two;
@@ -127,13 +142,13 @@ public class SvdMethodTests
         var a = Pattern<double>(n, n, 11, 1, 5);
         for (int i = 0; i < n * n; i++) a.GetDataArray()[i] *= Math.Pow(10, -10 * (i % n));
 
-        Assert.Equal(n, Linalg.MatrixRank(a, SvdMethod.Jacobi, rtol: 1e-70).GetDataArray()[0]);
-        double jacobi = Linalg.Cond(a, SvdMethod.Jacobi).GetDataArray()[0];
+        Assert.Equal(n, Linalg.MatrixRank(SvdMethod.Jacobi, a, rtol: 1e-70).GetDataArray()[0]);
+        double jacobi = Linalg.Cond(SvdMethod.Jacobi, a).GetDataArray()[0];
         Assert.InRange(jacobi, 1e58, 1e64);
 
         // At the default tolerance both count the same values.
-        int rank = Linalg.MatrixRank(a, SvdMethod.DivideAndConquer).GetDataArray()[0];
-        Assert.Equal(rank, Linalg.MatrixRank(a, SvdMethod.Jacobi).GetDataArray()[0]);
+        int rank = Linalg.MatrixRank(SvdMethod.DivideAndConquer, a).GetDataArray()[0];
+        Assert.Equal(rank, Linalg.MatrixRank(SvdMethod.Jacobi, a).GetDataArray()[0]);
     }
 
     [Fact]

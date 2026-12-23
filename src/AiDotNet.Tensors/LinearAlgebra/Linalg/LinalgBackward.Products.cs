@@ -158,11 +158,13 @@ internal static partial class LinalgBackward
     /// <summary>
     /// Gradient of the solution of one square system, however it was computed: gradB = A⁻ᵀ gradX, gradA = -gradB xᵀ.
     /// </summary>
-    internal static BackwardFunction<T> VectorSolveBackward<T>() where T : unmanaged, IEquatable<T>, IComparable<T>
+    internal static BackwardFunction<T> VectorSolveBackward<T>(double? tolerance = null) where T : unmanaged, IEquatable<T>, IComparable<T>
         => (gradOutput, inputs, output, savedState, engine, grads) =>
         {
             int n = output.Length;
             double[] a = ToDoubles(inputs[0]), x = ToDoubles(output), transposed = new double[n * n], result = new double[n * n];
+            if (tolerance is double tol)
+                RequireConvergence<T>(a, x, ToDoubles(inputs[1]), tol);
             for (int i = 0; i < n; i++)
                 for (int j = 0; j < n; j++) transposed[j * n + i] = a[i * n + j];
             double[] w = ToDoubles(LinearSolvers.Solve(
@@ -172,4 +174,30 @@ internal static partial class LinalgBackward
             Accumulate(grads, inputs[0], ToTensor<T>(result, inputs[0]._shape));
             Accumulate(grads, inputs[1], ToTensor<T>(w, inputs[1]._shape));
         };
+
+    // Recheck the original system, including after preconditioning, breakdown or early
+    // termination. Inference may use the last iterate, but its derivative is not A^-1.
+    private static void RequireConvergence<T>(double[] a, double[] x, double[] b, double tolerance)
+    {
+        int n = x.Length;
+        double residual = 0, norm = 0;
+        double epsilon = typeof(T) == typeof(float) ? LinalgScalars.FloatEpsilon : LinalgScalars.DoubleEpsilon;
+        for (int i = 0; i < n; i++)
+        {
+            double sum = 0, magnitude = 0;
+            for (int j = 0; j < n; j++)
+            {
+                double term = a[i * n + j] * x[j];
+                sum += term;
+                magnitude += Math.Abs(term);
+            }
+            // Account for rounding the double iterate to T and evaluating the dot product.
+            double rounding = (epsilon + n * LinalgScalars.DoubleEpsilon) * magnitude;
+            double error = Math.Max(0, Math.Abs(sum - b[i]) - rounding);
+            residual = Decompositions.DenseKernels.Hypot(residual, error);
+            norm = Decompositions.DenseKernels.Hypot(norm, b[i]);
+        }
+        if (!(residual <= tolerance * norm) || double.IsInfinity(residual))
+            throw new InvalidOperationException("The iterative solver did not converge. Increase maxIter before differentiating the solution.");
+    }
 }

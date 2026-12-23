@@ -51,7 +51,7 @@ internal static class MatrixExponential
         {
             // Large and small entries that face each other become alike by balancing; one scale for all would lose the small ones.
             if (balance is null && Balance(a, n) is { } exponents)
-                return ComputeCore(Similar(a, n, exponents), n, direction is null ? null : Similar(direction, n, exponents), exponents);
+                return ComputeCore(Similar(a, n, exponents), n, direction, exponents);
 
             unit = Math.Max(0, (int)Math.Ceiling(Math.Log(largest, 2.0) + Math.Log(n, 2.0)));
             x = Shifted(a, -unit);
@@ -91,15 +91,25 @@ internal static class MatrixExponential
         Solve(lu, pivots, value, n);
 
         double[]? derivative = null;
-        double length = 1.0;
+        int directionPower = 0;
         if (direction is not null)
         {
             // The derivative of every line above. It is linear in the direction, which is made smaller only when its largest entry
             // could overflow, so that entries far below that one keep their digits.
-            double biggest = 0.0;
-            foreach (double d in direction) biggest = Math.Max(biggest, Math.Abs(d));
-            if (biggest > LargestEntry && !double.IsInfinity(biggest)) length = Math.Pow(2.0, Math.Ceiling(Math.Log(biggest / LargestEntry, 2.0)));
-            double[] e = Shifted(Array.ConvertAll(direction, d => d / length), -squarings);
+            // D^-1 E D may itself overflow. Choose the common scale in exponent space
+            // before applying the similarity, and undo it only after balanced squaring.
+            double limit = Math.Log(LargestEntry, 2.0);
+            for (int k = 0; k < direction.Length; k++)
+            {
+                double size = Math.Abs(direction[k]);
+                if (size == 0 || double.IsInfinity(size) || double.IsNaN(size)) continue;
+                int similarity = balance is null ? 0 : balance[k / n] - balance[k % n];
+                if (similarity != 0 || size > LargestEntry)
+                    directionPower = Math.Max(directionPower, similarity + (int)Math.Ceiling(Math.Log(size, 2.0) - limit));
+            }
+            double[] e = balance is null
+                ? Shifted(direction, -directionPower - squarings)
+                : Similar(direction, n, balance, -directionPower - squarings);
             double[] m2 = Sum(Times(x, e, n), 1.0, Times(e, x, n), 1.0), m4 = Sum(Times(x2, m2, n), 1.0, Times(m2, x2, n), 1.0);
             double[] m6 = Sum(Times(x4, m2, n), 1.0, Times(m4, x2, n), 1.0);
             double[] dw = Sum(
@@ -114,7 +124,7 @@ internal static class MatrixExponential
         }
 
         if (balance is not null)
-            return SquareBalanced(value, derivative, n, squarings, balance, length);
+            return SquareBalanced(value, derivative, n, squarings, balance, directionPower);
 
         for (int s = 0; s < squarings; s++)
         {
@@ -122,7 +132,7 @@ internal static class MatrixExponential
             value = Times(value, value, n);
         }
 
-        for (int i = 0; i < derivative?.Length; i++) derivative[i] *= length;
+        for (int i = 0; i < derivative?.Length; i++) derivative[i] = Shift(derivative[i], directionPower);
         return (value, derivative);
     }
 
@@ -163,11 +173,10 @@ internal static class MatrixExponential
     // exp(A) = D exp(D^-1 A D) D^-1. Combine the inverse similarity with the scale of
     // each entry before rounding it to double. The derivative obeys the same similarity.
     private static (double[] Value, double[]? Derivative) SquareBalanced(
-        double[] value, double[]? derivative, int n, int squarings, int[] balance, double length)
+        double[] value, double[]? derivative, int n, int squarings, int[] balance, int directionPower)
     {
         var x = Array.ConvertAll(value, v => new ScaledEntry(v));
-        var scale = new ScaledEntry(length);
-        var dx = derivative is null ? null : Array.ConvertAll(derivative, v => new ScaledEntry(v) * scale);
+        var dx = derivative is null ? null : Array.ConvertAll(derivative, v => new ScaledEntry(v, directionPower));
         for (int s = 0; s < squarings; s++)
         {
             var next = new ScaledEntry[x.Length];
@@ -226,12 +235,12 @@ internal static class MatrixExponential
     }
 
     // Entry (i, j) times 2^(exponents[j] - exponents[i]).
-    private static double[] Similar(double[] a, int n, int[] exponents)
+    private static double[] Similar(double[] a, int n, int[] exponents, int shift = 0)
     {
         var result = new double[a.Length];
         for (int j = 0; j < n; j++)
             for (int i = 0; i < n; i++)
-                result[j * n + i] = Shift(a[j * n + i], exponents[j] - exponents[i]);
+                result[j * n + i] = Shift(a[j * n + i], exponents[j] - exponents[i] + shift);
 
         return result;
     }

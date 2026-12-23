@@ -67,7 +67,7 @@ public class LinalgEdgeCaseTests
         {
             var x = Values(new[] { 2, 2 }, values);
             using var tape = new GradientTape<double>();
-            return tape.ComputeGradients(Engine.ReduceSum(Linalg.MatrixNorm(x, method, "nuc")), new[] { x })[x].ReadFlattened().ToArray();
+            return tape.ComputeGradients(Engine.ReduceSum(Linalg.MatrixNorm(method, x, "nuc")), new[] { x })[x].ReadFlattened().ToArray();
         }
 
         AssertClose(new[] { 1.0, 0.0, 0.0, 1.0 }, Gradient(1, 0, 0, 1e-20), 1e-14);
@@ -192,6 +192,68 @@ public class LinalgEdgeCaseTests
         // exp([1, b; 0, -1]) = [e, b sinh(1); 0, 1/e]. Scaling by the norm squares about log2(b) times and loses digits each time.
         double[] actual = Linalg.MatrixExp(Values(new[] { 2, 2 }, 1, large, 0, -1)).GetDataArray();
         AssertClose(new[] { Math.E, Math.Sinh(1), 0, 1 / Math.E }, new[] { actual[0], actual[1] / large, actual[2], actual[3] }, 1e-14);
+    }
+
+    [Fact]
+    public void Lstsq_RepresentableGradientsDoNotRequireARepresentableInverseSquare()
+    {
+        var a = Values(new[] { 2, 1 }, 1e-200, 0);
+        var b = Values(new[] { 2 }, 1e-200, 1e-200);
+        using (var tape = new GradientTape<double>())
+        {
+            var loss = Engine.ReduceSum(Linalg.Lstsq(a, b, driver: "gels").Solution);
+            var gradients = tape.ComputeGradients(loss, new[] { a, b });
+            var da = gradients[a].ReadFlattened().ToArray();
+            Assert.Equal(-1.0, da[0] / 1e200, 13);
+            Assert.Equal(1.0, da[1] / 1e200, 13);
+            Assert.Equal(1.0, gradients[b].ReadFlattened().ToArray()[0] / 1e200, 13);
+        }
+
+        // Wide A has x = [1e200, 0]. R^-1 Q^T x overflows before the
+        // orthogonal component of gradX brings it back into range.
+        a = Values(new[] { 1, 2 }, 1e-200, 0);
+        b = Values(new[] { 1 }, 1);
+        using (var tape = new GradientTape<double>())
+        {
+            var x = Linalg.Lstsq(a, b, driver: "gels").Solution;
+            var loss = Engine.ReduceSum(Engine.TensorMultiply(x, Values(new[] { 2 }, 0, 1e-200)));
+            var da = tape.ComputeGradients(loss, new[] { a })[a].ReadFlattened().ToArray();
+            Assert.Equal(0.0, da[0]);
+            Assert.Equal(1.0, da[1] / 1e200, 13);
+        }
+    }
+
+    [Fact]
+    public void IterativeSolvers_ReturnIncompleteIteratesButRejectTheirExactSolveGradients()
+    {
+        var a = Values(new[] { 2, 2 }, 1, 0, 0, 2);
+        var b = Values(new[] { 2 }, 1, 1);
+        foreach (var solve in new Func<Tensor<double>>[]
+        {
+            () => Linalg.CG(a, b, maxIter: 1),
+            () => Linalg.GMRES(a, b, maxIter: 1, restart: 1),
+            () => Linalg.BiCGSTAB(a, b, maxIter: 1)
+        })
+        {
+            var partial = solve().ReadFlattened().ToArray();
+            Assert.True(Math.Abs(partial[0] - 1) > 1e-6 || Math.Abs(partial[1] - 0.5) > 1e-6);
+            using var tape = new GradientTape<double>();
+            var loss = Engine.ReduceSum(solve());
+            var error = Assert.Throws<InvalidOperationException>(() => tape.ComputeGradients(loss, new[] { b }));
+            Assert.Contains("did not converge", error.Message);
+        }
+    }
+
+    [Fact]
+    public void MatrixExp_NormalizesTheDirectionBeforeBalancingCanOverflow()
+    {
+        double h = Math.Pow(2, 1023);
+        var x = Values(new[] { 2, 2 }, -750, 1 / h, h, -750);
+        using var tape = new GradientTape<double>();
+        var loss = Engine.ReduceSum(Engine.TensorMultiply(Values(new[] { 2, 2 }, 0, 0, 2, 0), Linalg.MatrixExp(x)));
+        double[] gradient = tape.ComputeGradients(loss, new[] { x })[x].ReadFlattened().ToArray();
+        // h^2 * exp(-751), with both factors outside the normal range of double.
+        Assert.InRange(gradient[1] / 5.652170046067444e289, 1.0 - 1e-11, 1.0 + 1e-11);
     }
 
     [Fact]

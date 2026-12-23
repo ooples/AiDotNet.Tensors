@@ -6,6 +6,7 @@ using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra.Decompositions;
 using static AiDotNet.Tensors.LinearAlgebra.Decompositions.DenseKernels;
+using WideNumber = AiDotNet.Tensors.LinearAlgebra.Decompositions.JacobiSvd.WideNumber;
 
 namespace AiDotNet.Tensors.LinearAlgebra.Solvers;
 
@@ -134,24 +135,23 @@ internal static class LeastSquares
         var ga = new double[m * n];
         if (k == 0) return (ga, new double[m * columns]);
         var tau = new double[k];
-        double[] w, left, right;
+        double[] qr, w, left, right;
         if (m >= n)
         {
             // A = Q R: W = Q R⁻ᵀ gradX and A⁺ W = R⁻¹ R⁻ᵀ gradX.
-            var qr = (double[])a.Clone();
+            qr = (double[])a.Clone();
             JacobiSvd.PlainQr(qr, m, n, tau);
             right = (double[])g.Clone();
             SolveUpper(qr, m, n, right, n, columns, transpose: true);
             w = Resize(right, n, m, columns);
             ApplyReflectors(qr, m, 0, tau, n, w, m, columns);
-            SolveUpper(qr, m, n, right, n, columns, transpose: false);
             left = (double[])b.Clone();
             SubtractProduct(m, columns, n, a, 0, m, x, 0, n, false, left, 0, m);
         }
         else
         {
             // Aᵀ = Q R: W = R⁻¹ Qᵀ gradX, and the residual is zero.
-            double[] qr = JacobiSvd.Transpose(a, m, n);
+            qr = JacobiSvd.Transpose(a, m, n);
             JacobiSvd.PlainQr(qr, n, m, tau);
             double[] along = (double[])g.Clone();
             ApplyTransposed(qr, n, m, tau, along, columns);
@@ -163,12 +163,48 @@ internal static class LeastSquares
             double[] turned = (double[])x.Clone();
             ApplyTransposed(qr, n, m, tau, turned, columns);
             left = Resize(turned, n, m, columns);
-            SolveUpper(qr, n, m, left, m, columns, transpose: false);
         }
 
+        int stride = Math.Max(m, n);
+        double[] rhs = m >= n ? right : left;
+        // The second solve can produce a factor of size 1/sigma^2 even when
+        // the product with the residual (or projected gradient) is finite.
+        if ((Array.Exists(qr, Extreme) || Array.Exists(rhs, Extreme))
+            && Array.TrueForAll(qr, Finite) && Array.TrueForAll(left, Finite) && Array.TrueForAll(right, Finite)
+            && Array.TrueForAll(w, Finite) && Array.TrueForAll(x, Finite))
+        {
+            var solved = Array.ConvertAll(rhs, WideNumber.From);
+            for (int c = 0; c < columns; c++)
+                for (int i = k - 1; i >= 0; i--)
+                {
+                    WideNumber value = solved[c * k + i];
+                    for (int j = i + 1; j < k; j++)
+                        value -= WideNumber.From(qr[j * stride + i]) * solved[c * k + j];
+                    solved[c * k + i] = value / WideNumber.From(qr[i * stride + i]);
+                }
+            for (int j = 0; j < n; j++)
+                for (int i = 0; i < m; i++)
+                {
+                    WideNumber sum = default;
+                    for (int c = 0; c < columns; c++)
+                    {
+                        int row = c * m + i, col = c * n + j;
+                        WideNumber l = m >= n ? WideNumber.From(left[row]) : solved[row];
+                        WideNumber r = m >= n ? solved[col] : WideNumber.From(right[col]);
+                        sum += l * r - WideNumber.From(w[row]) * WideNumber.From(x[col]);
+                    }
+                    ga[j * m + i] = sum.ToDouble();
+                }
+            return (ga, w);
+        }
+
+        SolveUpper(qr, stride, k, rhs, k, columns, transpose: false);
         Multiply(m, n, columns, left, 0, m, false, right, 0, n, true, ga, 0, m);
         SubtractProduct(m, n, columns, w, 0, m, x, 0, n, true, ga, 0, m);
         return (ga, w);
+
+        static bool Extreme(double value) => value != 0 && (Math.Abs(value) < SafeSmall || Math.Abs(value) > SafeLarge);
+        static bool Finite(double value) => !double.IsNaN(value) && !double.IsInfinity(value);
     }
 
     /// <summary>LAPACK's gels.</summary>
