@@ -25,6 +25,23 @@ public class EighAccuracyTests
     }
 
     [Theory]
+    [InlineData(48)]
+    [InlineData(96)]
+    public void TinyIndependentBlock_StraddlesTheDivideAndConquerSplit(int n)
+    {
+        var entries = new double[n * n];
+        for (int i = 0; i < n; i++) entries[i * n + i] = 1e-140;
+        int left = n / 2 - 1;
+        int right = left + 1;
+        entries[left * n + left] = entries[right * n + right] = 2e-300;
+        entries[left * n + right] = entries[right * n + left] = 1e-300;
+        var values = Linalg.Eigh(FromValues(n, entries)).Eigenvalues.GetDataArray();
+        Assert.Equal(1.0, values[0] / 1e-300, 13);
+        Assert.Equal(3.0, values[1] / 1e-300, 13);
+        Assert.Equal(1e-140, values[2]);
+    }
+
+    [Theory]
     [InlineData(1e-20)]
     [InlineData(1e-13)]
     [InlineData(1e-7)]

@@ -75,8 +75,15 @@ internal static class HouseholderEigen
         Tridiagonalize(a, n, d, e, tau);
 
         double[] vectors;
-        if (n >= DivideOrder)
+        // The secular solver compares the diagonal to unit-vector components during
+        // deflation, so its tridiagonal input must be normalized. An exact split can
+        // separate blocks of unrelated scale. QL handles those at their own scale.
+        if (n >= DivideOrder && Array.IndexOf(e, 0.0, 0, n - 1) < 0)
         {
+            double normalizer = largest / scale;
+            Divide(d, normalizer);
+            Divide(e, normalizer);
+            scale = largest;
             vectors = TridiagonalDivideAndConquer.Solve(d, e, n, SolveByQl);
         }
         else
