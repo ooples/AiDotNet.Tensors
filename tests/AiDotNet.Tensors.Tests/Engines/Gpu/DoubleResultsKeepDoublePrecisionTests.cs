@@ -152,6 +152,25 @@ public sealed class DoubleResultsKeepDoublePrecisionTests
 
     private readonly ITestOutputHelper _out;
 
+    [Fact]
+    public void TwoInputMeshgrid_FlattensMatricesWithAndWithoutATape()
+    {
+        var engine = new CpuEngine();
+        var x = V(2, 3);
+        var y = V(2, 2);
+        var expected = engine.TensorMeshgrid(x, y);
+        using var tape = new GradientTape<double>();
+        var actual = engine.TensorMeshgrid(x, y);
+        Assert.Equal(expected.X.ToArray(), actual.X.ToArray());
+        Assert.Equal(expected.Y.ToArray(), actual.Y.ToArray());
+        var loss = engine.ReduceSum(engine.TensorAdd(actual.X, actual.Y), null);
+        var grads = tape.ComputeGradients(loss, new[] { x, y });
+        Assert.Equal(x.Shape.ToArray(), grads[x].Shape.ToArray());
+        Assert.Equal(y.Shape.ToArray(), grads[y].Shape.ToArray());
+        Assert.All(grads[x].ToArray(), value => Assert.Equal((double)y.Length, value));
+        Assert.All(grads[y].ToArray(), value => Assert.Equal((double)x.Length, value));
+    }
+
     public DoubleResultsKeepDoublePrecisionTests(ITestOutputHelper output) => _out = output;
 
     [SkippableFact]
@@ -402,6 +421,16 @@ public sealed class DoubleResultsKeepDoublePrecisionTests
 
     private static IEnumerable<Func<object?[]?>> Factories(MethodInfo method)
     {
+        // Unseeded dropout can zero every entry of a tiny tensor. An all-zero result
+        // cannot distinguish a double kernel from a float kernel.
+        if (method.Name == nameof(IEngine.DropoutInPlace))
+            return new Func<object?[]?>[]
+            {
+                () => new object?[] { V(1024), 0.3, true },
+                () => new object?[] { V(32, 64), 0.5, true },
+                () => new object?[] { V(2, 3), 0.3, false },
+                () => new object?[] { V(8, 32, 32), 0.0, true },
+            };
         // At most two large cases, so the hand-written small ones always get their turn.
         var large = from positive in new[] { true, false }
                     from shapes in LargeShapes
@@ -490,6 +519,12 @@ public sealed class DoubleResultsKeepDoublePrecisionTests
         try
         {
             if (factory() is not { } arguments) return false;
+            // Short unseeded samples can agree twice on CPU by chance, then differ on GPU.
+            // Use the same random stream for both engines whenever the API accepts a seed.
+            var parameters = method.GetParameters();
+            for (int i = 0; i < parameters.Length; i++)
+                if (parameters[i].Name == "seed" && parameters[i].ParameterType == typeof(int?) && arguments[i] is null)
+                    arguments[i] = 137;
             if (persistent)
             {
                 foreach (var tensor in arguments.OfType<Tensor<double>>())

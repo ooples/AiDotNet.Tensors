@@ -10022,7 +10022,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             catch (NotSupportedException cex) { GpuLaunchProbe.OnFallback("Conv2DInto", cex); AliasDiag($"Conv2DInto-resident FELLBACK in=[{string.Join(",", input._shape)}]: {cex.GetType().Name}: {cex.Message}"); }
         }
 
-        if (TryGetBackend(out var gpuBackend))
+        if (typeof(T) == typeof(float) && TryGetBackend(out var gpuBackend))
         {
             try
             {
@@ -10049,7 +10049,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 DownloadIntoTensor(gpuBackend, gpuOut, floatOutput);
                 return;
             }
-            catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorLogInto", capabilityGap);
+            catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("Conv2DInto", capabilityGap);
                 // Fall through to CPU
             }
         }
@@ -10441,7 +10441,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     {
         using var __gpuOp = EnterGpuOp();
         // Only use GPU flat copy for axis=0 concat (leading axis — data is contiguous)
-        if (axis == 0 && TryGetBackend(out var gpuBackend) && tensors.Length == 2)
+        if (typeof(T) == typeof(float) && axis == 0 && TryGetBackend(out var gpuBackend) && tensors.Length == 2)
         {
             try
             {

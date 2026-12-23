@@ -43927,7 +43927,11 @@ public partial class CpuEngine : ITensorLevelEngine
 
         if (DifferentiableOps.IsTapeActiveForThread<T>())
         {
-            Tensor<T>[] outputs = TensorMeshgrid(new[] { x, y }, "xy");
+            // The two-input overload flattens both axes. Record each reshape so gradients
+            // return to the original shapes even when an input is a matrix.
+            var xs = x.Rank == 1 ? x : Reshape(x, new[] { x.Length });
+            var ys = y.Rank == 1 ? y : Reshape(y, new[] { y.Length });
+            Tensor<T>[] outputs = TensorMeshgrid(new[] { xs, ys }, "xy");
             return (outputs[0], outputs[1]);
         }
 
