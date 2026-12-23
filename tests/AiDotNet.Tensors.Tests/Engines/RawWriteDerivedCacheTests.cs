@@ -174,6 +174,29 @@ public class RawWriteDerivedCacheTests
     }
 
     [Fact]
+    public void CompiledInferencePlan_WithSharedWeights_PreservesTheSnapshot()
+    {
+        var engine = new CpuEngine();
+        var prior = AiDotNetEngine.Current;
+        AiDotNetEngine.Current = engine;
+        try
+        {
+            var input = new Tensor<float>(new float[] { 1, 2, 3, 4, 5, 6 }, new[] { 2, 3 });
+            var weight = new Tensor<float>(new float[] { 1, 0, 0, 1, 1, 1 }, new[] { 3, 2 });
+            var snapshot = (Tensor<float>)weight.CloneShared();
+            var before = snapshot.ToArray();
+            Assert.True(weight.IsCowShared);
+            using var cache = new CompiledModelCache<float>();
+            var plan = cache.GetOrCompileInference(input, () => engine.TensorMatMul(input, weight));
+            Assert.Equal(engine.TensorMatMul(input, snapshot).ToArray(), plan.Execute().ToArray());
+            weight.CopyFromArray(new float[] { 2, 1, 2, 1, 2, 1 });
+            Assert.Equal(engine.TensorMatMul(input, weight).ToArray(), plan.Execute().ToArray());
+            Assert.Equal(before, snapshot.ToArray());
+        }
+        finally { AiDotNetEngine.Current = prior; }
+    }
+
+    [Fact]
     public void CompiledInferencePlan_WithAComputedKernel_FollowsTheWeight()
     {
         var engine = new CpuEngine();

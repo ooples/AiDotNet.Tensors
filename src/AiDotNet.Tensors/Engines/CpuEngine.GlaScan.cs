@@ -94,7 +94,7 @@ public partial class CpuEngine
             GlaForwardDouble(
                 (double[])(object)qProj.GetDataArray()!, (double[])(object)kProj.GetDataArray()!,
                 (double[])(object)vProj.GetDataArray()!, (double[])(object)gate.GetDataArray()!,
-                (double[])(object)output.GetDataArrayForWrite(), batch, seqLen, modelDim, numHeads, headDim);
+                (double[])(object)output.GetDataArray()!, batch, seqLen, modelDim, numHeads, headDim);
         }
 #if NET5_0_OR_GREATER
         else if (typeof(T) == typeof(float))
@@ -102,14 +102,14 @@ public partial class CpuEngine
             GlaForwardFloat(
                 (float[])(object)qProj.GetDataArray()!, (float[])(object)kProj.GetDataArray()!,
                 (float[])(object)vProj.GetDataArray()!, (float[])(object)gate.GetDataArray()!,
-                (float[])(object)output.GetDataArrayForWrite(), batch, seqLen, modelDim, numHeads, headDim);
+                (float[])(object)output.GetDataArray()!, batch, seqLen, modelDim, numHeads, headDim);
         }
 #endif
         else
         {
             GlaForwardGeneric<T>(
                 qProj.GetDataArray()!, kProj.GetDataArray()!, vProj.GetDataArray()!, gate.GetDataArray()!,
-                output.GetDataArrayForWrite(), batch, seqLen, modelDim, numHeads, headDim);
+                output.GetDataArray()!, batch, seqLen, modelDim, numHeads, headDim);
         }
 
         if (DifferentiableOps.IsRecording<T>())

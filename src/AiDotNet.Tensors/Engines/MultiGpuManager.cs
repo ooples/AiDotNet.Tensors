@@ -237,20 +237,47 @@ public class MultiGpuManager : IDisposable
             throw new ArgumentException("No gradients provided", nameof(gradients));
         }
 
-        var first = gradients.Values.First();
+        Tensor<T>? first = null;
+        foreach (var g in gradients.Values)
+        {
+            first = g;
+            break;
+        }
+        if (first is null)
+        {
+            throw new ArgumentException("No gradients provided", nameof(gradients));
+        }
+
         var result = new Tensor<T>(first._shape);
         var numOps = Helpers.MathHelper.GetNumericOperations<T>();
+        var resultSpan = result.AsWritableSpan();
 
-        // Sum all gradients
-        for (int i = 0; i < result.Length; i++)
+        // Sum all gradients using SIMD-accelerated span addition; Lease() handles both
+        // contiguous (zero-copy) and non-contiguous/transposed views in logical order.
+        bool copiedFirst = false;
+        foreach (var grad in gradients.Values)
         {
-            T sum = numOps.Zero;
-            foreach (var grad in gradients.Values)
+            using var gradLease = grad.Lease();
+            var gradSpan = gradLease.Span;
+            if (!copiedFirst)
             {
-                sum = numOps.Add(sum, grad[i]);
+                gradSpan.CopyTo(resultSpan);
+                copiedFirst = true;
             }
-            // Average
-            result[i] = numOps.Divide(sum, numOps.FromDouble(gradients.Count));
+            else
+            {
+                numOps.Add(resultSpan, gradSpan, resultSpan);
+            }
+        }
+
+        // Average
+        if (gradients.Count > 1)
+        {
+            T countVal = numOps.FromDouble(gradients.Count);
+            for (int i = 0; i < resultSpan.Length; i++)
+            {
+                resultSpan[i] = numOps.Divide(resultSpan[i], countVal);
+            }
         }
 
         return result;
@@ -371,8 +398,19 @@ public class MultiGpuManager : IDisposable
     public int SelectBestDevice()
     {
         var memoryInfo = GetMemoryUsage();
-        return memoryInfo.OrderByDescending(kvp => kvp.Value.FreeMemory)
-                        .First().Key;
+        if (memoryInfo.Count == 0)
+            throw new InvalidOperationException("No devices available.");
+        int bestDevice = 0;
+        long bestFree = -1;
+        foreach (var kvp in memoryInfo)
+        {
+            if (bestFree < 0 || kvp.Value.FreeMemory > bestFree)
+            {
+                bestFree = kvp.Value.FreeMemory;
+                bestDevice = kvp.Key;
+            }
+        }
+        return bestDevice;
     }
 
     public void Dispose()

@@ -343,10 +343,15 @@ internal sealed class DirectPtxAutotuner
     /// </summary>
     public IReadOnlyList<DirectPtxAutotuneRecord> GetVendorLeadingShapes()
     {
-        return _records.Values
-            .Where(r => !double.IsNaN(r.DirectPtxVsVendorRatio) && r.DirectPtxVsVendorRatio > 1.0)
-            .OrderByDescending(r => r.DirectPtxVsVendorRatio)
-            .ToList();
+        var result = new List<DirectPtxAutotuneRecord>();
+        foreach (var kv in _records)
+        {
+            var r = kv.Value;
+            if (!double.IsNaN(r.DirectPtxVsVendorRatio) && r.DirectPtxVsVendorRatio > 1.0)
+                result.Add(r);
+        }
+        result.Sort(static (a, b) => b.DirectPtxVsVendorRatio.CompareTo(a.DirectPtxVsVendorRatio));
+        return result;
     }
 
     /// <summary>
@@ -450,7 +455,10 @@ internal sealed class DirectPtxAutotuner
                     Directory.CreateDirectory(dir);
                 }
 
-                var snapshot = _records.Values.OrderBy(r => r.Key, StringComparer.Ordinal).ToList();
+                var entries = _records.ToArray();
+                var snapshot = new List<DirectPtxAutotuneRecord>(entries.Length);
+                for (int i = 0; i < entries.Length; i++) snapshot.Add(entries[i].Value);
+                snapshot.Sort(static (a, b) => string.Compare(a.Key, b.Key, StringComparison.Ordinal));
                 string json = JsonSerializer.Serialize(snapshot, s_jsonOptions);
                 tempPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 File.WriteAllText(tempPath, json);

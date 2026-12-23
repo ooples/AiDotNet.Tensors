@@ -434,44 +434,38 @@ public sealed class ExecutionGraphBuilder : IDisposable
     {
         _validationWarnings.Clear();
 
-        // Check for circular dependencies
-        foreach (var node in _nodes)
+        // Single O(N) pass for circular dependencies, orphaned nodes, and dead-end nodes
+        int nodeCount = _nodes.Count;
+        int lastIndex = nodeCount - 1;
+        for (int i = 0; i < nodeCount; i++)
         {
+            var node = _nodes[i];
             if (!node.Validate())
             {
                 throw new InvalidOperationException(
                     $"Circular dependency detected involving node {node.Name}");
             }
-        }
 
-        // Identify orphaned nodes (no dependencies, not first, not special types)
-        // These may indicate unintended graph structure but are not errors
-        var orphanedNodes = _nodes.Where(n =>
-            n.Dependencies.Count == 0 &&
-            _nodes.IndexOf(n) > 0 &&
-            !(n is AllocationNode) &&
-            !(n is BarrierNode)).ToList();
+            if (i > 0 &&
+                node.Dependencies.Count == 0 &&
+                !(node is AllocationNode) &&
+                !(node is BarrierNode))
+            {
+                _validationWarnings.Add(
+                    $"Node '{node.Name}' (type: {node.NodeType}) has no dependencies " +
+                    $"but is not at graph start. This may indicate missing dependency links.");
+            }
 
-        foreach (var orphan in orphanedNodes)
-        {
-            _validationWarnings.Add(
-                $"Node '{orphan.Name}' (type: {orphan.NodeType}) has no dependencies " +
-                $"but is not at graph start. This may indicate missing dependency links.");
-        }
-
-        // Check for nodes with no dependents that aren't terminal operations
-        var deadEndNodes = _nodes.Where(n =>
-            n.Dependents.Count == 0 &&
-            n.NodeType != ExecutionNodeType.TransferD2H &&
-            n.NodeType != ExecutionNodeType.Deallocate &&
-            n.NodeType != ExecutionNodeType.Barrier &&
-            _nodes.IndexOf(n) < _nodes.Count - 1).ToList();
-
-        foreach (var deadEnd in deadEndNodes)
-        {
-            _validationWarnings.Add(
-                $"Node '{deadEnd.Name}' (type: {deadEnd.NodeType}) has no dependents. " +
-                $"Its output may be unused (dead code).");
+            if (i < lastIndex &&
+                node.Dependents.Count == 0 &&
+                node.NodeType != ExecutionNodeType.TransferD2H &&
+                node.NodeType != ExecutionNodeType.Deallocate &&
+                node.NodeType != ExecutionNodeType.Barrier)
+            {
+                _validationWarnings.Add(
+                    $"Node '{node.Name}' (type: {node.NodeType}) has no dependents. " +
+                    $"Its output may be unused (dead code).");
+            }
         }
     }
 

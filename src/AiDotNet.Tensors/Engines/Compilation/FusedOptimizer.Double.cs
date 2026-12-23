@@ -737,7 +737,7 @@ internal static partial class FusedOptimizer
         double* param, double* grad, double* z, double* n, int length,
         double lr, double l1Reg, double l2Reg, double lrPower, double beta = 0.0)
     {
-        // A schedule may give rate 0. The update divides by the rate, so that step changes nothing.
+        // A paused external schedule must leave both accumulators intact. FTRL divides by lr.
         if (lr == 0.0) return;
         int i = 0;
 #if NET5_0_OR_GREATER

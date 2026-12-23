@@ -54,14 +54,14 @@ public partial class CpuEngine
             MesaForwardFloatStable(
                 (float[])(object)q.GetDataArray()!, (float[])(object)k.GetDataArray()!,
                 (float[])(object)v.GetDataArray()!, (float[])(object)initialWeights.GetDataArray()!,
-                (float[])(object)output.GetDataArrayForWrite(), (float)(object)regularization!,
+                (float[])(object)output.GetDataArray()!, (float)(object)regularization!,
                 batch, time, model, numHeads, headDim);
         }
         else
         {
             MesaForwardCore(
                 q.GetDataArray()!, k.GetDataArray()!, v.GetDataArray()!,
-                initialWeights.GetDataArray(), output.GetDataArrayForWrite(), regularization,
+                initialWeights.GetDataArray()!, output.GetDataArray()!, regularization,
                 batch, time, model, numHeads, headDim);
         }
 

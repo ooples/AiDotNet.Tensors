@@ -108,7 +108,16 @@ internal sealed class LazyTensorScope : IDisposable
         if (output is null) throw new ArgumentNullException(nameof(output));
         if (_traceKind == GraphTraceKind.Inference)
             throw new InvalidOperationException("RetainOutput requires a training trace.");
-        if (!_nodes.OfType<LazyNode<T>>().Any(node => ReferenceEquals(node.Output, output)))
+        bool produced = false;
+        for (int i = 0; i < _nodes.Count; i++)
+        {
+            if (_nodes[i] is LazyNode<T> node && ReferenceEquals(node.Output, output))
+            {
+                produced = true;
+                break;
+            }
+        }
+        if (!produced)
             throw new ArgumentException("The retained output must be produced by the active training trace.", nameof(output));
         _retainedOutputs.Add(output);
     }
@@ -120,26 +129,60 @@ internal sealed class LazyTensorScope : IDisposable
     /// </summary>
     internal HashSet<Tensor<T>> RetainedOutputClosure<T>()
     {
-        var retained = new HashSet<Tensor<T>>(_retainedOutputs.OfType<Tensor<T>>(), ReferenceEqualityComparer<Tensor<T>>.Instance);
+        var retained = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
+        var retainedStorages = new HashSet<object>(ReferenceEqualityComparer<object>.Instance);
+        foreach (var obj in _retainedOutputs)
+        {
+            if (obj is Tensor<T> t)
+            {
+                retained.Add(t);
+                retainedStorages.Add(t._storage);
+            }
+        }
         if (retained.Count != _retainedOutputs.Count)
             throw new NotSupportedException("Retained outputs must have the compiled training plan's element type.");
         if (retained.Count == 0) return retained;
-        var nodes = _nodes.OfType<LazyNode<T>>().ToArray();
+        var nodes = new List<LazyNode<T>>(_nodes.Count);
+        for (int i = 0; i < _nodes.Count; i++)
+        {
+            if (_nodes[i] is LazyNode<T> ln) nodes.Add(ln);
+        }
         bool changed;
         do
         {
             changed = false;
-            foreach (var node in nodes)
+            for (int ni = 0; ni < nodes.Count; ni++)
             {
+                var node = nodes[ni];
                 var inputs = node.GetInputsArray();
                 bool view = node.OpType is LazyNodeType.Reshape or LazyNodeType.Transpose
                     or LazyNodeType.TensorPermute or LazyNodeType.Slice or LazyNodeType.Expand
                     || node.OpName is "StopGradient" or "TensorStopGradient";
-                if (retained.Contains(node.Output) && view)
-                    foreach (var input in inputs) changed |= retained.Add(input);
-                if ((view && inputs.Any(retained.Contains))
-                    || retained.Any(output => ReferenceEquals(output._storage, node.Output._storage)))
-                    changed |= retained.Add(node.Output);
+                if (view && retained.Contains(node.Output))
+                {
+                    for (int ii = 0; ii < inputs.Length; ii++)
+                    {
+                        var inp = inputs[ii];
+                        if (retained.Add(inp))
+                        {
+                            retainedStorages.Add(inp._storage);
+                            changed = true;
+                        }
+                    }
+                }
+                bool shouldRetainOutput = retainedStorages.Contains(node.Output._storage);
+                if (!shouldRetainOutput && view)
+                {
+                    for (int ii = 0; ii < inputs.Length; ii++)
+                    {
+                        if (retained.Contains(inputs[ii])) { shouldRetainOutput = true; break; }
+                    }
+                }
+                if (shouldRetainOutput && retained.Add(node.Output))
+                {
+                    retainedStorages.Add(node.Output._storage);
+                    changed = true;
+                }
             }
         } while (changed);
         return retained;
@@ -1062,6 +1105,7 @@ internal sealed class LazyTensorScope : IDisposable
         }
 
         var producers = new Dictionary<object, List<ISignableLazyNode>>(comparer);
+        var storageWrites = new Dictionary<object, List<ISignableLazyNode>>(comparer);
         object? loss = explicitLoss;
         foreach (var node in _nodes)
         {
@@ -1069,6 +1113,15 @@ internal sealed class LazyTensorScope : IDisposable
             if (!producers.TryGetValue(signable.OutputTensor, out var writers))
                 producers[signable.OutputTensor] = writers = new List<ISignableLazyNode>(1);
             writers.Add(signable);
+            // A view can predate a write through another alias. The write reaches every later
+            // read of the storage, even when the view itself has no producer in this trace.
+            if (node is LazyNode<T> { WritesInPlace: true } && signable.OutputTensor is ISignatureTensor target)
+            {
+                object storage = target.SignatureStorageIdentity;
+                if (!storageWrites.TryGetValue(storage, out var aliases))
+                    storageWrites[storage] = aliases = new List<ISignableLazyNode>(1);
+                aliases.Add(signable);
+            }
             if (explicitLoss is null) loss = signable.OutputTensor;
         }
 
@@ -1090,9 +1143,12 @@ internal sealed class LazyTensorScope : IDisposable
                     $"{method} cannot be part of a compiled training step when its input depends on a trained parameter: " +
                     "the step would keep the result from the time it was compiled, and no gradient would pass through it. " +
                     "Train without compilation, on a GradientTape.");
-            if (producers.TryGetValue(tensor, out var writers))
+            if (producers.TryGetValue(tensor, out var writers)) Follow(writers);
+            if (storageWrites.TryGetValue(storage, out var writes)) Follow(writes);
+
+            void Follow(List<ISignableLazyNode> sources)
             {
-                foreach (var producer in writers)
+                foreach (var producer in sources)
                 {
                     if (producer.RecordOrder > before) continue;
                     for (int i = 0; i < producer.SignatureInputCount; i++)

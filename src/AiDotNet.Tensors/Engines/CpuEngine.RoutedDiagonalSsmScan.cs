@@ -45,8 +45,8 @@ public partial class CpuEngine
         var output = new Tensor<T>(new[] { batch, time, experts, model });
         RoutedDiagonalSsmForwardCore(
             input.GetDataArray()!, activeMask.GetDataArray()!, transition.GetDataArray()!,
-            inputMap.GetDataArray(), outputMap.GetDataArray(), skip.GetDataArray(),
-            output.GetDataArrayForWrite(), batch, time, model, experts, state, null);
+            inputMap.GetDataArray()!, outputMap.GetDataArray()!, skip.GetDataArray()!,
+            output.GetDataArray()!, batch, time, model, experts, state, null);
         if (DifferentiableOps.IsRecording<T>())
         {
             DifferentiableOps.RecordIfActive(

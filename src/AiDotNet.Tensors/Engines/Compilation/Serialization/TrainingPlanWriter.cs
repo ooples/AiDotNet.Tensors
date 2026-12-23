@@ -31,7 +31,9 @@ internal static class TrainingPlanWriter
 
         // ── Header ──────────────────────────────────────────────────────
         writer.Write(PlanFormatConstants.Magic);
-        writer.Write(PlanFormatConstants.CurrentFormatVersion);
+        var checkpoint = plan.CaptureFusedOptimizerCheckpoint();
+        writer.Write(checkpoint?.DoublePlan is null
+            ? PlanFormatConstants.CurrentFormatVersion : PlanFormatConstants.DoubleOptimizerFormatVersion);
         writer.Write(PlanFormatConstants.PlanTypeTraining);
         writer.Write(PlanFormatConstants.GetElementTypeCode<T>());
         writer.Write(forwardSteps.Length);
@@ -76,7 +78,7 @@ internal static class TrainingPlanWriter
         // Fused optimizer configuration + transient state. This is what makes
         // a serialized compiled training plan a real training checkpoint rather
         // than a forward/backward graph that resumes with fresh Adam moments.
-        FusedOptimizerCheckpointSerializer.Write(writer, plan.CaptureFusedOptimizerCheckpoint());
+        FusedOptimizerCheckpointSerializer.Write(writer, checkpoint);
 
         // ── Footer ──────────────────────────────────────────────────────
         // Avoid ToArray()'s second full-size copy — hash and write directly

@@ -11,6 +11,9 @@ internal static class FusedOptimizerCheckpointSerializer
     private const int MaxUntrustedScheduleElements = 65_536;
     private const int MaxUntrustedParameterCount = 4_194_304;
     private const long MaxUntrustedMetadataBytes = 16L * 1024 * 1024;
+    // Each pair has two persisted length prefixes. A streamed reader must be able to
+    // validate the complete table before it allocates either array of row references.
+    internal const int MaxDoubleHistoryDepth = (int)(MaxUntrustedMetadataBytes / (2 * sizeof(int)));
     private const long MaxUntrustedParameterBufferBytes = 256L * 1024 * 1024;
 
     internal static void Write(BinaryWriter writer, FusedOptimizerCheckpoint? checkpoint)
@@ -282,6 +285,8 @@ internal static class FusedOptimizerCheckpointSerializer
             if (double.IsNaN(value) || double.IsInfinity(value))
                 throw new InvalidDataException("Double plan-wide optimizer state must be finite.");
         int memory = checkpoint.OptimizerType == OptimizerType.LBFGS ? Math.Max(1, checkpoint.Extras.LbfgsMemorySize) : 0;
+        if (memory > MaxDoubleHistoryDepth)
+            throw new InvalidDataException($"Double L-BFGS histories support at most {MaxDoubleHistoryDepth} pairs.");
         if (state.S.Length != memory || state.Y.Length != memory || state.Rho.Length != memory
             || state.PrevParam.Length != state.PrevGrad.Length || state.Count < 0 || state.Count > memory
             || state.Head < 0 || state.Head >= Math.Max(1, memory) || (!state.HasPrev && state.Count != 0))
@@ -319,6 +324,8 @@ internal static class FusedOptimizerCheckpointSerializer
         BinaryReader reader, FusedOptimizerCheckpoint checkpoint, long? expectedTotalElements)
     {
         int memory = checkpoint.OptimizerType == OptimizerType.LBFGS ? Math.Max(1, checkpoint.Extras.LbfgsMemorySize) : 0;
+        if (memory > MaxDoubleHistoryDepth)
+            throw new InvalidDataException($"Double L-BFGS histories support at most {MaxDoubleHistoryDepth} pairs.");
         var state = new FusedDoublePlanState
         {
             HypergradientAdjustment = reader.ReadDouble(), DAdaptationEstimate = reader.ReadDouble(),

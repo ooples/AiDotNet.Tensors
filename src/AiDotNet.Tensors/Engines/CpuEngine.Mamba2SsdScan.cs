@@ -103,13 +103,13 @@ public partial class CpuEngine
                 (double[])(object)x.GetDataArray()!, (double[])(object)delta.GetDataArray()!,
                 (double[])(object)aLog.GetDataArray()!, (double[])(object)bParam.GetDataArray()!,
                 (double[])(object)cParam.GetDataArray()!, (double[])(object)dParam.GetDataArray()!,
-                (double[])(object)output.GetDataArrayForWrite(), batch, seqLen, innerDim, numHeads, headDim, stateDim);
+                (double[])(object)output.GetDataArray()!, batch, seqLen, innerDim, numHeads, headDim, stateDim);
         }
         else
         {
             Mamba2ForwardGeneric<T>(
                 x.GetDataArray()!, delta.GetDataArray()!, aLog.GetDataArray()!, bParam.GetDataArray()!,
-                cParam.GetDataArray(), dParam.GetDataArray(), output.GetDataArrayForWrite(),
+                cParam.GetDataArray()!, dParam.GetDataArray()!, output.GetDataArray()!,
                 batch, seqLen, innerDim, numHeads, headDim, stateDim);
         }
 

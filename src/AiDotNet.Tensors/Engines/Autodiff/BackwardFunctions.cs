@@ -8347,14 +8347,17 @@ internal static partial class BackwardFunctions<T>
             if (inputs[2].Rank != 1) biasGrad = engine.Reshape(biasGrad, inputs[2]._shape);
             DifferentiableOps.AccumulateGrad(grads, inputs[2], biasGrad, engine);
         }
+        bool needInput = DifferentiableOps.IsGradientRequired(inputs[0]);
+        bool needWeights = DifferentiableOps.IsGradientRequired(inputs[1]);
+        if (!needInput && !needWeights) return;
         if (CreatesGraph && LocallyConnectedConv2DBackwardCreateGraph(gradOutput, inputs, output, savedState, engine, grads, stride))
             return;
-        if (DifferentiableOps.IsGradientRequired(inputs[0]))
+        if (needInput)
         {
             var inputGrad = engine.LocallyConnectedConv2DBackwardInput(gradOutput, inputs[1], inputs[0]._shape, stride);
             DifferentiableOps.AccumulateGrad(grads, inputs[0], inputGrad, engine);
         }
-        if (DifferentiableOps.IsGradientRequired(inputs[1]))
+        if (needWeights)
         {
             var weightsGrad = engine.LocallyConnectedConv2DBackwardWeights(gradOutput, inputs[0], inputs[1]._shape, stride);
             DifferentiableOps.AccumulateGrad(grads, inputs[1], weightsGrad, engine);

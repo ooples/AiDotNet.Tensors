@@ -87,11 +87,28 @@ public sealed class TunedKernelSlot<TArgs> : ITunedKernelSlotInfo where TArgs : 
     public string Device { get; }
 
     /// <inheritdoc />
-    public IReadOnlyList<string> CandidateIds => _candidates.Select(c => c.Id).ToArray();
+    public IReadOnlyList<string> CandidateIds
+    {
+        get
+        {
+            var cands = _candidates;
+            var ids = new string[cands.Length];
+            for (int i = 0; i < cands.Length; i++) ids[i] = cands[i].Id;
+            return ids;
+        }
+    }
 
     /// <inheritdoc />
-    public IReadOnlyList<TunedKernelDecision> CachedDecisions =>
-        _decisions.Values.Concat(_deterministicDecisions.Values).Select(e => e.Decision).ToArray();
+    public IReadOnlyList<TunedKernelDecision> CachedDecisions
+    {
+        get
+        {
+            var list = new List<TunedKernelDecision>(_decisions.Count + _deterministicDecisions.Count);
+            foreach (var e in _decisions.Values) list.Add(e.Decision);
+            foreach (var e in _deterministicDecisions.Values) list.Add(e.Decision);
+            return list;
+        }
+    }
 
     /// <summary>
     /// Adds a candidate (generated, evolved or external). Cached decisions are dropped so every shape is
@@ -102,9 +119,15 @@ public sealed class TunedKernelSlot<TArgs> : ITunedKernelSlotInfo where TArgs : 
         if (candidate is null) throw new ArgumentNullException(nameof(candidate));
         lock (_sync)
         {
-            var list = _candidates.Where(c => !string.Equals(c.Id, candidate.Id, StringComparison.Ordinal)).ToList();
+            var existing = _candidates;
+            var list = new List<ITunedKernelCandidate<TArgs>>(existing.Length + 1);
+            for (int i = 0; i < existing.Length; i++)
+            {
+                if (!string.Equals(existing[i].Id, candidate.Id, StringComparison.Ordinal))
+                    list.Add(existing[i]);
+            }
             if (list.Count == 0) throw new InvalidOperationException("The reference candidate cannot be replaced.");
-            if (!string.Equals(list[0].Id, _candidates[0].Id, StringComparison.Ordinal))
+            if (!string.Equals(list[0].Id, existing[0].Id, StringComparison.Ordinal))
                 throw new InvalidOperationException("The reference candidate cannot be replaced.");
             list.Add(candidate);
             _candidates = list.ToArray();
@@ -115,8 +138,15 @@ public sealed class TunedKernelSlot<TArgs> : ITunedKernelSlotInfo where TArgs : 
     }
 
     /// <summary>The registered candidate with this id, or null.</summary>
-    public ITunedKernelCandidate<TArgs>? Candidate(string id) =>
-        _candidates.FirstOrDefault(c => string.Equals(c.Id, id, StringComparison.Ordinal));
+    public ITunedKernelCandidate<TArgs>? Candidate(string id)
+    {
+        var cands = _candidates;
+        for (int i = 0; i < cands.Length; i++)
+        {
+            if (string.Equals(cands[i].Id, id, StringComparison.Ordinal)) return cands[i];
+        }
+        return null;
+    }
 
     /// <summary>Drops every cached decision (tests, or after a profile reload).</summary>
     public void InvalidateDecisions()
@@ -558,8 +588,19 @@ public sealed class TunedKernelSlot<TArgs> : ITunedKernelSlotInfo where TArgs : 
     /// <summary>The second-lowest within-pair speedup: above one when the candidate won every pair but at most one.</summary>
     internal static double SecondLowestSpeedup(KernelTuningPairedEvidence evidence)
     {
-        var speedups = evidence.Samples.Select(s => s.Speedup).OrderBy(v => v).ToArray();
-        return speedups.Length > 1 ? speedups[1] : speedups.Length == 1 ? speedups[0] : 0.0;   // no pairs: never a win
+        var samples = evidence.Samples;
+        int n = samples.Count;
+        if (n == 0) return 0.0;
+        if (n == 1) return samples[0].Speedup;
+        double min1 = double.PositiveInfinity;
+        double min2 = double.PositiveInfinity;
+        for (int i = 0; i < n; i++)
+        {
+            double v = samples[i].Speedup;
+            if (v <= min1) { min2 = min1; min1 = v; }
+            else if (v < min2) { min2 = v; }
+        }
+        return min2;
     }
 
     /// <summary>
@@ -569,8 +610,23 @@ public sealed class TunedKernelSlot<TArgs> : ITunedKernelSlotInfo where TArgs : 
     /// </summary>
     internal static double RobustNoiseRatio(IReadOnlyList<KernelTuningPairedSample> control)
     {
-        var deviations = control.Select(s => Math.Max(s.Speedup, 1.0 / s.Speedup)).OrderBy(v => v).ToArray();
-        return deviations.Length > 1 ? deviations[deviations.Length - 2] : deviations.Length == 1 ? deviations[0] : 1.0;
+        int n = control.Count;
+        if (n == 0) return 1.0;
+        if (n == 1)
+        {
+            double sp = control[0].Speedup;
+            return Math.Max(sp, 1.0 / sp);
+        }
+        double max1 = double.NegativeInfinity;
+        double max2 = double.NegativeInfinity;
+        for (int i = 0; i < n; i++)
+        {
+            double sp = control[i].Speedup;
+            double v = Math.Max(sp, 1.0 / sp);
+            if (v >= max1) { max2 = max1; max1 = v; }
+            else if (v > max2) { max2 = v; }
+        }
+        return max2;
     }
 
     // 32-bit FNV-1a.

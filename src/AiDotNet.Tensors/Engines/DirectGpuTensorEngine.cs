@@ -10049,7 +10049,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 DownloadIntoTensor(gpuBackend, gpuOut, floatOutput);
                 return;
             }
-            catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorLogInto", capabilityGap);
+            catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("Conv2DInto", capabilityGap);
                 // Fall through to CPU
             }
         }

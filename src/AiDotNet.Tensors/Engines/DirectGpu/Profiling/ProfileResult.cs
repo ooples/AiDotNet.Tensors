@@ -149,19 +149,56 @@ public sealed class ProfileResult
     /// <summary>Individual GEMM profile entries.</summary>
     public List<GemmProfileEntry> Entries { get; init; } = [];
 
+    private static readonly string s_equalsLine = new string('=', 100);
+    private static readonly string s_dashLine = new string('-', 100);
+
     /// <summary>Best achieved GFLOPS across all sizes.</summary>
-    public double BestGflops => Entries.Count > 0 ? Entries.Max(e => e.Gflops) : 0;
+    public double BestGflops
+    {
+        get
+        {
+            var entries = Entries;
+            if (entries.Count == 0) return 0;
+            double best = entries[0].Gflops;
+            for (int i = 1; i < entries.Count; i++)
+            {
+                double v = entries[i].Gflops;
+                if (double.IsNaN(best) || v > best) best = v;
+            }
+            return best;
+        }
+    }
 
     /// <summary>Best efficiency percentage achieved.</summary>
-    public double BestEfficiencyPercent => Entries.Count > 0 ? Entries.Max(e => e.EfficiencyPercent) : 0;
+    public double BestEfficiencyPercent
+    {
+        get
+        {
+            var entries = Entries;
+            if (entries.Count == 0) return 0;
+            double best = entries[0].EfficiencyPercent;
+            for (int i = 1; i < entries.Count; i++)
+            {
+                double v = entries[i].EfficiencyPercent;
+                if (double.IsNaN(best) || v > best) best = v;
+            }
+            return best;
+        }
+    }
 
     /// <summary>Matrix size that achieved best performance.</summary>
     public (int M, int N, int K) BestSize
     {
         get
         {
-            var best = Entries.OrderByDescending(e => e.Gflops).FirstOrDefault();
-            return best != null ? (best.M, best.N, best.K) : (0, 0, 0);
+            var entries = Entries;
+            if (entries.Count == 0) return (0, 0, 0);
+            var best = entries[0];
+            for (int i = 1; i < entries.Count; i++)
+            {
+                if (double.IsNaN(best.Gflops) || entries[i].Gflops > best.Gflops) best = entries[i];
+            }
+            return (best.M, best.N, best.K);
         }
     }
 
@@ -173,12 +210,24 @@ public sealed class ProfileResult
     public int GetGpuCrossoverSize(double cpuGflops)
     {
         // Find smallest matrix where GPU GFLOPS exceeds CPU
-        var gpuWins = Entries
-            .Where(e => e.Gflops > cpuGflops)
-            .OrderBy(e => e.M * e.N * e.K)
-            .FirstOrDefault();
+        var entries = Entries;
+        GemmProfileEntry? best = null;
+        long bestVol = long.MaxValue;
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var e = entries[i];
+            if (e.Gflops > cpuGflops)
+            {
+                long vol = (long)e.M * e.N * e.K;
+                if (best == null || vol < bestVol)
+                {
+                    best = e;
+                    bestVol = vol;
+                }
+            }
+        }
 
-        return gpuWins != null ? Math.Min(gpuWins.M, Math.Min(gpuWins.N, gpuWins.K)) : -1;
+        return best != null ? Math.Min(best.M, Math.Min(best.N, best.K)) : -1;
     }
 
     /// <summary>
@@ -186,9 +235,19 @@ public sealed class ProfileResult
     /// </summary>
     public Dictionary<BottleneckType, List<GemmProfileEntry>> GetBottleneckGroups()
     {
-        return Entries
-            .GroupBy(e => e.Bottleneck)
-            .ToDictionary(g => g.Key, g => g.ToList());
+        var entries = Entries;
+        var groups = new Dictionary<BottleneckType, List<GemmProfileEntry>>(6);
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var e = entries[i];
+            if (!groups.TryGetValue(e.Bottleneck, out var list))
+            {
+                list = new List<GemmProfileEntry>();
+                groups[e.Bottleneck] = list;
+            }
+            list.Add(e);
+        }
+        return groups;
     }
 
     /// <summary>
@@ -196,11 +255,11 @@ public sealed class ProfileResult
     /// </summary>
     public string GenerateConsoleReport()
     {
-        var sb = new System.Text.StringBuilder();
+        var sb = new System.Text.StringBuilder(Entries.Count * 96 + 640);
 
-        sb.AppendLine("=".PadRight(100, '='));
+        sb.AppendLine(s_equalsLine);
         sb.AppendLine("GPU GEMM PROFILING REPORT");
-        sb.AppendLine("=".PadRight(100, '='));
+        sb.AppendLine(s_equalsLine);
         sb.AppendLine();
         sb.AppendLine($"Device: {DeviceName}");
         if (Architecture != null)
@@ -221,15 +280,18 @@ public sealed class ProfileResult
         sb.AppendLine();
 
         // Table header
-        sb.AppendLine("-".PadRight(100, '-'));
+        sb.AppendLine(s_dashLine);
         sb.AppendLine(string.Format("{0,-15} {1,10} {2,8} {3,10} {4,10} {5,12} {6,-15}",
             "Size", "GFLOPS", "Eff%", "BW GB/s", "AI F/B", "Bottleneck", "Action"));
-        sb.AppendLine("-".PadRight(100, '-'));
+        sb.AppendLine(s_dashLine);
 
-        foreach (var entry in Entries.OrderBy(e => e.M * e.N * e.K))
+        var sortedEntries = Entries.ToArray();
+        Array.Sort(sortedEntries, static (a, b) => ((long)a.M * a.N * a.K).CompareTo((long)b.M * b.N * b.K));
+        for (int i = 0; i < sortedEntries.Length; i++)
         {
+            var entry = sortedEntries[i];
             string sizeStr = entry.M == entry.N && entry.N == entry.K
-                ? $"{entry.M}"
+                ? entry.M.ToString()
                 : $"{entry.M}x{entry.N}x{entry.K}";
 
             sb.AppendLine(string.Format("{0,-15} {1,10:F0} {2,7:F1}% {3,10:F1} {4,10:F2} {5,12} {6,-15}",
@@ -242,21 +304,32 @@ public sealed class ProfileResult
                 entry.RecommendedAction));
         }
 
-        sb.AppendLine("-".PadRight(100, '-'));
+        sb.AppendLine(s_dashLine);
 
         // Bottleneck summary
         sb.AppendLine();
         sb.AppendLine("BOTTLENECK SUMMARY:");
         var groups = GetBottleneckGroups();
-        foreach (var group in groups.OrderByDescending(g => g.Value.Count))
+        var sortedGroups = new KeyValuePair<BottleneckType, List<GemmProfileEntry>>[groups.Count];
+        int gIdx = 0;
+        foreach (var kv in groups) sortedGroups[gIdx++] = kv;
+        Array.Sort(sortedGroups, static (a, b) => b.Value.Count.CompareTo(a.Value.Count));
+        for (int g = 0; g < sortedGroups.Length; g++)
         {
-            var sizes = string.Join(", ", group.Value.Select(e => e.M.ToString()));
-            sb.AppendLine($"  {group.Key}: {group.Value.Count} sizes ({sizes})");
+            var group = sortedGroups[g];
+            sb.Append("  ").Append(group.Key).Append(": ").Append(group.Value.Count).Append(" sizes (");
+            var list = group.Value;
+            for (int j = 0; j < list.Count; j++)
+            {
+                if (j > 0) sb.Append(", ");
+                sb.Append(list[j].M);
+            }
+            sb.AppendLine(")");
         }
 
         sb.AppendLine();
         sb.AppendLine($"Profile completed at {ProfileStartTime:yyyy-MM-dd HH:mm:ss} ({ProfileDurationSeconds:F1}s)");
-        sb.AppendLine("=".PadRight(100, '='));
+        sb.AppendLine(s_equalsLine);
 
         return sb.ToString();
     }

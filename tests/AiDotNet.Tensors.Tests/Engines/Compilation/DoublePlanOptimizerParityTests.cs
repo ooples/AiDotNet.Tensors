@@ -4,6 +4,7 @@ using System.Linq;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
+using AiDotNet.Tensors.Engines.Compilation.Serialization;
 using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
 
@@ -17,6 +18,33 @@ namespace AiDotNet.Tensors.Tests.Engines.Compilation;
 [Collection("DirectGpuSerial")]
 public class DoublePlanOptimizerParityTests
 {
+    [Theory]
+    [InlineData(-0.5)]
+    [InlineData(-0.25)]
+    public unsafe void Ftrl_ZeroRatePreservesParametersAndState(double power)
+    {
+        const int length = 11;
+        var parameters = Enumerable.Repeat(1.0, length).ToArray();
+        var gradients = Enumerable.Repeat(1.0, length).ToArray();
+        var linear = new double[length];
+        var accumulator = new double[length];
+        linear[1] = 0.5;
+        accumulator[1] = 2.0;
+        fixed (double* w = parameters, g = gradients, z = linear, n = accumulator)
+        {
+            FusedOptimizer.FTRLUpdateSimd(w, g, z, n, length, 0, 0, 0, power);
+            for (int i = 0; i < length; i++)
+            {
+                Assert.Equal(1.0, parameters[i]);
+                Assert.Equal(i == 1 ? 0.5 : 0.0, linear[i]);
+                Assert.Equal(i == 1 ? 2.0 : 0.0, accumulator[i]);
+            }
+            FusedOptimizer.FTRLUpdateSimd(w, g, z, n, length, 0.25, 0, 0, power);
+        }
+        Assert.Equal(0.75, parameters[0], 12);
+        Assert.Equal(0.75, parameters[length - 1], 12);
+    }
+
     private const double B1 = 0.9, B2 = 0.99, Eps = 1e-8;
     private const int Steps = 7;
     private static readonly int[] Lengths = { 11, 3 };
@@ -301,6 +329,44 @@ public class DoublePlanOptimizerParityTests
         Assert.Equal(Array.ConvertAll(before.W, v => (float)v), wf);
         Assert.Equal(Array.ConvertAll(before.Z, v => (float)v), zf);
         Assert.Equal(Array.ConvertAll(before.N, v => (float)v), nf);
+    }
+
+    [Fact]
+    public void Lbfgs_RejectsUnstreamableDepthBeforeReplacingAnOptimizer()
+    {
+        var (_, plan) = Compile(Init);
+        using (plan)
+        {
+            plan.ConfigureOptimizer(OptimizerType.Adam, Rate);
+            plan.Step();
+            var before = plan.ExportOptimizerState();
+            var oversized = new FusedOptimizerExtras { LbfgsMemorySize = 2_097_153 };
+            Assert.Throws<ArgumentOutOfRangeException>(() => plan.ConfigureOptimizer(OptimizerType.LBFGS, Rate, extras: oversized));
+            Assert.Equal(before, plan.ExportOptimizerState());
+        }
+    }
+
+    [Theory]
+    [InlineData(OptimizerType.LBFGS, 7, 16)]
+    [InlineData(OptimizerType.Adam, 6, 15)]
+    public async System.Threading.Tasks.Task CheckpointHeaders_IdentifyOnlyDoublePlanWideState(
+        OptimizerType type, int stateVersion, int planVersion)
+    {
+        var (weights, plan) = Compile(Init);
+        using (plan)
+        using (var stream = new MemoryStream())
+        {
+            plan.ConfigureOptimizer(type, Rate, B1, B2, Eps, 0.0, Extras(type));
+            plan.Step();
+            byte[] state = plan.ExportOptimizerState() ?? throw new InvalidOperationException("no state");
+            Assert.Equal(stateVersion, BitConverter.ToInt32(state, 4));
+            await plan.SaveAsync(stream);
+            Assert.Equal(planVersion, (int)BitConverter.ToUInt16(stream.ToArray(), 4));
+            stream.Position = 0;
+            using var loaded = await CompiledPlanLoader.LoadTrainingAsync<double>(stream, new CpuEngine(), weights);
+            Assert.NotNull(loaded);
+            Assert.Equal(state, loaded?.ExportOptimizerState());
+        }
     }
 
     [Fact]

@@ -51,6 +51,9 @@ internal static class PlanFormatConstants
     /// </remarks>
     // Version 15 preserves gradient boundaries, accepted parameter ages and coupled optimizers' fixed active domains.
     internal const ushort CurrentFormatVersion = 15;
+    // Same plan layout as v15, with marker 2 in the optimizer section. Older training
+    // readers must reject these files at the header, before rebuilding a graph.
+    internal const ushort DoubleOptimizerFormatVersion = 16;
 
     /// <summary>
     /// Tensor-codec version. Semantically distinct from the format version:

@@ -3,6 +3,9 @@ using AiDotNet.Tensors.LinearAlgebra;
 namespace AiDotNet.Tensors.Engines;
 
 /// <summary>Optional engine support for real FFT magnitude and its gradient.</summary>
+/// <remarks>The direct GPU engine uses the CPU for double-precision forward and backward operations,
+/// including writes to preallocated tensors. For other element types it checks GPU capabilities and
+/// rejects unsupported storage or geometry.</remarks>
 public interface IRfftMagnitudeEngine
 {
     /// <summary>Unnormalized real FFT magnitude along the last axis: sqrt(real²+imaginary²+epsilon).</summary>

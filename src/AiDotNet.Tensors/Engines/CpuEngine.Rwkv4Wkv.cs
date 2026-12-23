@@ -97,14 +97,14 @@ public partial class CpuEngine
             Rwkv4ForwardDouble(
                 (double[])(object)rProj.GetDataArray()!, (double[])(object)kProj.GetDataArray()!,
                 (double[])(object)vProj.GetDataArray()!, (double[])(object)timeDecay.GetDataArray()!,
-                (double[])(object)timeFirst.GetDataArray(), (double[])(object)output.GetDataArrayForWrite(),
+                (double[])(object)timeFirst.GetDataArray()!, (double[])(object)output.GetDataArray()!,
                 batch, seqLen, modelDim);
         }
         else
         {
             Rwkv4ForwardGeneric<T>(
                 rProj.GetDataArray()!, kProj.GetDataArray()!, vProj.GetDataArray()!,
-                timeDecay.GetDataArray(), timeFirst.GetDataArray(), output.GetDataArrayForWrite(),
+                timeDecay.GetDataArray()!, timeFirst.GetDataArray()!, output.GetDataArray()!,
                 batch, seqLen, modelDim);
         }
 

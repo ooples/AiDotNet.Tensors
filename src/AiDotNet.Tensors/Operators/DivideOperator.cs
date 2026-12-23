@@ -158,7 +158,39 @@ public readonly struct DivideOperatorShort : IBinaryOperator<short, short>
 {
     public short Invoke(short x, short y) => (short)(x / y);
 
-#if NET5_0_OR_GREATER
+#if NET8_0_OR_GREATER
+    public Vector128<short> Invoke(Vector128<short> x, Vector128<short> y)
+    {
+        if (Vector128.EqualsAny(y, Vector128<short>.Zero))
+        {
+            Span<short> xv = stackalloc short[Vector128<short>.Count];
+            Span<short> yv = stackalloc short[Vector128<short>.Count];
+            x.CopyTo(xv);
+            y.CopyTo(yv);
+            for (int i = 0; i < xv.Length; i++) xv[i] = (short)(xv[i] / yv[i]);
+            return Vector128.Create(xv);
+        }
+        var (xl, xh) = Vector128.Widen(x);
+        var (yl, yh) = Vector128.Widen(y);
+        var ql = Vector128.ConvertToInt32(Vector128.ConvertToSingle(xl) / Vector128.ConvertToSingle(yl));
+        var qh = Vector128.ConvertToInt32(Vector128.ConvertToSingle(xh) / Vector128.ConvertToSingle(yh));
+        return Vector128.Narrow(ql, qh);
+    }
+
+    public Vector256<short> Invoke(Vector256<short> x, Vector256<short> y)
+    {
+        if (Vector256.EqualsAny(y, Vector256<short>.Zero))
+            return Vector256.Create(Invoke(x.GetLower(), y.GetLower()), Invoke(x.GetUpper(), y.GetUpper()));
+        var (xl, xh) = Vector256.Widen(x);
+        var (yl, yh) = Vector256.Widen(y);
+        var ql = Vector256.ConvertToInt32(Vector256.ConvertToSingle(xl) / Vector256.ConvertToSingle(yl));
+        var qh = Vector256.ConvertToInt32(Vector256.ConvertToSingle(xh) / Vector256.ConvertToSingle(yh));
+        return Vector256.Narrow(ql, qh);
+    }
+
+    public Vector512<short> Invoke(Vector512<short> x, Vector512<short> y)
+        => Vector512.Create(Invoke(x.GetLower(), y.GetLower()), Invoke(x.GetUpper(), y.GetUpper()));
+#elif NET5_0_OR_GREATER
     public Vector128<short> Invoke(Vector128<short> x, Vector128<short> y)
     {
         Span<short> xValues = stackalloc short[Vector128<short>.Count];
@@ -207,7 +239,39 @@ public readonly struct DivideOperatorUShort : IBinaryOperator<ushort, ushort>
 {
     public ushort Invoke(ushort x, ushort y) => (ushort)(x / y);
 
-#if NET5_0_OR_GREATER
+#if NET8_0_OR_GREATER
+    public Vector128<ushort> Invoke(Vector128<ushort> x, Vector128<ushort> y)
+    {
+        if (Vector128.EqualsAny(y, Vector128<ushort>.Zero))
+        {
+            Span<ushort> xv = stackalloc ushort[Vector128<ushort>.Count];
+            Span<ushort> yv = stackalloc ushort[Vector128<ushort>.Count];
+            x.CopyTo(xv);
+            y.CopyTo(yv);
+            for (int i = 0; i < xv.Length; i++) xv[i] = (ushort)(xv[i] / yv[i]);
+            return Vector128.Create(xv);
+        }
+        var (xl, xh) = Vector128.Widen(x);
+        var (yl, yh) = Vector128.Widen(y);
+        var ql = Vector128.ConvertToUInt32(Vector128.ConvertToSingle(xl) / Vector128.ConvertToSingle(yl));
+        var qh = Vector128.ConvertToUInt32(Vector128.ConvertToSingle(xh) / Vector128.ConvertToSingle(yh));
+        return Vector128.Narrow(ql, qh);
+    }
+
+    public Vector256<ushort> Invoke(Vector256<ushort> x, Vector256<ushort> y)
+    {
+        if (Vector256.EqualsAny(y, Vector256<ushort>.Zero))
+            return Vector256.Create(Invoke(x.GetLower(), y.GetLower()), Invoke(x.GetUpper(), y.GetUpper()));
+        var (xl, xh) = Vector256.Widen(x);
+        var (yl, yh) = Vector256.Widen(y);
+        var ql = Vector256.ConvertToUInt32(Vector256.ConvertToSingle(xl) / Vector256.ConvertToSingle(yl));
+        var qh = Vector256.ConvertToUInt32(Vector256.ConvertToSingle(xh) / Vector256.ConvertToSingle(yh));
+        return Vector256.Narrow(ql, qh);
+    }
+
+    public Vector512<ushort> Invoke(Vector512<ushort> x, Vector512<ushort> y)
+        => Vector512.Create(Invoke(x.GetLower(), y.GetLower()), Invoke(x.GetUpper(), y.GetUpper()));
+#elif NET5_0_OR_GREATER
     public Vector128<ushort> Invoke(Vector128<ushort> x, Vector128<ushort> y)
     {
         Span<ushort> xValues = stackalloc ushort[Vector128<ushort>.Count];
@@ -354,7 +418,37 @@ public readonly struct DivideOperatorByte : IBinaryOperator<byte, byte>
 {
     public byte Invoke(byte x, byte y) => (byte)(x / y);
 
-#if NET5_0_OR_GREATER
+#if NET8_0_OR_GREATER
+    public Vector128<byte> Invoke(Vector128<byte> x, Vector128<byte> y)
+    {
+        if (Vector128.EqualsAny(y, Vector128<byte>.Zero))
+        {
+            Span<byte> xv = stackalloc byte[Vector128<byte>.Count];
+            Span<byte> yv = stackalloc byte[Vector128<byte>.Count];
+            x.CopyTo(xv);
+            y.CopyTo(yv);
+            for (int i = 0; i < xv.Length; i++) xv[i] = (byte)(xv[i] / yv[i]);
+            return Vector128.Create(xv);
+        }
+        var (xl, xh) = Vector128.Widen(x);
+        var (yl, yh) = Vector128.Widen(y);
+        var op = default(DivideOperatorUShort);
+        return Vector128.Narrow(op.Invoke(xl, yl), op.Invoke(xh, yh));
+    }
+
+    public Vector256<byte> Invoke(Vector256<byte> x, Vector256<byte> y)
+    {
+        if (Vector256.EqualsAny(y, Vector256<byte>.Zero))
+            return Vector256.Create(Invoke(x.GetLower(), y.GetLower()), Invoke(x.GetUpper(), y.GetUpper()));
+        var (xl, xh) = Vector256.Widen(x);
+        var (yl, yh) = Vector256.Widen(y);
+        var op = default(DivideOperatorUShort);
+        return Vector256.Narrow(op.Invoke(xl, yl), op.Invoke(xh, yh));
+    }
+
+    public Vector512<byte> Invoke(Vector512<byte> x, Vector512<byte> y)
+        => Vector512.Create(Invoke(x.GetLower(), y.GetLower()), Invoke(x.GetUpper(), y.GetUpper()));
+#elif NET5_0_OR_GREATER
     public Vector128<byte> Invoke(Vector128<byte> x, Vector128<byte> y)
     {
         Span<byte> xValues = stackalloc byte[Vector128<byte>.Count];
@@ -403,7 +497,37 @@ public readonly struct DivideOperatorSByte : IBinaryOperator<sbyte, sbyte>
 {
     public sbyte Invoke(sbyte x, sbyte y) => (sbyte)(x / y);
 
-#if NET5_0_OR_GREATER
+#if NET8_0_OR_GREATER
+    public Vector128<sbyte> Invoke(Vector128<sbyte> x, Vector128<sbyte> y)
+    {
+        if (Vector128.EqualsAny(y, Vector128<sbyte>.Zero))
+        {
+            Span<sbyte> xv = stackalloc sbyte[Vector128<sbyte>.Count];
+            Span<sbyte> yv = stackalloc sbyte[Vector128<sbyte>.Count];
+            x.CopyTo(xv);
+            y.CopyTo(yv);
+            for (int i = 0; i < xv.Length; i++) xv[i] = (sbyte)(xv[i] / yv[i]);
+            return Vector128.Create(xv);
+        }
+        var (xl, xh) = Vector128.Widen(x);
+        var (yl, yh) = Vector128.Widen(y);
+        var op = default(DivideOperatorShort);
+        return Vector128.Narrow(op.Invoke(xl, yl), op.Invoke(xh, yh));
+    }
+
+    public Vector256<sbyte> Invoke(Vector256<sbyte> x, Vector256<sbyte> y)
+    {
+        if (Vector256.EqualsAny(y, Vector256<sbyte>.Zero))
+            return Vector256.Create(Invoke(x.GetLower(), y.GetLower()), Invoke(x.GetUpper(), y.GetUpper()));
+        var (xl, xh) = Vector256.Widen(x);
+        var (yl, yh) = Vector256.Widen(y);
+        var op = default(DivideOperatorShort);
+        return Vector256.Narrow(op.Invoke(xl, yl), op.Invoke(xh, yh));
+    }
+
+    public Vector512<sbyte> Invoke(Vector512<sbyte> x, Vector512<sbyte> y)
+        => Vector512.Create(Invoke(x.GetLower(), y.GetLower()), Invoke(x.GetUpper(), y.GetUpper()));
+#elif NET5_0_OR_GREATER
     public Vector128<sbyte> Invoke(Vector128<sbyte> x, Vector128<sbyte> y)
     {
         Span<sbyte> xValues = stackalloc sbyte[Vector128<sbyte>.Count];
