@@ -1,6 +1,6 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 // Self-contained, allocation-lean FFT kernels:
-//   - IterativeRadix2 — Cooley-Tukey in-place for n = 2^k
+//   - PowerOfTwoNoScale — Stockham radix-4 (FftStockham) for n = 2^k
 //   - Bluestein      — chirp-z for arbitrary n via a length-M ≥ 2n-1 power-of-2 FFT
 //   - ApplyScale     — per-FftNorm pre/post scaling
 //
@@ -42,7 +42,7 @@ internal static class FftKernels
         }
         if (IsPowerOfTwo(n))
         {
-            IterativeRadix2(buf, n, inverse);
+            PowerOfTwoNoScale(buf, n, inverse);
         }
         else
         {
@@ -52,79 +52,21 @@ internal static class FftKernels
     }
 
     /// <summary>
-    /// Radix-2 entrypoint that bypasses the plan-cache machinery. Used by
-    /// <see cref="BluesteinPlan"/> to pre-FFT the chirp kernel at plan
-    /// construction time (recursive-safe: avoids cache lookup inside
-    /// Bluestein which is itself the cache population path).
+    /// Unnormalized transform for a power-of-two length: the caller owns the 1/n scaling.
     /// </summary>
-    internal static void IterativeRadix2NoCache(Span<double> buf, int n, bool inverse)
-        => IterativeRadix2(buf, n, inverse);
+    internal static void PowerOfTwoNoScale(Span<double> buf, int n, bool inverse)
+        => FftStockham.Transform(buf, n, inverse);
 
     /// <summary>
     /// Unnormalized transform for a length that is NOT a power of two.
     /// </summary>
     /// <remarks>
-    /// Same raw contract as <see cref="IterativeRadix2NoCache"/>: no 1/n scaling is applied, the
+    /// Same raw contract as <see cref="PowerOfTwoNoScale"/>: no 1/n scaling is applied, the
     /// caller owns normalization. Exposed for the engine's native FFT paths, whose radix-2
     /// butterfly reads past the end of the buffer for any other length.
     /// </remarks>
     internal static void BluesteinNoScale(Span<double> buf, int n, bool inverse)
         => Bluestein(buf, n, inverse);
-
-    // ── Cooley-Tukey radix-2, iterative, in place ───────────────────────────
-    // Standard decimation-in-time formulation: bit-reverse permute, then
-    // log₂ n stages of butterflies. Each stage is dispatched to the SIMD
-    // kernel (AVX-512 / AVX2 when available) or falls through to the scalar
-    // reference loop when either the lane width doesn't fit (small stages)
-    // or the runtime doesn't expose the intrinsics (e.g. ARM / net471).
-    private static unsafe void IterativeRadix2(Span<double> buf, int n, bool inverse)
-    {
-        BitReverseShuffle(buf, n);
-        double sign = inverse ? 1.0 : -1.0;
-        fixed (double* bufPtr = buf)
-        {
-            for (int size = 2; size <= n; size <<= 1)
-            {
-#if NET7_0_OR_GREATER
-                if (FftSimdKernels.TryRadix2Stage(bufPtr, n, size, inverse))
-                    continue;
-#endif
-                ScalarRadix2Stage(buf, n, size, sign);
-            }
-        }
-    }
-
-    // Scalar radix-2 stage (same math as before, extracted so the SIMD
-    // dispatcher can fall through to it for tiny stages where the vector
-    // lane count exceeds `half`).
-    private static void ScalarRadix2Stage(Span<double> buf, int n, int size, double sign)
-    {
-        int half = size >> 1;
-        double theta = sign * 2.0 * Math.PI / size;
-        double wStepReal = Math.Cos(theta);
-        double wStepImag = Math.Sin(theta);
-        for (int start = 0; start < n; start += size)
-        {
-            double wReal = 1.0, wImag = 0.0;
-            for (int k = 0; k < half; k++)
-            {
-                int eIdx = 2 * (start + k);
-                int oIdx = 2 * (start + k + half);
-                double eRe = buf[eIdx], eIm = buf[eIdx + 1];
-                double oRe = buf[oIdx], oIm = buf[oIdx + 1];
-                double tRe = wReal * oRe - wImag * oIm;
-                double tIm = wReal * oIm + wImag * oRe;
-                buf[eIdx] = eRe + tRe;
-                buf[eIdx + 1] = eIm + tIm;
-                buf[oIdx] = eRe - tRe;
-                buf[oIdx + 1] = eIm - tIm;
-                double nwRe = wReal * wStepReal - wImag * wStepImag;
-                double nwIm = wReal * wStepImag + wImag * wStepReal;
-                wReal = nwRe;
-                wImag = nwIm;
-            }
-        }
-    }
 
     // ── Bluestein chirp-z for arbitrary n ──────────────────────────────────
     // Identity: n*k = (n² + k² − (k−n)²) / 2, so the DFT
@@ -132,7 +74,7 @@ internal static class FftKernels
     //        = e^{−iπk²/N} · (a ⊛ b)[k]   with
     //   a[n] = x[n] · e^{−iπn²/N},    b[n] = e^{iπn²/N}
     // where ⊛ is aperiodic convolution. Compute the convolution with a length
-    // M ≥ 2N − 1 power-of-2 radix-2 FFT; "wrap" b into the negative-index half
+    // M ≥ 2N − 1 power-of-2 FFT; "wrap" b into the negative-index half
     // of the length-M buffer so the circular convolution mod M realizes the
     // desired aperiodic convolution for indices 0..N−1.
     //
@@ -161,7 +103,7 @@ internal static class FftKernels
 
             // Convolve: A = FFT(a); multiply by pre-transformed B spectrum from the
             // cached plan (plan.BSpectrum{Re,Im}); IFFT; final chirp multiply.
-            IterativeRadix2(a, m, inverse: false);
+            PowerOfTwoNoScale(a, m, inverse: false);
             var bRe = plan.BSpectrumRe;
             var bIm = plan.BSpectrumIm;
             for (int i = 0; i < m; i++)
@@ -171,7 +113,7 @@ internal static class FftKernels
                 a[2 * i] = aRe * bRe[i] - aIm * bIm[i];
                 a[2 * i + 1] = aRe * bIm[i] + aIm * bRe[i];
             }
-            IterativeRadix2(a, m, inverse: true);
+            PowerOfTwoNoScale(a, m, inverse: true);
 
             // Final chirp multiply fused with 1/M inverse scaling (only 0..n-1 needed).
             double invM = 1.0 / m;
@@ -190,42 +132,19 @@ internal static class FftKernels
     }
 
     /// <summary>
-    /// In-place bit-reversal permutation for a length-n buffer (n must be a
-    /// power of two). Pairs of interleaved complex elements are swapped
-    /// according to the reversed binary representation of their index.
-    /// </summary>
-    internal static void BitReverseShuffle(Span<double> buf, int n)
-    {
-        int j = 0;
-        for (int i = 1; i < n; i++)
-        {
-            int bit = n >> 1;
-            while ((j & bit) != 0)
-            {
-                j ^= bit;
-                bit >>= 1;
-            }
-            j ^= bit;
-            if (i < j)
-            {
-                int ii = 2 * i;
-                int jj = 2 * j;
-                (buf[ii], buf[jj]) = (buf[jj], buf[ii]);
-                (buf[ii + 1], buf[jj + 1]) = (buf[jj + 1], buf[ii + 1]);
-            }
-        }
-    }
-
-    /// <summary>
     /// Apply the <see cref="FftNorm"/> scale factor to an in-place transform
     /// result. <paramref name="inverse"/> selects which side of the norm
     /// receives the extra factor.
     /// </summary>
     internal static void ApplyScale(Span<double> buf, int n, bool inverse, FftNorm norm)
+        => ApplyScale(buf, n, n, inverse, norm);
+
+    /// <summary>The scale of a length-<paramref name="n"/> transform, applied to its first <paramref name="count"/> values.</summary>
+    internal static void ApplyScale(Span<double> buf, int n, int count, bool inverse, FftNorm norm)
     {
         double scale = ScaleFor(n, inverse, norm);
         if (scale == 1.0) return;
-        int len = 2 * n;
+        int len = 2 * count;
         int i = 0;
         int w = System.Numerics.Vector<double>.Count;
         if (System.Numerics.Vector.IsHardwareAccelerated && len >= w)
