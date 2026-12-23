@@ -3,6 +3,7 @@ using System.Collections;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Engines;
+using AiDotNet.Tensors.Engines.DevicePrimitives;
 using AiDotNet.Tensors.Engines.DirectGpu;
 using AiDotNet.Tensors.Engines.Gpu;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -39,6 +40,91 @@ public sealed class DoubleResultsKeepDoublePrecisionTests
         ["TensorLcm"] = "defined for integers only",
     };
 
+    // Arguments for methods the GPU engine implements itself and the sweep has none for, by name, or by name and number
+    // of parameters. The backwards get independent values as gradients; only the shapes have to fit.
+    private static readonly Dictionary<string, Func<object?[]>> OwnCases = new(StringComparer.Ordinal)
+    {
+        ["GLUBackward"] = () => new object?[] { V(4, 6), V(4, 12), -1 },
+        ["GeGLUBackward"] = () => new object?[] { V(4, 6), V(4, 12), -1 },
+        ["SwiGLUBackward"] = () => new object?[] { V(4, 6), V(4, 12), -1 },
+        ["ReGLUBackward"] = () => new object?[] { V(4, 6), V(4, 12), -1 },
+        ["VarBackward"] = () => new object?[] { V(1), V(4, 6), V(1), null },
+        ["StdBackward"] = () => new object?[] { V(1), V(4, 6), V(1), V(1), null },
+        ["ConcatInto"] = () => new object?[] { V(5, 3), new[] { V(2, 3), V(3, 3) }, 0 },
+        ["StridedScatter"] = () => new object?[] { new Vector<double>(V(12).ToArray()), new Vector<double>(V(5).ToArray()), 1, 2 },
+        ["TensorTrilinearInterpolateBackward"] = () => new object?[] { V(5, 2), V(4, 4, 4, 2), V(5, 3) },
+        ["Conv1DBackwardInput"] = () => new object?[] { V(2, 3, 10), V(3, 2, 3), A(2, 2, 12), 1, 0, 1 },
+        ["Conv1DBackwardKernel"] = () => new object?[] { V(2, 3, 10), V(2, 2, 12), A(3, 2, 3), 1, 0, 1 },
+        ["DepthwiseConv1DBackwardInput"] = () => new object?[] { V(2, 3, 10), V(3, 1, 3), A(2, 3, 12), 1, 0 },
+        ["DepthwiseConv1DBackwardKernel"] = () => new object?[] { V(2, 3, 10), V(2, 3, 12), A(3, 1, 3), 1, 0 },
+        ["Conv2DInto"] = () => new object?[] { V(2, 3, 6, 6), V(2, 2, 8, 8), V(3, 2, 3, 3), 1, 0, 1 },
+        ["Conv2DBackwardInput"] = () => new object?[] { V(2, 3, 6, 6), V(3, 2, 3, 3), A(2, 2, 8, 8), A(1, 1), A(0, 0), A(1, 1) },
+        ["Conv2DBackwardKernel"] = () => new object?[] { V(2, 3, 6, 6), V(2, 2, 8, 8), A(3, 2, 3, 3), A(1, 1), A(0, 0), A(1, 1) },
+        ["LocallyConnectedConv2DBackwardInput"] = () => new object?[] { V(2, 3, 2, 2), V(2, 2, 3, 2, 3, 3), A(2, 2, 4, 4), A(1, 1) },
+        ["LocallyConnectedConv2DBackwardWeights"] = () => new object?[] { V(2, 3, 2, 2), V(2, 2, 4, 4), A(2, 2, 3, 2, 3, 3), A(1, 1) },
+        ["MaxPool2DBackward"] = () => new object?[] { V(2, 3, 4, 4), new int[2, 3, 4, 4, 2], A(2, 3, 8, 8), A(2, 2), A(2, 2) },
+        ["MaxPool2DBackwardWithTensorIndices"] = () => new object?[] { V(2, 3, 4, 4), I(64, 2, 3, 4, 4), A(2, 3, 8, 8), A(2, 2), A(2, 2) },
+        ["AvgPool2DBackward"] = () => new object?[] { V(2, 3, 4, 4), A(2, 3, 8, 8), A(2, 2), A(2, 2), A(0, 0), true },
+        ["DepthwiseConv2DBackwardInput"] = () => new object?[] { V(2, 3, 6, 6), V(3, 1, 3, 3), A(2, 3, 8, 8), A(1, 1), A(0, 0) },
+        ["DepthwiseConv2DBackwardKernel"] = () => new object?[] { V(2, 3, 6, 6), V(2, 3, 8, 8), A(3, 1, 3, 3), A(1, 1), A(0, 0) },
+        ["ConvTranspose2DBackwardInput"] = () => new object?[] { V(2, 3, 8, 8), V(2, 3, 3, 3), A(2, 2, 6, 6), A(1, 1), A(0, 0) },
+        ["ConvTranspose2DBackwardKernel"] = () => new object?[] { V(2, 3, 8, 8), V(2, 2, 6, 6), A(2, 3, 3, 3), A(1, 1), A(0, 0) },
+        ["DeformableConv2DBackwardInput"] = () => new object?[] { V(1, 3, 4, 4), V(1, 2, 6, 6), V(3, 2, 3, 3), V(1, 18, 4, 4), V(1, 9, 4, 4), A(1, 2, 6, 6), A(1, 1), A(0, 0), A(1, 1) },
+        ["DeformableConv2DBackwardKernel"] = () => new object?[] { V(1, 3, 4, 4), V(1, 2, 6, 6), V(1, 18, 4, 4), V(1, 9, 4, 4), A(3, 2, 3, 3), A(1, 1), A(0, 0), A(1, 1) },
+        ["DeformableConv2DBackwardOffset"] = () => new object?[] { V(1, 3, 4, 4), V(1, 2, 6, 6), V(3, 2, 3, 3), V(1, 18, 4, 4), V(1, 9, 4, 4), A(1, 1), A(0, 0), A(1, 1) },
+        ["DeformableConv2DBackwardMask"] = () => new object?[] { V(1, 3, 4, 4), V(1, 2, 6, 6), V(3, 2, 3, 3), V(1, 18, 4, 4), V(1, 9, 4, 4), A(1, 1), A(0, 0), A(1, 1) },
+        ["DeformableConv2DGroupedBackwardInput"] = () => new object?[] { V(1, 4, 4, 4), V(1, 2, 6, 6), V(4, 1, 3, 3), V(1, 36, 4, 4), V(1, 18, 4, 4), A(1, 2, 6, 6), A(1, 1), A(0, 0), A(1, 1), 2, 2 },
+        ["DeformableConv2DGroupedBackwardKernel"] = () => new object?[] { V(1, 4, 4, 4), V(1, 2, 6, 6), V(1, 36, 4, 4), V(1, 18, 4, 4), A(4, 1, 3, 3), A(1, 1), A(0, 0), A(1, 1), 2, 2 },
+        ["DeformableConv2DGroupedBackwardOffset"] = () => new object?[] { V(1, 4, 4, 4), V(1, 2, 6, 6), V(4, 1, 3, 3), V(1, 36, 4, 4), V(1, 18, 4, 4), A(1, 1), A(0, 0), A(1, 1), 2, 2 },
+        ["DeformableConv2DGroupedBackwardMask"] = () => new object?[] { V(1, 4, 4, 4), V(1, 2, 6, 6), V(4, 1, 3, 3), V(1, 36, 4, 4), V(1, 18, 4, 4), A(1, 1), A(0, 0), A(1, 1), 2, 2 },
+        ["GridSampleBackwardInput/3"] = () => new object?[] { V(1, 2, 3, 3), V(1, 3, 3, 2), A(1, 2, 4, 4) },
+        ["GridSampleBackwardGrid/3"] = () => new object?[] { V(1, 2, 3, 3), V(1, 2, 4, 4), V(1, 3, 3, 2) },
+        ["GridSampleBackwardInput/6"] = () => new object?[] { V(1, 2, 3, 3), V(1, 3, 3, 2), A(1, 2, 4, 4), GridSampleMode.Bilinear, GridSamplePadding.Zeros, false },
+        ["GridSampleBackwardGrid/6"] = () => new object?[] { V(1, 2, 3, 3), V(1, 2, 4, 4), V(1, 3, 3, 2), GridSampleMode.Bilinear, GridSamplePadding.Zeros, false },
+        ["Conv3DBackwardInput"] = () => new object?[] { V(1, 3, 4, 4, 4), V(3, 2, 3, 3, 3), A(1, 2, 6, 6, 6), A(1, 1, 1), A(0, 0, 0), A(1, 1, 1) },
+        ["Conv3DBackwardKernel"] = () => new object?[] { V(1, 3, 4, 4, 4), V(1, 2, 6, 6, 6), A(3, 2, 3, 3, 3), A(1, 1, 1), A(0, 0, 0), A(1, 1, 1) },
+        ["ConvTranspose3DBackwardInput"] = () => new object?[] { V(1, 3, 6, 6, 6), V(2, 3, 3, 3, 3), A(1, 2, 4, 4, 4), A(1, 1, 1), A(0, 0, 0) },
+        ["ConvTranspose3DBackwardKernel"] = () => new object?[] { V(1, 3, 6, 6, 6), V(1, 2, 4, 4, 4), A(2, 3, 3, 3, 3), A(1, 1, 1), A(0, 0, 0) },
+        ["MaxPool3DBackward"] = () => new object?[] { V(1, 2, 2, 2, 2), new int[1, 2, 2, 2, 2, 3], A(1, 2, 4, 4, 4), A(2, 2, 2), A(2, 2, 2) },
+        ["MaxPool3DBackwardWithTensorIndices"] = () => new object?[] { V(1, 2, 2, 2, 2), I(64, 1, 2, 2, 2, 2), A(1, 2, 4, 4, 4), A(2, 2, 2), A(2, 2, 2) },
+        ["AvgPool3DBackward"] = () => new object?[] { V(1, 2, 2, 2, 2), A(1, 2, 4, 4, 4), A(2, 2, 2), A(2, 2, 2), A(0, 0, 0) },
+        ["Upsample3DBackward"] = () => new object?[] { V(1, 2, 4, 4, 4), A(1, 2, 2, 2, 2), 2, 2, 2 },
+        ["FlashAttentionBackward"] = () => new object?[] { V(1, 2, 5, 4), V(1, 2, 5, 4), V(1, 2, 6, 4), V(1, 2, 6, 4), V(1, 2, 5, 4), V(1, 2, 5), 0.5, false, null, null, null, null, 0.0, 0UL },
+        ["GraphAttentionBackward"] = () => new object?[] { V(2, 4, 3), V(2, 4, 3), I(4, 6), I(4, 6), V(3), V(3), V(2, 6), 0.2, null, null, null },
+        ["CreateWindow"] = () => new object?[] { "hann", 16 },
+        ["EmbeddingBackward"] = () => new object?[] { V(6, 3), I(5, 6), 5, 3 },
+        ["ReduceMaxBackwardWithTensorIndices"] = () => new object?[] { V(4, 1), I(6, 4, 1), A(4, 6), A(1) },
+        ["CropBackward"] = () => new object?[] { V(1, 2, 3, 3), A(1, 2, 6, 6), 1, 2 },
+        ["RBFKernelBackward"] = () => new object?[] { V(4, 3), V(4, 2), V(3, 2), V(3), V(4, 3) },
+        ["TensorLinspace"] = () => new object?[] { 0.1, 0.7, 9 },
+        ["TensorMeshgrid"] = () => new object?[] { new[] { V(3), V(4) }, "ij" },
+        ["TensorHistogramDD"] = () => new object?[] { V(20, 2), A(3, 4), new[] { 0.0, 0.0 }, new[] { 1.0, 1.0 } },
+        ["PositionalEncodingBackward"] = () => new object?[] { V(5, 3), V(5, 12), 2 },
+        ["EvaluateSphericalHarmonicsBackward"] = () => new object?[] { V(5, 4, 3), V(5, 3), 1, V(5, 3) },
+        ["MultiresolutionHashEncodingBackward"] = () => new object?[] { V(5, 3), new[] { V(32, 2), V(32, 2) }, 4, 2.0, 2, V(5, 4), default(HashGridAlignment) },
+        ["SampleRaysWithOccupancy"] = () => new object?[] { V(3, 3), V(3, 3), new Tensor<uint>(new[] { uint.MaxValue, uint.MaxValue }, new[] { 2 }), 4, new Vector<double>(new[] { -1.0, -1.0, -1.0 }), new Vector<double>(new[] { 3.0, 3.0, 3.0 }), 0.1, 2.0, 8 },
+        ["SpiralConvBackwardInput"] = () => new object?[] { V(5, 3), I(5, 5, 4), V(3, 8), 2 },
+        ["SpiralConvBackwardWeights"] = () => new object?[] { V(5, 3), V(5, 2), I(5, 5, 4) },
+        ["GenerateSpiralIndices"] = () => new object?[] { V(4, 3), new Tensor<int>(new[] { 0, 1, 2, 0, 2, 3 }, new[] { 2, 3 }), 3 },
+        ["TensorCTCForwardBackward"] = () => new object?[] { new CpuEngine().TensorLogSoftmax(V(6, 1, 4), -1), new Tensor<int>(new[] { 1, 2 }, new[] { 1, 2 }), A(6), A(2), 0 },
+        ["Nms"] = () => new object?[] { Boxes(), V(4), 0.5 },
+        ["BatchedNms"] = () => new object?[] { Boxes(), V(4), I(2, 4), 0.5 },
+        ["TensorViewAsComplex"] = () => new object?[] { V(4, 2) },
+        ["TensorRandint"] = () => new object?[] { 0L, 100L, A(4, 5), 7 },
+        ["TensorLstmCell"] = () => new object?[] { V(2, 3), V(2, 4), V(2, 4), V(16, 3), V(16, 4), V(16), V(16) },
+        ["TensorRecurrent"] = () => new object?[] { RnnCellType.RnnTanh, V(5, 2, 3), V(1, 2, 4), new[] { V(4, 3), V(4, 4), V(4), V(4) }, true, 1, 0.0, false, false, false },
+    };
+
+    private static int[] A(params int[] values) => values;
+
+    private static Tensor<double> V(params int[] shape) => Values(shape, shape.Length + shape[0], positive: true);
+
+    private static Tensor<int> I(int below, params int[] shape) =>
+        new(Enumerable.Range(0, shape.Aggregate(1, (x, y) => x * y)).Select(k => k % below).ToArray(), shape);
+
+    private static Tensor<double> Boxes() =>
+        new(new[] { 0.1, 0.1, 1.1, 1.1, 0.2, 0.1, 1.2, 1.1, 2.1, 2.1, 3.1, 3.1, 0.1, 2.2, 1.1, 3.2 }, new[] { 4, 4 });
+
     // One shape per tensor argument, the last repeating. Large enough that the engine would choose the GPU for them.
     private static readonly int[][][] LargeShapes =
     {
@@ -73,8 +159,6 @@ public sealed class DoubleResultsKeepDoublePrecisionTests
         var cpu = new CpuEngine();
         var imprecise = new List<string>();
         var threw = new List<string>();
-        var notCalled = new List<string>();
-        var callable = new HashSet<string>(StringComparer.Ordinal);
         int compared = 0;
 
         foreach (var definition in EngineMethods())
@@ -110,17 +194,90 @@ public sealed class DoubleResultsKeepDoublePrecisionTests
                 if (++accepted == 4) break;
             }
 
-            if (accepted > 0) { compared++; callable.Add(definition.Name); }
-            else if (!NotCheckable.ContainsKey(definition.Name)) notCalled.Add(method.ToString() ?? method.Name);
+            if (accepted > 0) compared++;
         }
 
         _out.WriteLine($"{compared} methods compared with the CPU engine");
-        foreach (var name in notCalled) _out.WriteLine("not called  " + name);
-        Assert.True(imprecise.Count == 0 && threw.Count == 0 && notCalled.Count == 0,
+        Assert.True(imprecise.Count == 0 && threw.Count == 0,
             Section("return a double with less than double precision", imprecise)
-            + Section("throw for double arguments the CPU engine accepts", threw)
-            + Section("were never called; add a case to DifferentiableOpsGradCheckSweep, or a reason to NotCheckable", notCalled));
+            + Section("throw for double arguments the CPU engine accepts", threw));
+    }
+
+    /// <summary>
+    /// The coverage of the test above, which needs no GPU: every method the GPU engine implements itself has a case that
+    /// returns or writes something. The others are the CPU engine's own code, so the two cannot differ.
+    /// </summary>
+    [Fact]
+    public void EveryMethodTheGpuEngineImplements_HasACaseWithAResult()
+    {
+        var cpu = new CpuEngine();
+        var own = typeof(IEngine).GetInterfaces().Append(typeof(IEngine))
+            .Select(i => typeof(DirectGpuTensorEngine).GetInterfaceMap(i))
+            .SelectMany(map => map.InterfaceMethods.Where((_, k) => map.TargetMethods[k].DeclaringType == typeof(DirectGpuTensorEngine)))
+            .ToHashSet();
+        Assert.True(own.Count > 300, $"Only {own.Count} methods found; the search no longer matches them.");
+        var notCalled = new List<string>();
+        var callable = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var definition in EngineMethods())
+        {
+            MethodInfo method;
+            try { method = definition.MakeGenericMethod(typeof(double)); }
+            catch (ArgumentException) { continue; }
+            // Reflection cannot pass a span; SpanMethods_ReturnTheCpuResultForDouble calls these.
+            if (method.GetParameters().Any(p => p.ParameterType.IsByRefLike)) continue;
+            if (Factories(method).Any(f => TryCall(cpu, method, f, persistent: false, out var result, out _) && result.Count > 0))
+                callable.Add(definition.Name);
+            else if (own.Contains(definition) && !NotCheckable.ContainsKey(definition.Name))
+                notCalled.Add(method.ToString() ?? method.Name);
+        }
+
+        Assert.True(notCalled.Count == 0,
+            Section("were never called; add a case to OwnCases, or a reason to NotCheckable", notCalled));
         Assert.Empty(NotCheckable.Keys.Where(callable.Contains));
+    }
+
+    [SkippableFact]
+    public void SpanMethods_ReturnTheCpuResultForDouble()
+    {
+        using var gpu = new DirectGpuTensorEngine();
+        Skip.IfNot(gpu.IsGpuAvailable, "No GPU backend.");
+        using var policy = new GpuExecutionPolicyScope(GpuExecutionPolicy.Preserve);
+        const int n = 4096, rows = 64, columns = n / rows;
+        double[] a = V(n).ToArray(), b = V(n, 1).ToArray(), c = V(n, 1, 1).ToArray(), d = V(n, 1, 1, 1).ToArray();
+        int[] picks = Enumerable.Range(0, rows).Select(i => i * 7 % rows).ToArray();
+        var problems = new List<string>();
+        foreach (var (name, call) in new (string, Func<IEngine, List<double[]>>)[]
+        {
+            ("NativeComplexPointwiseMultiply", e => Two(n, (x, y) => e.NativeComplexPointwiseMultiply<double>(a, b, c, d, x, y))),
+            ("NativeGather", e => Two(rows, (x, _) => e.NativeGather<double>(a, picks, x))),
+            ("NativeUnitPhaseCodebook", e => Two(n, (x, y) => e.NativeUnitPhaseCodebook<double>(x, y, 3, rows, columns))),
+            ("NativeComplexPhaseCoherenceDecode", e => Two(rows, (x, _) =>
+                e.NativeComplexPhaseCoherenceDecode<double>(a, b, c.AsSpan(0, columns), d.AsSpan(0, columns), x, rows, columns))),
+            ("NativeHRRBindAccumulate", e => Two(columns, (x, y) =>
+                e.NativeHRRBindAccumulate<double>(a, b, c, d, picks, picks, x, y, columns))),
+        })
+        {
+            double difference = Difference(call(new CpuEngine()), call(gpu));
+            if (!(difference <= Tolerance)) problems.Add($"{name}: relative difference {difference:E1}");
+        }
+        Assert.True(problems.Count == 0, string.Join("\n", problems));
+
+        static List<double[]> Two(int length, Action<double[], double[]> call)
+        {
+            var results = new List<double[]> { new double[length], new double[length] };
+            call(results[0], results[1]);
+            return results;
+        }
+    }
+
+    [Fact]
+    public void FusedBiasDropout_ComputesDoublesInDouble()
+    {
+        using var engine = new DirectGpuTensorEngine();
+        using var policy = new GpuExecutionPolicyScope(GpuExecutionPolicy.Preserve);
+        var result = engine.FusedBiasDropout(new Tensor<double>(new[] { 0.1, 0.2 }, new[] { 1, 2 }),
+            new Tensor<double>(new[] { 0.3, 0.7 }, new[] { 2 }), 0.0, training: false, out _);
+        Assert.Equal(new[] { 0.1 + 0.3, 0.2 + 0.7 }, result.ReadFlattened().ToArray());
     }
 
     [SkippableFact]
@@ -152,7 +309,9 @@ public sealed class DoubleResultsKeepDoublePrecisionTests
                     from variant in new[] { 0, 1 }
                     select (Func<object?[]?>)(() => LargeArguments(method, shapes, positive, variant));
         var cpu = new CpuEngine();
-        return large.Where(f => TryCall(cpu, method, f, persistent: false, out var result, out _) && result.Count > 0).Take(2)
+        var own = OwnCases.TryGetValue($"{method.Name}/{method.GetParameters().Length}", out var withCount) ? withCount
+            : OwnCases.TryGetValue(method.Name, out var byName) ? byName : null;
+        return (own is null ? Array.Empty<Func<object?[]?>>() : new Func<object?[]?>[] { own }).Concat(large.Where(f => TryCall(cpu, method, f, persistent: false, out var result, out _) && result.Count > 0).Take(2))
             .Concat(DifferentiableOpsGradCheckSweep.ArgumentFactories(method)
                 .Select<Func<object[]?>, Func<object?[]?>>(factory => () => factory()));
     }
@@ -221,7 +380,8 @@ public sealed class DoubleResultsKeepDoublePrecisionTests
         return new Tensor<double>(values, (int[])shape.Clone());
     }
 
-    // Calls the method on new arguments and collects every double it returned or wrote.
+    // Calls the method on new arguments and collects what it returned or wrote. An argument it left alone is no result:
+    // counting it would make a method without a result look checked, and a random float draw look like doubles.
     private static bool TryCall(IEngine engine, MethodInfo method, Func<object?[]?> factory, bool persistent,
         out List<double[]> results, out Exception? error)
     {
@@ -239,8 +399,14 @@ public sealed class DoubleResultsKeepDoublePrecisionTests
                     registered.Add(tensor);
                 }
             }
+            var before = arguments.Select(Collected).ToArray();
             Collect(method.Invoke(engine, arguments), results);
-            foreach (var argument in arguments) Collect(argument, results);
+            for (int i = 0; i < arguments.Length; i++)
+            {
+                var after = Collected(arguments[i]);
+                if (after.Count != before[i].Count || after.Zip(before[i], (x, y) => !x.SequenceEqual(y)).Any(changed => changed))
+                    results.AddRange(after);
+            }
             return true;
         }
         catch (Exception ex)
@@ -252,6 +418,13 @@ public sealed class DoubleResultsKeepDoublePrecisionTests
         {
             foreach (var tensor in registered) engine.UnregisterPersistentTensor(tensor);
         }
+    }
+
+    private static List<double[]> Collected(object? value)
+    {
+        var results = new List<double[]>();
+        Collect(value, results);
+        return results;
     }
 
     private static void Collect(object? value, List<double[]> into)
@@ -270,6 +443,10 @@ public sealed class DoubleResultsKeepDoublePrecisionTests
                 for (int k = 0; k < cells.Length; k++) cells[k] = matrix[k / matrix.Columns, k % matrix.Columns];
                 into.Add(cells);
                 break;
+            case Tensor<int> indices: into.Add(indices.ReadFlattened().ToArray().Select(i => (double)i).ToArray()); break;
+            case Tensor<bool> flags: into.Add(flags.ReadFlattened().ToArray().Select(f => f ? 1.0 : 0.0).ToArray()); break;
+            case Tensor<Bit> bits: into.Add(bits.ReadFlattened().ToArray().Select(b => (bool)b ? 1.0 : 0.0).ToArray()); break;
+            case bool or int or long or float: into.Add(new[] { Convert.ToDouble(value) }); break;
             case double number: into.Add(new[] { number }); break;
             case double[] numbers: into.Add((double[])numbers.Clone()); break;
             case ITuple tuple:

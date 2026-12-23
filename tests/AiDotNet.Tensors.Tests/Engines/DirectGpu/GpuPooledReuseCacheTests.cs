@@ -137,7 +137,7 @@ public sealed class GpuPooledReuseCacheTests
     public void Float64Residency_APooledTensorHandedOutAgain_IsNotServedStale()
     {
         using var emulationAllowed = new GpuExecutionPolicyScope(GpuExecutionPolicy.PreserveOnDevice);
-        Skip.IfNot(AiDotNetEngine.Current is DirectGpuTensorEngine engine && engine.GetBackend() is IGpuFloat64Elementwise
+        Skip.IfNot(AiDotNetEngine.Current is DirectGpuTensorEngine engine && engine.QueryBackend is IGpuFloat64Elementwise
             { SupportsFloat64Elementwise: true }, "No device with double-precision kernels on this host.");
         var gpu = (DirectGpuTensorEngine)AiDotNetEngine.Current;
         int length = DirectGpuTensorEngine.Float64ElementwiseMinLength + 4097;
@@ -226,7 +226,7 @@ public sealed class GpuPooledReuseCacheTests
     {
         Skip.IfNot(AiDotNetEngine.Current is DirectGpuTensorEngine, "No GPU engine on this host.");
         var gpu = (DirectGpuTensorEngine)AiDotNetEngine.Current;
-        Skip.IfNot(gpu.GetBackend() is IBf16WidenBackend { CanWidenBf16: true }, "The device has no bf16 widening.");
+        Skip.IfNot(gpu.QueryBackend is IBf16WidenBackend { CanWidenBf16: true }, "The device has no bf16 widening.");
         var dir = Path.Combine(Path.GetTempPath(), $"aidotnet-bf16-reuse-{Guid.NewGuid():N}");
         try
         {

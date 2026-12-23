@@ -13,15 +13,12 @@ namespace AiDotNet.Tensors.Tests.Engines.Gpu;
 /// </summary>
 public sealed class DeviceOnlyMethodsRefuseDoubleTests
 {
-    // Device-only by contract, though the name does not say Gpu.
-    private static readonly string[] DeviceOnlyWithoutGpuInTheName = { "FusedBiasDropout" };
-
     private static List<MethodInfo> DeviceOnlyMethods() => typeof(DirectGpuTensorEngine)
         .GetMethods(BindingFlags.Public | BindingFlags.Instance)
         .Where(m => m.IsGenericMethodDefinition && m.GetGenericArguments().Length == 1)
         // An override of a CPU method returns the CPU result for double; only methods without one must refuse.
         .Where(m => m.GetBaseDefinition().DeclaringType == typeof(DirectGpuTensorEngine))
-        .Where(m => m.Name.Contains("Gpu") || DeviceOnlyWithoutGpuInTheName.Contains(m.Name))
+        .Where(m => m.Name.Contains("Gpu"))
         .Where(m => m.GetParameters().Select(p => p.ParameterType).Append(m.ReturnType).Any(MentionsTheElementType))
         .OrderBy(m => m.Name, StringComparer.Ordinal)
         .ToList();
