@@ -3,6 +3,7 @@ using System.Collections;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Engines;
+using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.DevicePrimitives;
 using AiDotNet.Tensors.Engines.DirectGpu;
 using AiDotNet.Tensors.Engines.Gpu;
@@ -237,6 +238,101 @@ public sealed class DoubleResultsKeepDoublePrecisionTests
         Assert.True(notCalled.Count == 0,
             Section("were never called; add a case to OwnCases, or a reason to NotCheckable", notCalled));
         Assert.Empty(NotCheckable.Keys.Where(callable.Contains));
+    }
+
+    // These have a float kernel only and used to throw for double. Differentiable: takes part in the gradient check.
+    public static TheoryData<string, bool> FloatOnlyKernels => new()
+    {
+        { "DropoutBackward", false }, { "GraphAttentionCsr", true }, { "XLstmScanForward", true },
+        { "TensorMeshgrid", false }, { "TensorRfftMagnitude", true },
+    };
+
+    private static Tensor<T> CallFloatOnlyKernel<T>(CpuEngine engine, string name, Tensor<T>[] x) => name switch
+    {
+        "DropoutBackward" => ((IEngine)engine).DropoutBackward(x[0], x[1], 0.25),
+        "GraphAttentionCsr" => engine.GraphAttentionCsr(x[0], x[1], Ring(), 0.2),
+        "XLstmScanForward" => engine.XLstmScanForward(x[0], x[1], x[2], x[3], x[4], x[5], 2),
+        "TensorMeshgrid" => ((IEngine)engine).TensorMeshgrid(x[0], x[1]).X,
+        "TensorRfftMagnitude" => engine.TensorRfftMagnitude(x[0]),
+        _ => throw new ArgumentOutOfRangeException(nameof(name)),
+    };
+
+    private static CsrGraph Ring() => new(3, new[] { 0, 2, 4, 6 }, new[] { 0, 1, 1, 2, 0, 2 });
+
+    // Meshgrid gets two matrices in double, the inputs it refused, and two vectors in float, which its kernel takes.
+    private static int[][] FloatOnlyKernelShapes(string name, bool vectors) => name switch
+    {
+        "DropoutBackward" => new[] { A(64, 64), A(64, 64) },
+        "GraphAttentionCsr" => new[] { A(64, 3, 2, 8), A(2, 16) },
+        "XLstmScanForward" => new[] { A(8, 16, 32), A(8, 16, 32), A(8, 16, 32), A(8, 16, 2), A(8, 16, 2), A(8, 16, 2) },
+        "TensorMeshgrid" => vectors ? new[] { A(64), A(48) } : new[] { A(8, 8), A(6, 8) },
+        "TensorRfftMagnitude" => new[] { A(32, 256) },
+        _ => throw new ArgumentOutOfRangeException(nameof(name)),
+    };
+
+    private static Tensor<double>[] FloatOnlyKernelInputs(string name, bool vectors) =>
+        FloatOnlyKernelShapes(name, vectors).Select((shape, i) => Values(shape, i, positive: false)).ToArray();
+
+    [SkippableTheory]
+    [MemberData(nameof(FloatOnlyKernels))]
+    public void FloatOnlyKernel_ReturnsAnOrdinaryTensorForDouble(string name, bool differentiable)
+    {
+        using var gpu = new DirectGpuTensorEngine();
+        Skip.IfNot(gpu.IsGpuAvailable, "No GPU backend.");
+        var cpu = new CpuEngine();
+        var previous = AiDotNetEngine.Current;
+        try
+        {
+            List<double[]> Run(CpuEngine engine, out Tensor<double> result)
+            {
+                AiDotNetEngine.Current = engine;
+                var x = FloatOnlyKernelInputs(name, vectors: false);
+                using var policy = new GpuExecutionPolicyScope(GpuExecutionPolicy.Preserve);
+                using var tape = new GradientTape<double>();
+                result = CallFloatOnlyKernel(engine, name, x);
+                var next = ((IEngine)engine).TensorMultiply(result, result);
+                var values = new List<double[]> { result.ReadFlattened().ToArray(), next.ReadFlattened().ToArray() };
+                if (!differentiable) return values;
+                var gradients = tape.ComputeGradients(((IEngine)engine).ReduceSum(next), x);
+                values.AddRange(x.Select(input => gradients[input].ReadFlattened().ToArray()));
+                return values;
+            }
+
+            var expected = Run(cpu, out _);
+            double difference = Difference(expected, Run(gpu, out var onGpu));
+            Assert.True(difference <= Tolerance, $"{name}: relative difference {difference:E1}");
+
+            // A later operation that may run in single precision uploads the result like any other tensor.
+            using var speed = new GpuExecutionPolicyScope(GpuExecutionPolicy.Default);
+            var later = ((IEngine)gpu).TensorMultiply(onGpu, onGpu).ReadFlattened().ToArray();
+            difference = Difference(new List<double[]> { expected[1] }, new List<double[]> { later });
+            Assert.True(difference <= 1e-6, $"{name}: relative difference {difference:E1} in the next operation");
+        }
+        finally { AiDotNetEngine.Current = previous; }
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(FloatOnlyKernels))]
+    public void FloatOnlyKernel_StillRunsOnTheGpuForFloat(string name, bool differentiable)
+    {
+        _ = differentiable;
+        using var gpu = new DirectGpuTensorEngine();
+        Skip.IfNot(gpu.IsGpuAvailable, "No GPU backend.");
+        Skip.IfNot(name switch
+        {
+            "GraphAttentionCsr" => gpu.QueryBackend is IGraphAttentionBackend,
+            "XLstmScanForward" => gpu.QueryBackend is IFusedLstmSequenceTraining,
+            "TensorRfftMagnitude" => gpu.QueryBackend is IRfftMagnitudeKernels,
+            _ => true,
+        }, "This backend has no kernel for it.");
+        var x = FloatOnlyKernelInputs(name, vectors: true)
+            .Select(t => new Tensor<float>(t.ToArray().Select(v => (float)v).ToArray(), t.Shape.ToArray())).ToArray();
+        var result = CallFloatOnlyKernel<float>(gpu, name, x);
+        Assert.True(AiDotNet.Tensors.Helpers.HostSync.IsPending(result.DataVector), name + " did not leave its result on the GPU.");
+        var expected = CallFloatOnlyKernel(new CpuEngine(), name, x).ToArray().Select(v => (double)v).ToArray();
+        double difference = Difference(new List<double[]> { expected },
+            new List<double[]> { result.ToArray().Select(v => (double)v).ToArray() });
+        Assert.True(difference <= 1e-4, $"{name}: relative difference {difference:E1}");
     }
 
     [SkippableFact]
