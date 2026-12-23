@@ -150,44 +150,6 @@ internal static partial class LinalgBackward
         };
 
     /// <summary>
-    /// Gradient of the first singular values (part 1) or vectors (parts 0 and 2), from the whole decomposition: the vectors
-    /// that were cut off matter too.
-    /// </summary>
-    internal static BackwardFunction<T> SvdLowRankBackward<T>(int part) where T : unmanaged, IEquatable<T>, IComparable<T>
-        => (gradOutput, inputs, output, savedState, engine, grads) =>
-        {
-            var (u, s, vh) = SvdWrapper.Full(inputs[0], false);
-            var whole = part == 0 ? u : part == 1 ? s : vh;
-            int[] shape = whole._shape;
-            // The vectors are the columns of U and the rows of Vh; each computed one may have the other sign.
-            int axis = part == 2 ? shape.Length - 2 : shape.Length - 1, kept = output.Shape[axis], count = shape[axis], step = Step(shape, axis);
-            double[] full = ToDoubles(whole), cut = ToDoubles(output), incoming = ToDoubles(gradOutput), padded = new double[full.Length];
-            int rows = axis == 0 || part != 0 ? 1 : shape[axis - 1], blocks = full.Length / (count * step * rows);
-            for (int b = 0; b < blocks; b++)
-                for (int v = 0; v < kept; v++)
-                {
-                    double along = 0.0;
-                    for (int pass = 0; pass < 2; pass++)
-                        for (int r = 0; r < rows; r++)
-                            for (int i = 0; i < step; i++)
-                            {
-                                int from = ((b * rows + r) * kept + v) * step + i, to = ((b * rows + r) * count + v) * step + i;
-                                if (pass == 0) along += full[to] * cut[from];
-                                else padded[to] = along < 0.0 ? -incoming[from] : incoming[from];
-                            }
-                }
-
-            var gradient = ToTensor<T>(padded, shape);
-            var (backward, saved) = part switch
-            {
-                0 => (SvdLeftBackward<T>(kept), new object[] { s, vh }),
-                1 => (SvdValuesBackward<T>(), new object[] { u, vh }),
-                _ => (SvdRightBackward<T>(kept), new object[] { u, s }),
-            };
-            backward(gradient, inputs, whole, saved, engine, grads);
-        };
-
-    /// <summary>
     /// Gradient of the eigenvalues or the eigenvectors of A = V diag(λ) V⁻¹ (Boeddeker et al. 2017), with the vectors kept at
     /// unit length: gradA = V⁻ᴴ X Vᴴ, where X has the gradient of λ on its diagonal and
     /// (Vᴴ gradV - VᴴV Re diag(Vᴴ gradV))ᵢⱼ / conj(λⱼ - λᵢ) beside it. Saved state: the other of the two results, or nothing.

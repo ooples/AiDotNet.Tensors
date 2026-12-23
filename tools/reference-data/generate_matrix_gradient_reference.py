@@ -119,11 +119,6 @@ def eigenvectors(x):
     return (vectors.abs() ** 2 * values.real[..., None, :]).sum(-1)
 
 
-def low_rank(x, rank, part):
-    u, s, vh = LA.svd(x, full_matrices=False)
-    return [u[..., :rank] ** 2, s[..., :rank], vh[..., :rank, :] ** 2][part]
-
-
 def factor_cases():
     for name, a in {"Square": SQUARE, "Squares": SQUARES, "Tall": TALL, "Wide": WIDE, "Batch": BATCH}.items():
         yield f"lu L {name}", [a], lambda x: LA.lu(x)[1]
@@ -131,8 +126,6 @@ def factor_cases():
         yield f"lufactor {name}", [a], lambda x: LA.lu_factor(x)[0]
         yield f"luunpack L {name}", [a], lambda x: torch.lu_unpack(x, torch.ones(x.shape[:-2] + (min(x.shape[-2:]),), dtype=torch.int32) * min(x.shape[-2:]))[1]
         yield f"luunpack U {name}", [a], lambda x: torch.lu_unpack(x, torch.ones(x.shape[:-2] + (min(x.shape[-2:]),), dtype=torch.int32) * min(x.shape[-2:]))[2]
-        for part in range(3):
-            yield f"lowrank {part} {name}", [a], lambda x, part=part: low_rank(x, 2, part)
     pivots = torch.tensor([3, 4, 3, 4], dtype=torch.int32)
     yield "lusolve", [SQUARE, random(4, 2, seed=86)], lambda lu, b: LA.lu_solve(lu, pivots, b)
     for orthogonal in (True, False):

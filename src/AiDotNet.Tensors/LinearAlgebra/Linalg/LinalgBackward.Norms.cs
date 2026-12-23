@@ -286,6 +286,6 @@ internal static partial class LinalgBackward
         return starts.ToArray();
     }
 
-    private static Tensor<T> ToTensor<T>(double[] values, int[] shape) where T : unmanaged, IEquatable<T>, IComparable<T>
+    internal static Tensor<T> ToTensor<T>(double[] values, int[] shape) where T : unmanaged, IEquatable<T>, IComparable<T>
         => new(Array.ConvertAll(values, FromD<T>), (int[])shape.Clone());
 }

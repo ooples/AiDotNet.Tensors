@@ -229,7 +229,6 @@ public class MatrixGradientTests
             "lu" => parts[1] == "L" ? Linalg.LU(x[0]).L : Linalg.LU(x[0]).U,
             "lufactor" => Linalg.LuFactor(x[0]).LU,
             "luunpack" => parts[1] == "L" ? Linalg.LuUnpack(x[0], LastRow(x[0])).L : Linalg.LuUnpack(x[0], LastRow(x[0])).U,
-            "lowrank" => LowRank(x[0], Number(1)),
             "lusolve" => Linalg.LuSolve(x[0], new Tensor<int>(new[] { 2, 3, 2, 3 }, new[] { 4 }), x[1]),
             "householder" => Linalg.HouseholderProduct(x[0], x[1]),
             "ormqr" => Linalg.Ormqr(x[0], x[1], x[2], bool.Parse(parts[1]), bool.Parse(parts[2])),
@@ -248,13 +247,6 @@ public class MatrixGradientTests
         int k = Math.Min(lu.Shape[lu.Rank - 2], lu.Shape[lu.Rank - 1]);
         int[] shape = lu.Shape.ToArray().Take(lu.Rank - 2).Append(k).ToArray();
         return new Tensor<int>(Enumerable.Repeat(k - 1, shape.Aggregate(1, (a, b) => a * b)).ToArray(), shape);
-    }
-
-    // The vectors are squared, because their signs are free.
-    private static Tensor<T> LowRank<T>(Tensor<T> x, int part) where T : unmanaged, IEquatable<T>, IComparable<T>
-    {
-        var (u, s, vh) = Linalg.SvdLowRank(x, 2);
-        return part == 1 ? s : part == 0 ? Engine.TensorMultiply(u, u) : Engine.TensorMultiply(vh, vh);
     }
 
     private static Tensor<T> Real<T>(Tensor<T> pairs, int part)
