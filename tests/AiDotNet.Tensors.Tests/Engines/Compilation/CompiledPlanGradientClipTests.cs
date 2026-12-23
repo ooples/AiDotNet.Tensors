@@ -33,7 +33,8 @@ public sealed class CompiledPlanGradientClipTests : IClassFixture<DirectGpuTenso
     };
 
     private static double[][] Step<T>(IEngine engine, bool onGpu, double[][] gradients, GradientClipKind kind, double limit,
-        double globalNorm = 0, Action<ICompiledTrainingPlan<T>>? afterStep = null)
+        double globalNorm = 0, Action<ICompiledTrainingPlan<T>>? afterStep = null,
+        float lossScale = 0)
     {
         static T From(double v) => (T)Convert.ChangeType(v, typeof(T));
         static Tensor<T> Vector(IEnumerable<double> values) { var v = values.Select(From).ToArray(); return new Tensor<T>(new[] { v.Length }, new Vector<T>(v)); }
@@ -60,6 +61,8 @@ public sealed class CompiledPlanGradientClipTests : IClassFixture<DirectGpuTenso
                 plan.ConfigureOptimizer(OptimizerType.SGD, learningRate: 1.0f);
                 plan.SetMaxGradNorm(globalNorm);
                 ((ICompiledTrainingPlanGradientClip)plan).SetGradientClip(kind, limit);
+                if (lossScale > 0)
+                    ((ICompiledTrainingPlanLossScaling)plan).ConfigureLossScaling(new LossScalingOptions { InitialScale = lossScale });
                 plan.Step();
                 var result = weights.Select(w => w.ToArray().Select(v => -Convert.ToDouble(v)).ToArray()).ToArray();
                 afterStep?.Invoke(plan);
@@ -156,6 +159,29 @@ public sealed class CompiledPlanGradientClipTests : IClassFixture<DirectGpuTenso
         var gradients = Gradients();
         gradients[0][1] = bad;
         Assert.All(Step<float>(engine, onGpu, gradients, kind, 1.0), w => Assert.All(w, v => Assert.Equal(0.0, v)));
+    }
+
+    [SkippableTheory]
+    [InlineData(false, GradientClipKind.NormPerTensor)]
+    [InlineData(false, GradientClipKind.Value)]
+    [InlineData(true, GradientClipKind.NormPerTensor)]
+    [InlineData(true, GradientClipKind.Value)]
+    public void WithLossScaling_TheUnscaledGradientsAreClipped_AndAnOverflowSkipsTheStep(bool onGpu, GradientClipKind kind)
+    {
+        Skip.If(onGpu && !_fixture.IsAvailable, "No GPU device.");
+        IEngine engine = onGpu ? _fixture.Engine! : new CpuEngine();
+        var gradients = Gradients();
+        AssertClose(gradients.Select(g => Expected(g, kind, 1.0)).ToArray(),
+            Step<float>(engine, onGpu, gradients, kind, 1.0, lossScale: 1024f), 2e-6);
+
+        // 1e38 fits a float and 1024 times it does not: the scaled gradient is infinite, and clipping must not hide that.
+        gradients[0][0] = 1e38;
+        var overflowed = Step<float>(engine, onGpu, gradients, kind, 1.0, lossScale: 1024f, afterStep: plan =>
+        {
+            Assert.True(plan.LastStepSkippedNonFiniteGradients);
+            Assert.True(((ICompiledTrainingPlanLossScaling)plan).ReadLossScaleState()?.Scale < 1024f, "the loss scale did not back off");
+        });
+        Assert.All(overflowed, w => Assert.All(w, v => Assert.Equal(0.0, v)));
     }
 
     [Theory]
