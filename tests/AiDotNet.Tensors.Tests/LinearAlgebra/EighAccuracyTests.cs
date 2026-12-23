@@ -136,6 +136,16 @@ public class EighAccuracyTests
     }
 
     [Fact]
+    public void Double_ACoupledPairFarSmallerThanTheRest_KeepsItsCoupling()
+    {
+        double[] values = Linalg.Eigh(FromValues(3, new[] { 1e-140, 0, 0, 0, 2e-300, 1e-300, 0, 1e-300, 2e-300 }))
+            .Eigenvalues.GetDataArray();
+        Assert.Equal(1.0, values[0] / 1e-300, 6); // so close to the smallest number that digits are lost
+        Assert.Equal(1.0, values[1] / 3e-300, 6);
+        Assert.Equal(1.0, values[2] / 1e-140, 14);
+    }
+
+    [Fact]
     public void Double_InputIsNotModified()
     {
         double[] values = { 4.0, 2.0, 2.0, 5.0 };

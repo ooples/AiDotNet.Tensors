@@ -30,8 +30,9 @@ internal static class HouseholderEigen
     private const double SmallestScale = 1e-146;
     private const double LargestScale = 1e146;
 
-    // Far below Epsilon times SmallestScale: absorbs denormal leftovers only.
-    private const double Negligible = 1e-290;
+    // The smallest normal number: absorbs denormal leftovers only. A block far smaller than the rest of the matrix is
+    // judged by its own size, as LAPACK's steqr does by scaling each block.
+    private const double Negligible = 2.2250738585072014e-308;
 
     // LAPACK allows 30 sweeps per value; two or three are typical.
     private const int MaxSweepsPerValue = 75;
