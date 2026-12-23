@@ -17366,24 +17366,24 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     {
                         if (rowSumScratch is float[] sumScratch)
                         {
-                            CpuEngine.ReduceSum2DRows(sumSrc, sumScratch, rowCount, colCount);
+                            Simd.AxisSumKernel.SumRows(sumSrc, sumScratch, rowCount, colCount);
                             for (int r = 0; r < rowCount; r++) sumDst[r] += sumScratch[r];
                         }
                         else
                         {
-                            CpuEngine.ReduceSum2DRows(sumSrc, sumDst, rowCount, colCount);
+                            Simd.AxisSumKernel.SumRows(sumSrc, sumDst, rowCount, colCount);
                         }
                     }
                     else if (rowSumSource is double[] sumSrcD && rowSumDestination is double[] sumDstD)
                     {
                         if (rowSumScratch is double[] sumScratchD)
                         {
-                            CpuEngine.ReduceSum2DRows(sumSrcD, sumScratchD, rowCount, colCount);
+                            Simd.AxisSumKernel.SumRows(sumSrcD, sumScratchD, rowCount, colCount);
                             for (int r = 0; r < rowCount; r++) sumDstD[r] += sumScratchD[r];
                         }
                         else
                         {
-                            CpuEngine.ReduceSum2DRows(sumSrcD, sumDstD, rowCount, colCount);
+                            Simd.AxisSumKernel.SumRows(sumSrcD, sumDstD, rowCount, colCount);
                         }
                     }
                 }

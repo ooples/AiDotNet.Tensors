@@ -9042,20 +9042,6 @@ public partial class CpuEngine : ITensorLevelEngine
     // count. A contiguous row (a row sum, a last-axis mean) is summed in SimdKernels.FixedTreeSum's fixed SIMD tree,
     // the same tree on every instruction set. A strided axis (a column sum) is accumulated in increasing index order.
 
-    internal static void ReduceSum2DRows(float[] src, float[] dst, int rows, int cols)
-    {
-        // Rows of more than one tree segment: every (row, segment) in parallel (the same bits, as the segments depend
-        // only on the length).
-        if (cols > Simd.SimdKernels.FixedTreeSegment) { SumLongRows(src, dst, rows, cols, 1f, mean: false); return; }
-        // Chunks of rows, about four per thread: a delegate call per row cost more than a short row's sum. The loop
-        // lives in a static method so its arrays are locals (a closure's captured fields kept the JIT from hoisting).
-        int chunks = WorkChunks(rows, (long)rows * cols);
-        if (chunks <= 1) { SumRows(src, dst, cols, 0, rows); return; }
-        int perChunk = (rows + chunks - 1) / chunks;
-        CpuParallelSettings.ParallelForOrSerial(0, chunks, (long)rows * cols,
-            chunk => SumRows(src, dst, cols, chunk * perChunk, Math.Min(rows, (chunk + 1) * perChunk)), deterministicSafe: true);
-    }
-
     // Rows longer than SimdKernels.FixedTreeSegment: every (row, segment) block sum of the float tree runs in parallel
     // (a [1, 16M] row ran on one thread, and FixedTreeSumParallel split only rows fewer than the threads), then each
     // row adds its segment sums in order in double and rounds once, as SimdKernels.FixedTreeSum does, so the bits do
@@ -9151,31 +9137,6 @@ public partial class CpuEngine : ITensorLevelEngine
         }
     }
 
-    private static unsafe void SumRows(float[] src, float[] dst, int cols, int r0, int r1)
-    {
-        fixed (float* pSrc = src)
-        fixed (float* pDst = dst)
-        {
-            for (int r = r0; r < r1; r++)
-            {
-                pDst[r] = Simd.SimdKernels.FixedTreeSum(pSrc + r * cols, cols);
-            }
-        }
-    }
-
-    private static void ReduceSum2DColumns(float[] src, float[] dst, int rows, int cols)
-    {
-        // Contiguous column ranges of whole 128-byte units, about four per thread (the whole width on one thread), each
-        // accumulated row by row.
-        int chunks = ColumnChunks(cols, (long)rows * cols, ColumnUnitFloats, out int width);
-        if (chunks <= 1) { AccumulateAxisRows(src, 0, cols, rows, dst, 0, cols); return; }
-        CpuParallelSettings.ParallelForOrSerial(0, chunks, (long)rows * cols, chunk =>
-        {
-            int c0 = chunk * width, c1 = Math.Min(cols, c0 + width);
-            if (c1 > c0) AccumulateAxisRows(src, c0, cols, rows, dst, c0, c1 - c0);
-        }, deterministicSafe: true);
-    }
-
     /// <summary>
     /// dst[dstBase + j] = sum over a in [0, count) of src[srcBase + a * stride + j], for j in [0, length), each sum
     /// accumulated in increasing <c>a</c> (the serial order). Runs as row-sequential SIMD adds over column ranges of at
@@ -9200,17 +9161,6 @@ public partial class CpuEngine : ITensorLevelEngine
             for (int a = 0; a < count; a++)
                 Simd.SimdKernels.VectorAdd(acc, new ReadOnlySpan<float>(src, srcBase + a * stride + j0, len), acc);
         }
-    }
-
-    internal static void ReduceSum2DRows(double[] src, double[] dst, int rows, int cols)
-    {
-        // Chunks of rows, about four per thread: a delegate call per row cost more than a short row's sum. The loop
-        // lives in a static method so its arrays are locals (a closure's captured fields kept the JIT from hoisting).
-        int chunks = WorkChunks(rows, (long)rows * cols);
-        if (chunks <= 1) { SumRows(src, dst, cols, 0, rows); return; }
-        int perChunk = (rows + chunks - 1) / chunks;
-        CpuParallelSettings.ParallelForOrSerial(0, chunks, (long)rows * cols,
-            chunk => SumRows(src, dst, cols, chunk * perChunk, Math.Min(rows, (chunk + 1) * perChunk)), deterministicSafe: true);
     }
 
     // Row maxima of rows longer than SimdKernels.FixedTreeSegment: every (row, segment) maximum in parallel, then each
@@ -9269,31 +9219,6 @@ public partial class CpuEngine : ITensorLevelEngine
         }
     }
 
-    private static unsafe void SumRows(double[] src, double[] dst, int cols, int r0, int r1)
-    {
-        fixed (double* pSrc = src)
-        fixed (double* pDst = dst)
-        {
-            for (int r = r0; r < r1; r++)
-            {
-                pDst[r] = Simd.SimdKernels.FixedTreeSum(pSrc + r * cols, cols);
-            }
-        }
-    }
-
-    private static void ReduceSum2DColumns(double[] src, double[] dst, int rows, int cols)
-    {
-        // Contiguous column ranges of whole 128-byte units, about four per thread (the whole width on one thread), each
-        // accumulated row by row.
-        int chunks = ColumnChunks(cols, (long)rows * cols, ColumnUnitDoubles, out int width);
-        if (chunks <= 1) { AccumulateAxisRows(src, 0, cols, rows, dst, 0, cols); return; }
-        CpuParallelSettings.ParallelForOrSerial(0, chunks, (long)rows * cols, chunk =>
-        {
-            int c0 = chunk * width, c1 = Math.Min(cols, c0 + width);
-            if (c1 > c0) AccumulateAxisRows(src, c0, cols, rows, dst, c0, c1 - c0);
-        }, deterministicSafe: true);
-    }
-
     /// <summary>
     /// dst[dstBase + j] = sum over a in [0, count) of src[srcBase + a * stride + j], for j in [0, length), each sum
     /// accumulated in increasing <c>a</c> (the serial order). Runs as row-sequential SIMD adds over column ranges of at
@@ -9325,21 +9250,6 @@ public partial class CpuEngine : ITensorLevelEngine
 
     // Column ranges up to this wide are reduced with the column sums in registers (AxisReductionKernels).
     private const int NarrowAxisRange = 256;
-
-    // The column unit a column reduction splits on: 128 bytes (two cache lines) of each row.
-    private const int ColumnUnitFloats = 32;
-    private const int ColumnUnitDoubles = 16;
-
-    // Column ranges for a reduction over rows: whole units of `unit` columns, about four ranges per thread. Ranges of
-    // at least 256 columns left a [24576, 1024] column sum four ranges, so four threads, at any thread count (9.8 ms at
-    // 28 threads against PyTorch's 2.6 ms); each column is still summed by one thread in row order.
-    private static int ColumnChunks(int cols, long work, int unit, out int width)
-    {
-        int units = (cols + unit - 1) / unit;
-        int chunks = WorkChunks(units, work);
-        width = (int)Math.Min(cols, (long)((units + chunks - 1) / chunks) * unit);
-        return width == 0 ? 1 : (cols + width - 1) / width;
-    }
 
     /// <inheritdoc/>
     public virtual Tensor<T> ReduceSum<T>(Tensor<T> tensor, int[]? axes = null, bool keepDims = false)
@@ -9408,6 +9318,16 @@ public partial class CpuEngine : ITensorLevelEngine
             return lowResult;
         }
 
+        // Float and double: one kernel for every set of axes and every view.
+        if (axes != null && axes.Length > 0 && !tensor.IsSparse && (typeof(T) == typeof(float) || typeof(T) == typeof(double)))
+        {
+            var sumAxes = ValidateAndNormalizeAxes(axes, tensor.Rank);
+            var sums = SumOverAxes(tensor, sumAxes, keepDims);
+            DifferentiableOps.RecordUnary("ReduceSum", sums, tensor, BackwardFunctions<T>.ReduceSumBackward,
+                new object[] { sumAxes, keepDims });
+            return sums;
+        }
+
         // Stride-aware: for single-axis reduction on non-contiguous views, use direct stride math
         if (!tensor.IsContiguous && axes != null && axes.Length == 1)
         {
@@ -9473,110 +9393,6 @@ public partial class CpuEngine : ITensorLevelEngine
         // Validate and normalize axes consistently with other reducers
         var normalizedAxes = ValidateAndNormalizeAxes(axes, tensor.Rank);
 
-        // Fast path: single-axis sum along the last axis on any rank >= 2 contiguous float/double tensor.
-        // Flattens all leading dimensions into outer rows and dispatches SIMD row sums directly.
-        if (normalizedAxes.Length == 1 && tensor.Rank >= 2 && normalizedAxes[0] == tensor.Rank - 1 && tensor.IsContiguous
-            && (typeof(T) == typeof(float) || typeof(T) == typeof(double)))
-        {
-            int rank = tensor.Rank;
-            int cols = tensor._shape[rank - 1];
-            int rows = 1;
-            for (int d = 0; d < rank - 1; d++) rows = checked(rows * tensor._shape[d]);
-            var outShape = new int[keepDims ? rank : rank - 1];
-            for (int d = 0; d < rank - 1; d++) outShape[d] = tensor._shape[d];
-            if (keepDims) outShape[rank - 1] = 1;
-
-            var dstArr = RentLiveWritableOutput<T>(outShape, out var fastResult);
-            using var keepDst = new KeepAliveScope(fastResult);
-            if (cols == 0)
-            {
-                if (rows > 0) Array.Clear(dstArr, 0, rows);
-            }
-            else if (rows > 0)
-            {
-                using var srcArrLease = tensor.LeaseArray();
-                if (typeof(T) == typeof(float))
-                {
-                    ReduceSum2DRows((float[])(object)srcArrLease.Array, (float[])(object)dstArr, rows, cols);
-                }
-                else
-                {
-                    ReduceSum2DRows((double[])(object)srcArrLease.Array, (double[])(object)dstArr, rows, cols);
-                }
-            }
-            DifferentiableOps.RecordUnary("ReduceSum", fastResult, tensorOrig, BackwardFunctions<T>.ReduceSumBackward,
-                new object[] { normalizedAxes.ToArray(), keepDims });
-            return fastResult;
-        }
-
-        // Fast path: single-axis sum on 2D contiguous float tensor
-        if (normalizedAxes.Length == 1 && tensor.Rank == 2 && tensor.IsContiguous && typeof(T) == typeof(float))
-        {
-            int axis = normalizedAxes[0];
-            int rows = tensor._shape[0], cols = tensor._shape[1];
-            using var srcArrLease = tensor.LeaseArray();
-            var srcArr = (float[])(object)srcArrLease.Array;
-
-            if (axis == 0)
-            {
-                // Sum along rows → output [1, cols] or [cols]
-                var outShape = keepDims ? new[] { 1, cols } : new[] { cols };
-                var fastResult = AutoTensorCache.RentOrAllocate<T>(outShape);
-                using var rArrLease = fastResult.LeaseArray();
-                var rArr = (float[])(object)rArrLease.Array;
-                ReduceSum2DColumns(srcArr, rArr, rows, cols);
-                DifferentiableOps.RecordUnary("ReduceSum", fastResult, tensorOrig, BackwardFunctions<T>.ReduceSumBackward,
-                    new object[] { normalizedAxes.ToArray(), keepDims });
-                return fastResult;
-            }
-            else if (axis == 1)
-            {
-                // Sum along cols → output [rows, 1] or [rows]
-                var outShape = keepDims ? new[] { rows, 1 } : new[] { rows };
-                var fastResult = AutoTensorCache.RentOrAllocate<T>(outShape);
-                using var rArrLease = fastResult.LeaseArray();
-                var rArr = (float[])(object)rArrLease.Array;
-                ReduceSum2DRows(srcArr, rArr, rows, cols);
-                DifferentiableOps.RecordUnary("ReduceSum", fastResult, tensorOrig, BackwardFunctions<T>.ReduceSumBackward,
-                    new object[] { normalizedAxes.ToArray(), keepDims });
-                return fastResult;
-            }
-        }
-
-        // Fast path: single-axis sum on 2D contiguous double tensor — mirrors float branch.
-        // Heavily used by gradient accumulation paths (loss/bias sums, axis-wise reductions in
-        // attention) on double networks; eliminates INumericOperations<T> dispatch.
-        if (normalizedAxes.Length == 1 && tensor.Rank == 2 && tensor.IsContiguous && typeof(T) == typeof(double))
-        {
-            int axis = normalizedAxes[0];
-            int rows = tensor._shape[0], cols = tensor._shape[1];
-            using var srcArrLease = tensor.LeaseArray();
-            var srcArr = (double[])(object)srcArrLease.Array;
-
-            if (axis == 0)
-            {
-                var outShape = keepDims ? new[] { 1, cols } : new[] { cols };
-                var fastResult = AutoTensorCache.RentOrAllocate<T>(outShape);
-                using var rArrLease = fastResult.LeaseArray();
-                var rArr = (double[])(object)rArrLease.Array;
-                ReduceSum2DColumns(srcArr, rArr, rows, cols);
-                DifferentiableOps.RecordUnary("ReduceSum", fastResult, tensorOrig, BackwardFunctions<T>.ReduceSumBackward,
-                    new object[] { normalizedAxes.ToArray(), keepDims });
-                return fastResult;
-            }
-            else if (axis == 1)
-            {
-                var outShape = keepDims ? new[] { rows, 1 } : new[] { rows };
-                var fastResult = AutoTensorCache.RentOrAllocate<T>(outShape);
-                using var rArrLease = fastResult.LeaseArray();
-                var rArr = (double[])(object)rArrLease.Array;
-                ReduceSum2DRows(srcArr, rArr, rows, cols);
-                DifferentiableOps.RecordUnary("ReduceSum", fastResult, tensorOrig, BackwardFunctions<T>.ReduceSumBackward,
-                    new object[] { normalizedAxes.ToArray(), keepDims });
-                return fastResult;
-            }
-        }
-
         // Calculate output shape
         var outputShape = new List<int>();
         for (int i = 0; i < tensor.Rank; i++)
@@ -9611,6 +9427,39 @@ public partial class CpuEngine : ITensorLevelEngine
         DifferentiableOps.RecordUnary("ReduceSum", reduceSumResult, tensorOrig, BackwardFunctions<T>.ReduceSumBackward,
             new object[] { normalizedAxes.ToArray(), keepDims });
         return reduceSumResult;
+    }
+
+    /// <summary>The sums of a float or double tensor over <paramref name="axes"/> (normalized), read in place.</summary>
+    private static Tensor<T> SumOverAxes<T>(Tensor<T> tensor, int[] axes, bool keepDims)
+    {
+        int rank = tensor.Rank;
+        var summed = new bool[rank];
+        foreach (int axis in axes) summed[axis] = true;
+        var outShape = new int[keepDims ? rank : rank - axes.Length];
+        for (int d = 0, o = 0; d < rank; d++)
+        {
+            if (!summed[d]) outShape[o++] = tensor._shape[d];
+            else if (keepDims) outShape[o++] = 1;
+        }
+
+        // The kernel reads the storage directly, so the tensor is made resident and marked in use as in TensorSum.
+        long ownerUse = WeightRegistry.BeginOwnerUse(tensor);
+        bool pagedIn = false;
+        try
+        {
+            tensor.EnsureHostStorageResident(out pagedIn);
+            var sums = RentLiveWritableOutput<T>(outShape, out var result);
+            using var keepSums = new KeepAliveScope(result);
+            using var keepTensor = new KeepAliveScope(tensor);
+            if (typeof(T) == typeof(float))
+                Simd.AxisSumKernel.Sum((float[])(object)ReadOnlyKernelArray.Of(tensor._storage.ReadMemory()), tensor._storageOffset,
+                    tensor._shape, tensor._strides, summed, (float[])(object)sums);
+            else
+                Simd.AxisSumKernel.Sum((double[])(object)ReadOnlyKernelArray.Of(tensor._storage.ReadMemory()), tensor._storageOffset,
+                    tensor._shape, tensor._strides, summed, (double[])(object)sums);
+            return result;
+        }
+        finally { WeightRegistry.EndOwnerUse(ownerUse, shed: pagedIn); }
     }
 
     /// <inheritdoc/>

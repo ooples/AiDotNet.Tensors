@@ -2112,6 +2112,9 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
             return new Tensor<T>([1], new Vector<T>([sum]));
         }
 
+        // A view with gaps or in another order is copied once; the loops below read consecutive elements.
+        if (!IsContiguous) return Contiguous().Sum(axes);
+
         axes = [.. axes.OrderBy(x => x)];
         int[] newShape = new int[Rank - axes.Length];
         int newIndex = 0;
@@ -2126,24 +2129,13 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
 
         var result = new Tensor<T>(newShape);
 
-        // Fast path: contiguous source with at least one surviving dim. The
-        // recursive fallback below allocates a `new int[result.Rank]` and does
-        // two multi-dim indexer round-trips PLUS an axes.Contains() scan FOR
-        // EVERY ELEMENT — for a [1,64,224,224] gradient reduced over {0,2,3}
-        // (every conv bias / BatchNorm / broadcast backward) that is 3.2M heap
-        // allocations + millions of virtual dispatches per reduction, which
-        // profiled as ~40% of a ResNet CPU train step. This path walks the flat
-        // row-major backing once with a reused odometer, advancing the output
-        // flat index incrementally (no per-element allocation, no indexer, no
-        // Contains). Accumulation order is identical to SumRecursive (source
-        // row-major, innermost dim fastest), so results are bit-identical.
+        // One pass over the elements in row-major order with a reused odometer: the output's flat index moves along, so
+        // there is no index array, indexer call or axis lookup per element.
         int rank = Rank;
         int outRank = newShape.Length;
         // Every axis named (a loss written ReduceSum(x, {0, 1, 2, 3})): the rank-0 result is one running sum in
-        // source row-major order, as the recursive fallback accumulates it, so the result is bit-identical. The
-        // fallback allocated an index array and made two indexer round-trips per element: 31 ms for 512K floats.
-        if (outRank == 0 && IsContiguous && _storageOffset == 0
-            && (typeof(T) == typeof(float) || typeof(T) == typeof(double)))
+        // source row-major order.
+        if (outRank == 0)
         {
             if (typeof(T) == typeof(float))
             {
@@ -2152,16 +2144,19 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
                 for (int i = 0, n = Length; i < n; i++) acc += s[i];
                 ((float[])(object)result.GetDataArray())[0] = acc;
             }
-            else
+            else if (typeof(T) == typeof(double))
             {
                 var s = (double[])(object)ReadOnlyKernelArray.Of(ReadFlattened());
                 double acc = 0d;
                 for (int i = 0, n = Length; i < n; i++) acc += s[i];
                 ((double[])(object)result.GetDataArray())[0] = acc;
             }
+            else
+            {
+                result.GetDataArray()[0] = _numOps.Sum(AsSpan());
+            }
             return result;
         }
-        if (IsContiguous && _storageOffset == 0 && outRank > 0)
         {
             // Row-major strides of the output shape.
             var outStrides = new int[outRank];
@@ -2285,11 +2280,6 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
             }
             return result;
         }
-
-        int[] indices = new int[Rank];
-        SumRecursive(result, axes, indices, 0);
-
-        return result;
     }
 
     /// <summary>
@@ -2412,52 +2402,6 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
         // recursive call records exactly one metadata reshape. Do not finalize again here—the
         // former double-finalization replaced the inner GradFn and duplicated the lazy graph.
         return Contiguous().Reshape(newShape);
-    }
-
-    /// <summary>
-    /// Helper method for recursively computing sums along specified axes.
-    /// </summary>
-    /// <param name="input">The input tensor.</param>
-    /// <param name="result">The result tensor.</param>
-    /// <param name="axes">The axes along which to sum.</param>
-    /// <param name="indices">Current indices being processed.</param>
-    /// <param name="depth">Current recursion depth.</param>
-    /// <param name="currentSum">Running sum at the current position.</param>
-    /// <remarks>
-    /// <para>This is an internal helper method used by the Sum method to perform the actual summation.</para>
-    /// 
-    /// <para><b>For Beginners:</b> This method uses recursion (a technique where a function calls itself) 
-    /// to navigate through all the elements of a multi-dimensional tensor and calculate sums along 
-    /// specified dimensions. You don't need to call this method directly - it's used internally by 
-    /// the Sum method.</para>
-    /// </remarks>
-    private void SumRecursive(Tensor<T> result, int[] axes, int[] indices, int depth)
-    {
-        if (depth == Rank)
-        {
-            // All indices are now set — read the actual tensor value and accumulate
-            // into the result at the position determined by non-axis indices.
-            // Previously, the value was read at intermediate axis levels where deeper
-            // indices hadn't been set yet, producing wrong results for multi-axis reduction.
-            T value = this[indices];
-            int[] resultIndices = new int[result.Rank];
-            int resultIndex = 0;
-            for (int i = 0; i < Rank; i++)
-            {
-                if (!axes.Contains(i))
-                {
-                    resultIndices[resultIndex++] = indices[i];
-                }
-            }
-            result[resultIndices] = _numOps.Add(result[resultIndices], value);
-            return;
-        }
-
-        for (int i = 0; i < Shape[depth]; i++)
-        {
-            indices[depth] = i;
-            SumRecursive(result, axes, indices, depth + 1);
-        }
     }
 
     /// <summary>

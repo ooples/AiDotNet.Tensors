@@ -102,7 +102,7 @@ public class TensorSumAxesFastPathTests
     [Fact]
     public void SumAxes_NonContiguousView_MatchesReference()
     {
-        // Transposed view is non-contiguous → exercises the SumRecursive fallback.
+        // Transposed view is non-contiguous → copied to consecutive elements first.
         var rng = new Random(13);
         var t = new Tensor<double>(new[] { 3, 4, 5 });
         for (int i = 0; i < t.Length; i++) t[i] = rng.NextDouble() - 0.5;
