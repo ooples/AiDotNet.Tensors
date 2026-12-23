@@ -252,14 +252,16 @@ public class LinalgMissingGradientTests
     {
         var x = Spd();
         var outer = GraphMode.Current;
+        int runs = 0;
         using (var scope = GraphMode.Enable())
         {
+            scope.RecordUnary<double>(LazyNodeType.Custom, "Counted", x, new[] { 4, 4 }, (_, _) => runs++);
             Sum(Linalg.LdlFactor(x).LD);
             Assert.Throws<NotSupportedException>(() => scope.CompileTraining(new[] { x }));
             Assert.Same(outer, GraphMode.Current);
-            // Nothing is left that the end of the scope could run.
-            Assert.Throws<InvalidOperationException>(() => scope.CompileTraining(new[] { x }));
         }
+
+        Assert.Equal(0, runs);
     }
 
     [Fact]

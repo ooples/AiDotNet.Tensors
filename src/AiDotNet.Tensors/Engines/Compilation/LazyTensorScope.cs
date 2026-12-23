@@ -1017,6 +1017,8 @@ internal sealed class LazyTensorScope : IDisposable
         }
         catch
         {
+            // A refused trace must not stay the current one either.
+            MarkCompiled();
             Abandon();
             throw;
         }
