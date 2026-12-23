@@ -683,31 +683,40 @@ public static partial class Linalg
     /// Gradients flow through the solution. Going backwards throws for a matrix that has not full rank, because the solution
     /// jumps there. The residuals and singular values have no gradient; compute them from the solution or with
     /// SvdVals to train on them. In a compiled plan a rank change can change the residual shape.
-    /// Pass <c>computeResiduals: false</c> to the five-argument overload to keep replay independent of that shape.
+    /// Use <see cref="LstsqWithoutResiduals{T}"/> to keep replay independent of that shape.
     /// </remarks>
     public static (Tensor<T> Solution, Tensor<T> Residuals, Tensor<int> Rank, Tensor<T> SingularValues)
         Lstsq<T>(Tensor<T> a, Tensor<T> b, double? rcond = null, string driver = "gelsd")
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => Lstsq(a, b, rcond, driver, computeResiduals: true);
+        => LstsqImpl(a, b, rcond, driver, computeResiduals: true);
 
-    /// <summary>Solves a least-squares problem with optional computation of the squared residuals.</summary>
+    /// <summary>Solves a least-squares problem without computing the squared residuals.</summary>
     /// <param name="a">The coefficient matrices, shaped (..., M, N).</param>
     /// <param name="b">The right-hand sides, shaped (..., M) or (..., M, K).</param>
     /// <param name="rcond">The relative cutoff for determining rank, or null for the default.</param>
     /// <param name="driver">One of gelsd, gelss, gelsy or gels.</param>
-    /// <param name="computeResiduals">False returns an empty residual tensor at every rank. This lets a compiled
-    /// solution replay across rank changes. Backpropagation still requires full rank.</param>
-    /// <returns>The solution, squared residuals, ranks and singular values.</returns>
-    public static (Tensor<T> Solution, Tensor<T> Residuals, Tensor<int> Rank, Tensor<T> SingularValues)
-        Lstsq<T>(Tensor<T> a, Tensor<T> b, double? rcond, string driver, bool computeResiduals)
+    /// <returns>The solution, ranks and singular values.</returns>
+    /// <remarks>Compiled inference can replay rank-aware drivers across rank changes.
+    /// Backpropagation through the solution still requires full rank.</remarks>
+    public static (Tensor<T> Solution, Tensor<int> Rank, Tensor<T> SingularValues)
+        LstsqWithoutResiduals<T>(Tensor<T> a, Tensor<T> b, double? rcond = null, string driver = "gelsd")
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
+        var result = LstsqImpl(a, b, rcond, driver, computeResiduals: false);
+        return (result.Solution, result.Rank, result.SingularValues);
+    }
+
+    private static (Tensor<T> Solution, Tensor<T> Residuals, Tensor<int> Rank, Tensor<T> SingularValues)
+        LstsqImpl<T>(Tensor<T> a, Tensor<T> b, double? rcond, string driver, bool computeResiduals)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        string method = computeResiduals ? "Linalg.Lstsq" : "Linalg.LstsqWithoutResiduals";
         if (GraphMode.IsActive)
         {
             var (a0, b0, rcond0, driver0) = (a, b, rcond, driver);
-            if (TracedWithInfo("Linalg.Lstsq", engine =>
+            if (TracedWithInfo(method, engine =>
                 {
-                    var (x, squares, ranks, s) = Lstsq(a0, b0, rcond0, driver0, computeResiduals);
+                    var (x, squares, ranks, s) = LstsqImpl(a0, b0, rcond0, driver0, computeResiduals);
                     return (Packed(engine, x, squares, s), ranks);
                 }, out var traced, out var info, a0, b0))
             {
@@ -720,20 +729,20 @@ public static partial class Linalg
                 bool empty = traced.Length - offset == Size(values);
                 var residuals = Next(traced, ref offset, empty ? new[] { 0 } : !vector ? Like(a0, columns) : a0.Rank == 2 ? new[] { 1 } : Like(a0));
                 var singularValues = Next(traced, ref offset, values);
-                NoteOutsideTrace("Linalg.Lstsq", residuals, a0, b0);
-                NoteOutsideTrace("Linalg.Lstsq", singularValues, a0, b0);
+                NoteOutsideTrace(method, residuals, a0, b0);
+                NoteOutsideTrace(method, singularValues, a0, b0);
                 return (solution, residuals, info, singularValues);
             }
         }
 
         var result = LstsqCore(Computed(a), Computed(b), rcond, driver, computeResiduals);
-        NoteOutsideTrace("Linalg.Lstsq", result.Solution, a, b);
+        NoteOutsideTrace(method, result.Solution, a, b);
         if (DifferentiableOps.IsRecording<T>())
             DifferentiableOps.RecordBinary(
-                "Linalg.Lstsq", result.Solution, a, b,
-                LinalgBackward.WhereItExists("Linalg.Lstsq", GradientTape<T>.Current, LeastSquares.Backward<T>()), new object[] { result.Rank });
-        WithoutGradient("Linalg.Lstsq", result.Residuals, a, b);
-        WithoutGradient("Linalg.Lstsq", result.SingularValues, a, b);
+                method, result.Solution, a, b,
+                LinalgBackward.WhereItExists(method, GradientTape<T>.Current, LeastSquares.Backward<T>()), new object[] { result.Rank });
+        WithoutGradient(method, result.Residuals, a, b);
+        WithoutGradient(method, result.SingularValues, a, b);
         return result;
     }
 

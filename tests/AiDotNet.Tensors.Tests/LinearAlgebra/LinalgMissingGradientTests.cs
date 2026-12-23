@@ -25,6 +25,7 @@ public class LinalgMissingGradientTests
         new("LdlFactor", (x, y) => Linalg.LdlFactor(x).LD),
         new("LdlSolve", (x, y) => Linalg.LdlSolve(x, Pivots(), y)),
         new("Lstsq", (x, y) => Linalg.Lstsq(x, y).SingularValues),
+        new("LstsqWithoutResiduals", (x, y) => Linalg.LstsqWithoutResiduals(x, y).SingularValues),
         new("Geqrf", (x, y) => Linalg.Geqrf(x).A),
         new("Geqrf", (x, y) => Linalg.Geqrf(x).Tau),
     };
@@ -366,8 +367,7 @@ public class LinalgMissingGradientTests
         b[1] = 3.0;
         b[2] = 4.0;
         using var scope = GraphMode.EnableInference();
-        var solve = Linalg.Lstsq(AiDotNetEngine.Current.TensorMultiplyScalar(a, 1.0), b, null, "gelsd", computeResiduals: false);
-        Assert.Equal(0, solve.Residuals.Length);
+        var solve = Linalg.LstsqWithoutResiduals(AiDotNetEngine.Current.TensorMultiplyScalar(a, 1.0), b);
         using var plan = scope.CompileInference(solve.Solution);
         foreach (double diagonal in new[] { 1.0, 0.0, 2.0 })
         {
@@ -410,6 +410,7 @@ public class LinalgMissingGradientTests
         a => Linalg.Eigh(a).Eigenvalues, a => Linalg.Eigh(a).Eigenvectors, a => Linalg.Eigvalsh(a),
         a => Linalg.Svd(a).U, a => Linalg.Svd(a).S, a => Linalg.Svd(a).Vh, a => Linalg.SvdVals(a),
         a => Linalg.Lstsq(a, Constant(4, 2)).Solution, a => Linalg.Lstsq(Spd(), a).Solution,
+        a => Linalg.LstsqWithoutResiduals(a, Constant(4, 2)).Solution, a => Linalg.LstsqWithoutResiduals(Spd(), a).Solution,
         a => Linalg.Pinv(a), a => Linalg.Pinv(a, SvdMethod.Jacobi), a => Linalg.Cond(a), a => Linalg.Cond(a, 1.0),
         a => Linalg.Norm(a, "nuc"), a => Linalg.MatrixNorm(a, 1.0), a => Linalg.VectorNorm(a, 3.0, new[] { 0 }),
         a => Linalg.MatrixExp(a), a => Linalg.MultiDot(new[] { a, a, Constant(4, 2) }), a => Linalg.Cross(Three(a), Three(Spd())),
