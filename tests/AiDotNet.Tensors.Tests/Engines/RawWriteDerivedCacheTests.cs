@@ -945,6 +945,16 @@ public class CompiledPlanFollowsWeightsTests
         FollowsEveryChange(how, weight, () => Engine.TensorMatMul(input, weight), Sparse);
     }
 
+    /// <summary>
+    /// Adds steps, because the passes only run in plans of at least eight. The sine keeps the others from being merged
+    /// into a single step beforehand.
+    /// </summary>
+    private static Tensor<float> Lengthen(Tensor<float> h)
+    {
+        for (int i = 0; i < 7; i++) h = Engine.TensorMultiplyScalar(Engine.TensorSin(Engine.Tanh(h)), 1.5f);
+        return h;
+    }
+
     [Theory]
     [InlineData("kernel", "span")]
     [InlineData("kernel", "copy")]
@@ -961,13 +971,11 @@ public class CompiledPlanFollowsWeightsTests
         float[] Variance(int round) => new[] { 0.5f + round, 1f + round, 1.5f + round, 2f + round };
         var variance = new Tensor<float>(Variance(0), new[] { 4 });
         var changed = source switch { "kernel" => kernel, "scale" => scale, "shift" => shift, "mean" => mean, _ => variance };
-        // Fusion runs only in plans of at least eight steps.
         Tensor<float> Forward()
         {
             var h = Engine.BatchNormInference(Engine.Conv2D(input, kernel, new[] { 1, 1 }, new[] { 1, 1 }, new[] { 1, 1 }),
                 scale, shift, mean, variance, 1e-5);
-            for (int i = 0; i < 7; i++) h = Engine.TensorMultiplyScalar(Engine.Tanh(h), 1.5f);
-            return h;
+            return Lengthen(h);
         }
         FollowsEveryChange(how, changed, Forward,
             round => source == "variance" ? Variance(round) : Random<float>(20 + round, changed._shape).ToArray(),
@@ -986,8 +994,7 @@ public class CompiledPlanFollowsWeightsTests
         Tensor<float> Forward()
         {
             var h = Engine.TensorMatMul(input, weight);
-            for (int i = 0; i < 7; i++) h = Engine.TensorMultiplyScalar(Engine.Tanh(h), 1.5f);
-            return h;
+            return Lengthen(h);
         }
         AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions.SetCurrent(
             new AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions { EnableSpectralDecomposition = true });
@@ -1025,8 +1032,7 @@ public class CompiledPlanFollowsWeightsTests
             {
                 h = Engine.TensorMatMul(Engine.ReLU(Engine.TensorMatMul(input, first)), second);
             }
-            for (int i = 0; i < 7; i++) h = Engine.TensorMultiplyScalar(Engine.Tanh(h), 1.5f); // passes need eight steps
-            return h;
+            return Lengthen(h);
         }
 
         AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions.SetCurrent(new AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions
