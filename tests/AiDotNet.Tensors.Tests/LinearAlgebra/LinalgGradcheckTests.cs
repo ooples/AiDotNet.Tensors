@@ -219,7 +219,7 @@ public class LinalgGradcheckTests
         var norm = Linalg.VectorNorm(v, 2.0);
         var grads = new Dictionary<Tensor<double>, Tensor<double>>();
         var gradOut = Ones(new[] { 1 });
-        LinalgBackward.VectorNormL2Backward<double>()(gradOut, new[] { v }, norm, Array.Empty<object>(),
+        LinalgBackward.RootOfSquaresBackward<double>(null)(gradOut, new[] { v }, norm, Array.Empty<object>(),
             new CpuEngine(), grads);
         var analytical = grads[v];
 

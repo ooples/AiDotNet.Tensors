@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.LinearAlgebra.Decompositions;
+using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Helpers;
 
 namespace AiDotNet.Tensors.LinearAlgebra;
@@ -109,11 +110,28 @@ internal static class LinalgNorms
         int a0 = axes[0] < 0 ? axes[0] + rank : axes[0];
         int a1 = axes[1] < 0 ? axes[1] + rank : axes[1];
 
+        if (a0 < 0 || a0 >= rank || a1 < 0 || a1 >= rank || a0 == a1)
+            throw new ArgumentException($"dim ({axes[0]}, {axes[1]}) must be two different dimensions of a tensor that has {rank}.", nameof(dim));
+
         var outShape = BuildReducedShape(input._shape, new[] { a0, a1 }, keepDim);
         var result = new Tensor<T>(outShape);
 
-        int m = input.Shape[a0];
-        int n = input.Shape[a1];
+        // The two axes become the last ones, so that every matrix is one block of the data.
+        if (a0 != rank - 2 || a1 != rank - 1)
+        {
+            var permutation = new int[rank];
+            int target = 0;
+            for (int i = 0; i < rank; i++)
+                if (i != a0 && i != a1) permutation[target++] = i;
+            permutation[rank - 2] = a0;
+            permutation[rank - 1] = a1;
+            using var notRecorded = new NoGradScope<T>();
+            input = input.Transpose(permutation).Contiguous();
+            input.RealizeLazySource();
+        }
+
+        int m = input.Shape[rank - 2];
+        int n = input.Shape[rank - 1];
         int batch = 1;
         for (int i = 0; i < rank - 2; i++) batch *= input._shape[i];
         using var inDataLease = input.LeaseArray();

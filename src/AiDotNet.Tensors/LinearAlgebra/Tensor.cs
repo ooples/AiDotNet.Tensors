@@ -213,10 +213,15 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
     }
 
     /// <summary>
-    /// Creates a new tensor with the specified dimensions using a raw array.
+    /// Creates a new tensor with the specified dimensions that uses <paramref name="data"/> as its storage.
     /// </summary>
-    /// <param name="data">The data to populate the tensor with.</param>
+    /// <param name="data">The array the tensor uses, in row-major order. It is not copied.</param>
     /// <param name="dimensions">An array specifying the size of each dimension.</param>
+    /// <remarks>
+    /// <para><b>Writes to the array:</b> the tensor and the array share their contents. After changing the array
+    /// directly (not through this tensor's operations), call <see cref="TensorBase{T}.MarkModified"/>; until then an
+    /// operation can use the old values. Pass a copy of the array to keep the two apart.</para>
+    /// </remarks>
     public Tensor(T[] data, int[] dimensions) : base(data, dimensions)
     {
     }
@@ -1180,7 +1185,7 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
     {
         EnsureOwnedForWrite();
         using var storageKeep1 = new KeepAliveScope(_storage);
-        _storage.AsWritableSpanUnmarked()[storageIndex] = value;
+        _storage.WriteElementUnreported(storageIndex, value);
         IncrementVersion();
     }
 

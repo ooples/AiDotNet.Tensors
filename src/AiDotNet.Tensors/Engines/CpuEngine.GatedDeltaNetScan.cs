@@ -106,7 +106,7 @@ public partial class CpuEngine
             GatedDeltaForwardDouble(
                 (double[])(object)qProj.GetDataArray(), (double[])(object)kProj.GetDataArray(),
                 (double[])(object)vProj.GetDataArray(), (double[])(object)alpha.GetDataArray(),
-                (double[])(object)beta.GetDataArray(), (double[])(object)output.GetDataArray(),
+                (double[])(object)beta.GetDataArray(), (double[])(object)output.GetDataArrayForWrite(),
                 batch, seqLen, modelDim, numHeads, headDim, keyScale, decayFirst);
         }
         else if (typeof(T) == typeof(float))
@@ -114,14 +114,14 @@ public partial class CpuEngine
             GatedDeltaForwardFloat(
                 (float[])(object)qProj.GetDataArray(), (float[])(object)kProj.GetDataArray(),
                 (float[])(object)vProj.GetDataArray(), (float[])(object)alpha.GetDataArray(),
-                (float[])(object)beta.GetDataArray(), (float[])(object)output.GetDataArray(),
+                (float[])(object)beta.GetDataArray(), (float[])(object)output.GetDataArrayForWrite(),
                 batch, seqLen, modelDim, numHeads, headDim, keyScale, decayFirst);
         }
         else
         {
             GatedDeltaForwardGeneric<T>(
                 qProj.GetDataArray(), kProj.GetDataArray(), vProj.GetDataArray(),
-                alpha.GetDataArray(), beta.GetDataArray(), output.GetDataArray(),
+                alpha.GetDataArray(), beta.GetDataArray(), output.GetDataArrayForWrite(),
                 batch, seqLen, modelDim, numHeads, headDim, keyScale, decayFirst);
         }
 

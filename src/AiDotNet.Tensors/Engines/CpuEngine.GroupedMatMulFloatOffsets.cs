@@ -98,7 +98,7 @@ public partial class CpuEngine : IGroupedMatMulFloatOffsetsEngine
         {
             var x = HostArray(a, out int aOff);
             var w = HostArray(b, out int bOff);
-            GroupedRowsHost(x, aOff, w, bOff, output.GetDataArray(), ends, k, n, transposeB);
+            GroupedRowsHost(x, aOff, w, bOff, output.GetDataArrayForWrite(), ends, k, n, transposeB);
         }
         return output;
     }
@@ -113,7 +113,7 @@ public partial class CpuEngine : IGroupedMatMulFloatOffsetsEngine
         {
             var x = HostArray(a, out int aOff);
             var y = HostArray(c, out int cOff);
-            GroupedWeightGradHost(x, aOff, y, cOff, output.GetDataArray(), ends, k, n);
+            GroupedWeightGradHost(x, aOff, y, cOff, output.GetDataArrayForWrite(), ends, k, n);
         }
         return output;
     }

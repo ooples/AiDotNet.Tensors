@@ -39,6 +39,29 @@ public partial class DifferentiableOpsGradCheckSweep
 
     public DifferentiableOpsGradCheckSweep(ITestOutputHelper output) => _out = output;
 
+    private sealed class BiasOnlyEngine : CpuEngine
+    {
+        public override Tensor<T> LocallyConnectedConv2DBackwardInput<T>(Tensor<T> gradOutput, Tensor<T> weights,
+            int[] inputShape, int[] stride) => throw new InvalidOperationException("Unexpected input gradient.");
+
+        public override Tensor<T> LocallyConnectedConv2DBackwardWeights<T>(Tensor<T> gradOutput, Tensor<T> input,
+            int[] weightsShape, int[] stride) => throw new InvalidOperationException("Unexpected weight gradient.");
+    }
+
+    [Fact]
+    public void LocallyConnectedConv2D_BiasOnlySkipsBothConvolutionGradients()
+    {
+        var engine = new BiasOnlyEngine();
+        var input = new Tensor<double>(new[] { 1, 1, 4, 4 });
+        var weights = new Tensor<double>(new[] { 2, 2, 1, 1, 3, 3 });
+        var bias = new Tensor<double>(new[] { 1 });
+        using var tape = new GradientTape<double>();
+        tape.BindEngineIfUnset(engine);
+        var output = engine.LocallyConnectedConv2D(input, weights, bias, new[] { 1, 1 });
+        var gradients = tape.ComputeGradients(output, new[] { bias });
+        Assert.Equal(4.0, gradients[bias][0]);
+    }
+
     /// <summary>
     /// Ops excluded from the numeric check, with the reason. Anything here is a deliberate,
     /// documented exclusion — not a silent gap.
@@ -384,7 +407,7 @@ public partial class DifferentiableOpsGradCheckSweep
         // ("Calculated output dimensions (2x2) do not match weights dimensions (3x2)"). A 4x4 input
         // with a 3x3 kernel at stride 1 gives outH = outW = 2.
         ["LocallyConnectedConv2D"] = r => [SafeTensor([1, 2, 4, 4], r), SafeTensor([2, 2, 3, 2, 3, 3], r),
-                                           null!, new[] { 1, 1 }],
+                                           SafeTensor([3], r), new[] { 1, 1 }],
         // Trilinear: grid is [D, H, W, C] and positions are [N, 3].
         ["TensorTrilinearInterpolate"] = r => [SafeTensor([2, 2, 2, 1], r), TrilinearPositions()],
         // IndexPut takes ONE index tensor PER DIMENSION (indices.Length == rank), so a rank-2 target
@@ -1227,6 +1250,25 @@ public partial class DifferentiableOpsGradCheckSweep
         result.Report(_out, "CPU float");
         var all = result.AllFailures;
         Assert.True(all.Count == 0, $"{all.Count} op(s) differ in float:\n" + string.Join("\n", all.Take(60)));
+    }
+
+    /// <summary>
+    /// Factories for arguments this sweep knows or guesses for <paramref name="m"/> (closed over <c>double</c>). Each
+    /// call builds the same values in new tensors, so an op that writes its arguments can be called again. A factory
+    /// may return <c>null</c> or arguments the op rejects.
+    /// </summary>
+    internal static IEnumerable<Func<object[]?>> ArgumentFactories(MethodInfo m)
+    {
+        if ((OpCases.TryGetValue($"{m.Name}|{ParamFingerprint(m)}", out var fromTable)
+                || OpCases.TryGetValue($"{m.Name}/{m.GetParameters().Length}", out fromTable)
+                || OpCases.TryGetValue(m.Name, out fromTable))
+            && fromTable is not null)
+        {
+            var table = fromTable;
+            yield return () => table(new Random(1234));
+        }
+        foreach (var shape in new[] { new[] { 6 }, new[] { 2, 3 }, new[] { 4, 4 }, new[] { 2, 3, 4 }, new[] { 1, 2, 4, 4 }, new[] { 1, 2, 4, 4, 4 } })
+            yield return () => BuildArgs(m, shape, new Random(1234), out _);
     }
 
     internal static object[] CopyArgs(object[] args) => (object[])args.Clone();

@@ -61,6 +61,8 @@ public sealed class CudaGraphScope : IDisposable
     private bool _hasGraph;
     private bool _capturedTf32;
     private bool _disposed;
+    // Held from BeginCapture to EndCapture (see CudaBackend.ExternalCaptureGate).
+    private object? _captureGate;
 
     /// <summary>
     /// Gets whether the backend supports graph capture (requires CUDA backend).
@@ -127,12 +129,19 @@ public sealed class CudaGraphScope : IDisposable
         // Library state a captured GEMM would otherwise create lazily (an allocation, which invalidates the capture).
         CudaBackend.PrepareForExternalCapture(Backend);
 
+        object? gate = CudaBackend.ExternalCaptureGate(Backend);
+        if (gate is not null) System.Threading.Monitor.Enter(gate);
+        _captureGate = gate;
+
         var result = CudaNativeBindings.cuStreamBeginCapture(
             // Thread-local: other threads' engines share the device context and must keep working during capture.
             _stream, CudaNativeBindings.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
 
         if (result != CudaResult.Success)
+        {
+            ReleaseCaptureGate();
             throw new InvalidOperationException($"cuStreamBeginCapture failed: {result}");
+        }
 
         _isCapturing = true;
         _capturedTf32 = LivePolicyIsTf32();
@@ -148,6 +157,7 @@ public sealed class CudaGraphScope : IDisposable
 
         var result = CudaNativeBindings.cuStreamEndCapture(_stream, out _graph);
         _isCapturing = false;
+        ReleaseCaptureGate();
         _capturedTf32 |= LivePolicyIsTf32();   // the policy may have changed while the work was recorded
 
         if (result != CudaResult.Success)
@@ -190,6 +200,15 @@ public sealed class CudaGraphScope : IDisposable
         CudaNativeBindings.cuStreamSynchronize(_stream);
     }
 
+    // The gate belongs to the thread that began the capture, which is also the only one that can end a thread-local
+    // capture; a dispose from another thread cannot release it.
+    private void ReleaseCaptureGate()
+    {
+        object? gate = _captureGate;
+        _captureGate = null;
+        if (gate is not null && System.Threading.Monitor.IsEntered(gate)) System.Threading.Monitor.Exit(gate);
+    }
+
     private void CleanupGraph()
     {
         if (_graphExec != IntPtr.Zero)
@@ -221,6 +240,7 @@ public sealed class CudaGraphScope : IDisposable
             }
             catch { }
             _isCapturing = false;
+            ReleaseCaptureGate();
         }
 
         CleanupGraph();

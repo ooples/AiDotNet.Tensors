@@ -40,14 +40,16 @@ internal static class FusedAttention
     private const int DecodeStackLimit = 512;
 
     /// <summary>
-    /// Flash Attention forward: O = softmax(Q @ K^T / sqrt(d)) @ V
+    /// Flash Attention forward: O = softmax(Q @ K^T * scale) @ V. Values are <paramref name="valueDim"/> wide,
+    /// or as wide as the keys when it is null.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
     internal static unsafe void FlashAttentionForward(
-        float[] q, float[] k, float[] v, float[] output,
+        [ReadOnlyOperand] float[] q, [ReadOnlyOperand] float[] k, [ReadOnlyOperand] float[] v, float[] output,
         int seqQ, int seqK, int headDim,
-        float scale, bool isCausal = false)
+        float scale, bool isCausal = false, int? valueDim = null)
     {
+        int valueWidth = valueDim ?? headDim;
         int br = Math.Min(DefaultBr, seqQ);
         int bc = Math.Min(DefaultBc, seqK);
 
@@ -59,7 +61,7 @@ internal static class FusedAttention
         var localScores = _tlScores;
         if (localScores is null || localScores.Length < br * bc) _tlScores = localScores = new float[br * bc];
 
-        Array.Clear(output, 0, seqQ * headDim);
+        Array.Clear(output, 0, seqQ * valueWidth);
 
         fixed (float* pQ = q, pK = k, pV = v, pO = output, pScores = localScores,
                pRowMax = rowMax, pRowSum = rowSum)
@@ -87,11 +89,11 @@ internal static class FusedAttention
                     // Step 2: Online softmax + V accumulation with AVX2
                     OnlineSoftmaxAndAccumulate(
                         pScores, pV, pO, pRowMax, pRowSum,
-                        qi, kj, actualBr, actualBc, headDim);
+                        qi, kj, actualBr, actualBc, valueWidth);
                 }
 
                 // Step 3: Normalize output by row sum
-                NormalizeOutput(pO, pRowSum, qi, actualBr, headDim);
+                NormalizeOutput(pO, pRowSum, qi, actualBr, valueWidth);
             }
         }
     }
@@ -99,7 +101,7 @@ internal static class FusedAttention
     /// <summary>AVX2 FMA dot product for score tile computation.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
     private static unsafe void ComputeScoreTileSimd(
-        float* q, float* k, float* scores,
+        [ReadOnlyOperand] float* q, [ReadOnlyOperand] float* k, float* scores,
         int qi, int kj, int br, int bc, int headDim, float scale)
     {
         for (int r = 0; r < br; r++)
@@ -164,7 +166,7 @@ internal static class FusedAttention
     /// <summary>Online softmax with AVX2 exp + V accumulation via FMA.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
     private static unsafe void OnlineSoftmaxAndAccumulate(
-        float* scores, float* v, float* output,
+        float* scores, [ReadOnlyOperand] float* v, float* output,
         float* rowMax, float* rowSum,
         int qi, int kj, int br, int bc, int headDim)
     {
@@ -298,7 +300,7 @@ internal static class FusedAttention
     /// Q, K, V are [batchHeads, seq, headDim].
     /// </summary>
     internal static void BatchedFlashAttention(
-        float[] q, float[] k, float[] v, float[] output,
+        [ReadOnlyOperand] float[] q, [ReadOnlyOperand] float[] k, [ReadOnlyOperand] float[] v, float[] output,
         int batchHeads, int seqQ, int seqK, int headDim,
         float scale, bool isCausal = false)
     {
@@ -336,7 +338,7 @@ internal static class FusedAttention
     /// </summary>
     [MethodImpl(Hot)]
     internal static unsafe void FlashAttentionForwardPtr(
-        float* pQ, float* pK, float* pV, float* pO,
+        [ReadOnlyOperand] float* pQ, [ReadOnlyOperand] float* pK, [ReadOnlyOperand] float* pV, float* pO,
         int seqQ, int seqK, int headDim,
         float scale, bool isCausal = false)
     {

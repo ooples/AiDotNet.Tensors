@@ -112,7 +112,7 @@ internal static class FusedMultiLayerGemm
 
     [MethodImpl(Hot)]
     internal static unsafe void FusedGemmActivationGemm(
-        float[] input, float[] w1, float[] w2,
+        [ReadOnlyOperand] float[] input, [ReadOnlyOperand] float[] w1, [ReadOnlyOperand] float[] w2,
         float[] output, float[] activated,
         int m, int k, int h, int n,
         Func<float, float> applyActivation,
@@ -266,7 +266,7 @@ internal static class FusedMultiLayerGemm
     /// <summary>Fallback: separate GEMM + activation + GEMM when H is too large for L1.</summary>
     [MethodImpl(Hot)]
     private static void FallbackSeparate(
-        float[] input, float[] w1, float[] w2,
+        [ReadOnlyOperand] float[] input, [ReadOnlyOperand] float[] w1, [ReadOnlyOperand] float[] w2,
         float[] output, float[] activated,
         int m, int k, int h, int n,
         Func<float, float> applyActivation,
@@ -309,7 +309,7 @@ internal static class FusedMultiLayerGemm
     /// </para>
     /// </summary>
     private static void FullGemm(
-        float[] a, int lda, float[] b, int ldb, float[] c, int ldc, int mm, int nn, int kk)
+        [ReadOnlyOperand] float[] a, int lda, [ReadOnlyOperand] float[] b, int ldb, float[] c, int ldc, int mm, int nn, int kk)
     {
         // Managed parallel path — replaces native at parity for the square K=N
         // batch shapes that dominate MLP/FFN training.

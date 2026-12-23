@@ -86,7 +86,7 @@ public partial class CpuEngine
         {
             var v = HostArray(values, out int vOff);
             var idx = HostArray(indices, out int idxOff);
-            GatherRowValuesForwardHost(v, vOff, idx, idxOff, output.GetDataArray(), rows, cols, k);
+            GatherRowValuesForwardHost(v, vOff, idx, idxOff, output.GetDataArrayForWrite(), rows, cols, k);
         }
 
         if (DifferentiableOps.IsRecording<T>())
@@ -123,7 +123,7 @@ public partial class CpuEngine
         {
             var g = HostArray(gradOutput, out int gOff);
             var idx = HostArray(indices, out int idxOff);
-            GatherRowValuesBackwardHost(g, gOff, idx, idxOff, gradValues.GetDataArray(), rows, numCols, k);
+            GatherRowValuesBackwardHost(g, gOff, idx, idxOff, gradValues.GetDataArrayForWrite(), rows, numCols, k);
         }
         return gradValues;
     }
@@ -187,7 +187,7 @@ public partial class CpuEngine
             var tbl = HostArray(table, out int tblOff);
             var idx = HostArray(indices, out int idxOff);
             var w = HostArray(weights, out int wOff);
-            TopKMixForwardHost(tbl, tblOff, idx, idxOff, w, wOff, output.GetDataArray(), rows, numEntries, k, channels);
+            TopKMixForwardHost(tbl, tblOff, idx, idxOff, w, wOff, output.GetDataArrayForWrite(), rows, numEntries, k, channels);
         }
 
         if (DifferentiableOps.IsRecording<T>())
@@ -232,7 +232,7 @@ public partial class CpuEngine
             var go = HostArray(gradOutput, out int goOff);
             var tbl = HostArray(table, out int tblOff);
             var idx = HostArray(indices, out int idxOff);
-            TopKMixBackwardWeightsHost(go, goOff, tbl, tblOff, idx, idxOff, gradWeights.GetDataArray(),
+            TopKMixBackwardWeightsHost(go, goOff, tbl, tblOff, idx, idxOff, gradWeights.GetDataArrayForWrite(),
                 rows, numEntries, k, channels);
         }
         return gradWeights;
@@ -267,7 +267,7 @@ public partial class CpuEngine
             var go = HostArray(gradOutput, out int goOff);
             var idx = HostArray(indices, out int idxOff);
             var w = HostArray(weights, out int wOff);
-            TopKMixBackwardTableHost(go, goOff, idx, idxOff, w, wOff, gradTable.GetDataArray(),
+            TopKMixBackwardTableHost(go, goOff, idx, idxOff, w, wOff, gradTable.GetDataArrayForWrite(),
                 rows, numEntries, k, channels);
         }
         return gradTable;

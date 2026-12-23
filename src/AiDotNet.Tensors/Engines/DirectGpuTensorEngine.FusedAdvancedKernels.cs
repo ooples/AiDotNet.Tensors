@@ -306,7 +306,7 @@ public partial class DirectGpuTensorEngine
             }
         }
 
-        var outArr = output.GetDataArray();
+        var outArr = output.GetDataArrayForWrite();
         CpuFusedOperations.FusedGemmBiasActivationUnchecked(
             input.ToArray(), weights.ToArray(), bias?.ToArray(), outArr, batch, outFeat, inFeat, activation, allowCachedB: false);
         output.IncrementVersion();

@@ -49,6 +49,10 @@ public static partial class Linalg
     /// <returns>Tuple (eigenvalues <c>(..., N)</c>, eigenvectors <c>(..., N, N)</c>).</returns>
     public static (Tensor<T> Eigenvalues, Tensor<T> Eigenvectors) Eigh<T>(Tensor<T> input, bool upper = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.Eigh", EighCore(Computed(input), upper), input);
+
+    private static (Tensor<T> Eigenvalues, Tensor<T> Eigenvectors) EighCore<T>(Tensor<T> input, bool upper)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         // GPU fast-path. Established backends cover the upper-triangle mode;
         // the exact direct-PTX 4x4 specialization also has a distinct
@@ -65,7 +69,7 @@ public static partial class Linalg
     /// <summary>Eigenvalues only of a symmetric/Hermitian matrix.</summary>
     public static Tensor<T> Eigvalsh<T>(Tensor<T> input, bool upper = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => Eigh(input, upper).Eigenvalues;
+        => WithoutGradient("Linalg.Eigvalsh", EighCore(Computed(input), upper).Eigenvalues, input);
 
     /// <summary>
     /// General (non-symmetric) eigendecomposition. Returns complex eigenvalues
@@ -74,15 +78,27 @@ public static partial class Linalg
     /// </summary>
     public static (Tensor<T> EigenvaluesReIm, Tensor<T> EigenvectorsReIm) Eig<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.Eig", EigCore(Computed(input)), input);
+
+    private static (Tensor<T> EigenvaluesReIm, Tensor<T> EigenvectorsReIm) EigCore<T>(Tensor<T> input)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
         => EigDecomposition.Compute(input);
 
     /// <summary>Eigenvalues only of a general matrix (returned as real/imag pairs).</summary>
     public static Tensor<T> Eigvals<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.Eigvals", EigvalsCore(Computed(input)), input);
+
+    private static Tensor<T> EigvalsCore<T>(Tensor<T> input)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
         => EigDecomposition.Compute(input).EigenvaluesReIm;
 
     /// <summary>QR factorization. Supports <paramref name="mode"/> = "reduced" | "complete" | "r".</summary>
     public static (Tensor<T> Q, Tensor<T> R) QR<T>(Tensor<T> input, string mode = "reduced")
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.QR", QRCore(Computed(input), mode), input);
+
+    private static (Tensor<T> Q, Tensor<T> R) QRCore<T>(Tensor<T> input, string mode)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         // For the admitted square 4x4 specialization complete and reduced QR
@@ -108,12 +124,12 @@ public static partial class Linalg
     /// <param name="upper">When true, return the upper triangular factor; otherwise lower.</param>
     public static Tensor<T> Cholesky<T>(Tensor<T> input, bool upper = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => CholeskyCore(input, upper, readInfo: false).Factor;
+        => CholeskyCore(Computed(input), upper, readInfo: false).Factor;
 
     /// <summary>Cholesky factorization returning both the factor and an <c>info</c> flag.</summary>
     public static (Tensor<T> Factor, Tensor<int> Info) CholeskyEx<T>(Tensor<T> input, bool upper = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => CholeskyCore(input, upper, readInfo: true);
+        => CholeskyCore(Computed(input), upper, readInfo: true);
 
     // readInfo false (Cholesky, which returns only the factor): the GPU path skips the info download, a stream
     // synchronization that would stall the host behind all queued device work. The returned info is then empty.
@@ -147,8 +163,9 @@ public static partial class Linalg
         // flag (see LinalgBackward.CholeskyBackward for the Stan/Murray 2016
         // rule). Only the factor tensor participates in downstream gradients;
         // `info` is an integer diagnostic and stays out of the graph.
+        NoteOutsideTrace("Linalg.Cholesky", factor, input);
         DifferentiableOps.RecordUnary(
-            "Linalg.Cholesky", factor, input, LinalgBackward.CholeskyBackward<T>(),
+            "Linalg.Cholesky", factor, input, LinalgBackward.FirstOrder("Linalg.Cholesky", LinalgBackward.CholeskyBackward<T>()),
             savedState: new object[] { upper });
         return (factor, info);
     }
@@ -156,10 +173,21 @@ public static partial class Linalg
     /// <summary>LU decomposition. Returns P, L, U such that <c>PA = LU</c> (partial pivoting).</summary>
     public static (Tensor<T> P, Tensor<T> L, Tensor<T> U) LU<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => LuDecomposition.Compute(input);
+        => WithoutGradient("Linalg.LU", LUCore(Computed(input)), input);
+
+    private static (Tensor<T> P, Tensor<T> L, Tensor<T> U) LUCore<T>(Tensor<T> input)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        using var noGradient = new NoGradScope<T>();
+        return LuDecomposition.Compute(input);
+    }
 
     /// <summary>LU factorization returning the packed factor and pivots (<c>getrf</c> form).</summary>
     public static (Tensor<T> LU, Tensor<int> Pivots) LuFactor<T>(Tensor<T> input)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.LuFactor", LuFactorCore(Computed(input)), input);
+
+    private static (Tensor<T> LU, Tensor<int> Pivots) LuFactorCore<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (typeof(T) == typeof(float) && AiDotNetEngine.Current.TryGet<DirectGpuTensorEngine>(out var gpu))
@@ -174,6 +202,10 @@ public static partial class Linalg
     /// <summary>Solve <c>AX = B</c> given a precomputed LU factorization.</summary>
     public static Tensor<T> LuSolve<T>(Tensor<T> lu, Tensor<int> pivots, Tensor<T> b)
         where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.LuSolve", LuSolveCore(Computed(lu), Computed(pivots), Computed(b)), lu, b);
+
+    private static Tensor<T> LuSolveCore<T>(Tensor<T> lu, Tensor<int> pivots, Tensor<T> b)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (typeof(T) == typeof(float) && AiDotNetEngine.Current.TryGet<DirectGpuTensorEngine>(out var gpu))
         {
@@ -187,6 +219,10 @@ public static partial class Linalg
     /// <summary>LDL factorization for symmetric-indefinite systems.</summary>
     public static (Tensor<T> LD, Tensor<int> Pivots) LdlFactor<T>(Tensor<T> input, bool upper = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.LdlFactor", LdlFactorCore(Computed(input), upper), input);
+
+    private static (Tensor<T> LD, Tensor<int> Pivots) LdlFactorCore<T>(Tensor<T> input, bool upper)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (typeof(T) == typeof(float) && AiDotNetEngine.Current.TryGet<DirectGpuTensorEngine>(out var gpu))
         {
@@ -198,6 +234,10 @@ public static partial class Linalg
 
     /// <summary>LDL solve.</summary>
     public static Tensor<T> LdlSolve<T>(Tensor<T> ld, Tensor<int> pivots, Tensor<T> b, bool upper = false)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.LdlSolve", LdlSolveCore(Computed(ld), Computed(pivots), Computed(b), upper), ld, b);
+
+    private static Tensor<T> LdlSolveCore<T>(Tensor<T> ld, Tensor<int> pivots, Tensor<T> b, bool upper)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (typeof(T) == typeof(float) && AiDotNetEngine.Current.TryGet<DirectGpuTensorEngine>(out var gpu))
@@ -212,6 +252,10 @@ public static partial class Linalg
     /// <summary>Singular Value Decomposition — upgraded wrapper around <see cref="SvdDecomposition"/>.</summary>
     public static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) Svd<T>(Tensor<T> input, bool fullMatrices = true)
         where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.Svd", SvdCore(Computed(input), fullMatrices), input);
+
+    private static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) SvdCore<T>(Tensor<T> input, bool fullMatrices)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (typeof(T) == typeof(float) && AiDotNetEngine.Current.TryGet<DirectGpuTensorEngine>(out var gpu))
         {
@@ -224,6 +268,10 @@ public static partial class Linalg
 
     /// <summary>Singular values only.</summary>
     public static Tensor<T> SvdVals<T>(Tensor<T> input)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.SvdVals", SvdValsCore(Computed(input)), input);
+
+    private static Tensor<T> SvdValsCore<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (typeof(T) == typeof(float) && AiDotNetEngine.Current.TryGet<DirectGpuTensorEngine>(out var gpu))
@@ -240,6 +288,10 @@ public static partial class Linalg
     /// </summary>
     public static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) SvdLowRank<T>(
         Tensor<T> input, int rank, int q = 2)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.SvdLowRank", SvdLowRankCore(Computed(input), rank, q), input);
+
+    private static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) SvdLowRankCore<T>(Tensor<T> input, int rank, int q)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (rank < 1) throw new ArgumentException("rank must be positive.", nameof(rank));
@@ -299,6 +351,8 @@ public static partial class Linalg
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         Tensor<T> result;
+        Computed(a);
+        Computed(b);
         if (typeof(T) == typeof(float) && AiDotNetEngine.Current.TryGet<DirectGpuTensorEngine>(out var gpu))
         {
             var (direct, _) = gpu.TryGpuSolveVector(
@@ -306,12 +360,22 @@ public static partial class Linalg
             result = direct is null ? LinearSolvers.Solve(a, b) : (Tensor<T>)(object)direct;
         }
         else result = LinearSolvers.Solve(a, b);
-        DifferentiableOps.RecordBinary("Linalg.Solve", result, a, b, LinalgBackward.SolveBackward<T>());
+        NoteOutsideTrace("Linalg.Solve", result, a, b);
+        DifferentiableOps.RecordBinary("Linalg.Solve", result, a, b, LinalgBackward.FirstOrder("Linalg.Solve", LinalgBackward.SolveBackward<T>()));
         return result;
     }
 
     /// <summary>Solve, returning the solution and an <c>info</c> flag per batch element.</summary>
     public static (Tensor<T> Solution, Tensor<int> Info) SolveEx<T>(Tensor<T> a, Tensor<T> b)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        var (solution, info) = SolveExCore(Computed(a), Computed(b));
+        NoteOutsideTrace("Linalg.SolveEx", solution, a, b);
+        DifferentiableOps.RecordBinary("Linalg.SolveEx", solution, a, b, LinalgBackward.FirstOrder("Linalg.SolveEx", LinalgBackward.SolveBackward<T>()));
+        return (solution, info);
+    }
+
+    private static (Tensor<T> Solution, Tensor<int> Info) SolveExCore<T>(Tensor<T> a, Tensor<T> b)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (typeof(T) == typeof(float) && AiDotNetEngine.Current.TryGet<DirectGpuTensorEngine>(out var gpu))
@@ -327,6 +391,17 @@ public static partial class Linalg
     public static Tensor<T> SolveTriangular<T>(Tensor<T> a, Tensor<T> b, bool upper, bool unitDiagonal = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
+        var solution = SolveTriangularCore(Computed(a), Computed(b), upper, unitDiagonal);
+        NoteOutsideTrace("Linalg.SolveTriangular", solution, a, b);
+        if (DifferentiableOps.IsRecording<T>())
+            DifferentiableOps.RecordBinary(
+                "Linalg.SolveTriangular", solution, a, b, LinalgBackward.FirstOrder("Linalg.SolveTriangular", LinalgBackward.SolveTriangularBackward<T>(upper, unitDiagonal)));
+        return solution;
+    }
+
+    private static Tensor<T> SolveTriangularCore<T>(Tensor<T> a, Tensor<T> b, bool upper, bool unitDiagonal)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
         if (typeof(T) == typeof(float) && AiDotNetEngine.Current.TryGet<DirectGpuTensorEngine>(out var gpu))
         {
             Tensor<float>? solution = gpu.TryGpuTriangularSolveVector(
@@ -339,6 +414,11 @@ public static partial class Linalg
     /// <summary>Least-squares solve. <paramref name="driver"/> ∈ {"gels","gelsy","gelsd","gelss"}.</summary>
     public static (Tensor<T> Solution, Tensor<T> Residuals, Tensor<int> Rank, Tensor<T> SingularValues)
         Lstsq<T>(Tensor<T> a, Tensor<T> b, double? rcond = null, string driver = "gelsd")
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.Lstsq", LstsqCore(Computed(a), Computed(b), rcond, driver), a, b);
+
+    private static (Tensor<T> Solution, Tensor<T> Residuals, Tensor<int> Rank, Tensor<T> SingularValues)
+        LstsqCore<T>(Tensor<T> a, Tensor<T> b, double? rcond, string driver)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (driver != "gels" && driver != "gelsy" && driver != "gelsd" && driver != "gelss")
@@ -375,18 +455,32 @@ public static partial class Linalg
     public static Tensor<T> Inv<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        var result = LinalgInverses.Inv(input);
-        DifferentiableOps.RecordUnary("Linalg.Inv", result, input, LinalgBackward.InvBackward<T>());
+        var result = LinalgInverses.Inv(Computed(input));
+        NoteOutsideTrace("Linalg.Inv", result, input);
+        DifferentiableOps.RecordUnary("Linalg.Inv", result, input, LinalgBackward.FirstOrder("Linalg.Inv", LinalgBackward.InvBackward<T>()));
         return result;
     }
 
     /// <summary>Inverse with <c>info</c> per batch element (no throw on singular).</summary>
     public static (Tensor<T> Inverse, Tensor<int> Info) InvEx<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        var (inverse, info) = InvExCore(Computed(input));
+        NoteOutsideTrace("Linalg.InvEx", inverse, input);
+        DifferentiableOps.RecordUnary("Linalg.InvEx", inverse, input, LinalgBackward.FirstOrder("Linalg.InvEx", LinalgBackward.InvBackward<T>()));
+        return (inverse, info);
+    }
+
+    private static (Tensor<T> Inverse, Tensor<int> Info) InvExCore<T>(Tensor<T> input)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
         => LinalgInverses.InvEx(input);
 
     /// <summary>Moore–Penrose pseudoinverse via SVD.</summary>
     public static Tensor<T> Pinv<T>(Tensor<T> input, double? rcond = null)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.Pinv", PinvCore(Computed(input), rcond), input);
+
+    private static Tensor<T> PinvCore<T>(Tensor<T> input, double? rcond)
         where T : unmanaged, IEquatable<T>, IComparable<T>
         => LinalgInverses.Pinv(input, rcond);
 
@@ -398,8 +492,9 @@ public static partial class Linalg
     public static Tensor<T> Det<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        var result = LinalgScalars.Det(input);
-        DifferentiableOps.RecordUnary("Linalg.Det", result, input, LinalgBackward.DetBackward<T>());
+        var result = LinalgScalars.Det(Computed(input));
+        NoteOutsideTrace("Linalg.Det", result, input);
+        DifferentiableOps.RecordUnary("Linalg.Det", result, input, LinalgBackward.FirstOrder("Linalg.Det", LinalgBackward.DetBackward<T>()));
         return result;
     }
 
@@ -407,9 +502,10 @@ public static partial class Linalg
     public static (Tensor<T> Sign, Tensor<T> LogAbsDet) SlogDet<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        var (sign, logAbs) = LinalgScalars.SlogDet(input);
+        var (sign, logAbs) = LinalgScalars.SlogDet(Computed(input));
         // Record backward on the log-abs branch (sign has zero gradient).
-        DifferentiableOps.RecordUnary("Linalg.SlogDet", logAbs, input, LinalgBackward.SlogDetBackward<T>());
+        NoteOutsideTrace("Linalg.SlogDet", logAbs, input);
+        DifferentiableOps.RecordUnary("Linalg.SlogDet", logAbs, input, LinalgBackward.FirstOrder("Linalg.SlogDet", LinalgBackward.SlogDetBackward<T>()));
         return (sign, logAbs);
     }
 
@@ -421,6 +517,10 @@ public static partial class Linalg
     /// <summary>Condition number. <paramref name="p"/> ∈ {1, 2, ∞, -1, -2, -∞, "fro", "nuc"}.</summary>
     public static Tensor<T> Cond<T>(Tensor<T> input, object p = null!)
         where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.Cond", CondCore(Computed(input), p), input);
+
+    private static Tensor<T> CondCore<T>(Tensor<T> input, object p)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
         => LinalgScalars.Cond(input, p);
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -431,14 +531,11 @@ public static partial class Linalg
     public static Tensor<T> Norm<T>(Tensor<T> input, object ord = null!, int[] dim = null!, bool keepDim = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        var result = LinalgNorms.Norm(input, ord, dim, keepDim);
-        // Autodiff recording: only register the closed-form backward when the
-        // norm matches a differentiable form we have a backward for. L2 vector
-        // norm and Frobenius matrix norm share the a/||a|| rule; other orders
-        // (L1, L∞, nuclear, p-norms) require dedicated backwards that aren't
-        // wired yet, so we skip recording rather than record a wrong gradient.
-        if (IsL2OrFroNorm(ord, input.Rank))
-            DifferentiableOps.RecordUnary("Linalg.Norm", result, input, LinalgBackward.VectorNormL2Backward<T>());
+        var result = LinalgNorms.Norm(Computed(input), ord, dim, keepDim);
+        if (input.Rank == 1 || dim is { Length: 1 })
+            RecordEntryNorm("Linalg.Norm", result, input, ord is null || ord is 2.0 or 2 or 2f, dim);
+        else
+            RecordEntryNorm("Linalg.Norm", result, input, ord is null or "fro", dim ?? LastTwo);
         return result;
     }
 
@@ -446,9 +543,8 @@ public static partial class Linalg
     public static Tensor<T> VectorNorm<T>(Tensor<T> input, double ord = 2.0, int[] dim = null!, bool keepDim = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        var result = LinalgNorms.VectorNorm(input, ord, dim, keepDim);
-        if (ord == 2.0)
-            DifferentiableOps.RecordUnary("Linalg.VectorNorm", result, input, LinalgBackward.VectorNormL2Backward<T>());
+        var result = LinalgNorms.VectorNorm(Computed(input), ord, dim, keepDim);
+        RecordEntryNorm("Linalg.VectorNorm", result, input, ord == 2.0, dim);
         return result;
     }
 
@@ -456,31 +552,26 @@ public static partial class Linalg
     public static Tensor<T> MatrixNorm<T>(Tensor<T> input, object ord = null!, int[] dim = null!, bool keepDim = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        var result = LinalgNorms.MatrixNorm(input, ord, dim, keepDim);
-        // Only the Frobenius norm has a wired closed-form backward. Default
-        // `ord == null` is Frobenius per the LinalgNorms.MatrixNorm contract.
-        if (ord is null || (ord is string s && s == "fro"))
-            DifferentiableOps.RecordUnary("Linalg.MatrixNorm", result, input, LinalgBackward.FroNormBackward<T>());
+        var result = LinalgNorms.MatrixNorm(Computed(input), ord, dim, keepDim);
+        RecordEntryNorm("Linalg.MatrixNorm", result, input, ord is null or "fro", dim ?? LastTwo);
         return result;
     }
 
-    private static bool IsL2OrFroNorm(object? ord, int rank)
+    private static readonly int[] LastTwo = { -2, -1 };
+
+    // The 2-norm of a vector and the Frobenius norm of a matrix are both the root of a sum of squares over dimensions.
+    private static void RecordEntryNorm<T>(string method, Tensor<T> result, Tensor<T> input, bool sumOfSquares, int[]? dim)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        // Vector L2 when input is 1D and ord == 2 (or default null == 2).
-        if (rank == 1)
+        if (!sumOfSquares)
         {
-            if (ord is null) return true;
-            if (ord is double d) return d == 2.0;
-            if (ord is int i) return i == 2;
-            return false;
+            WithoutGradient(method, result, input);
+            return;
         }
-        // Matrix Frobenius when input is 2D and ord == "fro" (or default null).
-        if (rank == 2)
-        {
-            if (ord is null) return true;
-            if (ord is string s) return s == "fro";
-        }
-        return false;
+
+        NoteOutsideTrace(method, result, input);
+        if (DifferentiableOps.IsRecording<T>())
+            DifferentiableOps.RecordUnary(method, result, input, LinalgBackward.FirstOrder(method, LinalgBackward.RootOfSquaresBackward<T>(dim)));
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -491,56 +582,99 @@ public static partial class Linalg
     public static Tensor<T> MatrixPower<T>(Tensor<T> input, int n)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        var result = LinalgStructural.MatrixPower(input, n);
+        var result = LinalgStructural.MatrixPower(Computed(input), n);
+        NoteOutsideTrace("Linalg.MatrixPower", result, input);
         DifferentiableOps.RecordUnary("Linalg.MatrixPower", result, input,
-            LinalgBackward.MatrixPowerBackward<T>(), savedState: new object[] { n });
+            LinalgBackward.FirstOrder("Linalg.MatrixPower", LinalgBackward.MatrixPowerBackward<T>()), savedState: new object[] { n });
         return result;
     }
 
     /// <summary>Matrix exponential via Padé scaling-and-squaring.</summary>
     public static Tensor<T> MatrixExp<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.MatrixExp", MatrixExpCore(Computed(input)), input);
+
+    private static Tensor<T> MatrixExpCore<T>(Tensor<T> input)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
         => LinalgStructural.MatrixExp(input);
 
     /// <summary>Multiple matrix multiplication with optimal parenthesization (dynamic programming).</summary>
     public static Tensor<T> MultiDot<T>(IReadOnlyList<Tensor<T>> matrices)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.MultiDot", MultiDotCore(Computed(matrices)), ToArray(matrices));
+
+    private static Tensor<T> MultiDotCore<T>(IReadOnlyList<Tensor<T>> matrices)
         where T : unmanaged, IEquatable<T>, IComparable<T>
         => LinalgStructural.MultiDot(matrices);
 
     /// <summary>3D cross product along <paramref name="dim"/>.</summary>
     public static Tensor<T> Cross<T>(Tensor<T> a, Tensor<T> b, int dim = -1)
         where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.Cross", CrossCore(Computed(a), Computed(b), dim), a, b);
+
+    private static Tensor<T> CrossCore<T>(Tensor<T> a, Tensor<T> b, int dim)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
         => LinalgStructural.Cross(a, b, dim);
 
     /// <summary>Vandermonde matrix.</summary>
     public static Tensor<T> Vander<T>(Tensor<T> x, int? n = null, bool increasing = false)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.Vander", VanderCore(Computed(x), n, increasing), x);
+
+    private static Tensor<T> VanderCore<T>(Tensor<T> x, int? n, bool increasing)
         where T : unmanaged, IEquatable<T>, IComparable<T>
         => LinalgStructural.Vander(x, n, increasing);
 
     /// <summary>Build an orthogonal matrix from Householder reflectors.</summary>
     public static Tensor<T> HouseholderProduct<T>(Tensor<T> reflectors, Tensor<T> tau)
         where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.HouseholderProduct", HouseholderProductCore(Computed(reflectors), Computed(tau)), reflectors, tau);
+
+    private static Tensor<T> HouseholderProductCore<T>(Tensor<T> reflectors, Tensor<T> tau)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
         => LinalgStructural.HouseholderProduct(reflectors, tau);
 
     /// <summary>Extract diagonal along specified axes.</summary>
     public static Tensor<T> Diagonal<T>(Tensor<T> input, int offset = 0, int dim1 = -2, int dim2 = -1)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.Diagonal", DiagonalCore(Computed(input), offset, dim1, dim2), input);
+
+    private static Tensor<T> DiagonalCore<T>(Tensor<T> input, int offset, int dim1, int dim2)
         where T : unmanaged, IEquatable<T>, IComparable<T>
         => LinalgStructural.Diagonal(input, offset, dim1, dim2);
 
     /// <summary>Dot product along a specified dimension.</summary>
     public static Tensor<T> VecDot<T>(Tensor<T> a, Tensor<T> b, int dim = -1)
         where T : unmanaged, IEquatable<T>, IComparable<T>
+        => WithoutGradient("Linalg.VecDot", VecDotCore(Computed(a), Computed(b), dim), a, b);
+
+    private static Tensor<T> VecDotCore<T>(Tensor<T> a, Tensor<T> b, int dim)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
         => LinalgStructural.VecDot(a, b, dim);
 
     /// <summary>Multilinear-tensor inverse under a specified number of trailing axes.</summary>
     public static Tensor<T> TensorInv<T>(Tensor<T> input, int ind = 2)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => LinalgStructural.TensorInv(input, ind);
+        => WithoutGradient("Linalg.TensorInv", TensorInvCore(Computed(input), ind), input);
+
+    private static Tensor<T> TensorInvCore<T>(Tensor<T> input, int ind)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        using var noGradient = new NoGradScope<T>();
+        return LinalgStructural.TensorInv(input, ind);
+    }
 
     /// <summary>Solve a multilinear-tensor equation.</summary>
     public static Tensor<T> TensorSolve<T>(Tensor<T> a, Tensor<T> b, int[] dims = null!)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => LinalgStructural.TensorSolve(a, b, dims);
+        => WithoutGradient("Linalg.TensorSolve", TensorSolveCore(Computed(a), Computed(b), dims), a, b);
+
+    private static Tensor<T> TensorSolveCore<T>(Tensor<T> a, Tensor<T> b, int[] dims)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        using var noGradient = new NoGradScope<T>();
+        return LinalgStructural.TensorSolve(a, b, dims);
+    }
 
     // ═══════════════════════════════════════════════════════════════════════
     // ITERATIVE SOLVERS (bonus — beyond PyTorch)
@@ -553,17 +687,38 @@ public static partial class Linalg
     public static Tensor<T> CG<T>(Tensor<T> a, Tensor<T> b, int maxIter = 1000, double tol = 1e-6,
         Func<Tensor<T>, Tensor<T>>? preconditioner = null)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => IterativeSolvers.CG(a, b, maxIter, tol, preconditioner);
+        => WithoutGradient("Linalg.CG", CGCore(Computed(a), Computed(b), maxIter, tol, preconditioner), a, b);
+
+    private static Tensor<T> CGCore<T>(Tensor<T> a, Tensor<T> b, int maxIter, double tol, Func<Tensor<T>, Tensor<T>>? preconditioner)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        using var noGradient = new NoGradScope<T>();
+        return IterativeSolvers.CG(a, b, maxIter, tol, preconditioner);
+    }
 
     /// <summary>Generalized Minimum Residual method for general linear systems.</summary>
     public static Tensor<T> GMRES<T>(Tensor<T> a, Tensor<T> b, int maxIter = 1000, int restart = 30, double tol = 1e-6,
         Func<Tensor<T>, Tensor<T>>? preconditioner = null)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => IterativeSolvers.GMRES(a, b, maxIter, restart, tol, preconditioner);
+        => WithoutGradient("Linalg.GMRES", GMRESCore(Computed(a), Computed(b), maxIter, restart, tol, preconditioner), a, b);
+
+    private static Tensor<T> GMRESCore<T>(Tensor<T> a, Tensor<T> b, int maxIter, int restart, double tol, Func<Tensor<T>, Tensor<T>>? preconditioner)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        using var noGradient = new NoGradScope<T>();
+        return IterativeSolvers.GMRES(a, b, maxIter, restart, tol, preconditioner);
+    }
 
     /// <summary>BiConjugate Gradient Stabilized for general linear systems.</summary>
     public static Tensor<T> BiCGSTAB<T>(Tensor<T> a, Tensor<T> b, int maxIter = 1000, double tol = 1e-6,
         Func<Tensor<T>, Tensor<T>>? preconditioner = null)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => IterativeSolvers.BiCGSTAB(a, b, maxIter, tol, preconditioner);
+        => WithoutGradient("Linalg.BiCGSTAB", BiCGSTABCore(Computed(a), Computed(b), maxIter, tol, preconditioner), a, b);
+
+    private static Tensor<T> BiCGSTABCore<T>(Tensor<T> a, Tensor<T> b, int maxIter, double tol, Func<Tensor<T>, Tensor<T>>? preconditioner)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        using var noGradient = new NoGradScope<T>();
+        return IterativeSolvers.BiCGSTAB(a, b, maxIter, tol, preconditioner);
+    }
 }

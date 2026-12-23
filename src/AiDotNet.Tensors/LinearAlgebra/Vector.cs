@@ -1947,6 +1947,8 @@ public class Vector<T> : VectorBase<T>, IEnumerable<T>
     /// <para><b>For Beginners:</b> Unlike <see cref="FromArray"/> which copies the data, Wrap shares
     /// the same memory. Changes to the array will be reflected in the vector and vice versa.
     /// Use this for zero-copy integration when you already have data in an array.</para>
+    /// <para><b>Writes to the array:</b> after changing the array directly while a tensor uses this vector, call
+    /// <see cref="TensorBase{T}.MarkModified"/> on that tensor; until then an operation can use the old values.</para>
     /// </remarks>
     public static Vector<T> Wrap(T[] array)
     {

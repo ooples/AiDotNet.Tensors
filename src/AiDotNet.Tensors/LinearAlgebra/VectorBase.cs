@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Simd;
 using AiDotNet.Tensors.Helpers;
@@ -34,6 +35,10 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
     /// May be null if Memory&lt;T&gt; is not backed by a simple array or if GPU-resident (lazy).
     /// </summary>
     internal T[]? _cachedArray;
+
+    // The array had no derived-cache version entry when this many existed (SimdGemm.VersionEntriesCreated), so a write
+    // has nothing to invalidate while the count stays there. Back to 0 whenever the array changes.
+    private long _noVersionEntryAsOf;
 
     /// <summary>
     /// The logical length of this vector. For GPU-resident vectors where _memory is empty,
@@ -128,7 +133,8 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
     internal void SyncHostFromDevice()
     {
         if (!Helpers.HostSync.AnyExists) return;
-        ((Helpers.IHostSyncOwner)this).FindHostSync()?.MakeHostCurrent();
+        // A download rewrites the host elements: a form derived from the previous ones is stale.
+        if (((Helpers.IHostSyncOwner)this).FindHostSync()?.MakeHostCurrent() == true) NoteDerivedCacheWrite();
     }
 
     /// <inheritdoc/>
@@ -173,6 +179,7 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
     /// <summary>Runs the write notification, if any, after a write that bypasses this class's write paths.</summary>
     private protected void NotifyWritten()
     {
+        NoteDerivedCacheWrite();
         if (_onWrite is not null)
         {
             _onWrite.Invoke();
@@ -185,6 +192,58 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
             TensorStorage<T>.InvalidateExternalArrayEpoch(array);
         }
     }
+
+    /// <summary>
+    /// Invalidates CPU caches of forms derived from the backing array (transposed convolution kernels, packed GEMM
+    /// panels), which are keyed by its identity. Every accessor that hands the elements out writable calls it, so a
+    /// write through a raw array, span or memory is seen like an in-place op. One read while no such cache exists.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void NoteDerivedCacheWrite()
+    {
+#if !NET5_0_OR_GREATER && !NETFRAMEWORK
+        System.Threading.Interlocked.MemoryBarrier();   // no process-wide barrier on the cache side here
+#endif
+        if (Engines.Simd.SimdGemm.VersionEntriesCreated != Volatile.Read(ref _noVersionEntryAsOf))
+            NoteDerivedCacheWriteSlow();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void NoteDerivedCacheWriteSlow()
+    {
+        // The count is read before the lookup: an entry published in between raises it past what is remembered.
+        long count = Engines.Simd.SimdGemm.VersionEntriesCreated;
+        // Entries belong to arrays, so native memory never has one. A vector without storage has none yet: the array it
+        // gets later may have one, so nothing is remembered. Read before the lookup, or storage installed in between
+        // would be taken for native memory.
+        bool lazy = IsLazyAllocated;
+        bool mayHaveEntry = TryGetBackingArrayIdentity(out var array, out _) && array is not null
+            ? Engines.Simd.SimdGemm.TryNoteArrayWritten(array, count)
+            : lazy;
+        if (!mayHaveEntry) Volatile.Write(ref _noVersionEntryAsOf, count);
+    }
+
+    /// <summary>
+    /// Writes one element for a tensor, which reports the write itself afterwards
+    /// (<see cref="TensorBase{T}.IncrementVersion"/>). Hands out no reference to the array.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void WriteElementUnreported(int index, T value)
+    {
+        _beforeWriteOwner?.EnsureDataVectorWriteAllowed();
+        EnsureMaterialized();
+        StoreElement(index, value);
+        _onWrite?.Invoke();
+    }
+
+    // _cachedArray, when set, is the memory's array from offset 0; indexing it skips Memory<T>.Span's type checks.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void StoreElement(int index, T value)
+    {
+        if (_cachedArray is { } array && (uint)index < (uint)_memory.Length) array[index] = value;
+        else _memory.Span[index] = value;
+    }
+
     /// <summary>
     /// Runs the write notification after a write through a span from <see cref="LeaseWritable"/>, whose acquisition
     /// notifies before the write: a reader between the two would cache the old elements under the new version.
@@ -415,6 +474,7 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
         using var keepThis = new KeepAliveScope(this);   // holds this while its storage is in use
         _memory = data;
         _cachedArray = data;
+        Volatile.Write(ref _noVersionEntryAsOf, 0);
         // A downloaded copy of device data, kept beside it (GpuMemoryStats host_shadow_bytes).
         AiDotNet.Tensors.Engines.DevicePrimitives.HostShadowMemory.Track(data);
         // _logicalLength stays the same
@@ -434,6 +494,7 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
         _ownDeviceState = null;
         _memory = Memory<T>.Empty;
         _cachedArray = null;
+        Volatile.Write(ref _noVersionEntryAsOf, 0);
         Helpers.HostSync.Release(this, message);
     }
 
@@ -477,7 +538,7 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
             ValidateIndex(index);
             _beforeWriteOwner?.EnsureDataVectorWriteAllowed();
             EnsureMaterialized();
-            _memory.Span[index] = value;
+            StoreElement(index, value);
             NotifyWritten();
         }
     }
@@ -615,6 +676,7 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
         _beforeWriteOwner?.EnsureDataVectorWriteAllowed();
         _onWrite?.Invoke();
         EnsureMaterialized();
+        NoteDerivedCacheWrite();
         return _memory.Span;
     }
 
@@ -692,6 +754,7 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
     {
         ResultOwner?.MarkEscaped(); // raw access: see AsSpan
         _beforeWriteOwner?.EnsureDataVectorWriteAllowed();
+        NoteDerivedCacheWrite();
         return TryGetBackingArraySegmentForReadOnlyAccess(out array, out offset);
     }
 
@@ -770,6 +833,7 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
 
         // One sync for every shape of backing (whole array, offset-0 segment, or an offset segment copied below).
         SyncHostFromDevice();
+        NoteDerivedCacheWrite();
         if (_cachedArray is not null)
             return _cachedArray;
 
@@ -895,6 +959,7 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
         _beforeWriteOwner?.EnsureDataVectorWriteAllowed();
         _onWrite?.Invoke();
         EnsureMaterialized();
+        NoteDerivedCacheWrite();
         return _memory;
     }
 
@@ -907,6 +972,7 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
         _beforeWriteOwner?.EnsureDataVectorWriteAllowed();
         _onWrite?.Invoke();
         EnsureMaterialized();
+        NoteDerivedCacheWrite();
         return _memory;
     }
 

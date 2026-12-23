@@ -55,11 +55,22 @@ internal static class PooledArrayRecycling
         }
     }
 
-    internal static bool HasListeners => Volatile.Read(ref s_listeners).Length > 0;
+    /// <summary>
+    /// Whether a recycled array must be reported: a device cache is listening, or a CPU derived-weight cache (a
+    /// transposed convolution kernel, a packed GEMM panel) has been built from some array and keys it by identity.
+    /// </summary>
+    internal static bool HasListeners => Volatile.Read(ref s_listeners).Length > 0
+        || Engines.Simd.SimdGemm.VersionEntriesCreated != 0;
 
-    /// <summary>Reports <paramref name="array"/> as recycled. One volatile read when no device cache exists.</summary>
+    /// <summary>
+    /// Reports <paramref name="array"/> as recycled: its owner is gone and the next rent hands it to an unrelated
+    /// tensor. Bumps its CPU derived-cache version (a pooled array that comes back with new contents is the same
+    /// cache key, so without the bump a cache built for the previous owner stays valid) and tells the device caches.
+    /// Two volatile reads when no cache exists.
+    /// </summary>
     internal static void Notify(object array)
     {
+        Engines.Simd.SimdGemm.NoteArrayReused(array);
         var listeners = Volatile.Read(ref s_listeners);
         if (listeners.Length == 0) return;
         foreach (var w in listeners)

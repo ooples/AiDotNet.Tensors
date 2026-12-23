@@ -457,6 +457,11 @@ internal static partial class SimdGemm
         // is detected and forces a re-pack instead of serving stale packed
         // weights — the double analogue of the float fix for AiDotNet #1221/#1331.
         internal ulong Fingerprint;
+        // Version of the source array at build time (SimdGemm.WeightArrayVersionForCaching): a pool recycle or an
+        // in-place write bumps it, which the sampled fingerprint alone could miss.
+        internal long SourceVersion;
+        // SimdGemm.WeightCacheEpoch at build time (a global flush invalidates every entry).
+        internal long Epoch;
     }
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<double[], PrePackedBDouble> _prePackedBDoubleCache = new();
@@ -539,11 +544,15 @@ internal static partial class SimdGemm
         // cached entry so an in-place mutation that the cache wasn't notified
         // of (optimizer step / raw Data.Span write) forces a re-pack instead of
         // serving stale packed weights (AiDotNet #1221 / #1331).
+        // Captured before b is read, so a write that lands while the panels are packed leaves the entry stale.
+        long sourceVersion = SimdGemm.WeightArrayVersionForCaching(b);
+        long epoch = SimdGemm.WeightCacheEpoch;
         ulong fingerprint = ComputeWeightFingerprintDouble(new ReadOnlySpan<double>(b, 0, k * n));
 
         if (_prePackedBDoubleCache.TryGetValue(b, out var existing)
             && existing.K == k && existing.N == n && existing.Kc == DKc
-            && existing.Fingerprint == fingerprint)
+            && existing.Fingerprint == fingerprint
+            && existing.SourceVersion == sourceVersion && existing.Epoch == epoch)
             return existing;
 
         // Build under lock to avoid two threads packing the same B
@@ -555,7 +564,8 @@ internal static partial class SimdGemm
             // and the lock — reuse theirs and skip rebuild.
             if (_prePackedBDoubleCache.TryGetValue(b, out var existing2)
                 && existing2.K == k && existing2.N == n && existing2.Kc == DKc
-                && existing2.Fingerprint == fingerprint)
+                && existing2.Fingerprint == fingerprint
+                && existing2.SourceVersion == sourceVersion && existing2.Epoch == epoch)
                 return existing2;
 
             // Different-shape collision: the same b[] is in the cache but
@@ -569,6 +579,9 @@ internal static partial class SimdGemm
                 _prePackedBDoubleCache.Remove(b);
 
             var fresh = BuildPrePackedBDouble(b, k, n, m);
+            CountDerivedWeightBuild();
+            fresh.SourceVersion = sourceVersion;
+            fresh.Epoch = epoch;
             try { _prePackedBDoubleCache.Add(b, fresh); }
             catch (ArgumentException)
             {
@@ -579,7 +592,9 @@ internal static partial class SimdGemm
                 // (both threads kept their own panels) but never returns
                 // wrong-shape panels.
                 if (_prePackedBDoubleCache.TryGetValue(b, out var raced)
-                    && raced.K == k && raced.N == n && raced.Kc == DKc)
+                    && raced.K == k && raced.N == n && raced.Kc == DKc
+                    && raced.Fingerprint == fingerprint
+                    && raced.SourceVersion == sourceVersion && raced.Epoch == epoch)
                     return raced;
             }
             return fresh;

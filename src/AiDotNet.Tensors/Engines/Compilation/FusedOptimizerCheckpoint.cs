@@ -307,6 +307,9 @@ internal sealed class FusedOptimizerCheckpoint
 
     public FusedOptimizerScalarCheckpoint Scalars { get; set; } = new FusedOptimizerScalarCheckpoint();
     public FusedLbfgsHistoryCheckpoint? LbfgsHistory { get; set; }
+
+    /// <summary>The plan-wide state of a double plan's coupled optimizer; null for a float plan or any other optimizer.</summary>
+    public FusedDoublePlanState? DoublePlan { get; set; }
     /// <summary>The immutable canonical active subspace of a coupled optimizer; null for separable methods.</summary>
     public bool[]? FixedActiveDomain { get; set; }
     public FusedOptimizerParameterCheckpoint[] Parameters { get; set; } = System.Array.Empty<FusedOptimizerParameterCheckpoint>();
@@ -314,6 +317,84 @@ internal sealed class FusedOptimizerCheckpoint
     internal static bool RequiresFixedActiveDomain(OptimizerType type)
         => type is OptimizerType.LBFGS or OptimizerType.TrustRegion or OptimizerType.ConjugateGradient
             or OptimizerType.HypergradientSGD or OptimizerType.DAdaptationSGD or OptimizerType.ScheduleFreeSGD;
+}
+
+/// <summary>
+/// The plan-wide state of a coupled optimizer (one that reduces over every parameter) in a double plan. The same type
+/// serves the running plan and its checkpoint. A float plan keeps this state in float: see
+/// <see cref="FusedOptimizerScalarCheckpoint"/> and <see cref="FusedLbfgsHistoryCheckpoint"/>.
+/// </summary>
+internal sealed class FusedDoublePlanState
+{
+    public double HypergradientAdjustment;
+    public double DAdaptationEstimate;
+    public double DAdaptationRAccum;
+    public double ScheduleFreeWeightSum;
+    public double CgPrevGradNorm2;
+
+    // L-BFGS curvature history over the concatenated parameters; empty for the other optimizers.
+    public double[][] S = System.Array.Empty<double[]>();
+    public double[][] Y = System.Array.Empty<double[]>();
+    public double[] Rho = System.Array.Empty<double>();
+    public double[] PrevParam = System.Array.Empty<double>();
+    public double[] PrevGrad = System.Array.Empty<double>();
+    public int Count;
+    public int Head;
+    public bool HasPrev;
+    public double GammaNum;
+    public double GammaDen;
+
+    // Scratch of one step, never saved.
+    public double[] Q = System.Array.Empty<double>();
+    public double[] Alpha = System.Array.Empty<double>();
+
+    public void AllocateHistory(int memory, int width)
+    {
+        S = new double[memory][];
+        Y = new double[memory][];
+        for (int k = 0; k < memory; k++)
+        {
+            S[k] = new double[width];
+            Y[k] = new double[width];
+        }
+        Rho = new double[memory];
+        PrevParam = new double[width];
+        PrevGrad = new double[width];
+        AllocateScratch();
+    }
+
+    private void AllocateScratch()
+    {
+        Q = new double[PrevParam.Length];
+        Alpha = new double[Rho.Length];
+    }
+
+    public FusedDoublePlanState Clone()
+    {
+        var copy = new FusedDoublePlanState();
+        copy.CopyFrom(this);
+        return copy;
+    }
+
+    public void CopyFrom(FusedDoublePlanState source)
+    {
+        HypergradientAdjustment = source.HypergradientAdjustment;
+        DAdaptationEstimate = source.DAdaptationEstimate;
+        DAdaptationRAccum = source.DAdaptationRAccum;
+        ScheduleFreeWeightSum = source.ScheduleFreeWeightSum;
+        CgPrevGradNorm2 = source.CgPrevGradNorm2;
+        S = System.Array.ConvertAll(source.S, row => (double[])row.Clone());
+        Y = System.Array.ConvertAll(source.Y, row => (double[])row.Clone());
+        Rho = (double[])source.Rho.Clone();
+        PrevParam = (double[])source.PrevParam.Clone();
+        PrevGrad = (double[])source.PrevGrad.Clone();
+        Count = source.Count;
+        Head = source.Head;
+        HasPrev = source.HasPrev;
+        GammaNum = source.GammaNum;
+        GammaDen = source.GammaDen;
+        AllocateScratch();
+    }
 }
 
 internal sealed class FusedLbfgsHistoryCheckpoint

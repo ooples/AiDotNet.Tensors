@@ -601,11 +601,16 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         _forwardEmitKinds = forwardEmitKinds;
         _forwardFixedActions = forwardFixedActions;
         _storageLeases = storageLeases;
+        _sharedLeaves = SharedLeavesOf(forwardSteps, engine);
         _fusedStepIndices = fusedStepIndices;
         _fusedForwardActions = fusedForwardActions;
         _lossGradDest = lossGradDest;
         if (pinnedHandles is not null)
             _pinnedHandles.AddRange(pinnedHandles);
+        // Outputs and gradients only: a parameter is written by the optimizer, which reports each update.
+        if (forwardSteps is not null)
+            foreach (var step in forwardSteps) CompiledStep<T>.MarkRewrittenEveryExecution(step.OutputBuffer);
+        foreach (var grad in preAllocatedGrads) CompiledStep<T>.MarkRewrittenEveryExecution(grad);
     }
 
     // A plan dropped without Dispose still releases its captured graphs (the step's two and the split step's update
@@ -3421,16 +3426,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // A discarded step must restore the externally-visible x copy or it would still mutate
         // the model despite skipping all optimizer-state updates.
         if (optimizerType == OptimizerType.ScheduleFreeSGD)
-        {
-            for (int p = 0; p < paramArrays.Length; p++)
-            {
-                if (!IsOptimizerParameterActive(p)) continue;
-                var parameters = paramArrays[p];
-                if (parameters is null || parameters.Length == 0) continue;
-                Array.Copy(scheduleFreeEvalCopies[p], 0, parameters, paramOffsets[p], lengths[p]);
-                MarkHostWeightMutated(p);
-            }
-        }
+            CopyIntoActiveWeights(scheduleFreeEvalCopies, paramArrays, paramOffsets, lengths);
 
         MarkOptimizerStepDiscarded();
         return true;
@@ -3668,6 +3664,16 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         return true;
     }
 
+    private void CopyIntoActiveWeights<TValue>(TValue[][] from, TValue[][] weights, int[] weightOffsets, int[] lengths)
+    {
+        for (int p = 0; p < weights.Length; p++)
+        {
+            if (!IsOptimizerParameterActive(p) || weights[p] is not { Length: > 0 }) continue;
+            Array.Copy(from[p], 0, weights[p], weightOffsets[p], lengths[p]);
+            MarkHostWeightMutated(p);
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void MarkOptimizerStepDiscarded(bool deferredVerdict = false)
     {
@@ -3746,6 +3752,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         public float LbfgsGammaNum;
         public float LbfgsGammaDen;
         public float[][]? VMaxFloat;
+        public FusedDoublePlanState? DoublePlan;   // plan-wide state of a double plan's coupled optimizer, else null
         public double[][]? MDouble;
         public double[][]? VDouble;
         public double[][]? VMaxDouble;
@@ -4105,6 +4112,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         target.Scalars.DAdaptationRAccum = src.Scalars.DAdaptationRAccum;
         target.Scalars.ScheduleFreeWeightSum = src.Scalars.ScheduleFreeWeightSum;
         target.Scalars.CgPrevGradNorm2 = src.Scalars.CgPrevGradNorm2;
+        if (src.DoublePlan is { } planState) target.DoublePlan?.CopyFrom(planState);
         return true;
     }
 
@@ -4845,6 +4853,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 + "The plan replaced the linear or activation backward that reports statistics with a fused or analytic "
                 + "lowering, so the capture would receive nothing. Watch the weights before compiling the plan, or compile "
                 + "it again after Watch.");
+        ThrowIfASharedLeafWasRewritten();
         ResolvePingPongClaims(force: false);
         RebindOptimizerParametersAfterMigration();
         // The pre-step parameter upload and mark reset are part of the step: under the lock, so a concurrent caller
@@ -7303,7 +7312,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         bool hasGpuParams = typeof(T) == typeof(float)
             && System.Array.Exists(_parameters, p => p.TryGetGpuBuffer() is not null);
         var ex = extras ?? new FusedOptimizerExtras();
-        ValidatePlanOptimizerSupport(optimizerType, typeof(T) == typeof(float), hasGpuParams, ex.Nesterov);
+        ValidatePlanOptimizerSupport(optimizerType, hasGpuParams, ex.Nesterov);
         ValidateWeightDecayCompatibility(optimizerType, weightDecay);
         ex.Validate();
         if (_momentStorageMode == FusedMomentStorageMode.Int8BlockQuantized
@@ -7320,9 +7329,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         }
         if (typeof(T) == typeof(double))
         {
-            // The double closures only implement SGD/Adam/AdamW/AMSGrad; the
-            // extras-driven optimizers are float-only and were already rejected
-            // by ValidatePlanOptimizerSupport above for double.
+            if (optimizerType == OptimizerType.LBFGS && ex.LbfgsMemorySize > FusedOptimizerCheckpointSerializer.MaxDoubleHistoryDepth)
+                throw new ArgumentOutOfRangeException(nameof(extras),
+                    $"Double L-BFGS supports at most {FusedOptimizerCheckpointSerializer.MaxDoubleHistoryDepth} history pairs for streamed checkpoints.");
             ConfigureOptimizerDouble(optimizerType, schedule, beta1, beta2, eps, weightDecay, ex);
             _fixedActiveDomainMask = RequiresFixedActiveDomain(optimizerType)
                 ? (bool[])_optimizerGradientMembership.Clone() : null;
@@ -7421,7 +7430,6 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // Per-group types: validate EVERY group's optimizer, not just the fallback. A group whose type is
         // unsupported would otherwise reach the closure's default case and throw on the first Step(), after
         // earlier parameters had already been updated.
-        bool isFloatPlan = typeof(T) == typeof(float);
         bool nesterov = extras?.Nesterov ?? false;
         if (groupOptimizerTypes is not null && groupOptimizerTypes.Count != groupSchedules.Count)
             throw new ArgumentException(
@@ -7438,7 +7446,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             OptimizerType groupType = groupOptimizerTypes?[g] ?? optimizerType;
             double groupWeightDecay = groupWeightDecays?[g] ?? weightDecay;
-            ValidatePlanOptimizerSupport(groupType, isFloatPlan, hasGpuParams, nesterov);
+            ValidatePlanOptimizerSupport(groupType, hasGpuParams, nesterov);
             ValidateWeightDecayCompatibility(groupType, groupWeightDecay);
             if (_momentStorageMode == FusedMomentStorageMode.Int8BlockQuantized
                 && groupType is not (OptimizerType.Adam or OptimizerType.AdamW))
@@ -7512,7 +7520,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     /// can safely replay, so this keeps configure-time acceptance aligned with
     /// the available closures and backend contracts.</summary>
     private static void ValidatePlanOptimizerSupport(
-        OptimizerType optimizerType, bool isFloat, bool hasGpuParams, bool nesterov = false)
+        OptimizerType optimizerType, bool hasGpuParams, bool nesterov = false)
     {
         // The GPU SgdMomentum kernel implements CLASSICAL momentum only, so a Nesterov request on a
         // GPU-resident plan cannot be honored. Reject it HERE, at configure time, rather than from
@@ -7556,24 +7564,18 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 "match the compiled CPU semantics.");
         }
 
-        // SGD/Adam/AdamW/AMSGrad have both float and double fused-update kernels
-        // (#74 added AMSGrad). GPU AMSGrad is NOT implemented — handled by the
-        // device-aware guard above.
-        bool supportedAnyDtype = optimizerType is OptimizerType.SGD
+        // One set for float and double plans: every update below has a kernel or a plan-wide update for both.
+        bool supported = optimizerType is OptimizerType.SGD
+            or OptimizerType.SGDMomentum
             or OptimizerType.Adam
             or OptimizerType.AdamW
-            or OptimizerType.AMSGrad;
-
-        // #76: these have float-only AVX2 kernels wired into the CPU float
-        // closures (FusedOptimizer.*UpdateSimd float overloads). Double plans
-        // and the GPU path fall outside the supported set (no double/GPU kernel).
-        bool supportedFloatOnly = optimizerType is OptimizerType.Nadam
+            or OptimizerType.AMSGrad
+            or OptimizerType.Nadam
             or OptimizerType.RAdam
             or OptimizerType.LAMB
             or OptimizerType.RMSprop
             or OptimizerType.Adagrad
             or OptimizerType.Lion
-            or OptimizerType.SGDMomentum
             or OptimizerType.AdaMax
             or OptimizerType.AdaDelta
             or OptimizerType.LARS
@@ -7588,20 +7590,15 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             or OptimizerType.HypergradientSGD
             or OptimizerType.DAdaptationSGD
             or OptimizerType.ScheduleFreeSGD;
-
-        bool supported = supportedAnyDtype || (isFloat && supportedFloatOnly);
         if (!supported)
         {
-            string suffix = !isFloat && supportedFloatOnly
-                ? $" ({optimizerType} has a float-only fused kernel; use a float model or Adam/AdamW/AMSGrad/SGD for double.)"
-                : " The kernel for this optimizer may still exist (see OptimizerKernels.IsFusedPathEligible); " +
-                  "use eager apply via OptimizerKernels directly until a plan-level dispatch branch lands.";
             throw new NotSupportedException(
                 $"Optimizer type {optimizerType} is not yet supported by CompiledTrainingPlan's " +
-                "fused-update closures. float: SGD/Adam/AdamW/AMSGrad/Nadam/RAdam/LAMB/RMSprop/" +
-                "Adagrad/Lion/SGDMomentum/AdaMax/AdaDelta/LARS/FTRL/ASGD/Rprop/" +
-                "ProximalL1/LBFGS/TrustRegion/HypergradientSGD/DAdaptationSGD/ScheduleFreeSGD; " +
-                "double: SGD/Adam/AdamW/AMSGrad." + suffix);
+                "fused-update closures. Supported for float and double: SGD/SGDMomentum/Adam/AdamW/AMSGrad/Nadam/RAdam/LAMB/" +
+                "RMSprop/Adagrad/Lion/AdaMax/AdaDelta/LARS/FTRL/ASGD/Rprop/ProximalL1/ADMM/LBFGS/TrustRegion/" +
+                "ConjugateGradient/HypergradientSGD/DAdaptationSGD/ScheduleFreeSGD. " +
+                "The kernel for this optimizer may still exist (see OptimizerKernels.IsFusedPathEligible); " +
+                "use eager apply via OptimizerKernels directly until a plan-level dispatch branch lands.");
         }
     }
 
@@ -8434,8 +8431,6 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 {
                     int o2 = 0;
                     double sy = 0, yy = 0;
-                    var sSlot = S[st.LbfgsHead];
-                    var ySlot = Y[st.LbfgsHead];
                     for (int p = 0; p < paramCount; p++)
                     {
                         int len2 = lengths[p];
@@ -8445,8 +8440,6 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                             {
                                 float sv = pParam[i] - prevX[o2 + i];
                                 float yv = q[o2 + i] - prevG[o2 + i];
-                                sSlot[o2 + i] = sv;
-                                ySlot[o2 + i] = yv;
                                 sy += (double)sv * yv;
                                 yy += (double)yv * yv;
                             }
@@ -8455,9 +8448,26 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
 
                     // Curvature condition. Accepting a pair with s.y <= 0 would make the implicit inverse
                     // Hessian indefinite and the resulting direction can point uphill — the standard guard,
-                    // and the reason L-BFGS stays stable on non-convex objectives.
+                    // and the reason L-BFGS stays stable on non-convex objectives. Only an accepted pair is
+                    // written: once the ring is full, its slot still holds the oldest pair in use.
                     if (sy > 1e-10)
                     {
+                        var sSlot = S[st.LbfgsHead];
+                        var ySlot = Y[st.LbfgsHead];
+                        o2 = 0;
+                        for (int p = 0; p < paramCount; p++)
+                        {
+                            int len2 = lengths[p];
+                            if (!IsOptimizerParameterActive(p) || paramArrays[p].Length == 0) { o2 += len2; continue; }
+                            fixed (float* pParam = &paramArrays[p][paramOffsets[p]])
+                                for (int i = 0; i < len2; i++)
+                                {
+                                    sSlot[o2 + i] = pParam[i] - prevX[o2 + i];
+                                    ySlot[o2 + i] = q[o2 + i] - prevG[o2 + i];
+                                }
+                            o2 += len2;
+                        }
+
                         rho[st.LbfgsHead] = (float)(1.0 / sy);
                         st.LbfgsHead = (st.LbfgsHead + 1) % mem;
                         if (st.LbfgsCount < mem) st.LbfgsCount++;
@@ -9111,7 +9121,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                             FusedOptimizer.AMSGradUpdateSimd(pParam, pGrad, pM, pV, pVMax, len,
                                 AmsLr(extras, lr, b1, b2, parameterStep), b1, b2, AmsEps(extras, epsVal, b1, b2, parameterStep), parameterStep);
                             break;
-                        // #76: float-only kernel-backed optimizers. Buffer slots:
+                        // #76: kernel-backed optimizers. Buffer slots:
                         // pM=first moment/velocity, pV=second moment/accumulator
                         // (AdaMax reuses pV as the infinity-norm u). beta1/beta2/eps
                         // carry each optimizer's hyperparameters (beta2 = RMSprop rho;
@@ -10018,7 +10028,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                             FusedOptimizer.AMSGradUpdateSimd(pParam, pGrad, pM, pV, pVMax, len,
                                 AmsLr(extras, lr, b1, b2, parameterStep), b1, b2, AmsEps(extras, epsVal, b1, b2, parameterStep), parameterStep);
                             break;
-                        // #76: float-only kernel-backed optimizers (see ConfigureOptimizerFloat
+                        // #76: kernel-backed optimizers (see ConfigureOptimizerFloat
                         // for the buffer-slot / hyperparameter-mapping rationale).
                         case OptimizerType.Nadam:
                             if (wd != 0f)
@@ -10123,6 +10133,142 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         };
     }
 
+    /// <summary>
+    /// One parameter's update in a double plan, shared by the plain and the grouped configuration. The rules, buffer slots
+    /// and hyperparameter slots are those of the float plan (see ConfigureOptimizerFloat).
+    /// </summary>
+    private unsafe void ApplyDoubleParameterUpdate(
+        OptimizerType optType, FusedOptimizerExtras extras,
+        double* pParam, double* pGrad, double* pM, double* pV, double* pVMax, int len,
+        double lr, double b1, double b2, double epsVal, double wd, double bc1, double bc2, int parameterStep)
+    {
+        switch (optType)
+        {
+            case OptimizerType.SGD:
+                if (wd != 0)
+                    for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
+                FusedOptimizer.SgdUpdateSimd(pParam, pGrad, len, lr);
+                break;
+            case OptimizerType.Adam:
+                if (wd != 0)
+                    for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
+                FusedOptimizer.AdamUpdateSimd(pParam, pGrad, pM, pV, len,
+                    lr, b1, b2, epsVal, bc1, bc2);
+                break;
+            case OptimizerType.AdamW:
+                FusedOptimizer.AdamWUpdateSimd(pParam, pGrad, pM, pV, len,
+                    lr, b1, b2, epsVal, wd, bc1, bc2);
+                break;
+            case OptimizerType.AMSGrad:
+                // AMSGrad (#74): Adam with a running max of v̂ so the
+                // denominator can only grow — the non-increasing-step
+                // property the FeedForwardNeuralNetwork default relies on
+                // (drift fix, AiDotNet #1332). Uses Adam's L2 weight-decay
+                // convention (grad += wd*param); wd is 0 for that default.
+                // AMSGradUpdateSimd binds the float or double overload by
+                // pointer type. DecoupledWeightDecay (AdamW + AMSGrad) instead
+                // scales the parameter by 1 - lr*wd first, PyTorch AdamW's order.
+                if (wd != 0 && extras.DecoupledWeightDecay)
+                {
+                    double decay = 1.0 - lr * wd;
+                    for (int i = 0; i < len; i++) pParam[i] *= decay;
+                }
+                else if (wd != 0)
+                    for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
+                FusedOptimizer.AMSGradUpdateSimd(pParam, pGrad, pM, pV, pVMax, len,
+                    AmsLr(extras, lr, b1, b2, parameterStep), b1, b2, AmsEps(extras, epsVal, b1, b2, parameterStep), parameterStep);
+                break;
+            case OptimizerType.Nadam:
+                if (wd != 0)
+                    for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
+                FusedOptimizer.NadamUpdateSimd(pParam, pGrad, pM, pV, len,
+                    lr, b1, b2, epsVal, parameterStep);
+                break;
+            case OptimizerType.RAdam:
+                if (wd != 0)
+                    for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
+                FusedOptimizer.RAdamUpdateSimd(pParam, pGrad, pM, pV, len,
+                    lr, b1, b2, epsVal, parameterStep);
+                break;
+            case OptimizerType.LAMB:
+                FusedOptimizer.LAMBUpdateSimd(pParam, pGrad, pM, pV, len,
+                    lr, b1, b2, epsVal, wd, parameterStep, extras.LambMaxTrustRatio, !extras.LambDisableBiasCorrection);
+                break;
+            case OptimizerType.RMSprop:
+                if (wd != 0)
+                    for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
+                FusedOptimizer.RMSpropUpdateSimd(pParam, pGrad, pV, len, lr, b2, epsVal);
+                break;
+            case OptimizerType.Adagrad:
+                if (wd != 0)
+                    for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
+                FusedOptimizer.AdagradUpdateSimd(pParam, pGrad, pV, len, lr, epsVal);
+                break;
+            case OptimizerType.Lion:
+                FusedOptimizer.LionUpdateSimd(pParam, pGrad, pM, len, lr, b1, b2, wd);
+                break;
+            case OptimizerType.SGDMomentum:
+                if (wd != 0)
+                    for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
+                if (extras.VelocityIncludesLearningRate)
+                    FusedOptimizer.SgdMomentumLearningRateVelocityUpdateSimd(pParam, pGrad, pM, len, lr, b1);
+                else
+                    FusedOptimizer.SgdMomentumUpdateSimd(pParam, pGrad, pM, len, lr, b1, extras.Nesterov);
+                break;
+            case OptimizerType.AdaMax:
+                if (wd != 0)
+                    for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
+                FusedOptimizer.AdaMaxUpdateSimd(pParam, pGrad, pM, pV, len,
+                    lr, b1, b2, epsVal, parameterStep);
+                break;
+            // #76: optimizers needing extra hyperparameters (FusedOptimizerExtras).
+            case OptimizerType.AdaDelta:
+                // accumGrad=pV, accumUpdate=pVMax; rho carried in the beta2 slot.
+                if (wd != 0)
+                    for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
+                FusedOptimizer.AdaDeltaUpdateSimd(pParam, pGrad, pV, pVMax, len, lr, b2, epsVal);
+                break;
+            case OptimizerType.LARS:
+                // velocity=pM; layer-wise trust ratio consumes wd + trust coefficient.
+                FusedOptimizer.LARSUpdateSimd(pParam, pGrad, pM, len,
+                    lr, extras.Momentum, wd, extras.TrustCoefficient, epsVal);
+                break;
+            case OptimizerType.FTRL:
+                // z=pV, n=pVMax; FTRL applies its own L1/L2 regularization.
+                FusedOptimizer.FTRLUpdateSimd(pParam, pGrad, pV, pVMax, len,
+                    lr, extras.L1, extras.L2, extras.LrPower, extras.FtrlBeta);
+                break;
+            case OptimizerType.ASGD:
+                {
+                    // η_t = lr/(1+λ·lr·t)^α ; μ_t = 1/max(1, t−t0); ax=pM.
+                    double etaT = lr / Math.Pow(1.0 + extras.Lambd * lr * parameterStep, extras.Alpha);
+                    double muT = 1.0 / Math.Max(1.0, parameterStep - (double)extras.T0);
+                    FusedOptimizer.ASGDUpdateSimd(pParam, pGrad, pM, len,
+                        etaT, extras.Lambd, extras.Alpha, wd, muT);
+                }
+                break;
+            case OptimizerType.Rprop:
+                // prevGrad=pM (zero-init); stepSize=pV (seed to the initial step on step 1).
+                if (parameterStep == 1)
+                    for (int i = 0; i < len; i++) pV[i] = extras.RpropInitialStep;
+                FusedOptimizer.RpropUpdate(pParam, pGrad, pM, pV, len,
+                    extras.RpropEtaPlus, extras.RpropEtaMinus, extras.RpropStepMin, extras.RpropStepMax);
+                break;
+            case OptimizerType.ProximalL1:
+                // Stateless: the prox reads only param and grad. L1 strength from extras.
+                FusedOptimizer.ProximalL1UpdateSimd(pParam, pGrad, len, lr, extras.L1);
+                break;
+            case OptimizerType.ADMM:
+                // z=pM, u=pV; rho and the prox threshold from extras.
+                FusedOptimizer.AdmmUpdateSimd(pParam, pGrad, pM, pV, len,
+                    lr, extras.AdmmRho, extras.L1);
+                break;
+            default:
+                throw new NotSupportedException(
+                    $"Optimizer type {optType} has no double update in a compiled plan.");
+        }
+    }
+
     private unsafe void ConfigureOptimizerDouble(
         OptimizerType optimizerType, LrSchedule schedule, double beta1, double beta2, double eps, double weightDecay,
         FusedOptimizerExtras extras)
@@ -10183,13 +10329,14 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 or OptimizerType.RAdam or OptimizerType.LAMB
                 or OptimizerType.LARS or OptimizerType.ASGD or OptimizerType.Rprop
                 or OptimizerType.HypergradientSGD or OptimizerType.DAdaptationSGD
+                or OptimizerType.ConjugateGradient or OptimizerType.ScheduleFreeSGD
                 or OptimizerType.ADMM;
             bool needsSecondMoment = optimizerType is OptimizerType.Adam or OptimizerType.AdamW
                 or OptimizerType.RMSprop or OptimizerType.Nadam or OptimizerType.AMSGrad
                 or OptimizerType.Adagrad
                 or OptimizerType.RAdam or OptimizerType.LAMB or OptimizerType.AdaMax
                 or OptimizerType.AdaDelta or OptimizerType.FTRL or OptimizerType.Rprop
-                or OptimizerType.ADMM;
+                or OptimizerType.ScheduleFreeSGD or OptimizerType.ADMM;
 
             m[p] = needsMomentum ? TensorArena.RentPersistentZeroed<double>(lengths[p]) : Array.Empty<double>();
             v[p] = needsSecondMoment ? TensorArena.RentPersistentZeroed<double>(lengths[p]) : Array.Empty<double>();
@@ -10218,6 +10365,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         var optType = optimizerType;
         var lrSchedule = schedule;
 
+        var planState = CreateDoublePlanState(optimizerType, extras, paramArrays, paramOffsets, stagedParams, lengths, m, v);
         _optimizerRuntimeState = new FusedOptimizerRuntimeState
         {
             OptimizerType = optimizerType,
@@ -10234,6 +10382,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             MDouble = m,
             VDouble = v,
             VMaxDouble = vMax,
+            DoublePlan = planState,
         };
 
         _capturedOptimizerFactory = null;
@@ -10247,6 +10396,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             _optimizerStep++;
             if (TryDiscardNonFiniteOptimizerStep(gradArrays, gradOffsets, paramArrays, lengths))
             {
+                // As the float gate: the forward ran on y, so a skipped step has to put x back.
+                if (optType == OptimizerType.ScheduleFreeSGD) CopyIntoActiveWeights(v, paramArrays, paramOffsets, lengths);
                 return;
             }
             // Bias corrections stepBc1=1-b1^step, stepBc2=1-b2^step are STEP-GLOBAL; compute the
@@ -10255,6 +10406,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             double stepBc1 = 1.0 - System.Math.Pow(b1, _optimizerStep);
             double stepBc2 = 1.0 - System.Math.Pow(b2, _optimizerStep);
             double lr = lrSchedule.GetLr(_optimizerStep);
+            if (planState is not null && TryApplyDoublePlanWideUpdate(optType, planState, extras, lr,
+                paramArrays, paramOffsets, gradArrays, gradOffsets, lengths, m, v))
+                return;
             // Multi-tensor (PyTorch foreach) fast path: update EVERY parameter in one
             // fused-AdamW call — the SIMD constant vectors are built once instead of
             // rebuilt (plus a method call) per tensor, the redundancy a deep model with
@@ -10262,7 +10416,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             // loop below (same math, same per-tensor SIMD/scalar-tail split). This
             // (non-grouped double) path is pure CPU fp32-moment AdamW — no GPU-resident
             // or bf16/int8 branch to preserve — so the fast path is unconditional here.
-            if (multiTensorEligible && optType is OptimizerType.Adam or OptimizerType.AdamW)
+            // Adam's L2 decay joins each gradient first, which only the per-parameter loop does.
+            if (multiTensorEligible && (optType == OptimizerType.AdamW || (optType == OptimizerType.Adam && wd == 0)))
             {
                 foreach (var indices in ActiveParameterAgeGroups())
                 {
@@ -10294,43 +10449,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                        pGrad = &gradArrays[p][gradOffsets[p]],
                        pM = m[p], pV = v[p], pVMax = vMax[p])
                 {
-                    switch (optType)
-                    {
-                        case OptimizerType.SGD:
-                            FusedOptimizer.SgdUpdateSimd(pParam, pGrad, len, lr);
-                            break;
-                        case OptimizerType.Adam:
-                            FusedOptimizer.AdamUpdateSimd(pParam, pGrad, pM, pV, len,
-                                lr, b1, b2, epsVal, parameterBc1, parameterBc2);
-                            break;
-                        case OptimizerType.AdamW:
-                            FusedOptimizer.AdamWUpdateSimd(pParam, pGrad, pM, pV, len,
-                                lr, b1, b2, epsVal, wd, parameterBc1, parameterBc2);
-                            break;
-                        case OptimizerType.AMSGrad:
-                            // AMSGrad (#74): Adam with a running max of v̂ so the
-                            // denominator can only grow — the non-increasing-step
-                            // property the FeedForwardNeuralNetwork default relies on
-                            // (drift fix, AiDotNet #1332). Uses Adam's L2 weight-decay
-                            // convention (grad += wd*param); wd is 0 for that default.
-                            // AMSGradUpdateSimd binds the float or double overload by
-                            // pointer type. DecoupledWeightDecay (AdamW + AMSGrad) instead
-                            // scales the parameter by 1 - lr*wd first, PyTorch AdamW's order.
-                            if (wd != 0f && extras.DecoupledWeightDecay)
-                            {
-                                var decay = 1f - lr * wd;
-                                for (int i = 0; i < len; i++) pParam[i] *= decay;
-                            }
-                            else if (wd != 0f)
-                                for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
-                            FusedOptimizer.AMSGradUpdateSimd(pParam, pGrad, pM, pV, pVMax, len,
-                                AmsLr(extras, lr, b1, b2, parameterStep), b1, b2, AmsEps(extras, epsVal, b1, b2, parameterStep), parameterStep);
-                            break;
-                        default:
-                            throw new NotSupportedException(
-                                $"Optimizer type {optType} is not yet supported by ConfigureOptimizer (double). " +
-                                $"Supported: SGD, Adam, AdamW. Apply gradients manually for other types.");
-                    }
+                    ApplyDoubleParameterUpdate(optType, extras, pParam, pGrad, pM, pV, pVMax, len,
+                        lr, b1, b2, epsVal, wd, parameterBc1, parameterBc2, parameterStep);
                 }
                 MarkHostWeightMutated(p);
             }
@@ -10492,43 +10612,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                        pGrad = &gradArrays[p][gradOffsets[p]],
                        pM = m[p], pV = v[p], pVMax = vMax[p])
                 {
-                    switch (optType)
-                    {
-                        case OptimizerType.SGD:
-                            FusedOptimizer.SgdUpdateSimd(pParam, pGrad, len, lr);
-                            break;
-                        case OptimizerType.Adam:
-                            FusedOptimizer.AdamUpdateSimd(pParam, pGrad, pM, pV, len,
-                                lr, b1, b2, epsVal, parameterBc1, parameterBc2);
-                            break;
-                        case OptimizerType.AdamW:
-                            FusedOptimizer.AdamWUpdateSimd(pParam, pGrad, pM, pV, len,
-                                lr, b1, b2, epsVal, wd, parameterBc1, parameterBc2);
-                            break;
-                        case OptimizerType.AMSGrad:
-                            // AMSGrad (#74): Adam with a running max of v̂ so the
-                            // denominator can only grow — the non-increasing-step
-                            // property the FeedForwardNeuralNetwork default relies on
-                            // (drift fix, AiDotNet #1332). Uses Adam's L2 weight-decay
-                            // convention (grad += wd*param); wd is 0 for that default.
-                            // AMSGradUpdateSimd binds the float or double overload by
-                            // pointer type. DecoupledWeightDecay (AdamW + AMSGrad) instead
-                            // scales the parameter by 1 - lr*wd first, PyTorch AdamW's order.
-                            if (wd != 0f && extras.DecoupledWeightDecay)
-                            {
-                                var decay = 1f - lr * wd;
-                                for (int i = 0; i < len; i++) pParam[i] *= decay;
-                            }
-                            else if (wd != 0f)
-                                for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
-                            FusedOptimizer.AMSGradUpdateSimd(pParam, pGrad, pM, pV, pVMax, len,
-                                AmsLr(extras, lr, b1, b2, parameterStep), b1, b2, AmsEps(extras, epsVal, b1, b2, parameterStep), parameterStep);
-                            break;
-                        default:
-                            throw new NotSupportedException(
-                                $"Optimizer type {optType} is not yet supported by ConfigureOptimizerGrouped (double). " +
-                                $"Supported: SGD, Adam, AdamW.");
-                    }
+                    ApplyDoubleParameterUpdate(optType, extras, pParam, pGrad, pM, pV, pVMax, len,
+                        lr, b1, b2, epsVal, wd, parameterBc1, parameterBc2, parameterStep);
                 }
                 MarkHostWeightMutated(p);
             }
@@ -10601,6 +10686,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     GammaNum = rt.LbfgsGammaNum, GammaDen = rt.LbfgsGammaDen,
                 }
                 : null,
+            DoublePlan = rt.DoublePlan?.Clone(),
             Parameters = new FusedOptimizerParameterCheckpoint[_parameters.Length],
         };
 
@@ -10627,6 +10713,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         FusedOptimizerCheckpointSerializer.ValidateLbfgsHistory(checkpoint);
         if (checkpoint.LbfgsHistory is { } history
             && history.PrevParam.LongLength != _parameters.Sum(parameter => (long)parameter.Length))
+            throw new InvalidDataException("L-BFGS history width does not match the plan's canonical parameter layout.");
+        if (checkpoint.OptimizerType == OptimizerType.LBFGS && checkpoint.DoublePlan is { } doubleHistory
+            && doubleHistory.PrevParam.LongLength != _parameters.Sum(parameter => (long)parameter.Length))
             throw new InvalidDataException("L-BFGS history width does not match the plan's canonical parameter layout.");
 
         // Restoring reconfigures the optimizer before per-parameter state sizes can be checked against the freshly
@@ -10764,6 +10853,10 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         rt.Scalars.DAdaptationRAccum = checkpoint.Scalars.DAdaptationRAccum;
         rt.Scalars.ScheduleFreeWeightSum = checkpoint.Scalars.ScheduleFreeWeightSum;
         rt.Scalars.CgPrevGradNorm2 = checkpoint.Scalars.ConjugateGradientPrevGradNorm2;
+        // A coupled optimizer's state is held in the plan's own precision, so it only fits a plan of the same type.
+        if ((rt.DoublePlan is null) != (checkpoint.DoublePlan is null))
+            throw new InvalidDataException("The coupled optimizer state was saved by a plan of the other precision.");
+        if (checkpoint.DoublePlan is { } savedPlanState) rt.DoublePlan?.CopyFrom(savedPlanState);
         if (checkpoint.LbfgsHistory is { } history)
         {
             rt.LbfgsS = history.S.Select(row => (float[])row.Clone()).ToArray();
@@ -11137,7 +11230,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         using (var writer = new BinaryWriter(destination, System.Text.Encoding.UTF8, leaveOpen: true))
         {
             writer.Write(OptimizerStateMagic);
-            writer.Write(OptimizerStateVersion);
+            writer.Write(checkpoint.DoublePlan is null ? OptimizerStateVersion : DoublePlanOptimizerStateVersion);
             FusedOptimizerCheckpointSerializer.Write(writer, checkpoint);
         }
         return true;
@@ -11169,12 +11262,13 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             if (reader.ReadInt32() != OptimizerStateMagic)
                 throw new InvalidDataException("The payload is not compiled optimizer state (bad magic).");
             version = reader.ReadInt32();
-            if (version != OptimizerStateVersion
+            if (version != DoublePlanOptimizerStateVersion
+                && version != OptimizerStateVersion
                 && version != PreEnrollmentOptimizerStateVersion
                 && version != NoVelocityFlagOptimizerStateVersion
                 && version != SingleHyperparameterOptimizerStateVersion)
                 throw new InvalidDataException(
-                    $"Compiled optimizer state version {version} is not supported (expected {OptimizerStateVersion}).");
+                    $"Compiled optimizer state version {version} is not supported (latest {DoublePlanOptimizerStateVersion}).");
             checkpoint = FusedOptimizerCheckpointSerializer.Read(
                 reader,
                 doubleHyperparameters: version >= NoVelocityFlagOptimizerStateVersion,
@@ -11189,6 +11283,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
 
         if (checkpoint is null)
             throw new InvalidDataException("Compiled optimizer state payload contains no optimizer.");
+        if (version == DoublePlanOptimizerStateVersion && checkpoint.DoublePlan is null)
+            throw new InvalidDataException("The optimizer state header requires double plan-wide state.");
         if (version < OptimizerStateVersion)
         {
             if (RequiresFixedActiveDomain(checkpoint.OptimizerType) || !_graphGradientMembership.All(static active => active))
@@ -11208,6 +11304,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     // 5: the extras gained VelocityIncludesLearningRate (format 14).
     // 6: per-parameter accepted-update ages and fixed coupled-optimizer enrollment domain.
     // Versions 3-5 remain readable for uncoupled full-enrollment plans; coupled or partial-enrollment plans require v6.
+    // Use the new header only for marker 2. Older readers can still load all other checkpoints.
+    private const int DoublePlanOptimizerStateVersion = 7;
     private const int OptimizerStateVersion = 6;
     private const int PreEnrollmentOptimizerStateVersion = 5;
     private const int NoVelocityFlagOptimizerStateVersion = 4;
@@ -13169,8 +13267,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 if (dC is null)
                 {
                     dC = TryGetLiveFloatBacking(gradOut);
-                    aData = TryGetLiveFloatBacking(a);
-                    bData = TryGetLiveFloatBacking(b);
+                    aData = TryReadLiveFloatBacking(a);
+                    bData = TryReadLiveFloatBacking(b);
                     dA = TryGetLiveFloatBacking(gradA);
                     dB = TryGetLiveFloatBacking(gradB);
                 }
@@ -13195,8 +13293,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 if (dC is null)
                 {
                     dC = TryGetLiveDoubleBacking(gradOut);
-                    aData = TryGetLiveDoubleBacking(a);
-                    bData = TryGetLiveDoubleBacking(b);
+                    aData = TryReadLiveDoubleBacking(a);
+                    bData = TryReadLiveDoubleBacking(b);
                     dA = TryGetLiveDoubleBacking(gradA);
                     dB = TryGetLiveDoubleBacking(gradB);
                 }
@@ -13299,8 +13397,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             return false;
         if (typeof(T) == typeof(float))
         {
-            if (TryGetLiveFloatBacking(destination) is not float[] d || TryGetLiveFloatBacking(left) is not float[] l
-                || TryGetLiveFloatBacking(right) is not float[] r)
+            if (TryGetLiveFloatBacking(destination) is not float[] d || TryReadLiveFloatBacking(left) is not float[] l
+                || TryReadLiveFloatBacking(right) is not float[] r)
                 return false;
             var dst = new Span<float>(d, 0, n);
             var ls = new ReadOnlySpan<float>(l, 0, n);
@@ -13321,8 +13419,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         }
         if (typeof(T) == typeof(double))
         {
-            if (TryGetLiveDoubleBacking(destination) is not double[] d || TryGetLiveDoubleBacking(left) is not double[] l
-                || TryGetLiveDoubleBacking(right) is not double[] r)
+            if (TryGetLiveDoubleBacking(destination) is not double[] d || TryReadLiveDoubleBacking(left) is not double[] l
+                || TryReadLiveDoubleBacking(right) is not double[] r)
                 return false;
             if (accumulate) for (int i = 0; i < n; i++) d[i] += l[i] * r[i];
             else for (int i = 0; i < n; i++) d[i] = l[i] * r[i];
@@ -13330,6 +13428,30 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         }
         return false;
     }
+
+    /// <summary>
+    /// <see cref="TryGetLiveFloatBacking"/> for an operand a kernel only reads. The writing accessor refuses a weight
+    /// that shares its storage copy-on-write; reading one needs no copy. The array must never be written, and whoever
+    /// keeps it must notice when the tensor is given another one (see <see cref="SpecializedForwards"/>).
+    /// </summary>
+    private static float[]? TryReadLiveFloatBacking(Tensor<T> tensor)
+    {
+        MaterializeIfGradPlaceholder(tensor);
+        return ((Tensor<float>)(object)tensor).GetReadOnlyLiveBackingArrayAllowingPaddingOrNull();
+    }
+
+    /// <summary>The FP64 form of <see cref="TryReadLiveFloatBacking"/>.</summary>
+    private static double[]? TryReadLiveDoubleBacking(Tensor<T> tensor)
+    {
+        MaterializeIfGradPlaceholder(tensor);
+        return ((Tensor<double>)(object)tensor).GetReadOnlyLiveBackingArrayAllowingPaddingOrNull();
+    }
+
+    /// <summary><see cref="GetPinnableFloatBacking"/> for an operand a kernel only reads.</summary>
+    private static float[] PinnableFloatInput(Tensor<float> t)
+        => TryReadLiveFloatBacking((Tensor<T>)(object)t)
+            ?? throw new InvalidOperationException(
+                "A compiled specialization attempted to read a tensor without zero-offset live FP32 storage.");
 
     private static float[]? TryGetLiveFloatBacking(Tensor<T> tensor)
     {
@@ -13407,6 +13529,154 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     }
 
     /// <summary>
+    /// The specialized steps of one inference plan, with the pins they hold. A specialized step keeps the arrays of its
+    /// tensors, but a tensor can be given another array while the plan lives: a weight that shares its storage with a
+    /// copy moves to one of its own at its first write. Each step therefore compares the storages before it runs and is
+    /// built again when one was replaced. The check sits in the step, so every way of running a plan has it.
+    /// </summary>
+    internal sealed class SpecializedForwards : IDisposable
+    {
+        private readonly List<Bound> _steps = new();
+
+        /// <summary>Runs after a step was built again: the plan's storage leases must cover the new arrays.</summary>
+        internal Action? Rebuilt { get; set; }
+
+        /// <summary>The specialized form of <paramref name="step"/>, or null when it has none.</summary>
+        internal Action<IEngine>? TryBuild(CompiledStep<T> step, bool allowCachedB)
+        {
+            var bound = new Bound(this, step, allowCachedB);
+            if (!bound.Build())
+            {
+                bound.Release();
+                return null;
+            }
+            _steps.Add(bound);
+            return bound.Run;
+        }
+
+        public void Dispose()
+        {
+            foreach (var step in _steps) step.Release();
+            _steps.Clear();
+        }
+
+        private sealed class Bound
+        {
+            private readonly SpecializedForwards _owner;
+            private readonly CompiledStep<T> _step;
+            private readonly bool _allowCachedB;
+            private Binding? _binding;
+
+            internal Bound(SpecializedForwards owner, CompiledStep<T> step, bool allowCachedB)
+            {
+                _owner = owner;
+                _step = step;
+                _allowCachedB = allowCachedB;
+            }
+
+            internal bool Build()
+            {
+                var binding = new Binding(_step, _allowCachedB);
+                Volatile.Write(ref _binding, binding);
+                return binding.Forward is not null;
+            }
+
+            internal void Run(IEngine engine)
+            {
+                var binding = Volatile.Read(ref _binding);
+                if (binding is null || !binding.IsCurrent(_step)) binding = Rebuild();
+                if (binding?.Forward is { } forward) forward(engine);
+                else _step.Execute(engine, _step.OutputBuffer);
+                GC.KeepAlive(binding); // its pins hold the arrays the forward addresses
+            }
+
+            // The replaced binding is not released here: another thread may be inside its forward, whose addresses need
+            // the pins. Its finalizer frees them once no thread uses it.
+            private Binding? Rebuild()
+            {
+                lock (_owner)
+                {
+                    if (_binding is { } current && current.IsCurrent(_step)) return current;
+                    Build();
+                    CompiledStep<T>.MarkRewrittenEveryExecution(_step.OutputBuffer);
+                    _owner.Rebuilt?.Invoke();
+                    return _binding;
+                }
+            }
+
+            internal void Release()
+            {
+                _binding?.Dispose();
+                _binding = null;
+            }
+        }
+
+        // One build of a step: the forward, the pins it addresses, and the storages it was built from.
+        private sealed class Binding : IDisposable
+        {
+            private readonly List<GCHandle> _pins = new();
+            private readonly object[] _inputStorages;
+            private readonly object _outputStorage;
+
+            internal Binding(CompiledStep<T> step, bool allowCachedB)
+            {
+                // Read before the arrays are: a replacement in between is then noticed at the next run.
+                _inputStorages = Array.ConvertAll(step.Inputs, input => input.StorageIdentity);
+                _outputStorage = step.OutputBuffer.StorageIdentity;
+                Forward = TryBuildSpecializedForward(step, _pins, allowCachedB);
+            }
+
+            ~Binding() => FreePins();
+
+            internal Action<IEngine>? Forward { get; }
+
+            internal bool IsCurrent(CompiledStep<T> step)
+            {
+                if (!ReferenceEquals(_outputStorage, step.OutputBuffer.StorageIdentity)) return false;
+                var inputs = step.Inputs;
+                for (int i = 0; i < inputs.Length; i++)
+                    if (!ReferenceEquals(_inputStorages[i], inputs[i].StorageIdentity)) return false;
+                return true;
+            }
+
+            public void Dispose()
+            {
+                FreePins();
+                GC.SuppressFinalize(this);
+            }
+
+            private void FreePins()
+            {
+                foreach (var pin in _pins)
+                    if (pin.IsAllocated) pin.Free();
+                _pins.Clear();
+            }
+        }
+    }
+
+    // The leaves other than parameters that shared their storage with a copy when this CPU plan was compiled, and that
+    // storage. A parameter is detached before the trace; these are only read, but the plan's kernels keep their arrays.
+    private readonly (Tensor<T> Leaf, object Storage)[] _sharedLeaves;
+
+    private static (Tensor<T> Leaf, object Storage)[] SharedLeavesOf(CompiledStep<T>[]? steps, IEngine engine)
+    {
+        if (steps is null || engine.TryGet<DirectGpuTensorEngine>(out _)) return Array.Empty<(Tensor<T>, object)>();
+        return steps.SelectMany(step => step.Inputs).Where(input => input.HasPendingCopyOnWritePeer)
+            .Distinct(ReferenceEqualityComparer<Tensor<T>>.Instance)
+            .Select(input => (input, input.StorageIdentity)).ToArray();
+    }
+
+    private void ThrowIfASharedLeafWasRewritten()
+    {
+        foreach (var (leaf, storage) in _sharedLeaves)
+            if (!ReferenceEquals(leaf.StorageIdentity, storage))
+                throw new InvalidOperationException(
+                    "A tensor this training plan only reads shared its storage with a copy when the plan was compiled and "
+                    + "was written since, which gave it storage of its own. The plan would still read the old values: "
+                    + "compile it again.");
+    }
+
+    /// <summary>
     /// Generates a specialized forward delegate that bypasses engine dispatch overhead.
     /// Calls BLAS/SIMD directly into the pre-allocated output buffer.
     /// Eliminates: GraphMode check, tape recording, shape validation, DifferentiableOps.
@@ -13438,7 +13708,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             if (TryGetLiveFloatBacking(step.OutputBuffer) is null)
                 return null;
             for (int i = 0; i < step.Inputs.Length; i++)
-                if (TryGetLiveFloatBacking(step.Inputs[i]) is null)
+                if (TryReadLiveFloatBacking(step.Inputs[i]) is null)
                     return null;
         }
         else
@@ -13446,7 +13716,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             if (TryGetLiveDoubleBacking(step.OutputBuffer) is null)
                 return null;
             for (int i = 0; i < step.Inputs.Length; i++)
-                if (TryGetLiveDoubleBacking(step.Inputs[i]) is null)
+                if (TryReadLiveDoubleBacking(step.Inputs[i]) is null)
                     return null;
         }
 
@@ -13463,8 +13733,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
 
             // Bind only verified live storage. A copied output would make the
             // kernel appear successful while leaving the tensor unchanged.
-            var cA = TryGetLiveDoubleBacking(inputA);
-            var cB = TryGetLiveDoubleBacking(inputB);
+            var cA = TryReadLiveDoubleBacking(inputA);
+            var cB = TryReadLiveDoubleBacking(inputB);
             var cOut = TryGetLiveDoubleBacking(output);
             if (cA is null || cB is null || cOut is null)
                 return null;
@@ -13509,8 +13779,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             // Bind the verified live arrays. GetDataArray() is not safe for a
             // cached closure: pool-padded tensors return a detached logical
             // copy, which would stale-read updated weights or orphan writes.
-            var cA = TryGetLiveFloatBacking(inputA)!;
-            var cB = TryGetLiveFloatBacking(inputB)!;
+            var cA = TryReadLiveFloatBacking(inputA)!;
+            var cB = TryReadLiveFloatBacking(inputB)!;
             var cOut = TryGetLiveFloatBacking(output)!;
 
             if (N == 1)
@@ -13529,15 +13799,27 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 // weight moves every later EAGER TensorMatMul on it onto this
                 // packed kernel, whose summation order differs, so eager results
                 // would depend on whether some plan had ever been compiled.
-                var capturedB = Engines.BlasManaged.FrozenWeightRegistry.TryGetHandle(inputB)
+                var packedFrom = new CompileTimeSources<T>(inputB);
+                Engines.BlasManaged.WeightPackHandle? packedB = Engines.BlasManaged.FrozenWeightRegistry.TryGetHandle(inputB)
                     ?? Engines.BlasManaged.BlasManaged.PrePackB<float>(
                         new ReadOnlySpan<float>(cB), N, transB: false, k: K, n: N);
-                return eng => Engines.BlasManaged.BlasManaged.Gemm<float>(
-                    new ReadOnlySpan<float>(cA), K, false,
-                    new ReadOnlySpan<float>(cB), N, false,
-                    new Span<float>(cOut), N,
-                    M, N, K,
-                    new Engines.BlasManaged.BlasOptions<float> { PackedB = capturedB });
+                return eng =>
+                {
+                    // A weight written in place since (a training step, a loaded checkpoint) is packed again. One that
+                    // is rewritten without notice is packed by the product itself, every time.
+                    if (packedFrom.Changed())
+                    {
+                        packedFrom.Record();
+                        packedB = packedFrom.RewrittenWithoutNotice ? null : Engines.BlasManaged.BlasManaged.PrePackB<float>(
+                            new ReadOnlySpan<float>(cB), N, transB: false, k: K, n: N);
+                    }
+                    Engines.BlasManaged.BlasManaged.Gemm<float>(
+                        new ReadOnlySpan<float>(cA), K, false,
+                        new ReadOnlySpan<float>(cB), N, false,
+                        new Span<float>(cOut), N,
+                        M, N, K,
+                        new Engines.BlasManaged.BlasOptions<float> { PackedB = packedB });
+                };
             }
 
             // Training plan path: parameters (B) are updated in-place between
@@ -13627,7 +13909,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     return null;
                 // Pinned path: GCHandle once at compile time
                 var inH = PinAndTrack(
-                    GetPinnableFloatBacking((Tensor<float>)(object)input), handleTracker);
+                    PinnableFloatInput((Tensor<float>)(object)input), handleTracker);
                 int len = input.Length;
 
                 // For large arrays, use parallel chunked reduction (matches TensorSum)
@@ -13696,7 +13978,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     var inputLengths = new int[step.Inputs.Length];
                     for (int j = 0; j < step.Inputs.Length; j++)
                     {
-                        inputArrays[j] = TryGetLiveFloatBacking(step.Inputs[j])!;
+                        inputArrays[j] = TryReadLiveFloatBacking(step.Inputs[j])!;
                         inputLengths[j] = step.Inputs[j].Length;
                     }
                     var outArr = TryGetLiveFloatBacking(step.OutputBuffer)!;
@@ -13723,7 +14005,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var input = step.Inputs[0];
             var output = step.OutputBuffer;
-            var inH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)input), handleTracker);
+            var inH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)input), handleTracker);
             int len = input.Length;
             var cOut = TryGetLiveFloatBacking(output)!;
 
@@ -13751,8 +14033,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && typeof(T) == typeof(float))
         {
             var a = step.Inputs[0]; var b = step.Inputs[1]; var o = step.OutputBuffer;
-            var aH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)a), handleTracker);
-            var bH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)b), handleTracker);
+            var aH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)a), handleTracker);
+            var bH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)b), handleTracker);
             var oH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = a.Length;
             return BuildParallelBinaryKernel(aH, bH, oH, len,
@@ -13771,8 +14053,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && typeof(T) == typeof(float))
         {
             var a = step.Inputs[0]; var b = step.Inputs[1]; var o = step.OutputBuffer;
-            var aH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)a), handleTracker);
-            var bH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)b), handleTracker);
+            var aH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)a), handleTracker);
+            var bH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)b), handleTracker);
             var oH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = a.Length;
             return BuildParallelBinaryKernel(aH, bH, oH, len,
@@ -13791,8 +14073,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && typeof(T) == typeof(float))
         {
             var a = step.Inputs[0]; var b = step.Inputs[1]; var o = step.OutputBuffer;
-            var aH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)a), handleTracker);
-            var bH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)b), handleTracker);
+            var aH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)a), handleTracker);
+            var bH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)b), handleTracker);
             var oH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = a.Length;
             return BuildParallelBinaryKernel(aH, bH, oH, len,
@@ -13814,7 +14096,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -13848,7 +14130,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && typeof(T) == typeof(float))
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
-            var inH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+            var inH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
             return eng => { unsafe { SimdKernels.NegateUnsafe((float*)inH.AddrOfPinnedObject(), (float*)outH.AddrOfPinnedObject(), len); } };
@@ -13873,7 +14155,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -13901,7 +14183,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             // Pin arrays once at compile time — GCHandles survive across replays
             var inHandle = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outHandle = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -13929,9 +14211,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             // copy for pool-padded tensors and views. A copied output silently drops
             // every replay write (AiDotNet#1346/Tensors#396); copied inputs also go
             // stale after the trace. Unsupported layouts use the generic engine path.
-            var inArr = TryGetLiveFloatBacking(input);
-            var wArr = TryGetLiveFloatBacking(weights);
-            var bArr = TryGetLiveFloatBacking(bias);
+            var inArr = TryReadLiveFloatBacking(input);
+            var wArr = TryReadLiveFloatBacking(weights);
+            var bArr = TryReadLiveFloatBacking(bias);
             var oArr = TryGetLiveFloatBacking(o);
             if (inArr is null || wArr is null || bArr is null || oArr is null)
                 return null;
@@ -14021,7 +14303,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14050,7 +14332,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             float alphaF = step.SavedState != null && step.SavedState.Length > 0 ? (float)(double)step.SavedState[0] : 1.0f;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14073,7 +14355,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14095,7 +14377,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14122,7 +14404,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14219,8 +14501,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && typeof(T) == typeof(float))
         {
             var a = step.Inputs[0]; var b = step.Inputs[1]; var o = step.OutputBuffer;
-            var aH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)a), handleTracker);
-            var bH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)b), handleTracker);
+            var aH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)a), handleTracker);
+            var bH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)b), handleTracker);
             var oH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = a.Length;
             return eng =>
@@ -14473,7 +14755,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int rows = inp._shape[0], cols = inp._shape[1];
@@ -14505,7 +14787,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             if (cOut is null)
                 return null;
             var inHandle = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             int len = inp.Length;
             return eng =>
             {
@@ -14544,7 +14826,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14560,7 +14842,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14576,7 +14858,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14592,7 +14874,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14608,7 +14890,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14623,7 +14905,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && typeof(T) == typeof(float))
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
-            var inH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+            var inH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
             return eng => { unsafe { SimdKernels.ReciprocalUnsafe((float*)inH.AddrOfPinnedObject(), (float*)outH.AddrOfPinnedObject(), len); } };
@@ -14634,7 +14916,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && typeof(T) == typeof(float))
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
-            var inH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+            var inH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
             return eng => { unsafe { SimdKernels.FloorUnsafe((float*)inH.AddrOfPinnedObject(), (float*)outH.AddrOfPinnedObject(), len); } };
@@ -14645,7 +14927,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && typeof(T) == typeof(float))
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
-            var inH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+            var inH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
             return eng => { unsafe { SimdKernels.CeilingUnsafe((float*)inH.AddrOfPinnedObject(), (float*)outH.AddrOfPinnedObject(), len); } };
@@ -14656,7 +14938,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && typeof(T) == typeof(float))
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
-            var inH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+            var inH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
             return eng => { unsafe { SimdKernels.RoundUnsafe((float*)inH.AddrOfPinnedObject(), (float*)outH.AddrOfPinnedObject(), len); } };
@@ -14669,9 +14951,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var a = step.Inputs[0]; var b = step.Inputs[1]; var o = step.OutputBuffer;
             var aH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)a), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)a), handleTracker);
             var bH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)b), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)b), handleTracker);
             var oH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = a.Length;
@@ -14689,7 +14971,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             float fMin = step.SavedState != null && step.SavedState.Length >= 2 ? Convert.ToSingle(step.SavedState[0]) : float.MinValue;
             float fMax = step.SavedState != null && step.SavedState.Length >= 2 ? Convert.ToSingle(step.SavedState[1]) : float.MaxValue;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14705,8 +14987,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && typeof(T) == typeof(float))
         {
             var pred = step.Inputs[0]; var target = step.Inputs[1]; var o = step.OutputBuffer;
-            var pArr = TryGetLiveFloatBacking(pred)!;
-            var tArr = TryGetLiveFloatBacking(target)!;
+            var pArr = TryReadLiveFloatBacking(pred)!;
+            var tArr = TryReadLiveFloatBacking(target)!;
             var oArr = TryGetLiveFloatBacking(o)!;
             int len = pred.Length;
             return eng =>
@@ -15073,8 +15355,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         if (typeof(T) == typeof(float))
         {
             var dc = TryGetLiveFloatBacking(gradOut);
-            var a = TryGetLiveFloatBacking(inputA);
-            var b = TryGetLiveFloatBacking(inputB);
+            var a = TryReadLiveFloatBacking(inputA);
+            var b = TryReadLiveFloatBacking(inputB);
             var da = TryGetLiveFloatBacking(gradA);
             var db = TryGetLiveFloatBacking(gradB);
             if (dc is null || a is null || b is null || da is null || db is null) return null;
@@ -15098,8 +15380,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         }
 
         var dcD = TryGetLiveDoubleBacking(gradOut);
-        var aD = TryGetLiveDoubleBacking(inputA);
-        var bD = TryGetLiveDoubleBacking(inputB);
+        var aD = TryReadLiveDoubleBacking(inputA);
+        var bD = TryReadLiveDoubleBacking(inputB);
         var daD = TryGetLiveDoubleBacking(gradA);
         var dbD = TryGetLiveDoubleBacking(gradB);
         if (dcD is null || aD is null || bD is null || daD is null || dbD is null) return null;
@@ -15527,8 +15809,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && (right.Rank == 1 || (right.Rank == 2 && right._shape[0] == 1))
             && left._shape[1] == (right.Rank == 1 ? right._shape[0] : right._shape[1]))
         {
-            var leftArray = TryGetLiveFloatBacking(left);
-            var rightArray = TryGetLiveFloatBacking(right);
+            var leftArray = TryReadLiveFloatBacking(left);
+            var rightArray = TryReadLiveFloatBacking(right);
             var outputArray = TryGetLiveFloatBacking(output);
             if (leftArray is not null && rightArray is not null && outputArray is not null)
             {
@@ -15644,8 +15926,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         long work = (long)rows * cols;
         if (typeof(T) == typeof(float))
         {
-            var l = TryGetLiveFloatBacking(left);
-            var r = TryGetLiveFloatBacking(right);
+            var l = TryReadLiveFloatBacking(left);
+            var r = TryReadLiveFloatBacking(right);
             var o = TryGetLiveFloatBacking(output);
             if (l is null || r is null || o is null) return null;
             Action<int> chunkBody = chunk =>
@@ -15663,8 +15945,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             return _ => CpuParallelSettings.ParallelForOrSerial(0, chunks, work, chunkBody, deterministicSafe: true);
         }
 
-        var lD = TryGetLiveDoubleBacking(left);
-        var rD = TryGetLiveDoubleBacking(right);
+        var lD = TryReadLiveDoubleBacking(left);
+        var rD = TryReadLiveDoubleBacking(right);
         var oD = TryGetLiveDoubleBacking(output);
         if (lD is null || rD is null || oD is null) return null;
         Action<int> chunkBodyD = chunk =>
@@ -16124,8 +16406,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // fallback, but must never be rebound to detached GetDataArray copies.
         // A check, not a capture: a gradient placeholder (gradient pooling) passes as it is and is not materialized.
         bool HasSpecializedBacking(Tensor<T> tensor) => typeof(T) == typeof(float)
-            ? ((Tensor<float>)(object)tensor).GetLiveBackingArrayAllowingPaddingOrNull() is not null
-            : ((Tensor<double>)(object)tensor).GetLiveBackingArrayAllowingPaddingOrNull() is not null;
+            ? ((Tensor<float>)(object)tensor).GetReadOnlyLiveBackingArrayAllowingPaddingOrNull() is not null
+            : ((Tensor<double>)(object)tensor).GetReadOnlyLiveBackingArrayAllowingPaddingOrNull() is not null;
 
         if (!HasSpecializedBacking(step.OutputBuffer))
             return null;
@@ -16196,8 +16478,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             int Md = inputAd._shape[0], Kd = inputAd._shape[1], Nd = inputBd._shape[1];
 
             var cdDC = TryGetLiveDoubleBacking(gradOutD);
-            var cdA = TryGetLiveDoubleBacking(inputAd);
-            var cdB = TryGetLiveDoubleBacking(inputBd);
+            var cdA = TryReadLiveDoubleBacking(inputAd);
+            var cdB = TryReadLiveDoubleBacking(inputBd);
             var cdDestA = TryGetLiveDoubleBacking(gradAd);
             var cdDestB = TryGetLiveDoubleBacking(gradBd);
             if (cdDC is null || cdA is null || cdB is null || cdDestA is null || cdDestB is null)
@@ -16298,6 +16580,10 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     cachedB = (float[])(object)inputB._storage.GetDataArray();
                     cachedDestA = (float[])(object)gradA._storage.GetDataArray();
                     cachedDestB = (float[])(object)gradB._storage.GetDataArray();
+                    // Captured on the first step, possibly after the plan marked its buffers; later steps write them
+                    // here without an accessor.
+                    CompiledStep<T>.MarkRewrittenEveryExecution(gradA);
+                    CompiledStep<T>.MarkRewrittenEveryExecution(gradB);
                     dcOff = gradOut._storageOffset;
                     aOff = inputA._storageOffset;
                     bOff = inputB._storageOffset;
@@ -16386,7 +16672,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 var dY = TryGetLiveFloatBacking(linGradOut) ?? throw new InvalidOperationException("FusedLinear backward: the output gradient has no live host buffer.");
                 if (reluScratch is not null)
                 {
-                    var y = TryGetLiveFloatBacking(linOut) ?? throw new InvalidOperationException("FusedLinear backward: the output has no live host buffer.");
+                    var y = TryReadLiveFloatBacking(linOut) ?? throw new InvalidOperationException("FusedLinear backward: the output has no live host buffer.");
                     fixed (float* pdy = dY, py = y, pdz = reluScratch)
                         ParallelReluBackward(pdy, py, pdz, reluScratch.Length);
                     dY = reluScratch;
@@ -16394,7 +16680,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 if (linGradW is not null)
                 {
                     // dW[K,N] = Xᵀ[K,rows] · dY[rows,N]
-                    var x = TryGetLiveFloatBacking(linIn) ?? throw new InvalidOperationException("FusedLinear backward: the input has no live host buffer.");
+                    var x = TryReadLiveFloatBacking(linIn) ?? throw new InvalidOperationException("FusedLinear backward: the input has no live host buffer.");
                     var dW = TryGetLiveFloatBacking(linGradW) ?? throw new InvalidOperationException("FusedLinear backward: the weight gradient has no live host buffer.");
                     LinearBackwardGemm(x, linK, true, dY, linN, false, dW, linK, linRows, linN);
                     linW.Grad = linGradW;
@@ -16402,7 +16688,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 if (linGradIn is not null)
                 {
                     // dX[rows,K] = dY[rows,N] · Wᵀ[N,K]
-                    var w = TryGetLiveFloatBacking(linW) ?? throw new InvalidOperationException("FusedLinear backward: the weight has no live host buffer.");
+                    var w = TryReadLiveFloatBacking(linW) ?? throw new InvalidOperationException("FusedLinear backward: the weight has no live host buffer.");
                     var dX = TryGetLiveFloatBacking(linGradIn) ?? throw new InvalidOperationException("FusedLinear backward: the input gradient has no live host buffer.");
                     LinearBackwardGemm(dY, linN, false, w, linN, true, dX, linRows, linN, linK);
                     linIn.Grad = linGradIn;
@@ -16512,7 +16798,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             return eng =>
             {
                 var gOutArr = TryGetLiveFloatBacking(gradOut)!;
-                var inArr = TryGetLiveFloatBacking(input)!;
+                var inArr = TryReadLiveFloatBacking(input)!;
                 var gInArr = TryGetLiveFloatBacking(gradIn)!;
                 int len = input.Length;
                 unsafe
@@ -18050,9 +18336,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             // tensors intentionally return a detached logical copy from GetDataArray(),
             // while views require offset/stride-aware addressing. In either case the
             // ordinary compiled steps are the correct fallback.
-            var inputArray = TryGetLiveFloatBacking(capturedInput);
-            var w1Array = TryGetLiveFloatBacking(capturedW1);
-            var w2Array = TryGetLiveFloatBacking(capturedW2);
+            var inputArray = TryReadLiveFloatBacking(capturedInput);
+            var w1Array = TryReadLiveFloatBacking(capturedW1);
+            var w2Array = TryReadLiveFloatBacking(capturedW2);
             var outputArray = TryGetLiveFloatBacking(capturedOutput);
             var activatedArray = TryGetLiveFloatBacking(capturedActivated);
             var preActivationArray = capturedPreAct is null ? null : TryGetLiveFloatBacking(capturedPreAct);
@@ -18257,8 +18543,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             var lossGradTensor = gradMap[reduce.OutputBuffer];
 
             bool enableAnalyticForward = CompiledTrainingOptions.AnalyticForward;
-            var inputAArray = TryGetLiveFloatBacking(inputA);
-            var inputWArray = TryGetLiveFloatBacking(inputW);
+            var inputAArray = TryReadLiveFloatBacking(inputA);
+            var inputWArray = TryReadLiveFloatBacking(inputW);
             var gradAArray = TryGetLiveFloatBacking(gradA);
             var gradWArray = TryGetLiveFloatBacking(gradW);
             var lossGradArray = TryGetLiveFloatBacking(lossGradTensor);
@@ -18721,8 +19007,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             var gradW = gradMap[inputW];
             var gradSliceOut = gradMap[sliceOut];
 
-            var inputAArray = TryGetLiveFloatBacking(inputA);
-            var inputWArray = TryGetLiveFloatBacking(inputW);
+            var inputAArray = TryReadLiveFloatBacking(inputA);
+            var inputWArray = TryReadLiveFloatBacking(inputW);
             var sliceOutputArray = TryGetLiveFloatBacking(sliceOut);
             var gradAArray = TryGetLiveFloatBacking(gradA);
             var gradWArray = TryGetLiveFloatBacking(gradW);
@@ -18855,9 +19141,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             gradMap.TryGetValue(W2, out var gradW2Tensor);
             gradMap.TryGetValue(inputA, out var gradInputTensor);
 
-            var inputArray = TryGetLiveFloatBacking(inputA);
-            var w1Data = TryGetLiveFloatBacking(W1);
-            var w2Data = TryGetLiveFloatBacking(W2);
+            var inputArray = TryReadLiveFloatBacking(inputA);
+            var w1Data = TryReadLiveFloatBacking(W1);
+            var w2Data = TryReadLiveFloatBacking(W2);
             var outputArray = TryGetLiveFloatBacking(output);
             var gradOutArray = gradOutTensor is null ? null : TryGetLiveFloatBacking(gradOutTensor);
             var gradW1Array = gradW1Tensor is null ? null : TryGetLiveFloatBacking(gradW1Tensor);

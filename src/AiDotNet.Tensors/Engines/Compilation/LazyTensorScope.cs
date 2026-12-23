@@ -1021,8 +1021,11 @@ internal sealed class LazyTensorScope : IDisposable
         EnsureTrainingParametersPrepared(parameters);
         // Signed before compilation, which may rewrite the node list (fusion, DCE).
         ClosureObjectiveGuard<T>.OnCompileTraining(this, parameters, explicitLoss: null);
-        return CompilePlan(
-            () => CompiledTrainingPlan<T>.Compile(this, _engine, parameters, explicitLoss: null));
+        return CompilePlan(() =>
+        {
+            ThrowIfLossNeedsUntracedOp(parameters, explicitLoss: null);
+            return CompiledTrainingPlan<T>.Compile(this, _engine, parameters, explicitLoss: null);
+        });
     }
 
     /// <summary>
@@ -1034,8 +1037,11 @@ internal sealed class LazyTensorScope : IDisposable
         EnsureTrainingParametersPrepared(parameters);
         // Signed before compilation, which may rewrite the node list (fusion, DCE).
         ClosureObjectiveGuard<T>.OnCompileTraining(this, parameters, explicitLoss);
-        return CompilePlan(
-            () => CompiledTrainingPlan<T>.Compile(this, _engine, parameters, explicitLoss));
+        return CompilePlan(() =>
+        {
+            ThrowIfLossNeedsUntracedOp(parameters, explicitLoss);
+            return CompiledTrainingPlan<T>.Compile(this, _engine, parameters, explicitLoss);
+        });
     }
 
     /// <summary>
@@ -1065,6 +1071,113 @@ internal sealed class LazyTensorScope : IDisposable
     /// optimizer retains their live backing arrays. Lazy/off-loss-path parameters are included:
     /// they are valid registered parameters even when this trace does not produce a gradient.
     /// </summary>
+    // Results computed while tracing without a node in the trace, by tensor and by storage (a view shares it). After is
+    // the record order of the last node before the computation: later writes to its inputs did not reach it.
+    private Dictionary<object, List<(string Method, object[] Inputs, long After)>>? _untracedResults;
+
+    /// <summary>Records that <paramref name="output"/> was computed from <paramref name="inputs"/> outside the trace.</summary>
+    internal void NoteUntracedResult(string method, object output, object[] inputs)
+    {
+        var results = _untracedResults ??= new(Autodiff.ReferenceEqualityComparer<object>.Instance);
+        long after = System.Threading.Interlocked.Read(ref s_recordOrder);
+        Note(output);
+        if (output is ISignatureTensor signature && !ReferenceEquals(signature.SignatureStorageIdentity, output))
+            Note(signature.SignatureStorageIdentity);
+
+        void Note(object key)
+        {
+            if (!results.TryGetValue(key, out var notes)) results[key] = notes = new(1);
+            notes.Add((method, inputs, after));
+        }
+    }
+
+    // A plan would keep such a result as it was while tracing, and no gradient would pass through it. That is right for a
+    // constant and wrong when the result depends on a parameter and the loss on the result.
+    private void ThrowIfLossNeedsUntracedOp<T>(Tensor<T>[] parameters, Tensor<T>? explicitLoss)
+    {
+        if (_untracedResults is null) return;
+        var comparer = Autodiff.ReferenceEqualityComparer<object>.Instance;
+        var trained = new HashSet<object>(comparer);
+        foreach (var parameter in parameters)
+        {
+            trained.Add(parameter);
+            if (parameter is ISignatureTensor signature) trained.Add(signature.SignatureStorageIdentity);
+        }
+
+        var producers = new Dictionary<object, List<ISignableLazyNode>>(comparer);
+        var storageWrites = new Dictionary<object, List<ISignableLazyNode>>(comparer);
+        object? loss = explicitLoss;
+        foreach (var node in _nodes)
+        {
+            if (node is not ISignableLazyNode signable) continue;
+            if (!producers.TryGetValue(signable.OutputTensor, out var writers))
+                producers[signable.OutputTensor] = writers = new List<ISignableLazyNode>(1);
+            writers.Add(signable);
+            // A view can predate a write through another alias. The write reaches every later
+            // read of the storage, even when the view itself has no producer in this trace.
+            if (node is LazyNode<T> { WritesInPlace: true } && signable.OutputTensor is ISignatureTensor target)
+            {
+                object storage = target.SignatureStorageIdentity;
+                if (!storageWrites.TryGetValue(storage, out var aliases))
+                    storageWrites[storage] = aliases = new List<ISignableLazyNode>(1);
+                aliases.Add(signable);
+            }
+            if (explicitLoss is null) loss = signable.OutputTensor;
+        }
+
+        // Backwards from the loss; Method names the untraced result nearest to the loss on the way. A value read when only
+        // the nodes up to Before were recorded depends on no write recorded after them. A tensor is looked at again only
+        // when a later read of it is found.
+        var visited = new Dictionary<(IdentityKey Tensor, bool Untraced), long>();
+        var pending = new Stack<(object Tensor, string? Method, long Before)>();
+        if (loss is not null) pending.Push((loss, null, long.MaxValue));
+        while (pending.Count > 0)
+        {
+            var (tensor, method, before) = pending.Pop();
+            object storage = tensor is ISignatureTensor signature ? signature.SignatureStorageIdentity : tensor;
+            var visit = (new IdentityKey(tensor), method is not null);
+            if (visited.TryGetValue(visit, out long seen) && seen >= before) continue;
+            visited[visit] = before;
+            if (method is not null && (trained.Contains(tensor) || trained.Contains(storage)))
+                throw new NotSupportedException(
+                    $"{method} cannot be part of a compiled training step when its input depends on a trained parameter: " +
+                    "the step would keep the result from the time it was compiled, and no gradient would pass through it. " +
+                    "Train without compilation, on a GradientTape.");
+            if (producers.TryGetValue(tensor, out var writers)) Follow(writers);
+            if (storageWrites.TryGetValue(storage, out var writes)) Follow(writes);
+
+            void Follow(List<ISignableLazyNode> sources)
+            {
+                foreach (var producer in sources)
+                {
+                    if (producer.RecordOrder > before) continue;
+                    for (int i = 0; i < producer.SignatureInputCount; i++)
+                        if (producer.GetSignatureInput(i) is { } input) pending.Push((input, method, producer.RecordOrder - 1));
+                }
+            }
+
+            if (_untracedResults.TryGetValue(tensor, out var notes) || _untracedResults.TryGetValue(storage, out notes))
+                foreach (var untraced in notes)
+                {
+                    if (untraced.After > before) continue;
+                    foreach (object input in untraced.Inputs) pending.Push((input, method ?? untraced.Method, untraced.After));
+                }
+        }
+    }
+
+    private readonly struct IdentityKey : IEquatable<IdentityKey>
+    {
+        private readonly object _value;
+
+        internal IdentityKey(object value) => _value = value;
+
+        public bool Equals(IdentityKey other) => ReferenceEquals(_value, other._value);
+
+        public override bool Equals(object? obj) => obj is IdentityKey other && Equals(other);
+
+        public override int GetHashCode() => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(_value);
+    }
+
     private void EnsureTrainingParametersPrepared<T>(Tensor<T>[] parameters)
     {
         if (parameters is null) throw new ArgumentNullException(nameof(parameters));

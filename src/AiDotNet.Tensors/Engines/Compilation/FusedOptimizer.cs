@@ -17,7 +17,7 @@ namespace AiDotNet.Tensors.Engines.Compilation;
 /// All kernels use 4x unrolled AVX2 FMA for maximum throughput (256 bits = 8 floats/cycle).
 /// Scalar fallback for non-AVX hardware and net471.
 /// </summary>
-internal static class FusedOptimizer
+internal static partial class FusedOptimizer
 {
     // ── Element-parallel dispatch (foundation-scale optimizer step) ───────────
     // The per-tensor update kernels below are single SIMD passes over param/grad/
@@ -2542,6 +2542,7 @@ internal static class FusedOptimizer
         float* param, int* indices, float* values, float* accumulator, float* linear, int nnz,
         float lr, float lrPower, float lambda1, float lambda2)
     {
+        if (lr == 0f) return;
         for (int k = 0; k < nnz; k++)
         {
             int idx = indices[k];
@@ -3045,6 +3046,7 @@ internal static class FusedOptimizer
         float* param, float* grad, float* z, float* n, int length,
         float lr, float l1Reg, float l2Reg, float lrPower, float beta = 0f)
     {
+        if (lr == 0f) return;
         int i = 0;
 #if NET5_0_OR_GREATER
         if (Fma.IsSupported && length >= 8)
@@ -3262,7 +3264,8 @@ internal static class FusedOptimizer
         // most stable choice from the paper; we expose it as the default
         // and let users tune via overloads if they need other (p, q).
         float w_t = lr * lr;
-        float c_t = w_t / (weightSum + w_t);
+        // A step with rate 0 has no weight, also when it is the first one and the sum is still 0.
+        float c_t = w_t > 0f ? w_t / (weightSum + w_t) : 0f;
         float oneMinusC = 1f - c_t;
 
         int i = 0;
