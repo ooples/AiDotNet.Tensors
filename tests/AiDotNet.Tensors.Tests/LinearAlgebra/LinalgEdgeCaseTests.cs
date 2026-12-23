@@ -195,6 +195,20 @@ public class LinalgEdgeCaseTests
     }
 
     [Fact]
+    public void Lstsq_RetriesWhenBackSubstitutionOverflowsDespiteFiniteOperands()
+    {
+        const double v = 1e-110;
+        var a = Values(new[] { 3, 2 }, v, 1, 0, v, 0, 0);
+        var b = Values(new[] { 3 }, 0, 0, v);
+        using var tape = new GradientTape<double>();
+        var x = Linalg.Lstsq(a, b, driver: "gels").Solution;
+        var loss = Engine.ReduceSum(Engine.TensorMultiply(x, Values(new[] { 2 }, v, 0)));
+        var da = tape.ComputeGradients(loss, new[] { a })[a].ReadFlattened().ToArray();
+        AssertClose(new[] { 0.0, 0, 0, 0, 1, -1 },
+            new[] { da[0], da[1], da[2], da[3], da[4] / 1e220, da[5] / 1e110 }, 1e-13);
+    }
+
+    [Fact]
     public void Lstsq_RepresentableGradientsDoNotRequireARepresentableInverseSquare()
     {
         var a = Values(new[] { 2, 1 }, 1e-200, 0);
@@ -224,6 +238,17 @@ public class LinalgEdgeCaseTests
     }
 
     [Fact]
+    public void CG_CancellationDoesNotHideAnUnconvergedFloatGradient()
+    {
+        const float r = 1.1920929e-7f;
+        var a = new Tensor<float>(new[] { 1f, -1 + r, -1 + r, 1 }, new[] { 2, 2 });
+        var b = new Tensor<float>(new[] { 1f, 1 + r }, new[] { 2 });
+        using var tape = new GradientTape<float>();
+        var loss = Engine.ReduceSum(Linalg.CG(a, b, maxIter: 1));
+        Assert.Throws<InvalidOperationException>(() => tape.ComputeGradients(loss, new[] { b }));
+    }
+
+    [Fact]
     public void IterativeSolvers_ReturnIncompleteIteratesButRejectTheirExactSolveGradients()
     {
         var a = Values(new[] { 2, 2 }, 1, 0, 0, 2);
@@ -242,6 +267,19 @@ public class LinalgEdgeCaseTests
             var error = Assert.Throws<InvalidOperationException>(() => tape.ComputeGradients(loss, new[] { b }));
             Assert.Contains("did not converge", error.Message);
         }
+    }
+
+    [Fact]
+    public void MatrixExp_BalancingPreservesAnIndependentTinyDirection()
+    {
+        double h = Math.Pow(2, 1023);
+        var x = Values(new[] { 3, 3 }, -750, 1 / h, 0, h, -750, 0, 0, 0, 0);
+        using var tape = new GradientTape<double>();
+        var weights = Values(new[] { 3, 3 }, 0, 0, 0, 2, 0, 0, 0, 0, 1e-307);
+        var loss = Engine.ReduceSum(Engine.TensorMultiply(weights, Linalg.MatrixExp(x)));
+        var gradient = tape.ComputeGradients(loss, new[] { x })[x].ReadFlattened().ToArray();
+        Assert.Equal(1.0, gradient[1] / 5.652170046067444e289, 10);
+        Assert.Equal(1.0, gradient[8] / 1e-307, 11);
     }
 
     [Fact]

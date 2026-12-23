@@ -64,6 +64,10 @@ internal static class HouseholderEigen
         }
 
         double scale = largest > LargestScale ? largest / LargestScale : largest < SmallestScale ? largest / SmallestScale : 1.0;
+        // A tridiagonal matrix needs no Householder updates. Leave room for the
+        // QL shifts, but avoid erasing a tiny block before QL can split it off.
+        if (scale > 1 && largest <= double.MaxValue / 8 && !CanNormalize(a, scale) && IsTridiagonal(a, n))
+            scale = 1;
         if (scale != 1.0)
         {
             Divide(a, scale);
@@ -101,6 +105,14 @@ internal static class HouseholderEigen
         // Reflector k acts on rows k+1..n-1 and is stored below the subdiagonal of column k.
         ApplyReflectors(a, n, 1, tau, n - 2, vectors, n, n);
         return (d, vectors);
+    }
+
+    private static bool IsTridiagonal(double[] a, int n)
+    {
+        for (int j = 0; j < n - 2; j++)
+            for (int i = j + 2; i < n; i++)
+                if (a[j * n + i] != 0) return false;
+        return true;
     }
 
     // Use QL if normalization would erase entries or lose precision in the subnormal range.

@@ -169,7 +169,16 @@ internal static class LeastSquares
         double[] rhs = m >= n ? right : left;
         // The second solve can produce a factor of size 1/sigma^2 even when
         // the product with the residual (or projected gradient) is finite.
-        if ((Array.Exists(qr, Extreme) || Array.Exists(rhs, Extreme))
+        // Back substitution can amplify even moderate entries in an ill-conditioned
+        // triangle. Keep the original right side available for an extended-range retry.
+        bool wide = Array.Exists(qr, Extreme) || Array.Exists(rhs, Extreme);
+        double[] factor = wide ? rhs : (double[])rhs.Clone();
+        if (!wide)
+        {
+            SolveUpper(qr, stride, k, factor, k, columns, transpose: false);
+            wide = !Array.TrueForAll(factor, Finite);
+        }
+        if (wide
             && Array.TrueForAll(qr, Finite) && Array.TrueForAll(left, Finite) && Array.TrueForAll(right, Finite)
             && Array.TrueForAll(w, Finite) && Array.TrueForAll(x, Finite))
         {
@@ -198,7 +207,9 @@ internal static class LeastSquares
             return (ga, w);
         }
 
-        SolveUpper(qr, stride, k, rhs, k, columns, transpose: false);
+        if (ReferenceEquals(factor, rhs)) SolveUpper(qr, stride, k, factor, k, columns, transpose: false);
+        if (m >= n) right = factor;
+        else left = factor;
         Multiply(m, n, columns, left, 0, m, false, right, 0, n, true, ga, 0, m);
         SubtractProduct(m, n, columns, w, 0, m, x, 0, n, true, ga, 0, m);
         return (ga, w);

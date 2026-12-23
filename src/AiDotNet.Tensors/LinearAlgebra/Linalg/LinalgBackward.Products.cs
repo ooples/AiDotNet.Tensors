@@ -184,20 +184,15 @@ internal static partial class LinalgBackward
         double epsilon = typeof(T) == typeof(float) ? LinalgScalars.FloatEpsilon : LinalgScalars.DoubleEpsilon;
         for (int i = 0; i < n; i++)
         {
-            double sum = 0, magnitude = 0;
+            double sum = 0;
             for (int j = 0; j < n; j++)
-            {
-                double term = a[i * n + j] * x[j];
-                sum += term;
-                magnitude += Math.Abs(term);
-            }
-            // Account for rounding the double iterate to T and evaluating the dot product.
-            double rounding = (epsilon + n * LinalgScalars.DoubleEpsilon) * magnitude;
-            double error = Math.Max(0, Math.Abs(sum - b[i]) - rounding);
-            residual = Decompositions.DenseKernels.Hypot(residual, error);
+                sum += a[i * n + j] * x[j];
+            residual = Decompositions.DenseKernels.Hypot(residual, sum - b[i]);
             norm = Decompositions.DenseKernels.Hypot(norm, b[i]);
         }
-        if (!(residual <= tolerance * norm) || double.IsInfinity(residual))
+        // Allow rounding to the output precision relative to b. Measuring against
+        // the individual terms of Ax would hide large residuals after cancellation.
+        if (!(residual <= Math.Max(tolerance, 8 * epsilon) * norm) || double.IsInfinity(residual))
             throw new InvalidOperationException("The iterative solver did not converge. Increase maxIter before differentiating the solution.");
     }
 }

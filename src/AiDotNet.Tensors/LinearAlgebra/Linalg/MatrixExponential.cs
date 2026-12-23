@@ -99,13 +99,35 @@ internal static class MatrixExponential
             // D^-1 E D may itself overflow. Choose the common scale in exponent space
             // before applying the similarity, and undo it only after balanced squaring.
             double limit = Math.Log(LargestEntry, 2.0);
+            int lower = int.MinValue, upper = int.MaxValue;
             for (int k = 0; k < direction.Length; k++)
             {
                 double size = Math.Abs(direction[k]);
                 if (size == 0 || double.IsInfinity(size) || double.IsNaN(size)) continue;
                 int similarity = balance is null ? 0 : balance[k / n] - balance[k % n];
-                if (similarity != 0 || size > LargestEntry)
-                    directionPower = Math.Max(directionPower, similarity + (int)Math.Ceiling(Math.Log(size, 2.0) - limit));
+                double log = Math.Log(size, 2.0) + similarity;
+                lower = Math.Max(lower, (int)Math.Ceiling(log - limit));
+                upper = Math.Min(upper, (int)Math.Floor(log) - squarings + 1000);
+            }
+            directionPower = Math.Max(lower, Math.Min(0, upper));
+            if (lower > upper)
+            {
+                // No single scale preserves the whole direction. The derivative is
+                // linear, so compute the smaller entries at their own scale.
+                var small = new double[direction.Length];
+                var large = (double[])direction.Clone();
+                for (int k = 0; k < direction.Length; k++)
+                {
+                    int similarity = balance is null ? 0 : balance[k / n] - balance[k % n];
+                    if (direction[k] != 0 && Math.Log(Math.Abs(direction[k]), 2.0) + similarity - squarings - lower < -1000)
+                    {
+                        small[k] = direction[k];
+                        large[k] = 0;
+                    }
+                }
+                var first = ComputeCore(a, n, large, balance);
+                var second = ComputeCore(a, n, small, balance);
+                return (first.Value, Sum(first.Derivative!, 1.0, second.Derivative!, 1.0));
             }
             double[] e = balance is null
                 ? Shifted(direction, -directionPower - squarings)

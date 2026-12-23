@@ -188,8 +188,10 @@ public class EighAccuracyTests
         Assert.Equal(1.0, values[1] / large, 14);
     }
 
-    [Fact]
-    public void Double_NonzeroCouplings_DoNotEraseSmallEigenvaluesDuringNormalization()
+    [Theory]
+    [InlineData(1e100)]
+    [InlineData(1e300)]
+    public void Double_NonzeroCouplings_DoNotEraseSmallEigenvaluesDuringNormalization(double large)
     {
         const int n = 48;
         var a = new double[n * n];
@@ -198,10 +200,10 @@ public class EighAccuracyTests
             a[i * n + i] = 2e-250;
             a[i * n + i + 1] = a[(i + 1) * n + i] = 1e-270;
         }
-        a[n * n - 1] = 1e100;
+        a[n * n - 1] = large;
         double[] values = Linalg.Eigh(FromValues(n, a)).Eigenvalues.GetDataArray();
         for (int i = 0; i < n - 1; i++) Assert.Equal(1.0, values[i] / 2e-250, 13);
-        Assert.Equal(1.0, values[n - 1] / 1e100, 13);
+        Assert.Equal(1.0, values[n - 1] / large, 13);
     }
 
     [Fact]
