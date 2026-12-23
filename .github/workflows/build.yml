@@ -4,6 +4,9 @@ on:
   # Pull requests and pushes run this workflow through ci.yml, so each push is one CI run with one cancel
   # point.
   workflow_call:
+  # A maintainer can verify the exact release-please branch before tagging it.
+  # The publish job only runs on a push to master.
+  workflow_dispatch:
 
 concurrency:
   # Pull-request runs share a group per ref; any other run (a push to main, a schedule) gets its own, so main
@@ -92,6 +95,12 @@ jobs:
         dotnet build src/AiDotNet.Tensors.Onnx/AiDotNet.Tensors.Onnx.csproj --configuration Release --no-restore --framework net462
         dotnet build src/AiDotNet.Tensors.Onnx/AiDotNet.Tensors.Onnx.csproj --configuration Release --no-restore --framework netstandard2.0
         dotnet build tests/AiDotNet.Tensors.Tests/AiDotNet.Tensors.Tests.csproj --configuration Release --no-restore --framework net462
+
+    - name: Verify the package against the published API baseline
+      if: github.event_name == 'workflow_dispatch'
+      run: |
+        dotnet build src/AiDotNet.Tensors/AiDotNet.Tensors.csproj --configuration Release --no-restore --framework net8.0
+        dotnet pack src/AiDotNet.Tensors/AiDotNet.Tensors.csproj --configuration Release --no-build --output "${{ runner.temp }}/package-check"
 
     - name: Setup .NET 5 runtime (netstandard2.0 smoke)
       uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
