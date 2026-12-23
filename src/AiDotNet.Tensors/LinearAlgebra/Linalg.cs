@@ -57,6 +57,10 @@ public static partial class Linalg
     /// eigenvectors throws when two eigenvalues are equal up to rounding, because their vectors are then not determined
     /// by the input; for close eigenvalues the gradient grows with the inverse of their distance. The eigenvalues alone
     /// always have a gradient.
+    /// <para>
+    /// Computed on the CPU, also with a GPU engine. The GPU kernels used before for float matrices stop at a fixed limit, so
+    /// they gave wrong eigenvalues for entries near 1e-5 and smaller.
+    /// </para>
     /// </remarks>
     public static (Tensor<T> Eigenvalues, Tensor<T> Eigenvectors) Eigh<T>(Tensor<T> input, bool upper = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -85,15 +89,7 @@ public static partial class Linalg
     private static (Tensor<T> Eigenvalues, Tensor<T> Eigenvectors) EighCore<T>(Tensor<T> input, bool upper)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        // GPU fast-path. Established backends cover the upper-triangle mode;
-        // the exact direct-PTX 4x4 specialization also has a distinct
-        // lower-authoritative entry point. Unsupported contracts fall back.
-        if (typeof(T) == typeof(float) && AiDotNetEngine.Current.TryGet<DirectGpuTensorEngine>(out var gpu))
-        {
-            var (gW, gV) = gpu.TryGpuEigh((Tensor<float>)(object)input, upper);
-            if (gW is not null && gV is not null)
-                return ((Tensor<T>)(object)gW, (Tensor<T>)(object)gV);
-        }
+        // Not on the GPU: DirectGpuTensorEngine.TryGpuEigh is wrong for matrices of small entries.
         return EighDecomposition.Compute(input, upper);
     }
 
@@ -434,8 +430,13 @@ public static partial class Linalg
         return LdlDecomposition.Solve(ld, pivots, b, upper);
     }
 
-    /// <summary>Singular value decomposition with the method <see cref="SvdMethod.Auto"/> takes, on the GPU where available.</summary>
+    /// <summary>Singular value decomposition with the method <see cref="SvdMethod.Auto"/> takes.</summary>
     /// <remarks>
+    /// <para>
+    /// Computed on the CPU, also with a GPU engine. The GPU kernel for float matrices of 4 x 4, used before, works on A^T A:
+    /// it lost singular values below about a thousandth of the largest, and gave wrong ones for entries near 1e-5 and
+    /// smaller or 1e10 and larger.
+    /// </para>
     /// Gradients flow through U, S and Vh. Going backwards through U or Vh throws where the input does not determine the
     /// vectors: for singular values that are equal up to rounding, for one that is zero when the vectors on the longer
     /// side of the matrix are used, and for the vectors that <paramref name="fullMatrices"/> adds. S always has a gradient.
@@ -470,12 +471,7 @@ public static partial class Linalg
     private static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) SvdCore<T>(Tensor<T> input, bool fullMatrices)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        if (typeof(T) == typeof(float) && AiDotNetEngine.Current.TryGet<DirectGpuTensorEngine>(out var gpu))
-        {
-            var (u, s, vh) = gpu.TryGpuSvdReduced((Tensor<float>)(object)input, fullMatrices);
-            if (u is not null && s is not null && vh is not null)
-                return ((Tensor<T>)(object)u, (Tensor<T>)(object)s, (Tensor<T>)(object)vh);
-        }
+        // Not on the GPU: DirectGpuTensorEngine.TryGpuSvdReduced is wrong for matrices of small, large or very unequal entries.
         return SvdWrapper.Full(input, fullMatrices);
     }
 
@@ -521,6 +517,13 @@ public static partial class Linalg
     }
 
     /// <summary>Singular values only.</summary>
+    /// <remarks>
+    /// <para>
+    /// Computed on the CPU, also with a GPU engine. The GPU kernel for float matrices of 4 x 4, used before, works on A^T A:
+    /// it lost singular values below about a thousandth of the largest, and gave wrong ones for entries near 1e-5 and
+    /// smaller or 1e10 and larger.
+    /// </para>
+    /// </remarks>
     public static Tensor<T> SvdVals<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
@@ -546,11 +549,7 @@ public static partial class Linalg
     private static Tensor<T> SvdValsCore<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        if (typeof(T) == typeof(float) && AiDotNetEngine.Current.TryGet<DirectGpuTensorEngine>(out var gpu))
-        {
-            var (_, singularValues, _) = gpu.TryGpuSvdReduced((Tensor<float>)(object)input, fullMatrices: false);
-            if (singularValues is not null) return (Tensor<T>)(object)singularValues;
-        }
+        // Not on the GPU, as SvdCore.
         return SvdWrapper.ValuesOnly(input);
     }
 

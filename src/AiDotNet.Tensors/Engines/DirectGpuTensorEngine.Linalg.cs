@@ -372,7 +372,10 @@ public partial class DirectGpuTensorEngine
     // are released via DisposeAfterQueuedUse(backend) in finally so queued
     // kernels never race with immediate device-memory frees.
 
-    /// <summary>GPU-accelerated symmetric eigendecomposition.</summary>
+    /// <summary>
+    /// GPU-accelerated symmetric eigendecomposition. Linalg.Eigh does not use it: the kernels stop when the entries off the
+    /// diagonal are below a fixed 1e-7, so a matrix of entries near 1e-5 or smaller gets wrong eigenvalues.
+    /// </summary>
     internal (Tensor<float>? Eigenvalues, Tensor<float>? Eigenvectors) TryGpuEigh(
         Tensor<float> input, bool upper)
     {
@@ -431,7 +434,10 @@ public partial class DirectGpuTensorEngine
         }
     }
 
-    /// <summary>GPU exact-shape reduced SVD through the optional extended solver backend.</summary>
+    /// <summary>
+    /// GPU exact-shape reduced SVD through the optional extended solver backend. Linalg.Svd does not use it: the kernels work
+    /// on A^T A with fixed limits, which loses small singular values and is wrong for small and large entries.
+    /// </summary>
     internal (Tensor<float>? U, Tensor<float>? S, Tensor<float>? Vh) TryGpuSvdReduced(
         Tensor<float> input,
         bool fullMatrices)
