@@ -8,7 +8,8 @@ public interface IRfftMagnitudeEngine
     /// <summary>Unnormalized real FFT magnitude along the last axis: sqrt(real²+imaginary²+epsilon).</summary>
     /// <remarks>The output keeps leading dimensions and has last dimension floor(N/2)+1.
     /// Windowing is explicit caller work. This operation records its analytic real-input gradient.
-    /// GPU support is capability checked; unsupported storage or geometry never causes a host fallback.</remarks>
+    /// GPU support is capability checked; unsupported storage or geometry never causes a host fallback.
+    /// There is no double kernel, so a GPU engine computes <c>double</c> on the CPU.</remarks>
     /// <param name="input">Real input with at least one dimension and a positive last dimension.</param>
     /// <param name="epsilon">Finite nonnegative magnitude regularizer. At zero epsilon, derivatives at a zero spectrum
     /// retain the undefined IEEE behavior of the corresponding square-root composition.</param>
