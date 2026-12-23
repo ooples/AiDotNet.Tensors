@@ -25,6 +25,19 @@ public class EighAccuracyTests
     }
 
     [Theory]
+    [InlineData(1e-318)]
+    [InlineData(1e-312)]
+    public void SubnormalBlock_RetainsOrthonormalEigenvectors(double tiny)
+    {
+        var a = FromValues(3, new[] { 1.0, 0, 0, 0, 2 * tiny, tiny, 0, tiny, 2 * tiny });
+        var (values, vectors) = Linalg.Eigh(a);
+        Assert.True(values[0] < values[1]);
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j <= i; j++)
+                Assert.Equal(i == j ? 1.0 : 0.0, Enumerable.Range(0, 3).Sum(k => vectors[k, i] * vectors[k, j]), 13);
+    }
+
+    [Theory]
     [InlineData(48)]
     [InlineData(96)]
     public void TinyIndependentBlock_StraddlesTheDivideAndConquerSplit(int n)

@@ -311,6 +311,14 @@ internal static class HouseholderEigen
                         break;
                     }
 
+                    if (r < 2.2250738585072014e-308)
+                    {
+                        // A subnormal radius lacks the precision to normalize a rotation.
+                        // Keep the original radius in e, and form its direction at a safe scale.
+                        f *= 1e300;
+                        g *= 1e300;
+                        r = Hypot(f, g);
+                    }
                     s = f / r;
                     c = g / r;
                     g = d[i + 1] - p;
