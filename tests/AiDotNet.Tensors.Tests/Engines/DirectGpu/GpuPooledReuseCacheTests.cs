@@ -166,6 +166,61 @@ public sealed class GpuPooledReuseCacheTests
         finally { AutoTensorCache.Clear(); }
     }
 
+    private static void ConfigureBf16Store(string dir) => WeightRegistry.Configure(new GpuOffloadOptions
+    {
+        StreamingBackingStorePath = dir,
+        StreamingPoolMaxResidentBytes = 1024L * 1024,
+        StreamingStoreDtype = StreamingStoreDtype.Bf16,
+    });
+
+    private static Tensor<float> RegisteredBf16Weight()
+    {
+        var weight = new Tensor<float>(new[] { 8, 5 });
+        for (int i = 0; i < weight.Length; i++) weight.SetFlat(i, (i % 9 - 4) / 16f);
+        weight.Lifetime = WeightLifetime.Streaming;
+        WeightRegistry.RegisterWeight(weight);
+        return weight;
+    }
+
+    private static float[] ReRegisterWithNewValuesAfterAReset(Tensor<float> weight, string dir)
+    {
+        _ = weight.ToArray(); // registering dropped the host array: read it back while the store still exists
+        WeightRegistry.UnregisterWeight(weight);
+        WeightRegistry.Reset();
+        ConfigureBf16Store(dir);
+        var next = new float[weight.Length];
+        for (int i = 0; i < next.Length; i++) next[i] = (i % 7 - 3) / 8f; // exact in bf16
+        weight.CopyFromArray(next);
+        WeightRegistry.RegisterWeight(weight);
+        return next;
+    }
+
+    [Fact]
+    public void Bf16Weight_RegisteredAgainAfterAReset_HasANewHandleAndTheNewValues()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"aidotnet-bf16-reuse-{Guid.NewGuid():N}");
+        try
+        {
+            WeightRegistry.SetStreamingExecutionTraining(false);
+            ConfigureBf16Store(dir);
+            var weight = RegisteredBf16Weight();
+            long handle = weight.StreamingPoolHandle;
+            Assert.True(handle >= 0);
+
+            var next = ReRegisterWithNewValuesAfterAReset(weight, dir);
+
+            Assert.True(WeightRegistry.HasBf16Store(weight), "The weight has no bf16 store, so the GPU test would not reach the copy.");
+            Assert.NotEqual(handle, weight.StreamingPoolHandle);
+            Assert.Equal(next, weight.ToArray());
+        }
+        finally
+        {
+            WeightRegistry.SetStreamingExecutionTraining(null);
+            WeightRegistry.Reset();
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
     [SkippableFact]
     public void Bf16Weight_RegisteredAgainAfterAReset_IsNotServedStale()
     {
@@ -173,31 +228,17 @@ public sealed class GpuPooledReuseCacheTests
         var gpu = (DirectGpuTensorEngine)AiDotNetEngine.Current;
         Skip.IfNot(gpu.GetBackend() is IBf16WidenBackend { CanWidenBf16: true }, "The device has no bf16 widening.");
         var dir = Path.Combine(Path.GetTempPath(), $"aidotnet-bf16-reuse-{Guid.NewGuid():N}");
-        void Configure() => WeightRegistry.Configure(new GpuOffloadOptions
-        {
-            StreamingBackingStorePath = dir,
-            StreamingPoolMaxResidentBytes = 1024L * 1024,
-            StreamingStoreDtype = StreamingStoreDtype.Bf16,
-        });
         try
         {
             WeightRegistry.SetStreamingExecutionTraining(false);
-            Configure();
+            ConfigureBf16Store(dir);
             var x = new Tensor<float>(new[] { 3, 8 }, new Vector<float>(Values(24, 1)));
-            var weight = new Tensor<float>(new[] { 8, 5 });
-            for (int i = 0; i < weight.Length; i++) weight.SetFlat(i, (i % 9 - 4) / 16f);
-            weight.Lifetime = WeightLifetime.Streaming;
-            WeightRegistry.RegisterWeight(weight);
+            var weight = RegisteredBf16Weight();
             _ = gpu.FusedLinear(x, weight, null, FusedActivationType.None).ToArray();
             Assert.NotNull(gpu.Bf16DeviceCopyOf(weight));
 
-            WeightRegistry.UnregisterWeight(weight);
-            WeightRegistry.Reset();
-            Configure();
-            var next = new float[weight.Length];
-            for (int i = 0; i < next.Length; i++) next[i] = (i % 7 - 3) / 8f; // exact in bf16
-            weight.CopyFromArray(next);
-            WeightRegistry.RegisterWeight(weight);
+            var next = ReRegisterWithNewValuesAfterAReset(weight, dir);
+            Assert.NotNull(gpu.Bf16DeviceCopyOf(weight)); // the old copy is still there to be matched by mistake
 
             var fresh = new Tensor<float>(new[] { 8, 5 }, new Vector<float>(next));
             var expected = new CpuEngine().FusedLinear(x, fresh, null, FusedActivationType.None).ToArray();
