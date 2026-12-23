@@ -1253,6 +1253,130 @@ __device__ __forceinline__ double pp_block_sum(double v, double* warpSums)
     return v;
 }
 
+// ---- Clip of each gradient on its own -----------------------------------------------------------------------
+// Over the MT_CHUNK gradient table, whose chunks run through the tensors in order: the chunks of the tensor that chunk c
+// belongs to start at c - chunkStart[c] / MT_CHUNK. Finite tests read the exponent bits (see clip_scale_from_sum_squares).
+
+// partials[c] = the sum of squares of chunk c, as multi_tensor_sum_squares takes it.
+extern ""C"" __global__ __launch_bounds__(256) void multi_tensor_chunk_sum_squares(
+    const unsigned long long* __restrict__ ptrs, const int* __restrict__ sizes, const int* __restrict__ chunkTensor,
+    const int* __restrict__ chunkStart, int totalChunks, double* __restrict__ partials)
+{
+    __shared__ double warpSums[8];
+    for (int c = blockIdx.x; c < totalChunks; c += gridDim.x)
+    {
+        int t = chunkTensor[c], start = chunkStart[c];
+        int end = min(start + MT_CHUNK, sizes[t]);
+        const float* p = (const float*)ptrs[t];
+        double v = 0.0;
+        int i = start;
+        if ((ptrs[t] & 15ULL) == 0)
+        {
+            int nvec = (end - start) >> 2;
+            const float4* p4 = (const float4*)(p + start);
+            for (int k = threadIdx.x; k < nvec; k += blockDim.x)
+            {
+                float4 x = p4[k];
+                float s = x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
+                // A float sum past the float range is redone in double.
+                v += (__float_as_int(s) & 0x7f800000) != 0x7f800000 ? (double)s
+                    : (double)x.x * (double)x.x + (double)x.y * (double)x.y + (double)x.z * (double)x.z + (double)x.w * (double)x.w;
+            }
+            i = start + (nvec << 2);
+        }
+        for (i += threadIdx.x; i < end; i += blockDim.x) v += (double)p[i] * (double)p[i];
+        v = pp_block_sum(v, warpSums);
+        if (threadIdx.x == 0) partials[c] = v;
+    }
+}
+
+// scales[t] = limit / max(norm of tensor t, limit), and 1 for a norm that is not finite.
+extern ""C"" __global__ __launch_bounds__(256) void multi_tensor_clip_scales(
+    const int* __restrict__ sizes, const int* __restrict__ chunkTensor, const int* __restrict__ chunkStart, int totalChunks,
+    const double* __restrict__ partials, double limit, float* __restrict__ scales)
+{
+    __shared__ double warpSums[8];
+    for (int c = blockIdx.x; c < totalChunks; c += gridDim.x)
+    {
+        if (chunkStart[c] != 0) continue;
+        int t = chunkTensor[c];
+        int end = c + (sizes[t] - 1) / MT_CHUNK + 1;
+        double v = 0.0;
+        for (int k = c + (int)threadIdx.x; k < end; k += blockDim.x) v += partials[k];
+        v = pp_block_sum(v, warpSums);
+        if (threadIdx.x == 0)
+        {
+            double norm = sqrt(v);
+            bool finite = (__double_as_longlong(norm) & 0x7ff0000000000000LL) != 0x7ff0000000000000LL;
+            scales[t] = finite && norm > limit ? (float)(limit / norm) : 1.0f;
+        }
+    }
+}
+
+// Every element of tensor t multiplied by scales[t]; a tensor whose scale is 1 is not touched.
+extern ""C"" __global__ __launch_bounds__(256) void multi_tensor_scale_each(
+    const unsigned long long* __restrict__ ptrs, const int* __restrict__ sizes, const int* __restrict__ chunkTensor,
+    const int* __restrict__ chunkStart, int totalChunks, const float* __restrict__ scales)
+{
+    for (int c = blockIdx.x; c < totalChunks; c += gridDim.x)
+    {
+        int t = chunkTensor[c], start = chunkStart[c];
+        float s = scales[t];
+        if (s == 1.0f) continue;
+        int end = min(start + MT_CHUNK, sizes[t]);
+        float* p = (float*)ptrs[t];
+        int i = start;
+        if ((ptrs[t] & 15ULL) == 0)
+        {
+            int nvec = (end - start) >> 2;
+            float4* p4 = (float4*)(p + start);
+            for (int k = threadIdx.x; k < nvec; k += blockDim.x)
+            {
+                float4 x = p4[k];
+                x.x *= s; x.y *= s; x.z *= s; x.w *= s;
+                p4[k] = x;
+            }
+            i = start + (nvec << 2);
+        }
+        for (i += threadIdx.x; i < end; i += blockDim.x) p[i] *= s;
+    }
+}
+
+__device__ __forceinline__ float mt_clip_element(float x, float limit)
+{
+    unsigned int magnitude = __float_as_uint(x) & 0x7fffffffu;
+    if (magnitude >= 0x7f800000u) return x;
+    return x > limit ? limit : (x < -limit ? -limit : x);
+}
+
+// Every finite element limited to [-limit, limit].
+extern ""C"" __global__ __launch_bounds__(256) void multi_tensor_clip_elements(
+    const unsigned long long* __restrict__ ptrs, const int* __restrict__ sizes, const int* __restrict__ chunkTensor,
+    const int* __restrict__ chunkStart, int totalChunks, float limit)
+{
+    for (int c = blockIdx.x; c < totalChunks; c += gridDim.x)
+    {
+        int t = chunkTensor[c], start = chunkStart[c];
+        int end = min(start + MT_CHUNK, sizes[t]);
+        float* p = (float*)ptrs[t];
+        int i = start;
+        if ((ptrs[t] & 15ULL) == 0)
+        {
+            int nvec = (end - start) >> 2;
+            float4* p4 = (float4*)(p + start);
+            for (int k = threadIdx.x; k < nvec; k += blockDim.x)
+            {
+                float4 x = p4[k];
+                x.x = mt_clip_element(x.x, limit); x.y = mt_clip_element(x.y, limit);
+                x.z = mt_clip_element(x.z, limit); x.w = mt_clip_element(x.w, limit);
+                p4[k] = x;
+            }
+            i = start + (nvec << 2);
+        }
+        for (i += threadIdx.x; i < end; i += blockDim.x) p[i] = mt_clip_element(p[i], limit);
+    }
+}
+
 // Elements per ping-pong chunk (CudaBackend.PingPongChunk must match): one 16-byte load of each operand per thread.
 #define PP_CHUNK 1024
 
@@ -1397,6 +1521,10 @@ extern ""C"" __global__ __launch_bounds__(256) void sgd_pingpong_update(
             "clip_scale_from_sum_squares",
             "multi_tensor_scale_by_device_scalar",
             "sgd_pingpong_update",
+            "multi_tensor_chunk_sum_squares",
+            "multi_tensor_clip_scales",
+            "multi_tensor_scale_each",
+            "multi_tensor_clip_elements",
             "adam_bf16_update",
             "adamw_bf16_update",
             "rmsprop_update",

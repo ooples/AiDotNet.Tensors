@@ -49,7 +49,14 @@ internal static class FusedOptimizerCheckpointSerializer
         for (int i = 0; i < checkpoint.Parameters.Length; i++)
             WriteParameter(writer, checkpoint.Parameters[i]);
         // The byte after the parameters names what follows: 0 nothing, 1 a float plan's L-BFGS history, 2 a double plan's
-        // coupled-optimizer state. A reader from before 2 existed rejects it, and payloads without it are unchanged.
+        // coupled-optimizer state, 3 the clip of each gradient on its own, followed by another such byte. A reader from
+        // before 2 or 3 existed rejects it, and payloads without them are unchanged.
+        if (checkpoint.GradientClipKind != GradientClipKind.None)
+        {
+            writer.Write(GradientClipPresent);
+            writer.Write((int)checkpoint.GradientClipKind);
+            writer.Write(checkpoint.GradientClipLimit);
+        }
         if (checkpoint.DoublePlan is { } doublePlan) WriteDoublePlanState(writer, doublePlan);
         else WriteLbfgsHistory(writer, checkpoint.LbfgsHistory);
     }
@@ -133,6 +140,17 @@ internal static class FusedOptimizerCheckpointSerializer
         if (hasEnrollmentMetadata)
         {
             byte present = reader.ReadByte();
+            if (present == GradientClipPresent)
+            {
+                checkpoint.GradientClipKind = (GradientClipKind)reader.ReadInt32();
+                checkpoint.GradientClipLimit = reader.ReadDouble();
+                if (checkpoint.GradientClipKind != GradientClipKind.NormPerTensor && checkpoint.GradientClipKind != GradientClipKind.Value)
+                    throw new InvalidDataException($"Unknown gradient clip {(int)checkpoint.GradientClipKind}.");
+                double limit = checkpoint.GradientClipLimit;
+                if (double.IsNaN(limit) || double.IsInfinity(limit) || limit <= 0)
+                    throw new InvalidDataException("The gradient clip limit must be positive and finite.");
+                present = reader.ReadByte();
+            }
             if (present == DoublePlanStatePresent) checkpoint.DoublePlan = ReadDoublePlanState(reader, checkpoint, expectedTotalElements);
             else checkpoint.LbfgsHistory = ReadLbfgsHistory(reader, present, checkpoint, expectedTotalElements);
         }
@@ -274,6 +292,9 @@ internal static class FusedOptimizerCheckpointSerializer
     }
 
     private const byte DoublePlanStatePresent = 2;
+
+    // The byte ahead of a gradient clip's kind and limit.
+    private const byte GradientClipPresent = 3;
 
     private static void ValidateDoublePlanState(FusedOptimizerCheckpoint checkpoint, FusedDoublePlanState state)
     {

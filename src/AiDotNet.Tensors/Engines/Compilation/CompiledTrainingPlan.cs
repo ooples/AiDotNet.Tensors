@@ -26,7 +26,7 @@ namespace AiDotNet.Tensors.Engines.Compilation;
 ///
 /// This REPLACES the GradientTape for compiled workloads.
 /// </summary>
-internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>, ICompiledTrainingPlanIntrospection<T>, ICompiledTrainingPlanStreamedState, ICompiledTrainingPlanRegularizationOrder, ICompiledTrainingPlanGradientNorm, IPingPongOwner, INonFiniteGradientPolicyTarget
+internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>, ICompiledTrainingPlanIntrospection<T>, ICompiledTrainingPlanStreamedState, ICompiledTrainingPlanRegularizationOrder, ICompiledTrainingPlanGradientNorm, IPingPongOwner, INonFiniteGradientPolicyTarget, ICompiledTrainingPlanGradientClip
 {
     // Phase G.4: mutable so EnableFrozenWeightOptimizations() can swap in
     // a rebuilt forward-action array using allowCachedB=true.
@@ -752,6 +752,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         _clipSumSq = null;
         _clipTmp = null;
         _clipSquares = null;
+        ReleaseEachClipScratch();
         _finitenessDeferred = false;
         _finitenessReadback?.Dispose();
         _finitenessReadback = null;
@@ -1414,6 +1415,10 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         public double ClipNorm { get; set; }
         /// <summary>The non-finite policy the captured clip applies.</summary>
         public Engines.Gpu.NonFiniteGradientPolicy ClipPolicy { get; set; }
+
+        // ---- clip of each gradient on its own, captured after it (SetGradientClip) ----
+        public GradientClipKind EachClipKind { get; set; }
+        public double EachClipLimit { get; set; }
 
         // ---- ping-pong (null PingPong: the update runs in place in one graph) ----
         /// <summary>Each parameter's second weight buffer; the parity-1 graph reads the weights from these.</summary>
@@ -3977,6 +3982,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     {
         if (_capturedOptimizer is { } captured
             && (!_l2Regularization.Equals(0f) || !captured.ClipNorm.Equals(_maxGradNorm)
+                || captured.EachClipKind != _gradientClipKind || !captured.EachClipLimit.Equals(_gradientClipLimit)
                 || (_maxGradNorm > 0.0 && captured.ClipPolicy != _nonFiniteGradientPolicy)))
             InvalidateCapturedStepGraph();
     }
@@ -4105,6 +4111,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         _parameterAcceptedUpdates = (long[])source._parameterAcceptedUpdates.Clone();
         SyncCapturedOptimizerStep();
         _maxGradNorm = source._maxGradNorm;
+        _gradientClipKind = source._gradientClipKind;
+        _gradientClipLimit = source._gradientClipLimit;
         _nonFiniteGradientPolicy = source._nonFiniteGradientPolicy;
         RetireCapturedOptimizerIfIneligible();
         target.Scalars.HypergradientAdjustment = src.Scalars.HypergradientAdjustment;
@@ -4206,6 +4214,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         var activeGradients = ActiveOptimizerGradients();
         if (_maxGradNorm > 0.0 && !TryClipGradientsGlobalL2Gpu(activeGradients, _maxGradNorm))
             ClipGradientsGlobalL2(activeGradients, _maxGradNorm);
+        ClipEachGradient(activeGradients);
         if (afterClip) ApplyL2Regularization();
     }
 
@@ -9252,6 +9261,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             // raises from a host read of the norm record.
             double clipNorm = _maxGradNorm;
             var clipPolicy = _nonFiniteGradientPolicy;
+            var eachClipKind = _gradientClipKind;
+            double eachClipLimit = _gradientClipLimit;
             if ((optType != OptimizerType.SGD && optType != OptimizerType.Adam && optType != OptimizerType.AdamW)
                 || paramCount == 0 || !_l2Regularization.Equals(0f))
                 return null;
@@ -9271,6 +9282,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             if (clipNorm > 0.0 && (typeof(T) != typeof(float) || clipNorm > float.MaxValue
                     || clipPolicy == Engines.Gpu.NonFiniteGradientPolicy.Error))
                 return null;
+            if (eachClipKind != GradientClipKind.None && typeof(T) != typeof(float)) return null;
             ThrowIfDeviceOptimizerBufferReleased(gpuParam, gpuM, gpuV, "the update graph was captured");
             ResolveAuthoritativeGpuGradients(gpuParam, gpuBackends, gpuGrad, gradArrays, gradOffsets, stagedGrads);
             var capParams = new List<Engines.DirectGpu.IGpuBuffer>(paramCount);
@@ -9295,7 +9307,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             }
             // The ping-pong update prepares its own tables (PrepareSgdPingPong), not the gradient table the clip reads.
             // (Not under a label gate: the ping-pong launch takes its own finiteness reduction.)
-            var pingPong = !adam && clipNorm <= 0.0 && labelGate is null ? TryAllocatePingPongBuffers(capParams, capSizes, owner) : null;
+            var pingPong = !adam && clipNorm <= 0.0 && eachClipKind == GradientClipKind.None && labelGate is null ? TryAllocatePingPongBuffers(capParams, capSizes, owner) : null;
             // The eager clip's kernels (TryClipGradientsGlobalL2Gpu) over the step I/O's own gradient table and scratch,
             // minus its host bookkeeping: the captured update's guard measures the clipped gradients, which are
             // non-finite exactly when the originals were unless the policy zeroed their non-finite elements (then the
@@ -9304,6 +9316,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             {
                 if (labelGate is not null) io.CaptureUpdateGate(labelGate);
                 if (clipNorm > 0.0) io.CaptureGlobalNormClip((float)clipNorm, clipPolicy);
+                if (eachClipKind != GradientClipKind.None) io.CaptureGradientClip(eachClipKind, eachClipLimit);
                 if (adam) io.CaptureAdamUpdate(optType == OptimizerType.AdamW, capParams, capGrads, capM, capV, capSizes, b1, b2, epsVal, wd);
                 else if (pingPong is not null) io.CaptureSgdPingPongUpdate(0, (float)wd);
                 else io.CaptureSgdUpdate(capParams, capGrads, capSizes, (float)wd);
@@ -9312,6 +9325,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             captured.ActiveIndices = capIndices;
             captured.ClipNorm = clipNorm;
             captured.ClipPolicy = clipPolicy;
+            captured.EachClipKind = eachClipKind;
+            captured.EachClipLimit = eachClipLimit;
             captured.Prepare = io =>
             {
                 if (pingPong is not null)
@@ -9338,6 +9353,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 var capOffsets = adam ? capIndices.Select(p => _parameterAcceptedUpdates[p] - _optimizerStep).ToArray() : null;
                 io.PrepareOptimizer(capParams, capGrads, adam ? capM : null, adam ? capV : null, capSizes, capOffsets);
                 if (clipNorm > 0.0) io.PrepareGlobalNormClip();
+                if (eachClipKind == GradientClipKind.NormPerTensor) io.PrepareTensorNormClip();
             };
             // Binds every parameter to buffer set `set` (0: the plan's own, 1: the ping-pong second buffers) as the
             // authoritative copy everywhere it is looked up; `from` is the set the persistent weight cache names now.
@@ -10660,6 +10676,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             Int8MomentBlockSize = rt.Int8MomentBlockSize,
             Int8MinQuantizedLength = rt.Int8MinQuantizedLength,
             MaxGradNorm = _maxGradNorm,
+            GradientClipKind = _gradientClipKind,
+            GradientClipLimit = _gradientClipLimit,
             Extras = CloneFusedOptimizerExtras(rt.Extras),
             Schedules = schedules,
             ParamToGroup = rt.ParamToGroup is null ? null : (int[])rt.ParamToGroup.Clone(),
@@ -10727,6 +10745,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         var previousBlockSize = _int8MomentBlockSize;
         var previousMinQuantizedLength = _int8MinQuantizedLength;
         var previousMaxGradNorm = _maxGradNorm;
+        var previousClipKind = _gradientClipKind;
+        double previousClipLimit = _gradientClipLimit;
         try
         {
             RestoreFusedOptimizerCheckpointCore(checkpoint, liveSchedules);
@@ -10748,6 +10768,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 _int8MomentBlockSize = previousBlockSize;
                 _int8MinQuantizedLength = previousMinQuantizedLength;
                 _maxGradNorm = previousMaxGradNorm;
+                _gradientClipKind = previousClipKind;
+                _gradientClipLimit = previousClipLimit;
             }
 
             // A defined-but-unsupported optimizer keeps its NotSupportedException contract; anything else is a
@@ -10802,6 +10824,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         _int8MomentBlockSize = checkpoint.Int8MomentBlockSize;
         _int8MinQuantizedLength = checkpoint.Int8MinQuantizedLength;
         _maxGradNorm = checkpoint.MaxGradNorm;
+        _gradientClipKind = checkpoint.GradientClipKind;
+        _gradientClipLimit = checkpoint.GradientClipLimit;
         RetireCapturedOptimizerIfIneligible();
 
         var schedules = new LrSchedule[checkpoint.Schedules.Length];

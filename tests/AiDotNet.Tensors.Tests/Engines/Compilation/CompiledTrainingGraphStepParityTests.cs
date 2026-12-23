@@ -113,6 +113,7 @@ public class CompiledTrainingGraphStepParityTests : IDisposable
         public double CapturedClipNorm = double.NaN;   // the clip bound the final graph's update applies (NaN: none captured)
         public AiDotNet.Tensors.Engines.Gpu.NonFiniteGradientPolicy? CapturedClipPolicy;   // ... and its non-finite policy
         public AiDotNet.Tensors.Engines.Gpu.NonFiniteGradientPolicy? ClipPolicyBeforeSwitch;   // the graph's policy at policyFromStep
+        public GradientClipKind CapturedEachClip;   // the clip of each gradient on its own the final graph applies
         public bool UpdateCapturedBeforeClip;   // ... at the step before clipOnFromStep
         public int CheckpointStep;   // the step count an optimizer checkpoint (export / save) records
         public bool ReplayedParityGraphs;   // two step graphs alternated (the ping-pong SGD update)
@@ -128,7 +129,7 @@ public class CompiledTrainingGraphStepParityTests : IDisposable
         public bool ReleasedIntermediatePending;   // a forward intermediate held a download from a released buffer at retirement   // the loss gradient's device buffer was zeroed between replays
     }
 
-    private static Run Train(DirectGpuTensorEngine gpu, bool capture, bool failCapture = false, bool composedMse = false, bool failInsideCapture = false, bool releasedInputBinding = false, bool retireGraphBeforeLastRead = false, bool releasedIntermediateDownload = false, bool droppedTargetBinding = false, int nonFiniteStep = -1, double maxGradNorm = 0, int clipOffFromStep = int.MaxValue, LrSchedule? schedule = null, OptimizerType optimizer = OptimizerType.Adam, int clipOnFromStep = int.MaxValue, bool pingPong = true, int feedEvery = 1, int feedTargetEvery = 0, bool poisonSkippedStaging = false, bool clobberLossGradient = false, bool residentInputs = false, int outsideAt = -1, bool deviceFeedOddSteps = false, AiDotNet.Tensors.Engines.Gpu.NonFiniteGradientPolicy? clipPolicy = null, int policyFromStep = int.MaxValue, AiDotNet.Tensors.Engines.Gpu.NonFiniteGradientPolicy policyThen = AiDotNet.Tensors.Engines.Gpu.NonFiniteGradientPolicy.LeaveUnscaled)
+    private static Run Train(DirectGpuTensorEngine gpu, bool capture, bool failCapture = false, bool composedMse = false, bool failInsideCapture = false, bool releasedInputBinding = false, bool retireGraphBeforeLastRead = false, bool releasedIntermediateDownload = false, bool droppedTargetBinding = false, int nonFiniteStep = -1, double maxGradNorm = 0, int clipOffFromStep = int.MaxValue, LrSchedule? schedule = null, OptimizerType optimizer = OptimizerType.Adam, int clipOnFromStep = int.MaxValue, bool pingPong = true, int feedEvery = 1, int feedTargetEvery = 0, bool poisonSkippedStaging = false, bool clobberLossGradient = false, bool residentInputs = false, int outsideAt = -1, bool deviceFeedOddSteps = false, AiDotNet.Tensors.Engines.Gpu.NonFiniteGradientPolicy? clipPolicy = null, int policyFromStep = int.MaxValue, AiDotNet.Tensors.Engines.Gpu.NonFiniteGradientPolicy policyThen = AiDotNet.Tensors.Engines.Gpu.NonFiniteGradientPolicy.LeaveUnscaled, GradientClipKind eachClip = GradientClipKind.None, double eachClipLimit = 0, int eachClipFromStep = 0)
     {
         var x = Rand([Batch, Inputs], 1, 1f);
         var y = Rand([Batch, Outputs], 2, 1f);
@@ -205,6 +206,7 @@ public class CompiledTrainingGraphStepParityTests : IDisposable
                     if (s % targetEvery == 0) FeedTarget(y, s);
                 }
                 if (s == clipOffFromStep) plan.SetMaxGradNorm(0);
+                if (s == eachClipFromStep) concrete.SetGradientClip(eachClip, eachClipLimit);
                 if (s == policyFromStep)
                 {
                     run.ClipPolicyBeforeSwitch = CapturedClipPolicy(concrete);
@@ -329,6 +331,8 @@ public class CompiledTrainingGraphStepParityTests : IDisposable
             run.UpdateCapturedInGraph = capturedOptimizer is not null;
             if (capturedOptimizer is not null)
                 run.CapturedClipNorm = (double)capturedOptimizer.GetType().GetProperty("ClipNorm")!.GetValue(capturedOptimizer)!;
+            if (capturedOptimizer is not null)
+                run.CapturedEachClip = (GradientClipKind)capturedOptimizer.GetType().GetProperty("EachClipKind")!.GetValue(capturedOptimizer)!;
             run.CapturedClipPolicy = CapturedClipPolicy(concrete);
             run.ReplayedParityGraphs = concrete.ReplaysParityGraphs;
             run.InputCopiesSkipped = concrete.StepIoInputCopiesSkipped;
@@ -1655,6 +1659,55 @@ public class CompiledTrainingGraphStepParityTests : IDisposable
                 $"this model's gradient norm {Norm(unclipped.LastGradients):G4} is too small for a 0.05 clip to show");
             Assert.True(Norm(captured.LastGradients) <= 0.05 * (1 + 1e-4),
                 $"the replayed step's gradients were not clipped: norm {Norm(captured.LastGradients):G6}");
+            for (int p = 0; p < eager.LastGradients.Length; p++)
+                for (int i = 0; i < eager.LastGradients[p].Length; i++)
+                    Assert.True(Math.Abs(eager.LastGradients[p][i] - captured.LastGradients[p][i]) <= 1e-6f,
+                        $"grad {p}[{i}]: captured {captured.LastGradients[p][i]} != eager {eager.LastGradients[p][i]}");
+            for (int s = 0; s < Steps; s++)
+                Assert.True(Math.Abs(eager.Losses[s] - captured.Losses[s]) <= 1e-5 * Math.Max(1, Math.Abs(eager.Losses[s])),
+                    $"step {s}: captured loss {captured.Losses[s]:G6} != eager {eager.Losses[s]:G6}");
+            for (int p = 0; p < eager.FinalWeights.Length; p++)
+                for (int i = 0; i < eager.FinalWeights[p].Length; i++)
+                    Assert.True(Math.Abs(eager.FinalWeights[p][i] - captured.FinalWeights[p][i]) <= 1e-5f,
+                        $"param {p}[{i}]: captured {captured.FinalWeights[p][i]} != eager {eager.FinalWeights[p][i]}");
+        }
+    }
+
+    /// <summary>
+    /// A clip of each gradient on its own runs inside the step graph with the update, from the start or switched on after
+    /// a graph without it was captured, and trains like the uncaptured step.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(OptimizerType.Adam, GradientClipKind.NormPerTensor, 0.02, 0, 0)]
+    [InlineData(OptimizerType.AdamW, GradientClipKind.Value, 0.002, 0, 0)]
+    [InlineData(OptimizerType.SGD, GradientClipKind.NormPerTensor, 0.02, 0, 0)]
+    [InlineData(OptimizerType.SGD, GradientClipKind.Value, 0.002, 0, 0)]
+    [InlineData(OptimizerType.Adam, GradientClipKind.NormPerTensor, 0.02, 0.05, 0)]
+    [InlineData(OptimizerType.Adam, GradientClipKind.NormPerTensor, 0.02, 0, 6)]
+    [InlineData(OptimizerType.SGD, GradientClipKind.Value, 0.002, 0, 6)]
+    [InlineData(OptimizerType.Adam, GradientClipKind.NormPerTensor, 1e6, 0, 0)]
+    public void A_clip_of_each_gradient_is_captured_with_the_update_and_trains_like_the_eager_step(OptimizerType optimizer,
+        GradientClipKind kind, double limit, double globalNorm, int fromStep)
+    {
+        Skip.IfNot(TryGpu(out var gpu) && gpu is not null, "GPU backend did not resolve.");
+        using (gpu)
+        {
+            AiDotNetEngine.Current = gpu;
+            Skip.IfNot(gpu.GetBackend() is AiDotNet.Tensors.Engines.DirectGpu.CUDA.CudaBackend,
+                "Whole-step graph capture is CUDA-only.");
+            Skip.If(Environment.GetEnvironmentVariable("AIDOTNET_CUDA_GRAPH_STEP") == "0",
+                "Graph capture is disabled for this process.");
+
+            var eager = Train(gpu, capture: false, optimizer: optimizer, maxGradNorm: globalNorm, eachClip: kind, eachClipLimit: limit, eachClipFromStep: fromStep);
+            var captured = Train(gpu, capture: true, optimizer: optimizer, maxGradNorm: globalNorm, eachClip: kind, eachClipLimit: limit, eachClipFromStep: fromStep);
+            Assert.True(captured.ReplayedAGraph, "the captured plan is not replaying a graph after warm-up");
+            Assert.True(captured.UpdateCapturedInGraph, "a clipped plan's update was left out of the step graph");
+            Assert.Equal(kind, captured.CapturedEachClip);
+            double Size(float[] g) => kind == GradientClipKind.Value ? g.Max(v => Math.Abs((double)v)) : Math.Sqrt(g.Sum(v => (double)v * v));
+            Assert.All(captured.LastGradients, g => Assert.True(Size(g) <= limit * (1 + 1e-5), $"a gradient was not clipped: {Size(g):G6}"));
+            if (limit < 1)
+                Assert.True(Train(gpu, capture: false, optimizer: optimizer).LastGradients.Any(g => Size(g) > limit * 1.5),
+                    "this model's gradients are too small for the clip to show");
             for (int p = 0; p < eager.LastGradients.Length; p++)
                 for (int i = 0; i < eager.LastGradients[p].Length; i++)
                     Assert.True(Math.Abs(eager.LastGradients[p][i] - captured.LastGradients[p][i]) <= 1e-6f,

@@ -108,6 +108,8 @@ public sealed partial class CudaBackend
         private MultiTensorTable? _gradientTable;   // private to this graph (see PrepareOptimizer)
         // The captured clip's own record, coefficient, reduction partials and ticket (PrepareGlobalNormClip).
         private IGpuBuffer? _clipRecord, _clipScale, _clipPartials, _clipTicket;
+        private IGpuBuffer? _tensorNormPartials, _tensorClipScales;   // PrepareTensorNormClip
+        private bool _tensorNormCaptured;
         private bool _clipCaptured;   // a captured graph's clip launch reads these buffers' addresses
         private MultiTensorTable? _adamTable;
         private IGpuBuffer? _acceptedOffsets; // optional private int64 per-parameter offsets; no all-zero allocation
@@ -446,6 +448,37 @@ public sealed partial class CudaBackend
                 policy == Gpu.NonFiniteGradientPolicy.ZeroNonFinite);
         }
 
+        public void PrepareTensorNormClip()
+        {
+            if (_gradientTable is not { } table)
+                throw new InvalidOperationException("PrepareOptimizer was not called before PrepareTensorNormClip.");
+            using var _ = _backend.PushContext();
+            int partials = 2 * table.TotalChunks, scales = table.Sizes.Length;
+            if (_tensorNormPartials is { } p && p.Size >= partials && _tensorClipScales is { } s && s.Size >= scales) return;
+            // A captured graph writes the old buffers: they must outlive it.
+            if (_tensorNormCaptured)
+                throw new InvalidOperationException(
+                    "The per-tensor clip was already captured with smaller scratch; capture the step again with a new step I/O.");
+            _backend.GrowTo(ref _tensorNormPartials, partials);
+            _backend.GrowTo(ref _tensorClipScales, scales);
+        }
+
+        public void CaptureGradientClip(Compilation.GradientClipKind kind, double limit)
+        {
+            if (_gradientTable is not { } table)
+                throw new InvalidOperationException("PrepareOptimizer was not called before the capture.");
+            if (kind == Compilation.GradientClipKind.Value)
+            {
+                _backend.LaunchElementClip(table, (float)limit);
+                return;
+            }
+            if (kind != Compilation.GradientClipKind.NormPerTensor) throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unknown gradient clip.");
+            if (_tensorNormPartials is null || _tensorClipScales is null)
+                throw new InvalidOperationException("PrepareTensorNormClip was not called before the capture.");
+            _tensorNormCaptured = true;
+            _backend.LaunchTensorNormClip(table, _tensorNormPartials, _tensorClipScales, limit);
+        }
+
         public void Flush()
         {
             using var _ = _backend.PushContext();
@@ -558,6 +591,8 @@ public sealed partial class CudaBackend
             _clipScale?.Dispose();
             _clipPartials?.Dispose();
             _clipTicket?.Dispose();
+            _tensorNormPartials?.Dispose();
+            _tensorClipScales?.Dispose();
             DisposePingPong();
             ReleasePageLocked();
             _state?.Dispose();
