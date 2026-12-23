@@ -17,9 +17,9 @@ namespace AiDotNet.Tensors.Tests.LinearAlgebra;
 /// </summary>
 public class LinalgMissingGradientTests
 {
-    private sealed record Case(string Method, Func<Tensor<double>, Tensor<double>, Tensor<double>> Call, bool Second = false);
+    private sealed record Case(string Method, Func<Tensor<double>, Tensor<double>, Tensor<double>> Call);
 
-    // x is a symmetric positive definite 4x4 matrix and y a 4x2 matrix; Second: y takes part too.
+    // x is a symmetric positive definite 4x4 matrix and y a 4x2 matrix.
     private static readonly Case[] Cases =
     {
         new("LdlFactor", (x, y) => Linalg.LdlFactor(x).LD),
@@ -41,9 +41,6 @@ public class LinalgMissingGradientTests
 
     public static IEnumerable<object[]> Indices => Enumerable.Range(0, Cases.Length).Select(i => new object[] { i });
 
-    public static IEnumerable<object[]> IndicesWithTwoInputs
-        => Enumerable.Range(0, Cases.Length).Where(i => Cases[i].Second).Select(i => new object[] { i });
-
     [Fact]
     public void EveryPublicMethod_IsCovered()
     {
@@ -57,9 +54,22 @@ public class LinalgMissingGradientTests
         => AssertThrows(index, Spd(), Constant(4, 2), (x, y) => x);
 
     [Theory]
-    [MemberData(nameof(IndicesWithTwoInputs))]
-    public void TrainedSecondInput_Throws(int index)
-        => AssertThrows(index, Spd(), Constant(4, 2), (x, y) => y);
+    [InlineData(true)]
+    [InlineData(false)]
+    public void LstsqResiduals_ThrowForEitherTrainedInput(bool trainMatrix)
+    {
+        // Only a matrix with more rows than columns has residuals.
+        var engine = AiDotNetEngine.Current;
+        var a = engine.TensorSlice(Spd(), new[] { 0, 0 }, new[] { 4, 2 });
+        var b = engine.TensorSlice(Spd(), new[] { 0, 2 }, new[] { 4, 2 });
+        var trained = trainMatrix ? a : b;
+        using var tape = new GradientTape<double>();
+        var residuals = Linalg.Lstsq(a, b).Residuals;
+        Assert.Equal(2, residuals.Length);
+        var loss = Sum(residuals);
+        var error = Assert.Throws<NotSupportedException>(() => tape.ComputeGradients(loss, new[] { trained }));
+        Assert.StartsWith("Linalg.Lstsq has no gradient", error.Message, StringComparison.Ordinal);
+    }
 
     private static void AssertThrows(
         int index, Tensor<double> x, Tensor<double> y, Func<Tensor<double>, Tensor<double>, Tensor<double>> trained)
