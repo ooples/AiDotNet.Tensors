@@ -21632,7 +21632,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     Tensor<T> IEngine.DropoutBackward<T>(Tensor<T> gradOutput, Tensor<T> mask, double dropoutRate)
     {
         using var __gpuOp = EnterGpuOp();
-        if (!TryGetBackend(out var backend))
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>() || !TryGetBackend(out var backend))
             return base.DropoutBackward(gradOutput, mask, dropoutRate);
 
         using var gradOutBuffer = GetOrAllocateBuffer(backend, gradOutput);

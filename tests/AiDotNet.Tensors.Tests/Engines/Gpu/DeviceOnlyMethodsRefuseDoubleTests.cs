@@ -19,7 +19,7 @@ public sealed class DeviceOnlyMethodsRefuseDoubleTests
         // An override of a CPU method returns the CPU result for double; only methods without one must refuse.
         .Where(m => m.GetBaseDefinition().DeclaringType == typeof(DirectGpuTensorEngine))
         .Where(m => m.Name.Contains("Gpu"))
-        .Where(m => m.GetParameters().Select(p => p.ParameterType).Append(m.ReturnType).Any(MentionsTheElementType))
+        .Where(m => m.GetParameters().Select(p => p.ParameterType).Concat(new[] { m.ReturnType }).Any(MentionsTheElementType))
         .OrderBy(m => m.Name, StringComparer.Ordinal)
         .ToList();
 

@@ -626,7 +626,7 @@ public partial class CpuEngine
         // Under create-graph the gradient must itself be differentiable: differentiate the scan written as recorded ops.
         if (BackwardFunctions<T>.CreatesGraph && XLstmScanBackwardCreateGraph<T>(gradOutput, inputs, engine, grads, numHeads))
             return;
-        if (engine.TryGet<DirectGpuTensorEngine>(out var gpu))
+        if (typeof(T) != typeof(double) && engine.TryGet<DirectGpuTensorEngine>(out var gpu))
         {
             gpu.XLstmDeviceBackward(gradOutput, inputs, numHeads, grads);
             return;

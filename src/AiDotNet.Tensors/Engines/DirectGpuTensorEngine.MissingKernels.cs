@@ -5659,6 +5659,7 @@ public partial class DirectGpuTensorEngine
     {
         if (x is null) throw new ArgumentNullException(nameof(x));
         if (y is null) throw new ArgumentNullException(nameof(y));
+        if (x.Rank != 1 || y.Rank != 1) return base.TensorMeshgrid(x, y); // which reads them flattened
         Tensor<T>[] grids = TensorMeshgrid([x, y], "xy");
         return (grids[0], grids[1]);
     }

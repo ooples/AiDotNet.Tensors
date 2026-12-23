@@ -463,9 +463,20 @@ internal static partial class SimdGemm
         System.Threading.Interlocked.Increment(ref s_versionEntriesCreated);
         // Writers store the element and then read the count, without a fence of their own. A writer that read the old
         // count may still have its store buffered; this makes it visible before the caller reads the contents.
-        Helpers.ProcessWideBarrier.Flush();
+        FlushWriteBuffersOfAllThreads();
         entry.Published = true;
     }
+
+    // It interrupts all cores, which only the first caching of an array pays; the hot writing side needs no fence then.
+#if NETFRAMEWORK
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "FlushProcessWriteBuffers")]
+    private static extern void FlushWriteBuffersOfAllThreads();
+#elif NET5_0_OR_GREATER
+    private static void FlushWriteBuffersOfAllThreads() => System.Threading.Interlocked.MemoryBarrierProcessWide();
+#else
+    // .NET Standard 2.0 has none; its hot side fences instead (VectorBase.NoteDerivedCacheWrite).
+    private static void FlushWriteBuffersOfAllThreads() => System.Threading.Interlocked.MemoryBarrier();
+#endif
 
     // Derived weight forms built (packed B, int8 packs, transposed conv kernels, row sums): a cache miss each. Tests and
     // benchmarks read it to check that a weight is re-derived once per update and not on every call.

@@ -22,7 +22,8 @@ public partial class DirectGpuTensorEngine
                 inputs[j].Shape[2] != (j < 3 ? m : numHeads))
                 throw new ArgumentException("Incompatible xLSTM projection or gate shape.");
         // The base method records graph metadata only; replay dispatches back to this device implementation.
-        if (GraphMode.IsActive)
+        // There is no double kernel, so the CPU engine computes that.
+        if (GraphMode.IsActive || typeof(T) == typeof(double))
             return base.XLstmScanForward(qProj, kProj, vProj, iGate, fGate, oGate, numHeads);
         if (!TryGetBackend(out var backend))
             throw new NotSupportedException("DirectGpuTensorEngine xLSTM requires an available GPU backend.");

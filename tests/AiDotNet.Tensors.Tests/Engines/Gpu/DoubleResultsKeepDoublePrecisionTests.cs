@@ -125,6 +125,9 @@ public sealed class DoubleResultsKeepDoublePrecisionTests
     private static Tensor<double> Boxes() =>
         new(new[] { 0.1, 0.1, 1.1, 1.1, 0.2, 0.1, 1.2, 1.1, 2.1, 2.1, 3.1, 3.1, 0.1, 2.2, 1.1, 3.2 }, new[] { 4, 4 });
 
+    // Unseeded draws. Two CPU calls can still agree: a clock tick seeds the first, and a short permutation repeats by chance.
+    private static readonly HashSet<string> RandomMethods = new(StringComparer.Ordinal) { "ImportanceSampling", "TensorRandperm" };
+
     // One shape per tensor argument, the last repeating. Large enough that the engine would choose the GPU for them.
     private static readonly int[][][] LargeShapes =
     {
@@ -171,7 +174,7 @@ public sealed class DoubleResultsKeepDoublePrecisionTests
             foreach (var factory in Factories(method))
             {
                 if (!TryCall(cpu, method, factory, persistent: false, out var expected, out _) || expected.Count == 0) continue;
-                bool random = !TryCall(cpu, method, factory, persistent: false, out var again, out _)
+                bool random = RandomMethods.Contains(method.Name) || !TryCall(cpu, method, factory, persistent: false, out var again, out _)
                     || Difference(expected, again) != 0;
                 foreach (bool persistent in new[] { false, true })
                 {
