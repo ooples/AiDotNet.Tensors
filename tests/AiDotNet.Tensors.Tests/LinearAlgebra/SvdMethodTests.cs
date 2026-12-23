@@ -107,14 +107,14 @@ public class SvdMethodTests
     }
 
     [Theory]
-    [InlineData(64, 64)]
-    [InlineData(65, 65)]
-    [InlineData(200, 64)]
-    [InlineData(65, 200)]
-    public void Auto_IsJacobiUpTo64AndDivideAndConquerAbove(int m, int n)
+    [InlineData(16, 16)]
+    [InlineData(17, 17)]
+    [InlineData(200, 16)]
+    [InlineData(17, 200)]
+    public void Auto_IsJacobiUpTo16AndDivideAndConquerAbove(int m, int n)
     {
         var a = Pattern<double>(m, n, 17, 1, 5);
-        var expected = Math.Min(m, n) <= 64 ? SvdMethod.Jacobi : SvdMethod.DivideAndConquer;
+        var expected = Math.Min(m, n) <= 16 ? SvdMethod.Jacobi : SvdMethod.DivideAndConquer;
         Assert.Equal(Linalg.Svd(a, expected).S.GetDataArray(), Linalg.Svd(a, SvdMethod.Auto).S.GetDataArray());
         Assert.Equal(Linalg.Svd(a, expected).U.GetDataArray(), Linalg.Svd(a, SvdMethod.Auto).U.GetDataArray());
     }

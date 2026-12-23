@@ -17,7 +17,7 @@ namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
 internal static class SvdWrapper
 {
     /// <summary>Largest smaller dimension for which <see cref="SvdMethod.Auto"/> takes the Jacobi method.</summary>
-    internal const int JacobiLimit = 64;
+    internal const int JacobiLimit = 16;
 
     internal static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) Full<T>(
         Tensor<T> input, bool fullMatrices, SvdMethod method = SvdMethod.Auto)
