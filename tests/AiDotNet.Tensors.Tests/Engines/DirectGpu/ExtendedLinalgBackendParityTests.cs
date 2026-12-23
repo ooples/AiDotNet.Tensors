@@ -283,8 +283,21 @@ public sealed class ExtendedLinalgBackendParityTests
         using var vhBuf = backend.AllocateBuffer(Batch * k * n);
         lin.LinalgSvdReduced(aBuf, uBuf, sBuf, vhBuf, Batch, m, n);
         AssertClose(s.GetDataArray(), backend.DownloadBuffer(sBuf), $"Svd S {m}x{n}");
-        AssertClose(u.GetDataArray(), backend.DownloadBuffer(uBuf), $"Svd U {m}x{n}");
-        AssertClose(vh.GetDataArray(), backend.DownloadBuffer(vhBuf), $"Svd Vh {m}x{n}");
+
+        // A pair of singular vectors is unique up to one common sign: where U has the other one, Vh must have it as well.
+        float[] cpuU = u.GetDataArray(), gpuU = backend.DownloadBuffer(uBuf), gpuVh = backend.DownloadBuffer(vhBuf);
+        for (int b = 0; b < Batch; b++)
+            for (int c = 0; c < k; c++)
+            {
+                double dot = 0;
+                for (int r = 0; r < m; r++) dot += (double)cpuU[(b * m + r) * k + c] * gpuU[(b * m + r) * k + c];
+                if (dot >= 0) continue;
+                for (int r = 0; r < m; r++) gpuU[(b * m + r) * k + c] *= -1;
+                for (int j = 0; j < n; j++) gpuVh[(b * k + c) * n + j] *= -1;
+            }
+
+        AssertClose(cpuU, gpuU, $"Svd U {m}x{n}");
+        AssertClose(vh.GetDataArray(), gpuVh, $"Svd Vh {m}x{n}");
     }
 
     private static void CheckQr(IDirectGpuBackend backend, IExtendedLinalgBackend lin)
