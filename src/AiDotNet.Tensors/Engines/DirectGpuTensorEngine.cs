@@ -10022,7 +10022,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             catch (NotSupportedException cex) { GpuLaunchProbe.OnFallback("Conv2DInto", cex); AliasDiag($"Conv2DInto-resident FELLBACK in=[{string.Join(",", input._shape)}]: {cex.GetType().Name}: {cex.Message}"); }
         }
 
-        if (TryGetBackend(out var gpuBackend))
+        if (typeof(T) == typeof(float) && TryGetBackend(out var gpuBackend))
         {
             try
             {
@@ -10441,7 +10441,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     {
         using var __gpuOp = EnterGpuOp();
         // Only use GPU flat copy for axis=0 concat (leading axis — data is contiguous)
-        if (axis == 0 && TryGetBackend(out var gpuBackend) && tensors.Length == 2)
+        if (typeof(T) == typeof(float) && axis == 0 && tensors.Length == 2 && TryGetBackend(out var gpuBackend))
         {
             try
             {
@@ -10471,8 +10471,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     {
         using var __gpuOp = EnterGpuOp();
         // Only use GPU fast path for standard 2D transpose (axes == [1, 0])
-        bool isStandardTranspose = input.Rank == 2 && axes.Length == 2 && axes[0] == 1 && axes[1] == 0;
-        if (isStandardTranspose && TryGetBackend(out var gpuBackend))
+        bool isStandardTranspose = input.Rank == 2 && (axes.Length == 0 || (axes.Length == 2 && axes[0] == 1 && axes[1] == 0));
+        if (typeof(T) == typeof(float) && isStandardTranspose && TryGetBackend(out var gpuBackend))
         {
             try
             {

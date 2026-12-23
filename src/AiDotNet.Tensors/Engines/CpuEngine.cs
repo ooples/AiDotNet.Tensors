@@ -43927,7 +43927,9 @@ public partial class CpuEngine : ITensorLevelEngine
 
         if (DifferentiableOps.IsTapeActiveForThread<T>())
         {
-            Tensor<T>[] outputs = TensorMeshgrid(new[] { x, y }, "xy");
+            // The general method takes vectors only; the loop below reads any input flattened.
+            Tensor<T>[] outputs = TensorMeshgrid(
+                new[] { x.Rank == 1 ? x : Reshape(x, [x.Length]), y.Rank == 1 ? y : Reshape(y, [y.Length]) }, "xy");
             return (outputs[0], outputs[1]);
         }
 
