@@ -7,6 +7,9 @@ using AiDotNet.Tensors.LinearAlgebra.Decompositions;
 using AiDotNet.Tensors.LinearAlgebra.Solvers;
 using AiDotNet.Tensors.Helpers;
 
+// RS0026: the overloads that take an SvdMethod differ from the others in that required parameter, so no call is ambiguous.
+#pragma warning disable RS0026
+
 namespace AiDotNet.Tensors.LinearAlgebra;
 
 /// <summary>

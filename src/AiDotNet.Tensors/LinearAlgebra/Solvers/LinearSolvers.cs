@@ -175,8 +175,8 @@ internal static class LinearSolvers
             ? CopyPrefix(a._shape, rank - 2)
             : new[] { 1 };
         var info = new Tensor<int>(infoShape);
-        using var luDataLease = lu.LeaseArray();
-        var luData = luDataLease.Array;
+        using var luDataLease = lu.LeaseReadMemory();
+        var luData = ReadOnlyKernelArray.Of(luDataLease.Memory);
         using var iDataLease = info.LeaseArray();
         var iData = iDataLease.Array;
         for (int bi = 0; bi < batch; bi++)

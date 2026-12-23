@@ -59,7 +59,7 @@ public static partial class Linalg
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         result = null;
-        if (AiDotNetEngine.Current is not CpuEngine cpu) return false;
+        if (!AiDotNetEngine.Current.TryGet<CpuEngine>(out var cpu)) return false;
         var inputs = new[] { input, mean };
         if (seed is int given)
             return cpu.TryRecordCompiledOp("Linalg.SvdLowRank", inputs, e => LowRankPacked(e, input, q, niter, mean, given), out result, inInferenceTrace: true);

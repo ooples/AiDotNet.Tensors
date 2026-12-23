@@ -18,7 +18,7 @@ public static partial class Linalg
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         result = null;
-        return AiDotNetEngine.Current is CpuEngine engine
+        return AiDotNetEngine.Current.TryGet<CpuEngine>(out var engine)
             && engine.TryRecordCompiledOp(method, inputs, call, out result, inInferenceTrace: true);
     }
 
@@ -35,7 +35,7 @@ public static partial class Linalg
     {
         result = null;
         info = null;
-        return AiDotNetEngine.Current is CpuEngine engine
+        return AiDotNetEngine.Current.TryGet<CpuEngine>(out var engine)
             && engine.TryRecordCompiledOp(
                 method, inputs, call, (e, fresh, held) => DirectGpuTensorEngine.CopyResultInto(e, fresh, held),
                 out result, out info, backward, inInferenceTrace: true)

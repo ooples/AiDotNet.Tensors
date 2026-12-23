@@ -526,7 +526,7 @@ internal static class GenericLinalg<T>
     }
 
     /// <summary>1-based index of the first zero on the diagonal of a packed n×n factor, or 0.</summary>
-    internal static int FirstZeroDiagonal(T[] lu, int off, int n)
+    internal static int FirstZeroDiagonal([ReadOnlyOperand] T[] lu, int off, int n)
     {
         for (int k = 0; k < n; k++)
             if (((Real<T>)lu[off + k * n + k]).IsZero) return k + 1;

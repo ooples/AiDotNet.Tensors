@@ -285,7 +285,7 @@ internal static partial class LinalgBackward
     }
 
     // Row i of P A is row order[i] of A.
-    private static int[] RowOrder(int[] pivots, int block, int m, int k)
+    private static int[] RowOrder([ReadOnlyOperand] int[] pivots, int block, int m, int k)
     {
         int[] order = Enumerable.Range(0, m).ToArray();
         for (int i = 0; i < k; i++)
