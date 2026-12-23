@@ -210,7 +210,16 @@ public readonly struct MultiplyOperatorByte : IBinaryOperator<byte, byte>
 {
     public byte Invoke(byte x, byte y) => (byte)(x * y);
 
-#if NET5_0_OR_GREATER
+#if NET8_0_OR_GREATER
+    public Vector128<byte> Invoke(Vector128<byte> x, Vector128<byte> y)
+        => Vector128.Multiply(x, y);
+
+    public Vector256<byte> Invoke(Vector256<byte> x, Vector256<byte> y)
+        => Vector256.Multiply(x, y);
+
+    public Vector512<byte> Invoke(Vector512<byte> x, Vector512<byte> y)
+        => Vector512.Multiply(x, y);
+#elif NET5_0_OR_GREATER
     public Vector128<byte> Invoke(Vector128<byte> x, Vector128<byte> y)
     {
         Span<byte> xValues = stackalloc byte[Vector128<byte>.Count];
@@ -263,7 +272,16 @@ public readonly struct MultiplyOperatorSByte : IBinaryOperator<sbyte, sbyte>
 {
     public sbyte Invoke(sbyte x, sbyte y) => (sbyte)(x * y);
 
-#if NET5_0_OR_GREATER
+#if NET8_0_OR_GREATER
+    public Vector128<sbyte> Invoke(Vector128<sbyte> x, Vector128<sbyte> y)
+        => Vector128.Multiply(x, y);
+
+    public Vector256<sbyte> Invoke(Vector256<sbyte> x, Vector256<sbyte> y)
+        => Vector256.Multiply(x, y);
+
+    public Vector512<sbyte> Invoke(Vector512<sbyte> x, Vector512<sbyte> y)
+        => Vector512.Multiply(x, y);
+#elif NET5_0_OR_GREATER
     public Vector128<sbyte> Invoke(Vector128<sbyte> x, Vector128<sbyte> y)
     {
         Span<sbyte> xValues = stackalloc sbyte[Vector128<sbyte>.Count];

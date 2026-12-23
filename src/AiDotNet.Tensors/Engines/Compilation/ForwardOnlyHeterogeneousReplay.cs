@@ -17,30 +17,57 @@ internal sealed class ForwardOnlyHeterogeneousReplay
     private ForwardOnlyHeterogeneousReplay(ILazyNode[] nodes)
     {
         _nodes = nodes;
-        _actions = nodes.Select(node => node is ICompiledForwardNode dispatch
-            ? dispatch.CompileForwardAction()
-            : throw new NotSupportedException($"No compiled forward dispatch for {node.OpName}.")).ToArray();
+        var actions = new Action<IEngine>[nodes.Length];
+        for (int i = 0; i < nodes.Length; i++)
+        {
+            if (nodes[i] is ICompiledForwardNode dispatch)
+                actions[i] = dispatch.CompileForwardAction();
+            else
+                throw new NotSupportedException($"No compiled forward dispatch for {nodes[i].OpName}.");
+        }
+        _actions = actions;
     }
 
     internal int Count => _actions.Length;
 
     internal static ForwardOnlyHeterogeneousReplay? Create<T>(IReadOnlyList<ILazyNode> nodes)
     {
-        if (nodes.All(node => node is LazyNode<T>)) return null;
-        var bridges = nodes.OfType<ICrossTypeNodeMetadata>().ToArray();
-        if (bridges.Any(bridge => bridge.HasBackward))
+        bool allSameType = true;
+        bool anyBridgeHasBackward = false;
+        for (int i = 0; i < nodes.Count; i++)
         {
-            // Preserve the existing differentiable FP32/FP16 implementation. It is not a general
-            // heterogeneous backward and must not silently accept a double or integer bridge.
-            bool existingFp16 = typeof(T) == typeof(float)
-                && nodes.All(node => node is LazyNode<float> || node is LazyNode<Half>
-                    || node is ICrossTypeNodeMetadata cross
-                    && ((cross.InputElementType == typeof(float) && cross.OutputElementType == typeof(Half))
-                        || (cross.InputElementType == typeof(Half) && cross.OutputElementType == typeof(float))));
+            var node = nodes[i];
+            if (node is not LazyNode<T>) allSameType = false;
+            if (node is ICrossTypeNodeMetadata bridge && bridge.HasBackward)
+                anyBridgeHasBackward = true;
+        }
+        if (allSameType) return null;
+
+        if (anyBridgeHasBackward)
+        {
+            bool existingFp16 = typeof(T) == typeof(float);
+            if (existingFp16)
+            {
+                for (int i = 0; i < nodes.Count; i++)
+                {
+                    var node = nodes[i];
+                    if (node is LazyNode<float> || node is LazyNode<Half>) continue;
+                    if (node is ICrossTypeNodeMetadata cross &&
+                        ((cross.InputElementType == typeof(float) && cross.OutputElementType == typeof(Half)) ||
+                         (cross.InputElementType == typeof(Half) && cross.OutputElementType == typeof(float))))
+                    {
+                        continue;
+                    }
+                    existingFp16 = false;
+                    break;
+                }
+            }
             if (existingFp16) return null;
             throw new NotSupportedException("Differentiable heterogeneous training is supported only by the existing FP32/FP16 path; forward-data cross-type bridges must have no backward.");
         }
-        return new ForwardOnlyHeterogeneousReplay(nodes.ToArray());
+        var copy = new ILazyNode[nodes.Count];
+        for (int i = 0; i < nodes.Count; i++) copy[i] = nodes[i];
+        return new ForwardOnlyHeterogeneousReplay(copy);
     }
 
     internal void AcquireStorage(TensorStorageLeaseSet leases)
@@ -69,12 +96,27 @@ internal sealed class ForwardOnlyHeterogeneousReplay
 
     internal void DetachDeviceBindings(HashSet<DirectGpu.IGpuBuffer> released, HashSet<object> retained)
     {
-        foreach (var tensor in retained.OfType<ITensorStorageLeaseSource>().ToArray()) retained.Add(tensor.StorageIdentity);
-        // A view can share the state tensor's pending download. Detaching that view's backing
-        // would discard the state's current value, so protect every alias by storage identity.
+        List<object>? identities = null;
+        foreach (var item in retained)
+        {
+            if (item is ITensorStorageLeaseSource tensor)
+            {
+                identities ??= new List<object>();
+                identities.Add(tensor.StorageIdentity);
+            }
+        }
+        if (identities != null)
+        {
+            for (int i = 0; i < identities.Count; i++) retained.Add(identities[i]);
+        }
         ProtectDeviceState(retained);
-        var handles = new HashSet<IntPtr>(released.Select(buffer => buffer.Handle).Where(handle => handle != IntPtr.Zero));
-        foreach (ICompiledForwardNode node in _nodes) node.DetachDeviceBindings(released, handles, retained);
+        var handles = new HashSet<IntPtr>();
+        foreach (var buffer in released)
+        {
+            if (buffer.Handle != IntPtr.Zero) handles.Add(buffer.Handle);
+        }
+        for (int i = 0; i < _nodes.Length; i++)
+            ((ICompiledForwardNode)_nodes[i]).DetachDeviceBindings(released, handles, retained);
     }
 
     internal static void ProtectTensor<T>(HashSet<object> keys, Tensor<T> tensor)

@@ -86,14 +86,25 @@ internal sealed partial class CompiledTrainingPlan<T>
 
         internal void WrapBackward(List<Action<IEngine>> actions, List<int[]?> coverage)
         {
+            var seen = new HashSet<int>();
+            var buf = new List<int>();
             for (int i = 0; i < actions.Count; i++)
             {
-                var readers = coverage[i]!.Where(_consumers.ContainsKey).Distinct().ToArray();
-                if (readers.Length == 0) continue;
+                var row = coverage[i];
+                if (row is null || row.Length == 0) continue;
+                seen.Clear();
+                buf.Clear();
+                for (int r = 0; r < row.Length; r++)
+                {
+                    int step = row[r];
+                    if (_consumers.ContainsKey(step) && seen.Add(step)) buf.Add(step);
+                }
+                if (buf.Count == 0) continue;
+                var readers = buf.ToArray();
                 var action = actions[i];
                 actions[i] = engine =>
                 {
-                    foreach (int reader in readers) Refresh(engine, reader);
+                    for (int k = 0; k < readers.Length; k++) Refresh(engine, readers[k]);
                     action(engine);
                 };
             }
@@ -114,10 +125,24 @@ internal sealed partial class CompiledTrainingPlan<T>
         if ((!cpu && !gpu) || typeof(T) != typeof(float)
             || !ReferenceEquals(engine, engine.Unwrap())
             || scope.HostReadOp is not null || ForwardStepObserver is not null || SanitizeForwardBuffers
-            || coverage.Count != backward.Count || coverage.Any(row => row is null)) return null;
-        var actionSteps = Enumerable.Range(0, forwardKinds.Length).Where(i => forwardKinds[i] != ForwardEmit.Skip).ToArray();
-        if (actionSteps.Length != forward.Length) return null;
-        var emitted = new HashSet<int>(actionSteps);
+            || coverage.Count != backward.Count) return null;
+        for (int i = 0; i < coverage.Count; i++)
+            if (coverage[i] is null) return null;
+        int emittedCount = 0;
+        for (int i = 0; i < forwardKinds.Length; i++)
+            if (forwardKinds[i] != ForwardEmit.Skip) emittedCount++;
+        if (emittedCount != forward.Length) return null;
+        var actionSteps = new int[emittedCount];
+        var emitted = new HashSet<int>();
+        int actionIdx = 0;
+        for (int i = 0; i < forwardKinds.Length; i++)
+        {
+            if (forwardKinds[i] != ForwardEmit.Skip)
+            {
+                actionSteps[actionIdx++] = i;
+                emitted.Add(i);
+            }
+        }
         var groups = new Dictionary<object, WeightNormWorkspaceGroup>(ReferenceEqualityComparer<object>.Instance);
         for (int i = 0; i < steps.Count; i++)
         {
@@ -157,12 +182,34 @@ internal sealed partial class CompiledTrainingPlan<T>
         }
         foreach (var tensor in tensors)
             if (groups.TryGetValue(tensor.StorageIdentity, out var group) && !group.Outputs.Contains(tensor)) group.Safe = false;
-        var eligible = groups.Where(pair => pair.Value.Safe && !protectedStorage.Contains(pair.Key))
-            .Select(pair => pair.Value).Where(group => group.Consumers.Count > 0
-                && group.Outputs.All(output => output.HasDeferredHostStorage && !output.IsView && output._storageOffset == 0
-                    && (!gpu || output._gpuBuffer is null))
-                && group.Normalization.Inputs.All(input => !lastWrite.TryGetValue(input.StorageIdentity, out int writer)
-                    || writer < group.FirstStep)).ToArray();
+        var eligibleList = new List<WeightNormWorkspaceGroup>(groups.Count);
+        foreach (var pair in groups)
+        {
+            var group = pair.Value;
+            if (!group.Safe || protectedStorage.Contains(pair.Key) || group.Consumers.Count == 0) continue;
+            bool outputsOk = true;
+            foreach (var output in group.Outputs)
+            {
+                if (!output.HasDeferredHostStorage || output.IsView || output._storageOffset != 0 || (gpu && output._gpuBuffer is not null))
+                {
+                    outputsOk = false;
+                    break;
+                }
+            }
+            if (!outputsOk) continue;
+            bool inputsOk = true;
+            var normInputs = group.Normalization.Inputs;
+            for (int k = 0; k < normInputs.Length; k++)
+            {
+                if (lastWrite.TryGetValue(normInputs[k].StorageIdentity, out int writer) && writer >= group.FirstStep)
+                {
+                    inputsOk = false;
+                    break;
+                }
+            }
+            if (inputsOk) eligibleList.Add(group);
+        }
+        var eligible = eligibleList.ToArray();
         if (gpu && CompiledTrainingDiagnostics.TraceGradientPool)
         {
             AiDotNetEngine.LogDiagnostic($"[WN-WORKSPACE-ELIGIBILITY] groups={groups.Count} safe={groups.Values.Count(group => group.Safe)} protected={groups.Count(pair => protectedStorage.Contains(pair.Key))} deferred={groups.Values.Count(group => group.Outputs.All(output => output.HasDeferredHostStorage))} bound={groups.Values.Count(group => group.Outputs.Any(output => output._gpuBuffer is not null))} eligible={eligible.Length}");
@@ -188,26 +235,69 @@ internal sealed partial class CompiledTrainingPlan<T>
             groupIndex[eligible[i]] = i;
             foreach (int consumer in eligible[i].Consumers) byConsumer[consumer] = eligible[i];
         }
-        // Kernels read by one atomic backward must occupy different banks.
-        foreach (var row in coverage)
+        var readerSet = new HashSet<int>();
+        var readerBuf = new List<int>();
+        for (int rIdx = 0; rIdx < coverage.Count; rIdx++)
         {
-            var readers = row!.Where(byConsumer.ContainsKey).Select(i => groupIndex[byConsumer[i]]).Distinct().ToArray();
-            foreach (int a in readers) foreach (int b in readers) if (a != b) eligible[a].Conflicts.Add(b);
+            var row = coverage[rIdx];
+            if (row is null || row.Length == 0) continue;
+            readerSet.Clear();
+            readerBuf.Clear();
+            for (int k = 0; k < row.Length; k++)
+            {
+                if (byConsumer.TryGetValue(row[k], out var g))
+                {
+                    int idx = groupIndex[g];
+                    if (readerSet.Add(idx)) readerBuf.Add(idx);
+                }
+            }
+            for (int a = 0; a < readerBuf.Count; a++)
+            {
+                var conflicts = eligible[readerBuf[a]].Conflicts;
+                for (int b = 0; b < readerBuf.Count; b++)
+                    if (a != b) conflicts.Add(readerBuf[b]);
+            }
         }
+        var order = new int[eligible.Length];
+        for (int i = 0; i < order.Length; i++) order[i] = i;
+        Array.Sort(order, (a, b) => eligible[b].Normalization.OutputBuffer.Length.CompareTo(eligible[a].Normalization.OutputBuffer.Length));
+
         var capacities = new List<int>(); var colored = new HashSet<int>();
-        foreach (int index in Enumerable.Range(0, eligible.Length).OrderByDescending(i => eligible[i].Normalization.OutputBuffer.Length))
+        for (int oi = 0; oi < order.Length; oi++)
         {
+            int index = order[oi];
             var group = eligible[index]; int color = 0;
-            while (group.Conflicts.Any(other => colored.Contains(other) && eligible[other].Color == color)) color++;
+            while (true)
+            {
+                bool conflict = false;
+                foreach (int other in group.Conflicts)
+                {
+                    if (colored.Contains(other) && eligible[other].Color == color)
+                    {
+                        conflict = true;
+                        break;
+                    }
+                }
+                if (!conflict) break;
+                color++;
+            }
             if (color == capacities.Count) capacities.Add(0);
             capacities[color] = Math.Max(capacities[color], group.Normalization.OutputBuffer.Length);
             group.Color = color; colored.Add(index);
         }
         int elementBytes = System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
-        long originalBytes = eligible.Sum(group => (long)group.Normalization.OutputBuffer.Length * elementBytes);
-        long workspaceBytes = capacities.Sum(length => (long)length * elementBytes);
+        long originalBytes = 0;
+        for (int i = 0; i < eligible.Length; i++)
+            originalBytes += (long)eligible[i].Normalization.OutputBuffer.Length * elementBytes;
+        long workspaceBytes = 0;
+        for (int i = 0; i < capacities.Count; i++)
+            workspaceBytes += (long)capacities[i] * elementBytes;
         if (workspaceBytes >= originalBytes) return null;
-        var banks = gpu ? Array.Empty<T[]>() : capacities.Select(length => new T[length]).ToArray();
+        var banks = gpu ? Array.Empty<T[]>() : new T[capacities.Count][];
+        if (!gpu)
+        {
+            for (int i = 0; i < capacities.Count; i++) banks[i] = new T[capacities[i]];
+        }
         var layout = new WeightNormWorkspaceLayout(byConsumer, steps, originalBytes, workspaceBytes);
         if (gpu)
         {

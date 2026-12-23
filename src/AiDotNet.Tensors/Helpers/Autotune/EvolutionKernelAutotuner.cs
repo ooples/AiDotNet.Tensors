@@ -522,11 +522,16 @@ public sealed class EvolutionKernelAutotuner<TConfiguration>
     };
 
     private static IEvolutionArchive<TConfiguration> CreateDefaultArchive(
-        IReadOnlyList<KernelTuningDescriptorDefinition> descriptors) =>
-        new MapElitesArchive<TConfiguration>(
-            descriptors.Select(descriptor => descriptor.ToEvolutionDefinition()).ToArray(),
+        IReadOnlyList<KernelTuningDescriptorDefinition> descriptors)
+    {
+        var defs = new EvolutionDescriptorDefinition[descriptors.Count];
+        for (int i = 0; i < defs.Length; i++)
+            defs[i] = descriptors[i].ToEvolutionDefinition();
+        return new MapElitesArchive<TConfiguration>(
+            defs,
             EvolutionOptimizationDirection.Maximize,
             maximumGridCells: 1_000_000);
+    }
 
     private sealed class KernelTuningTask : IEvolutionTask<TConfiguration>
     {
@@ -548,7 +553,8 @@ public sealed class EvolutionKernelAutotuner<TConfiguration>
         {
             _codec = codec;
             _evaluator = evaluator;
-            _descriptors = descriptors.ToArray();
+            _descriptors = new KernelTuningDescriptorDefinition[descriptors.Count];
+            for (int i = 0; i < _descriptors.Length; i++) _descriptors[i] = descriptors[i];
             _deploymentValidator = deploymentValidator;
             Id = "tensor-kernel-" + identity.Kernel.ToFileStem();
             VersionHash = EvolutionHash.Combine(new[]

@@ -31,15 +31,15 @@ public sealed class ProfilingCompiler<T>
             plan.Execute();
 
         // Measure total time for N executions
-        var sw = Stopwatch.StartNew();
+        long startTicks = Stopwatch.GetTimestamp();
         for (int i = 0; i < measureSteps; i++)
             plan.Execute();
-        sw.Stop();
+        double elapsedMs = (Stopwatch.GetTimestamp() - startTicks) * 1000.0 / Stopwatch.Frequency;
 
         _profiles.Add(new StepProfile(
             "InferencePlan",
             plan.StepCount,
-            sw.Elapsed.TotalMilliseconds / measureSteps));
+            elapsedMs / measureSteps));
     }
 
     /// <summary>
@@ -56,12 +56,12 @@ public sealed class ProfilingCompiler<T>
             plan.Step();
 
         // Measure total time for N steps
-        var sw = Stopwatch.StartNew();
+        long startTicks = Stopwatch.GetTimestamp();
         for (int i = 0; i < measureSteps; i++)
             plan.Step();
-        sw.Stop();
+        double elapsedMs = (Stopwatch.GetTimestamp() - startTicks) * 1000.0 / Stopwatch.Frequency;
 
-        double msPerStep = sw.Elapsed.TotalMilliseconds / measureSteps;
+        double msPerStep = elapsedMs / measureSteps;
         double stepsPerSecond = 1000.0 / msPerStep;
 
         _profiles.Add(new StepProfile(
@@ -109,24 +109,51 @@ public sealed class ProfilingReport
     }
 
     /// <summary>Gets the slowest profile (biggest optimization target).</summary>
-    public StepProfile? Slowest => Profiles.Length > 0
-        ? Profiles.OrderByDescending(p => p.MillisecondsPerExecution).First()
-        : null;
+    public StepProfile? Slowest
+    {
+        get
+        {
+            if (Profiles.Length == 0) return null;
+            var best = Profiles[0];
+            for (int i = 1; i < Profiles.Length; i++)
+            {
+                if (Profiles[i].MillisecondsPerExecution > best.MillisecondsPerExecution)
+                    best = Profiles[i];
+            }
+            return best;
+        }
+    }
 
     /// <summary>Gets the fastest profile (baseline comparison).</summary>
-    public StepProfile? Fastest => Profiles.Length > 0
-        ? Profiles.OrderBy(p => p.MillisecondsPerExecution).First()
-        : null;
+    public StepProfile? Fastest
+    {
+        get
+        {
+            if (Profiles.Length == 0) return null;
+            var best = Profiles[0];
+            for (int i = 1; i < Profiles.Length; i++)
+            {
+                if (Profiles[i].MillisecondsPerExecution < best.MillisecondsPerExecution)
+                    best = Profiles[i];
+            }
+            return best;
+        }
+    }
 
     /// <summary>Formats a human-readable summary.</summary>
     public override string ToString()
     {
         if (Profiles.Length == 0) return "No profiles recorded.";
 
-        var sb = new System.Text.StringBuilder();
+        var sorted = new StepProfile[Profiles.Length];
+        Array.Copy(Profiles, sorted, Profiles.Length);
+        Array.Sort(sorted, static (a, b) => b.MillisecondsPerExecution.CompareTo(a.MillisecondsPerExecution));
+
+        var sb = new System.Text.StringBuilder(Profiles.Length * 72 + 32);
         sb.AppendLine("=== Profiling Report ===");
-        foreach (var p in Profiles.OrderByDescending(x => x.MillisecondsPerExecution))
+        for (int i = 0; i < sorted.Length; i++)
         {
+            var p = sorted[i];
             sb.AppendLine($"  {p.Name}: {p.MillisecondsPerExecution:F3}ms/exec, " +
                 $"{p.StepsPerSecond:F0} steps/sec, {p.StepCount} compiled steps");
         }

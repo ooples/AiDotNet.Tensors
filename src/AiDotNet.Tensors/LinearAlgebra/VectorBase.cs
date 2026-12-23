@@ -422,7 +422,22 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
     /// </remarks>
     protected VectorBase(IEnumerable<T> values)
     {
-        var arr = values.ToArray();
+        if (values is null) throw new ArgumentNullException(nameof(values));
+        T[] arr;
+        if (values is T[] srcArr)
+        {
+            arr = new T[srcArr.Length];
+            Array.Copy(srcArr, arr, srcArr.Length);
+        }
+        else if (values is ICollection<T> col)
+        {
+            arr = new T[col.Count];
+            col.CopyTo(arr, 0);
+        }
+        else
+        {
+            arr = values.ToArray();
+        }
         Helpers.CpuStorageAllocationDiagnostics.Record<T>("tensor.vector_copy", arr.Length);
         _memory = arr;
         _cachedArray = arr;
@@ -1696,6 +1711,22 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
     public override string ToString()
     {
         EnsureMaterialized();
+        using var keepThis = new KeepAliveScope(this);
+        var span = _memory.Span;
+        if (span.Length == 0) return "[]";
+#if NET6_0_OR_GREATER
+        var sb = new System.Text.StringBuilder(span.Length * 6 + 2);
+        sb.Append('[');
+        sb.Append($"{span[0]}");
+        for (int i = 1; i < span.Length; i++)
+        {
+            sb.Append(", ");
+            sb.Append($"{span[i]}");
+        }
+        sb.Append(']');
+        return sb.ToString();
+#else
         return $"[{string.Join(", ", _memory.ToArray())}]";
+#endif
     }
 }

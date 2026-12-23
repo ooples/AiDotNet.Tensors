@@ -297,8 +297,16 @@ public sealed partial class TensorProgram
         return new Tensor<T>(data, t._shape.ToArray());
     }
 
-    private static bool SameValues<T>(Tensor<T> a, Tensor<T> b) =>
-        a.Contiguous().AsSpan().ToArray().SequenceEqual(b.Contiguous().AsSpan().ToArray(), EqualityComparer<T>.Default);
+    private static bool SameValues<T>(Tensor<T> a, Tensor<T> b)
+    {
+        ReadOnlySpan<T> sa = a.Contiguous().AsSpan();
+        ReadOnlySpan<T> sb = b.Contiguous().AsSpan();
+        if (sa.Length != sb.Length) return false;
+        var cmp = EqualityComparer<T>.Default;
+        for (int i = 0; i < sa.Length; i++)
+            if (!cmp.Equals(sa[i], sb[i])) return false;
+        return true;
+    }
 
     private static (TensorProgram Program, Tensor<T>[] Outputs) TraceOnce<T>(Func<Tensor<T>[], Tensor<T>[]> function, Tensor<T>[] examples, TraceOptions options)
     {
@@ -527,7 +535,31 @@ public sealed partial class TensorProgram
     // ── Replay ──────────────────────────────────────────────────────────────────────────────────────────────
 
     /// <summary>Replays a single-input, single-output program on the current engine.</summary>
-    public Tensor<T> Run<T>(Tensor<T> input) => Run(AiDotNetEngine.Current, new[] { input })[0];
+    public Tensor<T> Run<T>(Tensor<T> input)
+    {
+        if (input is null) throw new ArgumentNullException(nameof(input));
+        var engine = AiDotNetEngine.Current;
+        if (engine is null) throw new ArgumentNullException(nameof(engine));
+        if (Inputs.Count != 1) throw new ArgumentException($"The program takes {Inputs.Count} input(s); got 1.", nameof(input));
+        if (Unbound.Count > 0 && !_parameterCache.ContainsKey(typeof(T)))
+            throw new InvalidOperationException("The program was saved without parameter values; call BindParameters before running it.");
+
+        var symbols = BindSingleSymbol(input);
+        int valueCount = Values.Count;
+        var env = System.Buffers.ArrayPool<object?>.Shared.Rent(valueCount);
+        try
+        {
+            env[Inputs[0]] = input;
+            PopulateCapturedValues<T>(env);
+            for (int i = 0; i < Nodes.Count; i++) Execute(engine, Nodes[i], env, symbols, typeof(T));
+            return env[Outputs[0]] as Tensor<T>
+                ?? throw new InvalidOperationException($"Output 0 is not a Tensor<{typeof(T).Name}>.");
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<object?>.Shared.Return(env, clearArray: true);
+        }
+    }
 
     /// <summary>Replays the program on the current engine.</summary>
     public Tensor<T>[] Run<T>(params Tensor<T>[] inputs) => Run(AiDotNetEngine.Current, inputs);
@@ -546,30 +578,74 @@ public sealed partial class TensorProgram
         if (Unbound.Count > 0 && !_parameterCache.ContainsKey(typeof(T)))
             throw new InvalidOperationException("The program was saved without parameter values; call BindParameters before running it.");
         var symbols = BindSymbols(inputs);
-        var env = new object?[Values.Count];
-        for (int i = 0; i < inputs.Length; i++) env[Inputs[i]] = inputs[i];
+        int valueCount = Values.Count;
+        var env = System.Buffers.ArrayPool<object?>.Shared.Rent(valueCount);
+        try
+        {
+            for (int i = 0; i < inputs.Length; i++) env[Inputs[i]] = inputs[i];
+            PopulateCapturedValues<T>(env);
+            for (int i = 0; i < Nodes.Count; i++) Execute(engine, Nodes[i], env, symbols, typeof(T));
+
+            var outputs = new Tensor<T>[Outputs.Count];
+            for (int i = 0; i < outputs.Length; i++)
+                outputs[i] = env[Outputs[i]] as Tensor<T>
+                    ?? throw new InvalidOperationException($"Output {i} is not a Tensor<{typeof(T).Name}>.");
+            return outputs;
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<object?>.Shared.Return(env, clearArray: true);
+        }
+    }
+
+    private void PopulateCapturedValues<T>(object?[] env)
+    {
         var parameters = GetParameterObjects<T>();
-        var constants = GetConstants<T>();
+        var constants = (object?[])GetConstants<T>();
         int pi = 0;
         var inPlace = InPlaceTargets;
-        foreach (var v in Values)
+        bool hasInPlace = inPlace.Count > 0;
+        for (int i = 0; i < Values.Count; i++)
         {
+            var v = Values[i];
             if (v.Role == ProgramValueRole.Parameter) env[v.Id] = parameters[pi++];
-            else if (v.Role == ProgramValueRole.Constant) env[v.Id] = ((object?[])constants)[v.Id];
+            else if (v.Role == ProgramValueRole.Constant) env[v.Id] = constants[v.Id];
             else continue;
-            // A node writes this captured value in place: the shared (cached) tensor must not change, or the next
-            // replay, and any replay running concurrently, would read the mutated value. Each replay writes a copy.
-            if (inPlace.Count > 0 && inPlace.Contains(v.Id) && env[v.Id] is { } shared)
+            if (hasInPlace && inPlace.Contains(v.Id) && env[v.Id] is { } shared)
                 env[v.Id] = TensorValues.Copy(shared);
         }
+    }
 
-        foreach (var node in Nodes) Execute(engine, node, env, symbols, typeof(T));
-
-        var outputs = new Tensor<T>[Outputs.Count];
-        for (int i = 0; i < outputs.Length; i++)
-            outputs[i] = env[Outputs[i]] as Tensor<T>
-                ?? throw new InvalidOperationException($"Output {i} is not a Tensor<{typeof(T).Name}>.");
-        return outputs;
+    private long[] BindSingleSymbol<T>(Tensor<T> input)
+    {
+        var dims = InputDimensions[0];
+        var shape = input._shape;
+        if (shape.Length != dims.Count)
+            throw new ArgumentException($"Input 0 must have rank {dims.Count}; got [{string.Join(", ", shape)}].");
+        if (Symbols.Count == 0)
+        {
+            for (int d = 0; d < dims.Count; d++)
+            {
+                if (shape[d] != dims[d].Offset)
+                    throw new ArgumentException($"Input 0 axis {d} must be {dims[d].Offset} (static in this program); got {shape[d]}.");
+            }
+            return Array.Empty<long>();
+        }
+        var symbols = new long[Symbols.Count];
+        var bound = new bool[Symbols.Count];
+        for (int d = 0; d < dims.Count; d++)
+        {
+            var e = dims[d];
+            if (e.Symbol < 0)
+            {
+                if (shape[d] != e.Offset)
+                    throw new ArgumentException($"Input 0 axis {d} must be {e.Offset} (static in this program); got {shape[d]}.");
+            }
+            else if (!bound[e.Symbol]) { symbols[e.Symbol] = shape[d]; bound[e.Symbol] = true; }
+            else if (symbols[e.Symbol] != shape[d])
+                throw new ArgumentException($"Input 0 axis {d} is {Symbols[e.Symbol]}, already bound to {symbols[e.Symbol]}; got {shape[d]}.");
+        }
+        return symbols;
     }
 
     /// <summary>The program as a function of one input.</summary>
@@ -614,6 +690,22 @@ public sealed partial class TensorProgram
 
     private long[] BindSymbols<T>(Tensor<T>[] inputs)
     {
+        if (Symbols.Count == 0)
+        {
+            for (int i = 0; i < inputs.Length; i++)
+            {
+                var dims = InputDimensions[i];
+                var shape = inputs[i]._shape;
+                if (shape.Length != dims.Count)
+                    throw new ArgumentException($"Input {i} must have rank {dims.Count}; got [{string.Join(", ", shape)}].");
+                for (int d = 0; d < dims.Count; d++)
+                {
+                    if (shape[d] != dims[d].Offset)
+                        throw new ArgumentException($"Input {i} axis {d} must be {dims[d].Offset} (static in this program); got {shape[d]}.");
+                }
+            }
+            return Array.Empty<long>();
+        }
         var symbols = new long[Symbols.Count];
         var bound = new bool[Symbols.Count];
         for (int i = 0; i < inputs.Length; i++)
@@ -671,20 +763,57 @@ public sealed partial class TensorProgram
         for (int i = 0; i < args.Length; i++)
         {
             var a = node.Args[i];
-            args[i] = a.Kind switch
+            switch (a.Kind)
             {
-                ProgramArgKind.Value => env[a.Values[0]],
-                ProgramArgKind.ValueList => a.Values.Select(v => env[v]).ToArray(),
-                ProgramArgKind.Literal => a.Literal,
-                ProgramArgKind.Symbolic => a.SymbolicIsWide
-                    ? (a.SymbolicIsArray
-                        ? a.Symbolic!.Select(s => s.EvaluateWrapping(symbols)).ToArray()
-                        : a.Symbolic![0].EvaluateWrapping(symbols))
-                    : a.SymbolicIsArray
-                        ? a.Symbolic!.Select(s => checked((int)s.Evaluate(symbols))).ToArray()
-                        : checked((int)a.Symbolic![0].Evaluate(symbols)),
-                _ => null,
-            };
+                case ProgramArgKind.Value:
+                    args[i] = env[a.Values[0]];
+                    break;
+                case ProgramArgKind.ValueList:
+                {
+                    var vals = new object?[a.Values.Count];
+                    for (int j = 0; j < a.Values.Count; j++) vals[j] = env[a.Values[j]];
+                    args[i] = vals;
+                    break;
+                }
+                case ProgramArgKind.Literal:
+                    args[i] = a.Literal;
+                    break;
+                case ProgramArgKind.Symbolic:
+                {
+                    var sym = a.Symbolic;
+                    if (sym is null)
+                    {
+                        args[i] = null;
+                    }
+                    else if (a.SymbolicIsWide)
+                    {
+                        if (a.SymbolicIsArray)
+                        {
+                            var arr = new long[sym.Count];
+                            for (int j = 0; j < sym.Count; j++) arr[j] = sym[j].EvaluateWrapping(symbols);
+                            args[i] = arr;
+                        }
+                        else
+                        {
+                            args[i] = sym[0].EvaluateWrapping(symbols);
+                        }
+                    }
+                    else if (a.SymbolicIsArray)
+                    {
+                        var arr = new int[sym.Count];
+                        for (int j = 0; j < sym.Count; j++) arr[j] = checked((int)sym[j].Evaluate(symbols));
+                        args[i] = arr;
+                    }
+                    else
+                    {
+                        args[i] = checked((int)sym[0].Evaluate(symbols));
+                    }
+                    break;
+                }
+                default:
+                    args[i] = null;
+                    break;
+            }
         }
 
         Type element = node.TypeArguments.Count == 0 ? replay

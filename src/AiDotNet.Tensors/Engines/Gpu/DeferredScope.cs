@@ -33,7 +33,8 @@ public sealed class DeferredScope : IDeferredScope
     private readonly IAsyncGpuBackend _backend;
     private readonly RecordingGpuBackend _recordingBackend;
     private readonly GpuStreamPool? _streamPool;
-    private readonly Stopwatch _totalTimer;
+    private readonly long _totalStartTicks;
+    private long _totalEndTicks;
     private readonly List<DeferredDownload> _deferredDownloads = new();
     private ExecutionGraph? _compiledGraph;
     private OptimizationStatistics? _compiledStatistics;
@@ -71,7 +72,7 @@ public sealed class DeferredScope : IDeferredScope
         Options = options ?? throw new ArgumentNullException(nameof(options));
         _streamPool = streamPool;
         GraphBuilder = new ExecutionGraphBuilder();
-        _totalTimer = Stopwatch.StartNew();
+        _totalStartTicks = Stopwatch.GetTimestamp();
 
         // Create the recording backend wrapper and start recording
         _recordingBackend = new RecordingGpuBackend(backend)
@@ -140,11 +141,11 @@ public sealed class DeferredScope : IDeferredScope
             // Stop recording before compiling and executing
             _recordingBackend.EndRecording();
 
-            var compilationTimer = Stopwatch.StartNew();
+            long compStart = Stopwatch.GetTimestamp();
             var graph = CompileInternal();
-            compilationTimer.Stop();
+            long compElapsed = Stopwatch.GetTimestamp() - compStart;
 
-            var executionTimer = Stopwatch.StartNew();
+            long execStart = Stopwatch.GetTimestamp();
 
             if (_recordingBackend.ExecuteWhileRecording)
             {
@@ -165,8 +166,8 @@ public sealed class DeferredScope : IDeferredScope
                 }
             }
 
-            executionTimer.Stop();
-            _totalTimer.Stop();
+            long execEnd = Stopwatch.GetTimestamp();
+            _totalEndTicks = execEnd;
 
             // Mark all deferred downloads as executed
             foreach (var download in _deferredDownloads)
@@ -174,7 +175,7 @@ public sealed class DeferredScope : IDeferredScope
                 download.MarkExecuted();
             }
 
-            RecordStatistics(graph, compilationTimer.Elapsed, executionTimer.Elapsed);
+            RecordStatistics(graph, TicksToTimeSpan(compElapsed), TicksToTimeSpan(execEnd - execStart));
             graph.Executed?.Invoke();
             IsExecuted = true;
         }
@@ -198,11 +199,11 @@ public sealed class DeferredScope : IDeferredScope
             // Stop recording before compiling and executing
             _recordingBackend.EndRecording();
 
-            var compilationTimer = Stopwatch.StartNew();
+            long compStart = Stopwatch.GetTimestamp();
             var graph = CompileInternal();
-            compilationTimer.Stop();
+            long compElapsed = Stopwatch.GetTimestamp() - compStart;
 
-            var executionTimer = Stopwatch.StartNew();
+            long execStart = Stopwatch.GetTimestamp();
 
             if (_recordingBackend.ExecuteWhileRecording)
             {
@@ -225,8 +226,8 @@ public sealed class DeferredScope : IDeferredScope
                 }, cancellationToken);
             }
 
-            executionTimer.Stop();
-            _totalTimer.Stop();
+            long execEnd = Stopwatch.GetTimestamp();
+            _totalEndTicks = execEnd;
 
             // Mark all deferred downloads as executed
             foreach (var download in _deferredDownloads)
@@ -234,7 +235,7 @@ public sealed class DeferredScope : IDeferredScope
                 download.MarkExecuted();
             }
 
-            RecordStatistics(graph, compilationTimer.Elapsed, executionTimer.Elapsed);
+            RecordStatistics(graph, TicksToTimeSpan(compElapsed), TicksToTimeSpan(execEnd - execStart));
             graph.Executed?.Invoke();
             IsExecuted = true;
         }
@@ -301,9 +302,12 @@ public sealed class DeferredScope : IDeferredScope
             EliminatedOperations = stats.NodesEliminated,
             CompilationTime = compilationTime,
             ExecutionTime = executionTime,
-            TotalTime = _totalTimer.Elapsed
+            TotalTime = TicksToTimeSpan((_totalEndTicks > 0 ? _totalEndTicks : Stopwatch.GetTimestamp()) - _totalStartTicks)
         };
     }
+
+    private static TimeSpan TicksToTimeSpan(long elapsedTicks)
+        => TimeSpan.FromTicks((long)(elapsedTicks * (10_000_000.0 / Stopwatch.Frequency)));
 
     private void ThrowIfDisposed()
     {

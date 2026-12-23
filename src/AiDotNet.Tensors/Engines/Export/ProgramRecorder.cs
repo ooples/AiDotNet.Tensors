@@ -126,7 +126,16 @@ internal sealed class ProgramRecorder : IEngineCallRecorder
         var d = EngineOpCatalog.Ops[op];
         try
         {
-            var typeArgs = typeArguments.Select(TypeKey).ToArray();
+            string[] typeArgs;
+            if (typeArguments.Length == 0)
+            {
+                typeArgs = Array.Empty<string>();
+            }
+            else
+            {
+                typeArgs = new string[typeArguments.Length];
+                for (int i = 0; i < typeArguments.Length; i++) typeArgs[i] = TypeKey(typeArguments[i]);
+            }
             var pargs = new ProgramArg[d.Parameters.Count];
             for (int i = 0; i < pargs.Length; i++) pargs[i] = Arg(d.Parameters[i], args[i]);
 
@@ -187,7 +196,26 @@ internal sealed class ProgramRecorder : IEngineCallRecorder
                 or EngineValueKind.NullableTensor:
                 return new ProgramArg(p.Name, ProgramArgKind.Value, new[] { Resolve(value) });
             case EngineValueKind.TensorArray or EngineValueKind.TensorList:
-                return new ProgramArg(p.Name, ProgramArgKind.ValueList, ((IEnumerable)value).Cast<object>().Select(Resolve).ToArray());
+            {
+                if (value is IList list)
+                {
+                    var ids = new int[list.Count];
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        var item = list[i];
+                        if (item is null) throw new TraceException($"Null item in '{p.Name}'.");
+                        ids[i] = Resolve(item);
+                    }
+                    return new ProgramArg(p.Name, ProgramArgKind.ValueList, ids);
+                }
+                var listIds = new List<int>();
+                foreach (var item in (IEnumerable)value)
+                {
+                    if (item is null) throw new TraceException($"Null item in '{p.Name}'.");
+                    listIds.Add(Resolve(item));
+                }
+                return new ProgramArg(p.Name, ProgramArgKind.ValueList, listIds.ToArray());
+            }
             case EngineValueKind.Scalar or EngineValueKind.NullableScalar:
                 return new ProgramArg(p.Name, ProgramArgKind.Literal, literal: ToDouble(value, p.Name));
             case EngineValueKind.Enum or EngineValueKind.NullableEnum:
@@ -199,8 +227,17 @@ internal sealed class ProgramRecorder : IEngineCallRecorder
             case EngineValueKind.PrimitiveArray:
                 return new ProgramArg(p.Name, ProgramArgKind.Literal, literal: CopyLiteralArray((Array)value));
             case EngineValueKind.ScalarArray:
-                return new ProgramArg(p.Name, ProgramArgKind.Literal,
-                    literal: ((Array)value).Cast<object>().Select(v => ToDouble(v, p.Name)).ToArray());
+            {
+                var arr = (Array)value;
+                var doubles = new double[arr.Length];
+                for (int i = 0; i < arr.Length; i++)
+                {
+                    var item = arr.GetValue(i);
+                    if (item is null) throw new TraceException($"Null scalar in '{p.Name}'.");
+                    doubles[i] = ToDouble(item, p.Name);
+                }
+                return new ProgramArg(p.Name, ProgramArgKind.Literal, literal: doubles);
+            }
             case EngineValueKind.ActivationParams:
                 var ap = (FusedActivationParams)value;
                 return new ProgramArg(p.Name, ProgramArgKind.Literal, literal: new object?[] { ap.Alpha, ap.Beta, ap.Theta });
@@ -400,8 +437,16 @@ internal static class TensorValues
         return (bool)Generic(nameof(SameDataOf), ea).Invoke(null, new[] { a, b })!;
     }
 
-    private static bool SameDataOf<T>(object a, object b) =>
-        SnapshotOf<T>(a).AsSpan().ToArray().SequenceEqual(SnapshotOf<T>(b).AsSpan().ToArray(), EqualityComparer<T>.Default);
+    private static bool SameDataOf<T>(object a, object b)
+    {
+        ReadOnlySpan<T> sa = a is Tensor<T> ta ? ta.Contiguous().AsSpan() : SnapshotOf<T>(a).AsSpan();
+        ReadOnlySpan<T> sb = b is Tensor<T> tb ? tb.Contiguous().AsSpan() : SnapshotOf<T>(b).AsSpan();
+        if (sa.Length != sb.Length) return false;
+        var cmp = EqualityComparer<T>.Default;
+        for (int i = 0; i < sa.Length; i++)
+            if (!cmp.Equals(sa[i], sb[i])) return false;
+        return true;
+    }
 
     private static Matrix<T> MatrixFrom<T>(T[] data, int rows, int cols)
     {

@@ -70,10 +70,24 @@ internal static class GpuLaunchProbe
     }
 
     /// <summary>Distinct readback call sites and their invocation counts since the last reset.</summary>
-    public static string[] ReadbackSites => System.Linq.Enumerable.ToArray(
-        System.Linq.Enumerable.Select(
-            System.Linq.Enumerable.OrderBy(_readbackSites.ToArray(), entry => entry.Key),
-            entry => $"{entry.Value}x {(_readbackSiteBytes.TryGetValue(entry.Key, out long b) ? b : 0):N0} B {entry.Key}"));
+    public static string[] ReadbackSites => FormatSiteCounts(_readbackSites, _readbackSiteBytes);
+
+    private static string[] FormatSiteCounts(
+        System.Collections.Concurrent.ConcurrentDictionary<string, int> sites,
+        System.Collections.Concurrent.ConcurrentDictionary<string, long> siteBytes)
+    {
+        var arr = sites.ToArray();
+        if (arr.Length == 0) return System.Array.Empty<string>();
+        System.Array.Sort(arr, static (a, b) => string.Compare(a.Key, b.Key, System.StringComparison.CurrentCulture));
+        var result = new string[arr.Length];
+        for (int i = 0; i < arr.Length; i++)
+        {
+            var entry = arr[i];
+            long b = siteBytes.TryGetValue(entry.Key, out long bytes) ? bytes : 0;
+            result[i] = $"{entry.Value}x {b:N0} B {entry.Key}";
+        }
+        return result;
+    }
 
     private static long _readbackSyncTicks;
     private static long _readbackCopyTicks;
@@ -345,10 +359,7 @@ internal static class GpuLaunchProbe
     public static long UploadBytes => Interlocked.Read(ref _uploadBytes);
 
     /// <summary>Distinct upload call sites, formatted like <see cref="ReadbackSites"/>.</summary>
-    public static string[] UploadSites => System.Linq.Enumerable.ToArray(
-        System.Linq.Enumerable.Select(
-            System.Linq.Enumerable.OrderBy(_uploadSites.ToArray(), entry => entry.Key),
-            entry => $"{entry.Value}x {(_uploadSiteBytes.TryGetValue(entry.Key, out var b) ? b : 0):N0} B {entry.Key}"));
+    public static string[] UploadSites => FormatSiteCounts(_uploadSites, _uploadSiteBytes);
 
     /// <summary>Records one host-to-device transfer at a driver copy (every cuMemcpyHtoD / HtoDAsync).</summary>
     public static void OnUpload(long byteCount)
@@ -371,7 +382,17 @@ internal static class GpuLaunchProbe
     public static long KernelMisses => Interlocked.Read(ref _kernelMisses);
 
     /// <summary>Distinct kernel names that were looked up and missing since the last <see cref="Reset"/>.</summary>
-    public static string[] MissedKernelNames => System.Linq.Enumerable.ToArray(_missedNames.Keys);
+    public static string[] MissedKernelNames
+    {
+        get
+        {
+            var snapshot = _missedNames.ToArray();
+            if (snapshot.Length == 0) return System.Array.Empty<string>();
+            var names = new string[snapshot.Length];
+            for (int i = 0; i < snapshot.Length; i++) names[i] = snapshot[i].Key;
+            return names;
+        }
+    }
 
     /// <summary>Records a throwing kernel-cache miss (called from the kernel cache indexer only).</summary>
     public static void OnKernelMiss(string name)
@@ -394,10 +415,18 @@ internal static class GpuLaunchProbe
     // Count and then copied, so an entry recorded on another thread in between threw (ArgumentException or
     // IndexOutOfRangeException). The readback and upload site reports take the same snapshot.
     internal static string[] FormatFallbacks(System.Collections.Concurrent.ConcurrentDictionary<string, int> fallbacks)
-        => System.Linq.Enumerable.ToArray(
-            System.Linq.Enumerable.Select(
-                System.Linq.Enumerable.OrderBy(fallbacks.ToArray(), entry => entry.Key),
-                entry => $"{entry.Value}x {entry.Key}"));
+    {
+        var arr = fallbacks.ToArray();
+        if (arr.Length == 0) return System.Array.Empty<string>();
+        System.Array.Sort(arr, static (a, b) => string.Compare(a.Key, b.Key, System.StringComparison.CurrentCulture));
+        var result = new string[arr.Length];
+        for (int i = 0; i < arr.Length; i++)
+        {
+            var entry = arr[i];
+            result[i] = $"{entry.Value}x {entry.Key}";
+        }
+        return result;
+    }
 
     /// <summary>Records one silent GPU-to-CPU fallback. <paramref name="reason"/> is the caught exception, or
     /// null when a guard or route declined the device path before attempting it.</summary>

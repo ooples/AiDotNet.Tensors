@@ -84,7 +84,7 @@ public sealed class FusedKernelNode : ExecutionNode
         _inputs = inputs ?? throw new ArgumentNullException(nameof(inputs));
         _outputs = outputs ?? throw new ArgumentNullException(nameof(outputs));
         _fusedKernelAction = fusedKernelAction ?? throw new ArgumentNullException(nameof(fusedKernelAction));
-        _originalNodes = originalNodes?.ToList() ?? new List<ExecutionNode>();
+        _originalNodes = originalNodes != null ? new List<ExecutionNode>(originalNodes) : new List<ExecutionNode>();
         Activation = activation;
         Parameters = parameters ?? new Dictionary<string, object>();
     }
@@ -99,8 +99,10 @@ public sealed class FusedKernelNode : ExecutionNode
     public override void ExecuteAsync(IDirectGpuBackend backend, IGpuStream stream)
     {
         // Wait for dependencies on other streams
-        foreach (var dep in Dependencies)
+        var deps = Dependencies;
+        for (int i = 0; i < deps.Count; i++)
         {
+            var dep = deps[i];
             if (dep.CompletionSync != null && dep.AssignedStream != stream)
             {
                 dep.CompletionSync.MakeStreamWait(stream);
@@ -112,13 +114,23 @@ public sealed class FusedKernelNode : ExecutionNode
 
         // Mark each output with its own sync point (write fence) to avoid
         // shared-event double-dispose when MarkModified replaces a previous sync point.
-        foreach (var output in _outputs)
+        for (int i = 0; i < _outputs.Length; i++)
         {
-            output.MarkModified(new FusedSyncPoint(stream.RecordEvent(), stream));
+            _outputs[i].MarkModified(new FusedSyncPoint(stream.RecordEvent(), stream));
         }
 
         // Record completion for dependents on other streams
-        if (Dependents.Any(d => d.AssignedStream != stream))
+        var dependents = Dependents;
+        bool hasCrossStreamDependent = false;
+        for (int i = 0; i < dependents.Count; i++)
+        {
+            if (dependents[i].AssignedStream != stream)
+            {
+                hasCrossStreamDependent = true;
+                break;
+            }
+        }
+        if (hasCrossStreamDependent)
         {
             var evt = stream.RecordEvent();
             CompletionSync = new FusedSyncPoint(evt, stream);
@@ -128,7 +140,7 @@ public sealed class FusedKernelNode : ExecutionNode
     /// <inheritdoc/>
     public override ExecutionNode Clone()
     {
-        var clonedParams = new Dictionary<string, object>();
+        var clonedParams = new Dictionary<string, object>(Parameters.Count);
         foreach (var kvp in Parameters)
         {
             clonedParams[kvp.Key] = kvp.Value;
@@ -210,17 +222,27 @@ public sealed class FusedKernelNode : ExecutionNode
         {
             var gemmNode = nodes[0];
 
-            // Look for bias add
-            var biasNode = nodes.Skip(1).FirstOrDefault(n =>
-                n.KernelType == KernelType.ElementWise &&
-                n.Parameters.TryGetValue("Operation", out var op) &&
-                (ElementWiseOp)op == ElementWiseOp.Add);
+            // Look for bias add and activation in a single scan without LINQ
+            KernelNode? biasNode = null;
+            KernelNode? activationNode = null;
+            for (int i = 1; i < nodes.Count; i++)
+            {
+                var candidate = nodes[i];
+                if (biasNode == null
+                    && candidate.KernelType == KernelType.ElementWise
+                    && candidate.Parameters.TryGetValue("Operation", out var op)
+                    && (ElementWiseOp)op == ElementWiseOp.Add)
+                {
+                    biasNode = candidate;
+                }
+                else if (activationNode == null && candidate.KernelType == KernelType.Activation)
+                {
+                    activationNode = candidate;
+                }
+            }
 
             if (biasNode != null)
             {
-                // Look for activation
-                var activationNode = nodes.Skip(1).FirstOrDefault(n => n.KernelType == KernelType.Activation);
-
                 if (activationNode != null)
                 {
                     // Can fuse GEMM + Bias + Activation
@@ -229,7 +251,7 @@ public sealed class FusedKernelNode : ExecutionNode
                         : FusedActivationType.None;
 
                     var gemmInputs = gemmNode.InputTensors;
-                    var biasInput = biasNode.InputTensors.FirstOrDefault(t => !gemmNode.OutputTensors.Contains(t));
+                    var biasInput = FindBiasInput(biasNode.InputTensors, gemmNode.OutputTensors);
                     var output = activationNode.OutputTensors[0];
 
                     if (biasInput != null && gemmInputs.Count >= 2)
@@ -260,7 +282,7 @@ public sealed class FusedKernelNode : ExecutionNode
                 {
                     // Can fuse GEMM + Bias only
                     var gemmInputs = gemmNode.InputTensors;
-                    var biasInput = biasNode.InputTensors.FirstOrDefault(t => !gemmNode.OutputTensors.Contains(t));
+                    var biasInput = FindBiasInput(biasNode.InputTensors, gemmNode.OutputTensors);
                     var output = biasNode.OutputTensors[0];
 
                     if (biasInput != null && gemmInputs.Count >= 2)
@@ -290,6 +312,25 @@ public sealed class FusedKernelNode : ExecutionNode
             }
         }
 
+        return null;
+    }
+
+    private static Tensor<float>? FindBiasInput(IReadOnlyList<Tensor<float>> biasInputs, IReadOnlyList<Tensor<float>> gemmOutputs)
+    {
+        for (int i = 0; i < biasInputs.Count; i++)
+        {
+            var t = biasInputs[i];
+            bool isGemmOutput = false;
+            for (int j = 0; j < gemmOutputs.Count; j++)
+            {
+                if (ReferenceEquals(gemmOutputs[j], t) || Equals(gemmOutputs[j], t))
+                {
+                    isGemmOutput = true;
+                    break;
+                }
+            }
+            if (!isGemmOutput) return t;
+        }
         return null;
     }
 
