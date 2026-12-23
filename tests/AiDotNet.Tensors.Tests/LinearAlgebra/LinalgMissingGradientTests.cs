@@ -36,7 +36,7 @@ public class LinalgMissingGradientTests
         "Cholesky", "CholeskyEx", "CholeskyInverse", "Solve", "Inv", "Det", "SlogDet", "Logdet", "MatrixPower", "MatrixRank",
         "SolveEx", "SolveTriangular", "CholeskySolve", "InvEx", "QR", "Eigh", "Eigvalsh", "Svd", "SvdVals",
         "Pinv", "Cond", "Norm", "VectorNorm", "MatrixNorm", "MatrixExp", "MultiDot", "Cross", "Vander", "Diagonal", "VecDot",
-        "TensorInv", "TensorSolve", "Eig", "Eigvals", "LU", "LuFactor", "LuSolve", "LuUnpack", "SvdLowRank", "HouseholderProduct",
+        "TensorInv", "TensorSolve", "Eig", "Eigvals", "LU", "LuFactor", "LuSolve", "LuUnpack", "SvdLowRank", "SvdLowRankRandomized", "HouseholderProduct",
         "Ormqr", "CG", "GMRES", "BiCGSTAB",
     };
 
@@ -418,7 +418,7 @@ public class LinalgMissingGradientTests
         a => Linalg.TensorInv(AiDotNetEngine.Current.Reshape(a, new[] { 2, 2, 2, 2 })), a => Linalg.TensorSolve(a, Column(Constant(4, 2))),
         a => Linalg.Eigvals(a), a => Linalg.Eig(a).EigenvaluesReIm, a => Linalg.LU(a).L, a => Linalg.LU(a).U,
         a => Linalg.LuFactor(a).LU, a => Linalg.LuSolve(a, Pivots(), Constant(4, 2)), a => Linalg.LuUnpack(a, Pivots()).L,
-        a => Linalg.LuUnpack(a, Pivots()).U, a => Linalg.SvdLowRank(a, 2, seed: 1).S, a => Linalg.HouseholderProduct(a, Constant(4)),
+        a => Linalg.LuUnpack(a, Pivots()).U, a => Linalg.SvdLowRank(a, 2).S, a => Linalg.SvdLowRankRandomized(a, 2, seed: 1).S, a => Linalg.HouseholderProduct(a, Constant(4)),
         a => Linalg.Ormqr(a, Constant(4), Constant(4, 2)), a => Linalg.CG(a, Column(Constant(4, 2))),
     };
 

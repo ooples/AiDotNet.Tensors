@@ -441,13 +441,19 @@ public static partial class Linalg
     /// </remarks>
     public static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) Svd<T>(Tensor<T> input, bool fullMatrices = true)
         where T : unmanaged, IEquatable<T>, IComparable<T>
+        => SvdWithGradientLimit(input, fullMatrices, int.MaxValue);
+
+    // Repeated singular values entirely outside a truncated result do not affect its vectors.
+    private static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) SvdWithGradientLimit<T>(
+        Tensor<T> input, bool fullMatrices, int kept)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (GraphMode.IsActive)
         {
             var (input0, fullMatrices0) = (input, fullMatrices);
             if (Traced("Linalg.Svd", engine =>
                 {
-                    var (u, s, vh) = Svd(input0, fullMatrices0);
+                    var (u, s, vh) = SvdWithGradientLimit(input0, fullMatrices0, kept);
                     return Packed(engine, u, s, vh);
                 }, out var traced, input0))
             {
@@ -457,7 +463,7 @@ public static partial class Linalg
             }
         }
 
-        return RecordSvd(SvdCore(Computed(input), fullMatrices), input);
+        return RecordSvd(SvdCore(Computed(input), fullMatrices), input, kept);
     }
 
     private static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) SvdCore<T>(Tensor<T> input, bool fullMatrices)
@@ -503,13 +509,13 @@ public static partial class Linalg
     }
 
     private static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) RecordSvd<T>(
-        (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) result, Tensor<T> input)
+        (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) result, Tensor<T> input, int kept = int.MaxValue)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         var (u, s, vh) = result;
-        RecordWhereItExists("Linalg.Svd", u, input, LinalgBackward.SvdLeftBackward<T>(), s, vh);
+        RecordWhereItExists("Linalg.Svd", u, input, LinalgBackward.SvdLeftBackward<T>(kept), s, vh);
         RecordWhereItExists("Linalg.Svd", s, input, LinalgBackward.SvdValuesBackward<T>(), u, vh);
-        RecordWhereItExists("Linalg.Svd", vh, input, LinalgBackward.SvdRightBackward<T>(), u, s);
+        RecordWhereItExists("Linalg.Svd", vh, input, LinalgBackward.SvdRightBackward<T>(kept), u, s);
         return result;
     }
 

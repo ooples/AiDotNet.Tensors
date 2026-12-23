@@ -169,7 +169,7 @@ public class DirectPtxSolver4x4Tests
             "Linalg.CholeskyEx", "Linalg.LuFactor", "Linalg.LuSolve",
             "Linalg.LdlFactor", "Linalg.LdlSolve", "Linalg.QR(reduced)",
             "Linalg.QR(complete/r)", "Linalg.Eigh(upper)", "Linalg.Eigh(lower)",
-            "Linalg.Svd", "Linalg.SvdLowRank", "Linalg.Solve", "Linalg.SolveEx",
+            "Linalg.Svd", "Linalg.SvdLowRank", "Linalg.SvdLowRankRandomized", "Linalg.Solve", "Linalg.SolveEx",
             "Linalg.SolveTriangular", "Linalg.Lstsq", "Linalg.Cholesky backward",
             "Linalg.Solve backward",
             "IExtendedLinalgBackend.LinalgLuSolve", "IExtendedLinalgBackend.LinalgSvdReduced"

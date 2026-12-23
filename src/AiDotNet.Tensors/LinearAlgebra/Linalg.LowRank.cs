@@ -8,6 +8,30 @@ namespace AiDotNet.Tensors.LinearAlgebra;
 
 public static partial class Linalg
 {
+    /// <summary>Returns the leading components of the reduced SVD, in descending order.</summary>
+    /// <param name="input">A matrix or batch of matrices.</param>
+    /// <param name="rank">Number of components to keep, capped at the smaller matrix dimension.</param>
+    /// <param name="q">Reserved for compatibility. Use <see cref="SvdLowRankRandomized{T}"/> for subspace iteration.</param>
+    public static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) SvdLowRank<T>(
+        Tensor<T> input, int rank, int q = 2)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        if (rank < 1) throw new ArgumentException("rank must be positive.", nameof(rank));
+        _ = q;
+        var (u, s, vh) = SvdWithGradientLimit(input, fullMatrices: false, kept: rank);
+        if (rank >= s.Shape[s.Rank - 1]) return (u, s, vh);
+
+        // Slice through the engine so training and compiled plans see all three truncations.
+        var engine = AiDotNetEngine.Current;
+        Tensor<T> Leading(Tensor<T> tensor, int axis)
+        {
+            var size = tensor.Shape.ToArray();
+            size[axis] = rank;
+            return engine.TensorSlice(tensor, new int[tensor.Rank], size);
+        }
+        return (Leading(u, u.Rank - 1), Leading(s, s.Rank - 1), Leading(vh, vh.Rank - 2));
+    }
+
     /// <summary>
     /// Approximates the <paramref name="q"/> largest singular values of a matrix and their vectors by a randomized method,
     /// as torch.svd_lowrank (Halko et al. 2011, algorithms 4.4 and 5.1). Much faster than <see cref="Svd{T}(Tensor{T}, bool)"/>
@@ -29,12 +53,12 @@ public static partial class Linalg
     /// <remarks>
     /// The gradient is that of the computed approximation for its random start, and needs a matrix of rank q or more.
     /// </remarks>
-    public static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) SvdLowRank<T>(
+    public static (Tensor<T> U, Tensor<T> S, Tensor<T> Vh) SvdLowRankRandomized<T>(
         Tensor<T> input, int q = 6, int niter = 2, Tensor<T>? mean = null, int? seed = null)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (input is null) throw new ArgumentNullException(nameof(input));
-        if (input.Rank < 2) throw new ArgumentException("SvdLowRank needs a matrix.", nameof(input));
+        if (input.Rank < 2) throw new ArgumentException("SvdLowRankRandomized needs a matrix.", nameof(input));
         int m = input.Shape[input.Rank - 2], n = input.Shape[input.Rank - 1];
         if (q < 1 || q > Math.Min(m, n))
             throw new ArgumentOutOfRangeException(nameof(q), q, $"q must be from 1 to {Math.Min(m, n)}, the smaller dimension of the matrix.");
@@ -62,11 +86,11 @@ public static partial class Linalg
         if (!AiDotNetEngine.Current.TryGet<CpuEngine>(out var cpu)) return false;
         var inputs = new[] { input, mean };
         if (seed is int given)
-            return cpu.TryRecordCompiledOp("Linalg.SvdLowRank", inputs, e => LowRankPacked(e, input, q, niter, mean, given), out result, inInferenceTrace: true);
+            return cpu.TryRecordCompiledOp("Linalg.SvdLowRankRandomized", inputs, e => LowRankPacked(e, input, q, niter, mean, given), out result, inInferenceTrace: true);
         var seeds = RandomHelper.CreateSeededRandom(RandomHelper.ThreadSafeRandom.Next());
         int drawn = 0;
         return cpu.TryRecordCompiledOp(
-            "Linalg.SvdLowRank", inputs,
+            "Linalg.SvdLowRankRandomized", inputs,
             e =>
             {
                 drawn = seeds.Next();
@@ -78,7 +102,7 @@ public static partial class Linalg
     private static Tensor<T> LowRankPacked<T>(IEngine engine, Tensor<T> input, int q, int niter, Tensor<T>? mean, int seed)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        var (u, s, vh) = SvdLowRank(input, q, niter, mean, seed);
+        var (u, s, vh) = SvdLowRankRandomized(input, q, niter, mean, seed);
         return Packed(engine, u, s, vh);
     }
 
@@ -116,7 +140,7 @@ public static partial class Linalg
     private static Tensor<T> LowRankProduct<T>(Tensor<T> a, int[] shape, Tensor<T> vectors, bool transpose, bool transposeVectors)
         where T : unmanaged, IEquatable<T>, IComparable<T>
         => WithGradient(
-            "Linalg.SvdLowRank", LinalgBackward.BroadcastProduct(a, shape, vectors, transpose, transposeVectors),
+            "Linalg.SvdLowRankRandomized", LinalgBackward.BroadcastProduct(a, shape, vectors, transpose, transposeVectors),
             LinalgBackward.BroadcastProductBackward<T>(shape, transpose, transposeVectors), a, vectors);
 
     private static Tensor<T> StartVectors<T>(int length, int q, int seed) where T : unmanaged, IEquatable<T>, IComparable<T>

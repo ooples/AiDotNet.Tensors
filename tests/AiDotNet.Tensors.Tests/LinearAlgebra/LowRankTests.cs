@@ -10,12 +10,33 @@ using Xunit;
 namespace AiDotNet.Tensors.Tests.LinearAlgebra;
 
 /// <summary>
-/// Linalg.SvdLowRank against torch.svd_lowrank from the same random start. The reference values come from
+/// Linalg.SvdLowRankRandomized against torch.svd_lowrank from the same random start. The reference values come from
 /// tools/reference-data/generate_low_rank_reference.py.
 /// </summary>
 public class LowRankTests
 {
     private static IEngine Engine => AiDotNetEngine.Current;
+
+    [Fact]
+    public void ExistingCalls_KeepExactComponentsForEveryMatrixAndIgnoreQ()
+    {
+        var input = Engine.Reshape(Random(12, 4, 42), new[] { 2, 6, 4 });
+        var full = Linalg.Svd(input, fullMatrices: false);
+        var (u, s, vh) = Linalg.SvdLowRank(input, 2, 0);
+        Assert.Equal(new[] { 2, 6, 2 }, u.Shape.ToArray());
+        Assert.Equal(new[] { 2, 2 }, s.Shape.ToArray());
+        Assert.Equal(new[] { 2, 2, 4 }, vh.Shape.ToArray());
+        Assert.Equal(Linalg.SvdLowRank(input, rank: 2, q: 17).S.ReadFlattened().ToArray(), s.ReadFlattened().ToArray());
+        Assert.Equal(full.S.ReadFlattened().ToArray(), Linalg.SvdLowRank(input, 10).S.ReadFlattened().ToArray());
+        for (int b = 0; b < 2; b++)
+        for (int k = 0; k < 2; k++)
+        {
+            Assert.Equal(full.S[b, k], s[b, k]);
+            for (int i = 0; i < 6; i++) Assert.Equal(full.U[b, i, k], u[b, i, k]);
+            for (int j = 0; j < 4; j++) Assert.Equal(full.Vh[b, k, j], vh[b, k, j]);
+        }
+        Assert.Throws<ArgumentException>("rank", () => Linalg.SvdLowRank(input, 0));
+    }
 
     public static IEnumerable<object[]> Names => LowRankReferenceData.Cases.Keys.Select(name => new object[] { name });
 
@@ -31,7 +52,7 @@ public class LowRankTests
     {
         var c = LowRankReferenceData.Cases[name];
         var x = ToTensor(c.Shape, c.Data, convert);
-        // Linalg.SvdLowRank turns a mean with one dimension into one row.
+        // Linalg.SvdLowRankRandomized turns a mean with one dimension into one row.
         var mean = c.Mean.Length == 0 ? null : ToTensor(c.MeanShape.Length == 1 ? new[] { 1, c.Mean.Length } : c.MeanShape, c.Mean, convert);
         using var tape = new GradientTape<T>();
         var (u, s, vh) = Linalg.LowRankFrom(x, ToTensor(c.StartShape, c.Start, convert), c.Iterations, mean);
@@ -64,7 +85,7 @@ public class LowRankTests
         int k = Math.Min(m, n);
         var scaled = Engine.TensorMultiply(p, ToTensor(new[] { 1, k }, Enumerable.Range(0, k).Select(i => Math.Pow(0.5, i)).ToArray(), v => v));
         var x = Engine.TensorMatMul(scaled, r);
-        var (u, s, vh) = Linalg.SvdLowRank(x, 10, seed: 4);
+        var (u, s, vh) = Linalg.SvdLowRankRandomized(x, 10, seed: 4);
         Assert.Equal(new[] { m, 10 }, u.Shape.ToArray());
         Assert.Equal(new[] { 10, n }, vh.Shape.ToArray());
         for (int i = 0; i < 5; i++) Assert.InRange(s.GetDataArray()[i] * Math.Pow(2, i), 1 - 1e-7, 1 + 1e-12);
@@ -83,7 +104,7 @@ public class LowRankTests
     public void LowerRankThanAsked_ReproducesTheMatrix()
     {
         var x = Engine.TensorMatMul(Random(20, 2, 5), Random(2, 12, 6));
-        var (u, s, vh) = Linalg.SvdLowRank(x, seed: 1);
+        var (u, s, vh) = Linalg.SvdLowRankRandomized(x, seed: 1);
         double[] back = Engine.TensorMatMul(Engine.TensorMultiply(u, Engine.Reshape(s, new[] { 1, 6 })), vh).ReadFlattened().ToArray();
         AssertClose(x.ReadFlattened().ToArray(), ToTensor(new[] { 20, 12 }, back, v => v), 1e-13, "rank 2");
         Assert.InRange(s.GetDataArray()[2], 0.0, 1e-13);
@@ -93,7 +114,7 @@ public class LowRankTests
     public void Seed_FixesTheResult_AndNoSeedDrawsAnother()
     {
         var x = Random(30, 30, 7);
-        double[] Values(int? seed) => Linalg.SvdLowRank(x, 4, seed: seed).S.GetDataArray();
+        double[] Values(int? seed) => Linalg.SvdLowRankRandomized(x, 4, seed: seed).S.GetDataArray();
         Assert.Equal(Values(11), Values(11));
         Assert.NotEqual(Values(11), Values(12));
         Assert.NotEqual(Values(null), Values(null));
@@ -104,21 +125,21 @@ public class LowRankTests
     {
         var x = Random(12, 5, 8);
         var row = Random(1, 5, 9);
-        double[] expected = Linalg.SvdLowRank(Engine.TensorSubtract(x, Engine.TensorMatMul(ToTensor(new[] { 12, 1 }, Enumerable.Repeat(1.0, 12).ToArray(), v => v), row)), 3, seed: 2).S.GetDataArray();
-        AssertClose(expected, Linalg.SvdLowRank(x, 3, mean: row, seed: 2).S, 1e-13, "row");
-        AssertClose(expected, Linalg.SvdLowRank(x, 3, mean: Engine.Reshape(row, new[] { 5 }), seed: 2).S, 1e-13, "vector");
+        double[] expected = Linalg.SvdLowRankRandomized(Engine.TensorSubtract(x, Engine.TensorMatMul(ToTensor(new[] { 12, 1 }, Enumerable.Repeat(1.0, 12).ToArray(), v => v), row)), 3, seed: 2).S.GetDataArray();
+        AssertClose(expected, Linalg.SvdLowRankRandomized(x, 3, mean: row, seed: 2).S, 1e-13, "row");
+        AssertClose(expected, Linalg.SvdLowRankRandomized(x, 3, mean: Engine.Reshape(row, new[] { 5 }), seed: 2).S, 1e-13, "vector");
     }
 
     [Fact]
     public void ArgumentsThatCannotWork_Throw()
     {
         var x = Random(4, 3, 10);
-        Assert.Throws<ArgumentOutOfRangeException>("q", () => Linalg.SvdLowRank(x, 0));
-        Assert.Throws<ArgumentOutOfRangeException>("q", () => Linalg.SvdLowRank(x, 4));
-        Assert.Throws<ArgumentOutOfRangeException>("niter", () => Linalg.SvdLowRank(x, 2, -1));
-        Assert.Throws<ArgumentException>("mean", () => Linalg.SvdLowRank(x, 2, mean: Random(4, 2, 1)));
-        Assert.Throws<ArgumentException>("mean", () => Linalg.SvdLowRank(x, 2, mean: Engine.Reshape(Random(4, 3, 1), new[] { 1, 4, 3 })));
-        Assert.Throws<ArgumentException>("input", () => Linalg.SvdLowRank(Engine.Reshape(x, new[] { 12 }), 2));
+        Assert.Throws<ArgumentOutOfRangeException>("q", () => Linalg.SvdLowRankRandomized(x, 0));
+        Assert.Throws<ArgumentOutOfRangeException>("q", () => Linalg.SvdLowRankRandomized(x, 4));
+        Assert.Throws<ArgumentOutOfRangeException>("niter", () => Linalg.SvdLowRankRandomized(x, 2, -1));
+        Assert.Throws<ArgumentException>("mean", () => Linalg.SvdLowRankRandomized(x, 2, mean: Random(4, 2, 1)));
+        Assert.Throws<ArgumentException>("mean", () => Linalg.SvdLowRankRandomized(x, 2, mean: Engine.Reshape(Random(4, 3, 1), new[] { 1, 4, 3 })));
+        Assert.Throws<ArgumentException>("input", () => Linalg.SvdLowRankRandomized(Engine.Reshape(x, new[] { 12 }), 2));
     }
 
     [Theory]
@@ -132,7 +153,7 @@ public class LowRankTests
         ICompiledTrainingPlan<double> plan;
         using (var scope = GraphMode.Enable())
         {
-            var s = Linalg.SvdLowRank(x, 3, 0, seed: seed).S;
+            var s = Linalg.SvdLowRankRandomized(x, 3, 0, seed: seed).S;
             Engine.ReduceSum(Engine.TensorMultiply(s, s));
             plan = scope.CompileTraining(new[] { x });
         }
@@ -149,7 +170,7 @@ public class LowRankTests
             }
 
             Assert.Equal(seed is null ? 4 : 1, losses.Distinct().Count());
-            if (seed is not null) Assert.Equal(Linalg.SvdLowRank(x, 3, 0, seed: seed).S.GetDataArray().Sum(v => v * v), losses[0], 12);
+            if (seed is not null) Assert.Equal(Linalg.SvdLowRankRandomized(x, 3, 0, seed: seed).S.GetDataArray().Sum(v => v * v), losses[0], 12);
         }
     }
 

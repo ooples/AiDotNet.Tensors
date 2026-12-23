@@ -49,11 +49,11 @@ public sealed class DirectGpuLinalgRoutingTests
             Assert.Equal(new[] { 4, 4 }, vh.Shape.ToArray());
             Assert.Equal(singularValues.GetDataArray(), Linalg.SvdVals(matrix).GetDataArray());
 
-            var (lowRankU, lowRankS, lowRankVh) = Linalg.SvdLowRank(matrix, q: 2);
+            var (lowRankU, lowRankS, lowRankVh) = Linalg.SvdLowRankRandomized(matrix, q: 2);
             Assert.Equal(new[] { 4, 2 }, lowRankU.Shape.ToArray());
             Assert.Equal(new[] { 2 }, lowRankS.Shape.ToArray());
             Assert.Equal(new[] { 2, 4 }, lowRankVh.Shape.ToArray());
-            Assert.Throws<ArgumentOutOfRangeException>(() => Linalg.SvdLowRank(matrix, q: 0));
+            Assert.Throws<ArgumentOutOfRangeException>(() => Linalg.SvdLowRankRandomized(matrix, q: 0));
 
             Tensor<float> solution = Linalg.Solve(matrix, rhs);
             AssertSolves(matrix, solution, rhs);
