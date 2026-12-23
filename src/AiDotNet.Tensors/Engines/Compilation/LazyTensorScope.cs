@@ -108,7 +108,16 @@ internal sealed class LazyTensorScope : IDisposable
         if (output is null) throw new ArgumentNullException(nameof(output));
         if (_traceKind == GraphTraceKind.Inference)
             throw new InvalidOperationException("RetainOutput requires a training trace.");
-        if (!_nodes.OfType<LazyNode<T>>().Any(node => ReferenceEquals(node.Output, output)))
+        bool produced = false;
+        for (int i = 0; i < _nodes.Count; i++)
+        {
+            if (_nodes[i] is LazyNode<T> node && ReferenceEquals(node.Output, output))
+            {
+                produced = true;
+                break;
+            }
+        }
+        if (!produced)
             throw new ArgumentException("The retained output must be produced by the active training trace.", nameof(output));
         _retainedOutputs.Add(output);
     }
@@ -120,26 +129,60 @@ internal sealed class LazyTensorScope : IDisposable
     /// </summary>
     internal HashSet<Tensor<T>> RetainedOutputClosure<T>()
     {
-        var retained = new HashSet<Tensor<T>>(_retainedOutputs.OfType<Tensor<T>>(), ReferenceEqualityComparer<Tensor<T>>.Instance);
+        var retained = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
+        var retainedStorages = new HashSet<object>(ReferenceEqualityComparer<object>.Instance);
+        foreach (var obj in _retainedOutputs)
+        {
+            if (obj is Tensor<T> t)
+            {
+                retained.Add(t);
+                retainedStorages.Add(t._storage);
+            }
+        }
         if (retained.Count != _retainedOutputs.Count)
             throw new NotSupportedException("Retained outputs must have the compiled training plan's element type.");
         if (retained.Count == 0) return retained;
-        var nodes = _nodes.OfType<LazyNode<T>>().ToArray();
+        var nodes = new List<LazyNode<T>>(_nodes.Count);
+        for (int i = 0; i < _nodes.Count; i++)
+        {
+            if (_nodes[i] is LazyNode<T> ln) nodes.Add(ln);
+        }
         bool changed;
         do
         {
             changed = false;
-            foreach (var node in nodes)
+            for (int ni = 0; ni < nodes.Count; ni++)
             {
+                var node = nodes[ni];
                 var inputs = node.GetInputsArray();
                 bool view = node.OpType is LazyNodeType.Reshape or LazyNodeType.Transpose
                     or LazyNodeType.TensorPermute or LazyNodeType.Slice or LazyNodeType.Expand
                     || node.OpName is "StopGradient" or "TensorStopGradient";
-                if (retained.Contains(node.Output) && view)
-                    foreach (var input in inputs) changed |= retained.Add(input);
-                if ((view && inputs.Any(retained.Contains))
-                    || retained.Any(output => ReferenceEquals(output._storage, node.Output._storage)))
-                    changed |= retained.Add(node.Output);
+                if (view && retained.Contains(node.Output))
+                {
+                    for (int ii = 0; ii < inputs.Length; ii++)
+                    {
+                        var inp = inputs[ii];
+                        if (retained.Add(inp))
+                        {
+                            retainedStorages.Add(inp._storage);
+                            changed = true;
+                        }
+                    }
+                }
+                bool shouldRetainOutput = retainedStorages.Contains(node.Output._storage);
+                if (!shouldRetainOutput && view)
+                {
+                    for (int ii = 0; ii < inputs.Length; ii++)
+                    {
+                        if (retained.Contains(inputs[ii])) { shouldRetainOutput = true; break; }
+                    }
+                }
+                if (shouldRetainOutput && retained.Add(node.Output))
+                {
+                    retainedStorages.Add(node.Output._storage);
+                    changed = true;
+                }
             }
         } while (changed);
         return retained;

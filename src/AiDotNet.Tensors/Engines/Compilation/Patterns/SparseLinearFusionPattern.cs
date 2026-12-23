@@ -274,8 +274,18 @@ internal sealed class SparseLinearFusionPattern : IFusionPattern
     /// </summary>
     [ThreadStatic] internal static HashSet<object>? t_dynamicLeaves;
 
-    private static bool IsDeclaredDynamic(Tensor<float>? t) => t is not null && t_dynamicLeaves is { } leaves
-        && (leaves.Contains(t) || leaves.Any(leaf => leaf is Tensor<float> state && ReferenceEquals(state.StorageIdentity, t.StorageIdentity)));
+    private static bool IsDeclaredDynamic(Tensor<float>? t)
+    {
+        if (t is null || t_dynamicLeaves is not { } leaves) return false;
+        if (leaves.Contains(t)) return true;
+        var storageId = t.StorageIdentity;
+        foreach (var leaf in leaves)
+        {
+            if (leaf is Tensor<float> state && ReferenceEquals(state.StorageIdentity, storageId))
+                return true;
+        }
+        return false;
+    }
 
     private static bool TryBuildCsrFromStaticWeight(LazyNode<float> matmul, out CsrWeights? weights)
     {

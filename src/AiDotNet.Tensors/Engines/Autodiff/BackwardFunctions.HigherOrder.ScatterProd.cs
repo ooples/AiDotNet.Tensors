@@ -16,7 +16,9 @@ internal static partial class BackwardFunctions<T>
         int[] idxData, bool includeSelf,
         int outerSize, int innerSize, int dstAxis, int srcAxis, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
-        var slots = new List<int>?[tensor.Length];
+        int tensorLen = tensor.Length;
+        var counts = new int[tensorLen];
+        int totalFactors = 0;
         for (int outer = 0; outer < outerSize; outer++)
         for (int i = 0; i < srcAxis; i++)
         for (int inner = 0; inner < innerSize; inner++)
@@ -25,16 +27,35 @@ internal static partial class BackwardFunctions<T>
             int target = idxData[src];
             if (target < 0 || target >= dstAxis) continue;
             int dst = (outer * dstAxis + target) * innerSize + inner;
-            (slots[dst] ??= new List<int>()).Add(src);
+            counts[dst]++;
+            totalFactors++;
+        }
+
+        var slotOffsets = new int[tensorLen + 1];
+        for (int dst = 0; dst < tensorLen; dst++)
+            slotOffsets[dst + 1] = slotOffsets[dst] + counts[dst];
+
+        var slotEntries = new int[totalFactors];
+        var cursor = new int[tensorLen];
+        for (int outer = 0; outer < outerSize; outer++)
+        for (int i = 0; i < srcAxis; i++)
+        for (int inner = 0; inner < innerSize; inner++)
+        {
+            int src = (outer * srcAxis + i) * innerSize + inner;
+            int target = idxData[src];
+            if (target < 0 || target >= dstAxis) continue;
+            int dst = (outer * dstAxis + target) * innerSize + inner;
+            slotEntries[slotOffsets[dst] + cursor[dst]++] = src;
         }
 
         var groups = new Dictionary<int, List<int>>();
         var untouched = new List<int>();
-        for (int dst = 0; dst < slots.Length; dst++)
+        for (int dst = 0; dst < tensorLen; dst++)
         {
-            if (slots[dst] is not { } factors) { untouched.Add(dst); continue; }
-            if (!groups.TryGetValue(factors.Count, out var group))
-                groups[factors.Count] = group = new List<int>();
+            int c = counts[dst];
+            if (c == 0) { untouched.Add(dst); continue; }
+            if (!groups.TryGetValue(c, out var group))
+                groups[c] = group = new List<int>();
             group.Add(dst);
         }
         // Only the parts a requested gradient reads are built (#1855): the source's needs every prefix and
@@ -72,7 +93,7 @@ internal static partial class BackwardFunctions<T>
             for (int i = 0; i < depth; i++)
             {
                 var from = new int[count];
-                for (int j = 0; j < count; j++) from[j] = slots[destinations[j]]![i];
+                for (int j = 0; j < count; j++) from[j] = slotEntries[slotOffsets[destinations[j]] + i];
                 sourcePositions[i] = from;
                 factors[i] = SparseMap(source, shape, positions, from, null);
                 if (needSource) prefix[i + 1] = engine.TensorMultiply(prefix[i], factors[i]);

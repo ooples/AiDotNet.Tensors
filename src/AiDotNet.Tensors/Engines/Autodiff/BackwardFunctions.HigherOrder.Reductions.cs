@@ -39,19 +39,29 @@ internal static partial class BackwardFunctions<T>
     /// </summary>
     internal static Tensor<T> EmbeddingGradRecorded(Tensor<T> gradOutput, long[] ids, int vocabSize, int embeddingDim)
     {
-        var to = new List<int>(ids.Length * embeddingDim);
-        var from = new List<int>(ids.Length * embeddingDim);
+        int maxLen = ids.Length * embeddingDim;
+        var to = new int[maxLen];
+        var from = new int[maxLen];
+        int pos = 0;
         for (int k = 0; k < ids.Length; k++)
         {
             long row = ids[k];
             if (row < 0 || row >= vocabSize) continue;
+            int toBase = (int)row * embeddingDim;
+            int fromBase = k * embeddingDim;
             for (int j = 0; j < embeddingDim; j++)
             {
-                to.Add((int)row * embeddingDim + j);
-                from.Add(k * embeddingDim + j);
+                to[pos] = toBase + j;
+                from[pos] = fromBase + j;
+                pos++;
             }
         }
-        return SparseMap(gradOutput, new[] { vocabSize, embeddingDim }, to.ToArray(), from.ToArray(), null);
+        if (pos != maxLen)
+        {
+            Array.Resize(ref to, pos);
+            Array.Resize(ref from, pos);
+        }
+        return SparseMap(gradOutput, new[] { vocabSize, embeddingDim }, to, from, null);
     }
 
     /// <summary>
@@ -66,21 +76,31 @@ internal static partial class BackwardFunctions<T>
         int outer = 1, inner = 1;
         for (int d = 0; d < ax; d++) outer *= sourceShape[d];
         for (int d = ax + 1; d < sourceShape.Length; d++) inner *= sourceShape[d];
-        var to = new List<int>(outer * count * inner);
-        var from = new List<int>(outer * count * inner);
+        int maxLen = outer * count * inner;
+        var to = new int[maxLen];
+        var from = new int[maxLen];
+        int pos = 0;
         for (int o = 0; o < outer; o++)
             for (int k = 0; k < count; k++)
             {
                 int row = idx[k];
                 if (row < 0) row += rows;
                 if (row < 0 || row >= rows) continue;
+                int toBase = (o * rows + row) * inner;
+                int fromBase = (o * count + k) * inner;
                 for (int i = 0; i < inner; i++)
                 {
-                    to.Add((o * rows + row) * inner + i);
-                    from.Add((o * count + k) * inner + i);
+                    to[pos] = toBase + i;
+                    from[pos] = fromBase + i;
+                    pos++;
                 }
             }
-        return SparseMap(gradOutput, (int[])sourceShape.Clone(), to.ToArray(), from.ToArray(), null);
+        if (pos != maxLen)
+        {
+            Array.Resize(ref to, pos);
+            Array.Resize(ref from, pos);
+        }
+        return SparseMap(gradOutput, (int[])sourceShape.Clone(), to, from, null);
     }
 
     /// <summary>

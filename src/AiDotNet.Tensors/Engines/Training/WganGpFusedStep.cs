@@ -188,7 +188,7 @@ public sealed class WganGpFusedStep<T> : IDisposable
         // Wasserstein term: E[D(fake)] − E[D(real)].
         var realScores = discForward(real);
         var fakeScores = discForward(fake);
-        var scoreAxes = System.Linq.Enumerable.Range(0, realScores.Shape.Length).ToArray();
+        var scoreAxes = RangeAxes(realScores.Shape.Length);
         var wasserstein = Engine.TensorSubtract(
             Engine.ReduceMean(fakeScores, scoreAxes, keepDims: false),
             Engine.ReduceMean(realScores, scoreAxes, keepDims: false));
@@ -210,7 +210,7 @@ public sealed class WganGpFusedStep<T> : IDisposable
         {
             var interpScores = discForward(interpolated);
             var summedScores = Engine.ReduceSum(interpScores,
-                System.Linq.Enumerable.Range(0, interpScores.Shape.Length).ToArray(),
+                RangeAxes(interpScores.Shape.Length),
                 keepDims: false);
             // createGraph=true records the inner backward's ops on the outer tape.
             var innerGrads = innerTape.ComputeGradients(summedScores, new[] { interpolated }, createGraph: true);
@@ -226,16 +226,32 @@ public sealed class WganGpFusedStep<T> : IDisposable
             var norm = Engine.TensorSqrt(Engine.TensorAddScalar(normSquared, Ops.FromDouble(1e-12)));
             var deviation = Engine.TensorSubtract(norm, OnesLike(norm));
             var perExPenalty = Engine.TensorMultiply(deviation, deviation);
-            var penaltyAxes = System.Linq.Enumerable.Range(0, perExPenalty.Shape.Length).ToArray();
+            var penaltyAxes = RangeAxes(perExPenalty.Shape.Length);
             penalty = Engine.ReduceMean(perExPenalty, penaltyAxes, keepDims: false);
         }
 
         // Total = wasserstein + λ · penalty.
         var weightedPenalty = Engine.TensorMultiplyScalar(penalty, Ops.FromDouble(gradientPenaltyWeight));
-        var alignedPenalty = weightedPenalty._shape.SequenceEqual(wasserstein._shape)
+        var alignedPenalty = ShapesEqual(weightedPenalty._shape, wasserstein._shape)
             ? weightedPenalty
             : Engine.Reshape(weightedPenalty, wasserstein._shape);
         return Engine.TensorAdd(wasserstein, alignedPenalty);
+    }
+
+    private static int[] RangeAxes(int rank)
+    {
+        if (rank <= 0) return Array.Empty<int>();
+        var axes = new int[rank];
+        for (int i = 0; i < rank; i++) axes[i] = i;
+        return axes;
+    }
+
+    private static bool ShapesEqual(int[] a, int[] b)
+    {
+        if (a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++)
+            if (a[i] != b[i]) return false;
+        return true;
     }
 
     private static Tensor<T> OnesLike(Tensor<T> reference)

@@ -390,10 +390,8 @@ public sealed class AutotuneCacheKernelTuningStore<TConfiguration> : IKernelTuni
             [TimingScopeKey] = Format((int)measurement.TimingScope),
             [EvidenceRoleKey] = Format((int)snapshot.EvidenceRole),
             [CalibratedNoiseRatioKey] = Format(snapshot.PromotionEvidence.CalibratedNoiseRatio),
-            [CandidateSamplesKey] = FormatSamples(
-                snapshot.PromotionEvidence.Samples.Select(item => item.Candidate)),
-            [IncumbentSamplesKey] = FormatSamples(
-                snapshot.PromotionEvidence.Samples.Select(item => item.Incumbent))
+            [CandidateSamplesKey] = FormatPairedSamples(snapshot.PromotionEvidence.Samples, useCandidate: true),
+            [IncumbentSamplesKey] = FormatPairedSamples(snapshot.PromotionEvidence.Samples, useCandidate: false)
         };
         AddMetric(parameters, WorkspaceBytesKey, resources.WorkspaceBytesMetric, Format);
         AddMetric(parameters, OccupancyRatioKey, resources.OccupancyRatioMetric, Format);
@@ -436,8 +434,18 @@ public sealed class AutotuneCacheKernelTuningStore<TConfiguration> : IKernelTuni
         else target.Add(key, "0");
     }
 
-    private static string FormatSamples(IEnumerable<TimeSpan> samples) =>
-        string.Join(",", samples.Select(sample => Format(sample.TotalMilliseconds)));
+    private static string FormatPairedSamples(IReadOnlyList<KernelTuningPairedSample> samples, bool useCandidate)
+    {
+        if (samples.Count == 0) return string.Empty;
+        var sb = new System.Text.StringBuilder(samples.Count * 12);
+        for (int i = 0; i < samples.Count; i++)
+        {
+            if (i > 0) sb.Append(',');
+            var span = useCandidate ? samples[i].Candidate : samples[i].Incumbent;
+            sb.Append(Format(span.TotalMilliseconds));
+        }
+        return sb.ToString();
+    }
 
     private static TimeSpan[] ParseSamples(string value)
     {

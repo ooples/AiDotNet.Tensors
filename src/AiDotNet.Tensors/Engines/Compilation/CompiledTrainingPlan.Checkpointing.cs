@@ -45,13 +45,45 @@ internal sealed partial class CompiledTrainingPlan<T>
     private CheckpointSchedule? _checkpoint;
 
     /// <summary>The number of activation-checkpoint segments the plan recomputes in its backward (0 = none).</summary>
-    internal int CheckpointSegmentCount => _checkpoint?.RecomputeActions.Count(a => a.Length > 0) ?? 0;
+    internal int CheckpointSegmentCount
+    {
+        get
+        {
+            if (_checkpoint is null) return 0;
+            var arr = _checkpoint.RecomputeActions;
+            int count = 0;
+            for (int i = 0; i < arr.Length; i++)
+                if (arr[i].Length > 0) count++;
+            return count;
+        }
+    }
 
     /// <summary>Forward actions the plan runs again in each step's backward (the sum over its checkpoint segments).</summary>
-    internal int CheckpointRecomputedActionCount => _checkpoint?.RecomputeActions.Sum(a => a.Length) ?? 0;
+    internal int CheckpointRecomputedActionCount
+    {
+        get
+        {
+            if (_checkpoint is null) return 0;
+            var arr = _checkpoint.RecomputeActions;
+            int sum = 0;
+            for (int i = 0; i < arr.Length; i++) sum += arr[i].Length;
+            return sum;
+        }
+    }
 
     /// <summary>Forward actions whose buffers a checkpoint segment releases when its forward ends.</summary>
-    internal int CheckpointReleasedActionCount => _checkpoint?.SegmentOfForwardAction.Count(s => s >= 0) ?? 0;
+    internal int CheckpointReleasedActionCount
+    {
+        get
+        {
+            if (_checkpoint is null) return 0;
+            var arr = _checkpoint.SegmentOfForwardAction;
+            int count = 0;
+            for (int i = 0; i < arr.Length; i++)
+                if (arr[i] >= 0) count++;
+            return count;
+        }
+    }
 
     /// <summary>Times the plan has run a segment's recompute (diagnostics and tests; a captured replay is not counted).</summary>
     internal long CheckpointRecomputeRuns => _checkpoint?.RecomputeRuns ?? 0;
@@ -110,7 +142,12 @@ internal sealed partial class CompiledTrainingPlan<T>
             throw new NotSupportedException(
                 "Activation checkpointing inside a compiled training plan needs a float plan on a DirectGpu engine: a host "
                 + "plan's forward outputs are fixed arrays, so releasing and recomputing them saves no memory.");
-        if (actionCoverage.Count != backwardActionCount || actionCoverage.Any(c => c is null))
+        bool anyNullCoverage = false;
+        for (int i = 0; i < actionCoverage.Count; i++)
+        {
+            if (actionCoverage[i] is null) { anyNullCoverage = true; break; }
+        }
+        if (actionCoverage.Count != backwardActionCount || anyNullCoverage)
             throw new NotSupportedException(
                 "Activation checkpointing inside a compiled training plan needs every backward action to report the forward "
                 + "steps it covers (a fused or analytic backward does not), to know where each segment's backward starts.");
@@ -160,9 +197,22 @@ internal sealed partial class CompiledTrainingPlan<T>
         var parameterOnly = new bool[n];
         var parameterSet = new HashSet<Tensor<T>>(parameters, cmp);
         for (int i = 0; i < n; i++)
-            parameterOnly[i] = !inPlace[i] && forwardSteps[i].Inputs.Length > 0 && forwardSteps[i].Inputs.All(input =>
-                input is not null && (parameterSet.Contains(input)
-                    || producer.TryGetValue(input, out int p) && p < i && parameterOnly[p]));
+        {
+            var inputs = forwardSteps[i].Inputs;
+            if (inPlace[i] || inputs.Length == 0) continue;
+            bool allParam = true;
+            for (int j = 0; j < inputs.Length; j++)
+            {
+                var input = inputs[j];
+                if (input is null || (!parameterSet.Contains(input)
+                    && !(producer.TryGetValue(input, out int p) && p < i && parameterOnly[p])))
+                {
+                    allParam = false;
+                    break;
+                }
+            }
+            parameterOnly[i] = allParam;
+        }
 
         // A step's output is internal to its segment when only that segment's steps read it and nothing else needs it.
         var internalOutput = new bool[n];
@@ -171,7 +221,20 @@ internal sealed partial class CompiledTrainingPlan<T>
             if (seg[i] < 0 || inPlace[i] || parameterOnly[i]) continue;
             var output = forwardSteps[i].OutputBuffer;
             if (kept.Contains(output) || producer[output] != i) continue;
-            internalOutput[i] = !readerSegments.TryGetValue(output, out var readers) || readers.All(s => s == seg[i]);
+            if (!readerSegments.TryGetValue(output, out var readers))
+            {
+                internalOutput[i] = true;
+            }
+            else
+            {
+                bool allSame = true;
+                int expectedSeg = seg[i];
+                foreach (int s in readers)
+                {
+                    if (s != expectedSeg) { allSame = false; break; }
+                }
+                internalOutput[i] = allSame;
+            }
         }
 
         // The last forward action that reads each value (int.MaxValue when a step fused into another action reads it).
@@ -184,8 +247,8 @@ internal sealed partial class CompiledTrainingPlan<T>
                     lastForwardRead[input] = lastForwardRead.TryGetValue(input, out int prior) ? Math.Max(prior, a) : a;
         }
 
-        var firstBackward = Enumerable.Repeat(int.MaxValue, segments).ToArray();
-        var lastBackward = Enumerable.Repeat(-1, segments).ToArray();
+        var firstBackward = FillIntArray(segments, int.MaxValue);
+        var lastBackward = FillIntArray(segments, -1);
         var backwardRuns = new bool[n];
         for (int a = 0; a < coverage.Length; a++)
             foreach (int s in coverage[a])
@@ -217,15 +280,31 @@ internal sealed partial class CompiledTrainingPlan<T>
                 foreach (var input in step.Inputs) Need(input, k);
             if (!BackwardIgnoresForwardOutput(step)) Need(step.OutputBuffer, k);
             // Saved state is written by the step's own forward: an internal step that saves any is recomputed itself.
-            if (step.SavedState is { Length: > 0 } saved && saved.Any(o => o is not null)) NeedStep(s, k);
+            if (step.SavedState is { Length: > 0 } saved)
+            {
+                for (int si = 0; si < saved.Length; si++)
+                {
+                    if (saved[si] is not null) { NeedStep(s, k); break; }
+                }
+            }
+        }
+
+        var heldForward = new List<IGpuBuffer>[segments];
+        var heldRecompute = new List<IGpuBuffer>[segments];
+        var pending = new List<(IGpuBuffer, int)>[segments];
+        for (int k = 0; k < segments; k++)
+        {
+            heldForward[k] = new List<IGpuBuffer>();
+            heldRecompute[k] = new List<IGpuBuffer>();
+            pending[k] = new List<(IGpuBuffer, int)>();
         }
 
         var schedule = new CheckpointSchedule
         {
             SegmentCount = segments,
-            SegmentOfForwardAction = Enumerable.Repeat(-1, forwardActionCount).ToArray(),
+            SegmentOfForwardAction = FillIntArray(forwardActionCount, -1),
             ReleaseAfterForwardAction = new int[]?[forwardActionCount],
-            LastForwardAction = Enumerable.Repeat(-1, segments).ToArray(),
+            LastForwardAction = FillIntArray(segments, -1),
             ForwardReads = new (object, int)[segments][],
             StashBeforeForwardAction = new (int, int)[]?[forwardActionCount],
             SeedsDrawnByForwardAction = NewSeedLists(forwardActionCount),
@@ -235,10 +314,10 @@ internal sealed partial class CompiledTrainingPlan<T>
             Keep = new object[segments][],
             Internal = new object[segments][],
             State = new Tensor<T>[segments][],
-            HeldForward = Enumerable.Range(0, segments).Select(_ => new List<IGpuBuffer>()).ToArray(),
-            HeldRecompute = Enumerable.Range(0, segments).Select(_ => new List<IGpuBuffer>()).ToArray(),
+            HeldForward = heldForward,
+            HeldRecompute = heldRecompute,
             BackwardReads = new (object, int)[segments][],
-            Pending = Enumerable.Range(0, segments).Select(_ => new List<(IGpuBuffer, int)>()).ToArray(),
+            Pending = pending,
             Stash = new IGpuBuffer?[segments][],
             Current = new IGpuBuffer?[segments][],
             FirstBackward = firstBackward,
@@ -248,13 +327,21 @@ internal sealed partial class CompiledTrainingPlan<T>
         {
             var prior = table[index];
             if (prior is null) table[index] = new[] { value };
-            else if (Array.IndexOf(prior, value) < 0) table[index] = prior.Concat(new[] { value }).ToArray();
+            else if (Array.IndexOf(prior, value) < 0)
+            {
+                var next = new int[prior.Length + 1];
+                Array.Copy(prior, next, prior.Length);
+                next[prior.Length] = value;
+                table[index] = next;
+            }
         }
 
         for (int k = 0; k < segments; k++)
         {
             if (lastBackward[k] < 0) recompute[k].Clear();   // nothing of the segment is differentiated
-            var steps = recompute[k].OrderBy(s => s).ToArray();
+            var steps = new int[recompute[k].Count];
+            recompute[k].CopyTo(steps);
+            Array.Sort(steps);
             var actions = new int[steps.Length];
             for (int j = 0; j < steps.Length; j++)
             {
@@ -284,16 +371,32 @@ internal sealed partial class CompiledTrainingPlan<T>
                     if (!BackwardIgnoresForwardOutput(step)) Read(step.OutputBuffer, a);
                     if (step.SavedState is { } saved) foreach (var item in saved) Read(item, a);
                 }
-            schedule.BackwardReads[k] = lastRead.Select(kv => (kv.Key, kv.Value)).ToArray();
+            var bwdReadsArr = new (object, int)[lastRead.Count];
+            int brIdx = 0;
+            foreach (var kv in lastRead) bwdReadsArr[brIdx++] = (kv.Key, kv.Value);
+            schedule.BackwardReads[k] = bwdReadsArr;
             // The last backward action that runs the backward of a recomputed step or of a step reading a recomputed value:
             // the end of the recompute's use (a parameter-only step of the segment, hoisted to the start of the forward,
             // has its backward at the very end of the step and reads nothing the recompute wrote).
-            var recomputedOutputs = new HashSet<Tensor<T>>(steps.Select(st => forwardSteps[st].OutputBuffer), cmp);
+            var recomputedOutputs = new HashSet<Tensor<T>>(cmp);
+            for (int ri = 0; ri < steps.Length; ri++) recomputedOutputs.Add(forwardSteps[steps[ri]].OutputBuffer);
             int useEnd = -1;
             for (int a = 0; a < coverage.Length; a++)
                 foreach (int st in coverage[a])
-                    if (seg[st] == k && (recompute[k].Contains(st) || forwardSteps[st].Inputs.Any(i => i is not null && recomputedOutputs.Contains(i))))
-                        useEnd = Math.Max(useEnd, a);
+                {
+                    if (seg[st] != k) continue;
+                    bool used = recompute[k].Contains(st);
+                    if (!used)
+                    {
+                        var stInputs = forwardSteps[st].Inputs;
+                        for (int ii = 0; ii < stInputs.Length; ii++)
+                        {
+                            var inp = stInputs[ii];
+                            if (inp is not null && recomputedOutputs.Contains(inp)) { used = true; break; }
+                        }
+                    }
+                    if (used) useEnd = Math.Max(useEnd, a);
+                }
             schedule.LastBackward[k] = useEnd;
             schedule.RecomputeActions[k] = actions;
 
@@ -309,7 +412,9 @@ internal sealed partial class CompiledTrainingPlan<T>
                 foreach (var input in forwardSteps[s].Inputs)
                 {
                     if (input is null || !writers.TryGetValue(input, out _)) continue;
-                    int index = state.FindIndex(t => ReferenceEquals(t, input));
+                    int index = -1;
+                    for (int si = 0; si < state.Count; si++)
+                        if (ReferenceEquals(state[si], input)) { index = si; break; }
                     if (index < 0) { state.Add(input); firstReader.Add(s); }
                     else firstReader[index] = Math.Min(firstReader[index], s);
                 }
@@ -319,10 +424,15 @@ internal sealed partial class CompiledTrainingPlan<T>
                 int first = firstReader[j];
                 int action = genericActionOfStep[first];
                 stashAction[j] = action;
+                var stateTensor = state[j];
                 foreach (int s in steps)
                 {
-                    if (!forwardSteps[s].Inputs.Any(input => ReferenceEquals(input, state[j]))) continue;
-                    foreach (int w in writers[state[j]])
+                    var sInputs = forwardSteps[s].Inputs;
+                    bool readsState = false;
+                    for (int ii = 0; ii < sInputs.Length; ii++)
+                        if (ReferenceEquals(sInputs[ii], stateTensor)) { readsState = true; break; }
+                    if (!readsState) continue;
+                    foreach (int w in writers[stateTensor])
                     {
                         // A writer the save runs after: before the first reader in step order and in an earlier action.
                         bool beforeSave = w < first && (genericActionOfStep[w] >= 0
@@ -379,9 +489,17 @@ internal sealed partial class CompiledTrainingPlan<T>
             for (int j = 0; j < state.Count; j++)
             {
                 var prior = schedule.StashBeforeForwardAction[stashAction[j]];
-                schedule.StashBeforeForwardAction[stashAction[j]] = prior is null
-                    ? new[] { (k, j) }
-                    : prior.Concat(new[] { (k, j) }).ToArray();
+                if (prior is null)
+                {
+                    schedule.StashBeforeForwardAction[stashAction[j]] = new[] { (k, j) };
+                }
+                else
+                {
+                    var next = new (int, int)[prior.Length + 1];
+                    Array.Copy(prior, next, prior.Length);
+                    next[prior.Length] = (k, j);
+                    schedule.StashBeforeForwardAction[stashAction[j]] = next;
+                }
             }
             if (steps.Length > 0)
             {
@@ -416,7 +534,9 @@ internal sealed partial class CompiledTrainingPlan<T>
             // whatever the segment's backward reads can end up bound to a recompute buffer.
             foreach (var (item, _) in schedule.BackwardReads[k])
                 if (!(item is Tensor<T> t && kept.Contains(t))) internals.Add(item);
-            schedule.Internal[k] = internals.ToArray();
+            var internalArr = new object[internals.Count];
+            internals.CopyTo(internalArr);
+            schedule.Internal[k] = internalArr;
         }
         if (CompiledTrainingDiagnostics.GraphStepTraceEnabled)
             for (int k = 0; k < segments; k++)
@@ -426,6 +546,14 @@ internal sealed partial class CompiledTrainingPlan<T>
                     + $"{schedule.RecomputeSteps[k].Length} steps used through backward action {schedule.LastBackward[k]}");
             }
         return schedule;
+    }
+
+    private static int[] FillIntArray(int count, int value)
+    {
+        if (count <= 0) return Array.Empty<int>();
+        var arr = new int[count];
+        for (int i = 0; i < count; i++) arr[i] = value;
+        return arr;
     }
 
     private static int PrecedingAction(int[] genericActionOfStep, int step, int forwardActionCount)
@@ -445,7 +573,8 @@ internal sealed partial class CompiledTrainingPlan<T>
         var inputs = new HashSet<Tensor<T>>(cmp);
         foreach (var steps in schedule.RecomputeSteps)
         {
-            var produced = new HashSet<Tensor<T>>(steps.Select(s => forwardSteps[s].OutputBuffer), cmp);
+            var produced = new HashSet<Tensor<T>>(cmp);
+            for (int i = 0; i < steps.Length; i++) produced.Add(forwardSteps[steps[i]].OutputBuffer);
             foreach (int s in steps)
                 foreach (var input in forwardSteps[s].Inputs)
                     if (input is not null && !produced.Contains(input)) inputs.Add(input);
@@ -464,9 +593,10 @@ internal sealed partial class CompiledTrainingPlan<T>
         if (_lastBackwardReads is not { } lastReads) return;
         for (int k = 0; k < schedule.SegmentCount; k++)
         {
-            var produced = new HashSet<Tensor<T>>(schedule.RecomputeSteps[k].Select(s => forwardSteps[s].OutputBuffer),
-                Autodiff.ReferenceEqualityComparer<Tensor<T>>.Instance);
-            foreach (int s in schedule.RecomputeSteps[k])
+            var steps = schedule.RecomputeSteps[k];
+            var produced = new HashSet<Tensor<T>>(Autodiff.ReferenceEqualityComparer<Tensor<T>>.Instance);
+            for (int i = 0; i < steps.Length; i++) produced.Add(forwardSteps[steps[i]].OutputBuffer);
+            foreach (int s in steps)
                 foreach (var input in forwardSteps[s].Inputs)
                 {
                     if (input is null || produced.Contains(input)) continue;

@@ -446,11 +446,10 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: ooples/AiDotNet
-        # AiDotNet #2524 (fractional hash-grid API migration and build-contract repairs) plus one commit on
-        # ci/tensors-cuda-lane-pin passing the LARS epsilon that #1844 added to IDirectGpuBackend.LarsUpdate, and one
-        # reading through ReadFlattened after #1933 removed GetFlattenedData and GetReadOnlyDataArray, and one pinning
-        # System.Text.Json 10.0.16 above GHSA-jhxf-6qff-p2jg (its 10.0.13 failed restore with NU1903).
-        ref: 00f682ccfeae14ee1ca09fa13f20a0dccd3044d7
+        # AiDotNet #2524 (fractional hash-grid API migration and build-contract repairs), LARS epsilon (#1844),
+        # ReadFlattened migration (#1933), System.Text.Json 10.0.16 (GHSA-jhxf-6qff-p2jg), and YamlDotNet 18.1.2
+        # (GHSA-r5w3-c3gf-w53h / NU1903, fixed in AiDotNet #3173).
+        ref: f471433315fcab9586f586408af3c3b7c56fde15
         path: aidn
         persist-credentials: false
 

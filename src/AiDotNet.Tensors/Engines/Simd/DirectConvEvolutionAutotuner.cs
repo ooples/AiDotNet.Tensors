@@ -330,22 +330,27 @@ internal sealed class DirectConvExperimentBackend : IKernelTuningExperimentBacke
     private readonly int[] _stride;
     private readonly int[] _padding;
     private readonly int[] _dilation;
+    private readonly int[] _inputShape;
+    private readonly int[] _kernelShape;
 
     internal DirectConvExperimentBackend(DirectConvShape shape, int inputSeed)
     {
         _shape = shape;
         int oh = shape.OutputHeight, ow = shape.OutputWidth;
-        _input = Fill(new[] { shape.Batch, shape.InChannels, shape.Height, shape.Width }, unchecked((uint)inputSeed));
-        _kernel = Fill(new[] { shape.OutChannels, shape.InChannels, shape.KernelHeight, shape.KernelWidth }, unchecked((uint)inputSeed ^ 0x9e3779b9u));
-        _gradOutput = Fill(new[] { shape.Batch, shape.OutChannels, oh, ow }, unchecked((uint)inputSeed ^ 0x85ebca6bu));
+        _inputShape = new[] { shape.Batch, shape.InChannels, shape.Height, shape.Width };
+        _kernelShape = new[] { shape.OutChannels, shape.InChannels, shape.KernelHeight, shape.KernelWidth };
+        var gradShape = new[] { shape.Batch, shape.OutChannels, oh, ow };
+        _input = Fill(_inputShape, unchecked((uint)inputSeed));
+        _kernel = Fill(_kernelShape, unchecked((uint)inputSeed ^ 0x9e3779b9u));
+        _gradOutput = Fill(gradShape, unchecked((uint)inputSeed ^ 0x85ebca6bu));
         _stride = new[] { shape.StrideH, shape.StrideW };
         _padding = new[] { shape.PadH, shape.PadW };
         _dilation = new[] { shape.DilationH, shape.DilationW };
         _result = new Tensor<float>(shape.Pass switch
         {
-            DirectConvPass.Forward => _gradOutput.Shape.ToArray(),
-            DirectConvPass.BackwardInput => _input.Shape.ToArray(),
-            _ => _kernel.Shape.ToArray(),
+            DirectConvPass.Forward => (int[])gradShape.Clone(),
+            DirectConvPass.BackwardInput => (int[])_inputShape.Clone(),
+            _ => (int[])_kernelShape.Clone(),
         });
         _reference = new double[_result.Length];
         ComputeReference();
@@ -370,11 +375,11 @@ internal sealed class DirectConvExperimentBackend : IKernelTuningExperimentBacke
                     _engine.Conv2DInto(_result, _input, _kernel, _stride, _padding, _dilation);
                     break;
                 case DirectConvPass.BackwardInput:
-                    _engine.Conv2DBackwardInputInto(_result, _gradOutput, _kernel, _input.Shape.ToArray(),
+                    _engine.Conv2DBackwardInputInto(_result, _gradOutput, _kernel, _inputShape,
                         _stride, _padding, _dilation, accumulate: false);
                     break;
                 default:
-                    _engine.Conv2DBackwardKernelInto(_result, _gradOutput, _input, _kernel.Shape.ToArray(),
+                    _engine.Conv2DBackwardKernelInto(_result, _gradOutput, _input, _kernelShape,
                         _stride, _padding, _dilation, accumulate: false);
                     break;
             }

@@ -120,12 +120,31 @@ internal static partial class BackwardFunctions<T>
 
     // ── normalization ─────────────────────────────────────────────────
 
+    private static int[] RangeArray(int start, int count)
+    {
+        if (count <= 0) return Array.Empty<int>();
+        var arr = new int[count];
+        for (int i = 0; i < count; i++) arr[i] = start + i;
+        return arr;
+    }
+
+    private static int[] PrependOnes(int lead, int[] tail)
+    {
+        var arr = new int[lead + tail.Length];
+        for (int i = 0; i < lead; i++) arr[i] = 1;
+        Array.Copy(tail, 0, arr, lead, tail.Length);
+        return arr;
+    }
+
     internal static bool TrySecondOrderBatchNorm(Tensor<T> gradOutput, Tensor<T>[] inputs, IEngine engine,
         Dictionary<Tensor<T>, Tensor<T>> grads, double epsilon)
         => TryCompositeBackwardFor(gradOutput, inputs, engine, grads, FirstThreeInputs, e =>
         {
             var x = inputs[0];
-            var axes = new[] { 0 }.Concat(Enumerable.Range(2, Math.Max(0, x.Rank - 2))).ToArray();
+            int tail = Math.Max(0, x.Rank - 2);
+            var axes = new int[1 + tail];
+            axes[0] = 0;
+            for (int i = 0; i < tail; i++) axes[1 + i] = 2 + i;
             return AffineRecorded(e, NormalizeRecorded(e, x, axes, epsilon), inputs[1], inputs[2],
                 ChannelShape(x.Rank, x._shape[1]));
         });
@@ -135,7 +154,7 @@ internal static partial class BackwardFunctions<T>
         => TryCompositeBackwardFor(gradOutput, inputs, engine, grads, FirstThreeInputs, e =>
         {
             var x = inputs[0];
-            var axes = Enumerable.Range(2, x.Rank - 2).ToArray();
+            var axes = RangeArray(2, x.Rank - 2);
             return AffineRecorded(e, NormalizeRecorded(e, x, axes, epsilon), inputs[1], inputs[2],
                 ChannelShape(x.Rank, x._shape[1]));
         });
@@ -147,8 +166,8 @@ internal static partial class BackwardFunctions<T>
             var x = inputs[0];
             var gamma = inputs[1];
             int lead = x.Rank - gamma.Rank;
-            var axes = Enumerable.Range(lead, gamma.Rank).ToArray();
-            var paramShape = Enumerable.Repeat(1, lead).Concat(gamma._shape).ToArray();
+            var axes = RangeArray(lead, gamma.Rank);
+            var paramShape = PrependOnes(lead, gamma._shape);
             return AffineRecorded(e, NormalizeRecorded(e, x, axes, epsilon), gamma, inputs[2], paramShape);
         });
 
@@ -170,8 +189,8 @@ internal static partial class BackwardFunctions<T>
             var x = inputs[0];
             var gamma = inputs[1];
             int lead = x.Rank - gamma.Rank;
-            var axes = Enumerable.Range(lead, gamma.Rank).ToArray();
-            var paramShape = Enumerable.Repeat(1, lead).Concat(gamma._shape).ToArray();
+            var axes = RangeArray(lead, gamma.Rank);
+            var paramShape = PrependOnes(lead, gamma._shape);
             var meanSquare = e.ReduceMean(e.TensorMultiply(x, x), axes, keepDims: true);
             var rms = e.TensorSqrt(e.TensorAddScalar(meanSquare, Num(epsilon)));
             return AffineRecorded(e, e.TensorDivide(x, Bcast(e, rms, x._shape)), gamma, null, paramShape);
@@ -417,9 +436,22 @@ internal static partial class BackwardFunctions<T>
             var x1 = inputs[0];
             var x2 = inputs[1];
             int d = x1._shape[x1.Rank - 1];
-            var full = output._shape.Concat(new[] { d }).ToArray();     // [...batch, m, n, d]
-            var s1 = x1._shape.Take(x1.Rank - 1).Concat(new[] { 1, d }).ToArray();
-            var s2 = x2._shape.Take(x2.Rank - 2).Concat(new[] { 1, x2._shape[x2.Rank - 2], d }).ToArray();
+            var full = new int[output._shape.Length + 1];
+            Array.Copy(output._shape, full, output._shape.Length);
+            full[output._shape.Length] = d; // [...batch, m, n, d]
+
+            int s1Lead = x1.Rank - 1;
+            var s1 = new int[s1Lead + 2];
+            Array.Copy(x1._shape, s1, s1Lead);
+            s1[s1Lead] = 1;
+            s1[s1Lead + 1] = d;
+
+            int s2Lead = x2.Rank - 2;
+            var s2 = new int[s2Lead + 3];
+            Array.Copy(x2._shape, s2, s2Lead);
+            s2[s2Lead] = 1;
+            s2[s2Lead + 1] = x2._shape[x2.Rank - 2];
+            s2[s2Lead + 2] = d;
             var diff = e.TensorSubtract(Bcast(e, e.Reshape(x1, s1), full), Bcast(e, e.Reshape(x2, s2), full));
             return PNormLastAxis(e, diff, p);
         });
@@ -583,7 +615,7 @@ internal static partial class BackwardFunctions<T>
             var k = inputs[1];
             var v = inputs[2];
             int rank = k.Rank;
-            var perm = Enumerable.Range(0, rank).ToArray();
+            var perm = RangeArray(0, rank);
             perm[rank - 1] = rank - 2;
             perm[rank - 2] = rank - 1;
             var scores = e.TensorMultiplyScalar(e.TensorMatMul(q, e.TensorPermute(k, perm)), Num(scale));
@@ -693,7 +725,7 @@ internal static partial class BackwardFunctions<T>
             IEngine engine,
             Dictionary<Tensor<T>, Tensor<T>> grads,
             CrfForwardState state)
-        => TryCompositeBackwardFor(gradOutput, inputs, engine, grads, Enumerable.Range(0, inputs.Length).ToArray(), e =>
+        => TryCompositeBackwardFor(gradOutput, inputs, engine, grads, RangeArray(0, inputs.Length), e =>
             {
                 int batch = state.Batch, steps = state.SeqLen, tags = state.NumTags;
                 var emissions = e.Reshape(inputs[0], new[] { batch, steps, tags });

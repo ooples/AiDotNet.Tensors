@@ -624,7 +624,9 @@ internal sealed record DirectPtxKernelAudit(
             module.CubinPath);
     }
 
-    internal string ToJson() => JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
+    private static readonly JsonSerializerOptions s_jsonIndented = new() { WriteIndented = true };
+
+    internal string ToJson() => JsonSerializer.Serialize(this, s_jsonIndented);
 }
 
 /// <summary>
@@ -651,26 +653,29 @@ internal sealed record DirectPtxProfilerEvidence(
     {
         PtxCompat.ThrowIfNullOrWhiteSpace(path, nameof(path));
         var values = new Dictionary<string, long>(StringComparer.Ordinal);
-        string[][] rows = File.ReadLines(path).Select(ParseCsvLine).ToArray();
+        var rowList = new List<string[]>();
+        foreach (string line in File.ReadLines(path))
+            rowList.Add(ParseCsvLine(line));
 
         // Current Nsight Compute raw CSV is column-oriented: metric names are
         // headers and every following data row is a kernel launch. Preserve
         // support for the older row-oriented export below as well.
-        for (int rowIndex = 0; rowIndex < rows.Length; rowIndex++)
+        var metricCols = new List<int>();
+        for (int rowIndex = 0; rowIndex < rowList.Count; rowIndex++)
         {
-            string[] header = rows[rowIndex];
-            int[] metricColumns = Enumerable.Range(0, header.Length)
-                .Where(index => IsSpillMetric(header[index].Trim()))
-                .ToArray();
-            if (metricColumns.Length == 0) continue;
+            string[] header = rowList[rowIndex];
+            metricCols.Clear();
+            for (int ci = 0; ci < header.Length; ci++)
+                if (IsSpillMetric(header[ci].Trim())) metricCols.Add(ci);
+            if (metricCols.Count == 0) continue;
 
             int nextHeader = rowIndex + 1;
-            while (nextHeader < rows.Length &&
-                   !rows[nextHeader].Any(cell => IsSpillMetric(cell.Trim())))
+            while (nextHeader < rowList.Count && !RowHasSpillMetric(rowList[nextHeader]))
             {
-                string[] data = rows[nextHeader];
-                foreach (int column in metricColumns)
+                string[] data = rowList[nextHeader];
+                for (int mi = 0; mi < metricCols.Count; mi++)
                 {
+                    int column = metricCols[mi];
                     if (column >= data.Length || !TryParseCounter(data[column], out long value)) continue;
                     string metric = header[column].Trim();
                     values[metric] = checked(PtxCompat.GetValueOrDefault(values, metric) + value);
@@ -680,8 +685,9 @@ internal sealed record DirectPtxProfilerEvidence(
             rowIndex = nextHeader - 1;
         }
 
-        foreach (string[] cells in rows)
+        for (int ri = 0; ri < rowList.Count; ri++)
         {
+            string[] cells = rowList[ri];
             for (int i = 0; i < cells.Length; i++)
             {
                 string metric = cells[i].Trim();
@@ -697,13 +703,39 @@ internal sealed record DirectPtxProfilerEvidence(
             }
         }
 
+        static bool RowHasSpillMetric(string[] cells)
+        {
+            for (int i = 0; i < cells.Length; i++)
+                if (IsSpillMetric(cells[i].Trim())) return true;
+            return false;
+        }
+
         static bool Matches(string metric, string baseName) =>
             string.Equals(metric, baseName, StringComparison.Ordinal) ||
-            metric.StartsWith(baseName + ".", StringComparison.Ordinal);
-        long Get(params string[] names) => values
-            .Where(pair => names.Any(name => Matches(pair.Key, name)))
-            .Sum(pair => pair.Value);
-        bool Contains(string name) => values.Keys.Any(metric => Matches(metric, name));
+            (metric.Length > baseName.Length && metric[baseName.Length] == '.' &&
+             string.Compare(metric, 0, baseName, 0, baseName.Length, StringComparison.Ordinal) == 0);
+        long Get(params string[] names)
+        {
+            long sum = 0;
+            foreach (var pair in values)
+            {
+                for (int ni = 0; ni < names.Length; ni++)
+                {
+                    if (Matches(pair.Key, names[ni]))
+                    {
+                        sum += pair.Value;
+                        break;
+                    }
+                }
+            }
+            return sum;
+        }
+        bool Contains(string name)
+        {
+            foreach (var metric in values.Keys)
+                if (Matches(metric, name)) return true;
+            return false;
+        }
         int observedGroups = 0;
         if (Contains("sass__inst_executed_register_spilling") ||
             Contains("sass__inst_executed_register_spilling_mem_local") ||
