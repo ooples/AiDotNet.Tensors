@@ -225,6 +225,55 @@ public class LinalgMissingGradientTests
         }
     }
 
+    [Theory]
+    [MemberData(nameof(Indices))]
+    public void CompiledStep_ComputesAResultBehindStopGradientAgain(int index)
+    {
+        // The method depends on the trained matrix, but the loss asks for no gradient through it.
+        var engine = AiDotNetEngine.Current;
+        Tensor<double> x = Spd(), y = Constant(4, 2);
+        var trained = new[] { x };
+        Tensor<double> Loss() => Sum(engine.TensorAdd(x, engine.ReduceSum(engine.StopGradient(Cases[index].Call(x, y)))));
+
+        using var scope = GraphMode.EnableTraining(trained);
+        Loss();
+        using var plan = scope.CompileTraining(trained);
+        for (int step = 0; step < 3; step++)
+        {
+            double loss = plan.Step().ReadFlattened().ToArray()[0];
+            Assert.All(plan.Gradients[0].AsSpan().ToArray(), v => Assert.Equal(1.0, v));
+            AssertClose(Loss().ReadFlattened().ToArray(), new[] { loss });
+            for (int i = 0; i < 4; i++) x.GetDataArray()[i * 5] += 0.25 * (i + 1);
+        }
+    }
+
+    [Fact]
+    public void RefusedCompilation_AbandonsACompatibilityTrace()
+    {
+        var x = Spd();
+        var outer = GraphMode.Current;
+        using (var scope = GraphMode.Enable())
+        {
+            Sum(Linalg.LdlFactor(x).LD);
+            Assert.Throws<NotSupportedException>(() => scope.CompileTraining(new[] { x }));
+            Assert.Same(outer, GraphMode.Current);
+            // Nothing is left that the end of the scope could run.
+            Assert.Throws<InvalidOperationException>(() => scope.CompileTraining(new[] { x }));
+        }
+    }
+
+    [Fact]
+    public void ScaleParameters_CountAsTrained()
+    {
+        var engine = AiDotNetEngine.Current;
+        var x = Spd();
+        engine.RegisterPersistentTensor(x, PersistentTensorRole.ScaleParameters);
+        using var tape = new GradientTape<double>();
+        var loss = Sum(Linalg.LdlFactor(x).LD);
+        Assert.Throws<NotSupportedException>(() => tape.ComputeGradients(loss, sources: null));
+        engine.UnregisterPersistentTensor(x);
+    }
+
     [Fact]
     public void CompiledStep_UsesSeveralResultsOfOneCall_AndItsIntegers()
     {

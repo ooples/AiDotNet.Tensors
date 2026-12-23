@@ -977,10 +977,13 @@ internal sealed class LazyTensorScope : IDisposable
     {
         EnsureTrainingParametersPrepared(parameters);
         // Signed before compilation, which may rewrite the node list (fusion, DCE).
-        ClosureObjectiveGuard<T>.OnCompileTraining(this, parameters, explicitLoss: null);
-        ThrowIfLossNeedsUntracedOp(parameters, explicitLoss: null);
         return CompilePlan(
-            () => CompiledTrainingPlan<T>.Compile(this, _engine, parameters, explicitLoss: null));
+            () => CompiledTrainingPlan<T>.Compile(this, _engine, parameters, explicitLoss: null),
+            () =>
+            {
+                ClosureObjectiveGuard<T>.OnCompileTraining(this, parameters, explicitLoss: null);
+                ThrowIfLossNeedsUntracedOp(parameters, explicitLoss: null);
+            });
     }
 
     /// <summary>
@@ -991,20 +994,24 @@ internal sealed class LazyTensorScope : IDisposable
     {
         EnsureTrainingParametersPrepared(parameters);
         // Signed before compilation, which may rewrite the node list (fusion, DCE).
-        ClosureObjectiveGuard<T>.OnCompileTraining(this, parameters, explicitLoss);
-        ThrowIfLossNeedsUntracedOp(parameters, explicitLoss);
         return CompilePlan(
-            () => CompiledTrainingPlan<T>.Compile(this, _engine, parameters, explicitLoss));
+            () => CompiledTrainingPlan<T>.Compile(this, _engine, parameters, explicitLoss),
+            () =>
+            {
+                ClosureObjectiveGuard<T>.OnCompileTraining(this, parameters, explicitLoss);
+                ThrowIfLossNeedsUntracedOp(parameters, explicitLoss);
+            });
     }
 
     /// <summary>
-    /// Completes the terminal transition from a trace to a compiled plan. Any compiler failure
-    /// abandons the trace before the original exception continues to the caller.
+    /// Completes the terminal transition from a trace to a compiled plan. Any compiler failure, or a trace that
+    /// <paramref name="validate"/> refuses, abandons the trace before the original exception continues to the caller.
     /// </summary>
-    private TPlan CompilePlan<TPlan>(Func<TPlan> compile)
+    private TPlan CompilePlan<TPlan>(Func<TPlan> compile, Action? validate = null)
     {
         try
         {
+            validate?.Invoke();
             MarkCompiled();
             return compile();
         }
@@ -1025,18 +1032,19 @@ internal sealed class LazyTensorScope : IDisposable
     /// they are valid registered parameters even when this trace does not produce a gradient.
     /// </summary>
     // Results that no gradient passes through in a plan, by tensor and by storage (a view shares it).
-    private Dictionary<object, (string Method, object[] Inputs)>? _untracedResults;
+    private Dictionary<object, (string Method, object Output, object[] Inputs)>? _untracedResults;
 
     /// <summary>Records that no gradient passes from <paramref name="output"/> to <paramref name="inputs"/> in a plan.</summary>
     internal void NoteUntracedResult(string method, object output, object[] inputs)
     {
-        _untracedResults ??= new Dictionary<object, (string, object[])>(Autodiff.ReferenceEqualityComparer<object>.Instance);
-        _untracedResults[output] = (method, inputs);
-        if (output is ISignatureTensor signature) _untracedResults[signature.SignatureStorageIdentity] = (method, inputs);
+        _untracedResults ??= new Dictionary<object, (string, object, object[])>(Autodiff.ReferenceEqualityComparer<object>.Instance);
+        _untracedResults[output] = (method, output, inputs);
+        if (output is ISignatureTensor signature) _untracedResults[signature.SignatureStorageIdentity] = (method, output, inputs);
     }
 
     // A plan would keep such a result as it was while tracing, and no gradient would pass through it. That is right for a
-    // constant and wrong when the result depends on a parameter and the loss on the result.
+    // constant and wrong when the result depends on a parameter and the loss on the result. Behind an operation without a
+    // backward (StopGradient, a comparison) no gradient is missing, so only a result that no node computes again is refused.
     private void ThrowIfLossNeedsUntracedOp<T>(Tensor<T>[] parameters, Tensor<T>? explicitLoss)
     {
         if (_untracedResults is null) return;
@@ -1059,29 +1067,30 @@ internal sealed class LazyTensorScope : IDisposable
             if (explicitLoss is null) loss = signable.OutputTensor;
         }
 
-        // Backwards from the loss; Method names the untraced result nearest to the loss on the way.
-        var visited = new HashSet<(IdentityKey Tensor, bool Untraced)>();
-        var pending = new Stack<(object Tensor, string? Method)>();
-        if (loss is not null) pending.Push((loss, null));
+        // Backwards from the loss; Method names the untraced result nearest to the loss on the way, and Trains tells
+        // whether the gradient gets this far.
+        var visited = new HashSet<(IdentityKey Tensor, bool Untraced, bool Trains)>();
+        var pending = new Stack<(object Tensor, string? Method, bool Trains)>();
+        if (loss is not null) pending.Push((loss, null, true));
         while (pending.Count > 0)
         {
-            var (tensor, method) = pending.Pop();
+            var (tensor, method, trains) = pending.Pop();
             object storage = tensor is ISignatureTensor signature ? signature.SignatureStorageIdentity : tensor;
-            if (!visited.Add((new IdentityKey(tensor), method is not null))) continue;
+            if (!visited.Add((new IdentityKey(tensor), method is not null, trains))) continue;
             if (method is not null && (trained.Contains(tensor) || trained.Contains(storage)))
                 throw new NotSupportedException(
                     $"{method} cannot be part of a compiled training step when its input depends on a trained parameter: " +
                     "no gradient passes through it there, so the parameter would stay untrained. Compute it from tensors that " +
                     "are not trained, or use a method that has a gradient.");
-            if (producers.TryGetValue(tensor, out var writers))
-            {
-                foreach (var producer in writers)
-                    for (int i = 0; i < producer.SignatureInputCount; i++)
-                        if (producer.GetSignatureInput(i) is { } input) pending.Push((input, method));
-            }
+            bool produced = producers.TryGetValue(tensor, out var writers);
+            foreach (var producer in writers ?? Enumerable.Empty<ISignableLazyNode>())
+                for (int i = 0; i < producer.SignatureInputCount; i++)
+                    if (producer.GetSignatureInput(i) is { } input) pending.Push((input, method, trains && producer.BackwardDelegate is not null));
 
-            if (_untracedResults.TryGetValue(tensor, out var untraced) || _untracedResults.TryGetValue(storage, out untraced))
-                foreach (object input in untraced.Inputs) pending.Push((input, method ?? untraced.Method));
+            // The storage finds a view that no node made; one that a node made is followed to its input above.
+            if ((_untracedResults.TryGetValue(tensor, out var untraced) || !produced && _untracedResults.TryGetValue(storage, out untraced))
+                && (trains || !producers.ContainsKey(untraced.Output)))
+                foreach (object input in untraced.Inputs) pending.Push((input, method ?? untraced.Method, trains));
         }
     }
 

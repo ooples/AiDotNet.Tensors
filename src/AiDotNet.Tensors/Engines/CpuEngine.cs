@@ -47356,7 +47356,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
         TensorArena.Current?.PinExistingTensor(tensor);
         tensor._isTrainedParameter = role is PersistentTensorRole.Weights or PersistentTensorRole.Biases
-            or PersistentTensorRole.NormalizationParams or PersistentTensorRole.Embeddings;
+            or PersistentTensorRole.NormalizationParams or PersistentTensorRole.Embeddings or PersistentTensorRole.ScaleParameters;
     }
 
     /// <inheritdoc/>
