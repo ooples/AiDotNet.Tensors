@@ -49,7 +49,8 @@ public static partial class Linalg
     {
         using (new NoGradScope<T>())
             if (!Traced(method, call, out result, inputs)) return false;
-        NoteOutsideTrace(method, result, inputs);
+        // The forward node replays. Only the caller's gradient request can make this path invalid.
+        if (!NoGradScope<T>.IsSuppressed) NoteOutsideTrace(method, result, inputs);
         return true;
     }
 
@@ -60,7 +61,7 @@ public static partial class Linalg
     {
         using (new NoGradScope<T>())
             if (!TracedWithInfo(method, call, out result, out info, inputs)) return false;
-        NoteOutsideTrace(method, result, inputs);
+        if (!NoGradScope<T>.IsSuppressed) NoteOutsideTrace(method, result, inputs);
         return true;
     }
 
