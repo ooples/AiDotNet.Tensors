@@ -584,3 +584,67 @@ public class DoublePlanOptimizerParityTests
         }
     }
 }
+
+/// <summary>
+/// A plan compiled from one batch replays the next: the fused softmax cross-entropy must be comparable between the two,
+/// and must use the labels of the batch it is run on, including rows without a label.
+/// </summary>
+public class SoftmaxCrossEntropyReplayTests
+{
+    private const int Rows = 5, Features = 4, Classes = 3;
+
+    private static Tensor<float> Values(int rows, int cols, int seed)
+    {
+        var random = new Random(seed);
+        var values = new float[rows * cols];
+        for (int i = 0; i < values.Length; i++) values[i] = (float)(random.NextDouble() * 2 - 1);
+        return new Tensor<float>(values, new[] { rows, cols });
+    }
+
+    // One-hot rows; a label of -1 leaves the row empty, so it counts neither in the sum nor in the mean.
+    private static Tensor<float> Labels(params int[] labels)
+    {
+        var values = new float[labels.Length * Classes];
+        for (int r = 0; r < labels.Length; r++)
+            if (labels[r] >= 0) values[r * Classes + labels[r]] = 1f;
+        return new Tensor<float>(values, new[] { labels.Length, Classes });
+    }
+
+    [Fact]
+    public void EachReplay_UsesTheLabelsOfItsOwnBatch()
+    {
+        var engine = new CpuEngine();
+        var weight = Values(Features, Classes, 1);
+        var parameters = new[] { weight };
+        var x = Values(Rows, Features, 2);
+        var target = Labels(0, 1, 2, 0, 1);
+        Tensor<float> Objective() => engine.TensorSoftmaxCrossEntropy(engine.TensorMatMul(x, weight), target);
+
+        using var recording = ClosureObjectiveGuard<float>.BeginRecording();
+        ICompiledTrainingPlan<float> compiled;
+        using (var scope = GraphMode.EnableTraining(parameters))
+            compiled = scope.CompileTraining(parameters, Objective());
+        using var plan = (CompiledTrainingPlan<float>)compiled;
+        var guard = ClosureObjectiveGuard<float>.TakeRecorded(out var reason);
+        Assert.True(guard is not null, reason);
+        if (guard is null) return;
+        guard.AttachTo(plan);
+
+        var batches = new[] { new[] { 0, 1, 2, 0, 1 }, new[] { 2, -1, 0, 1, 1 }, new[] { -1, -1, 2, -1, 0 }, new[] { -1, -1, -1, -1, -1 } };
+        for (int step = 0; step < batches.Length; step++)
+        {
+            x = Values(Rows, Features, 10 + step);
+            target = Labels(batches[step]);
+            Assert.True(guard.TryRebind(Objective, parameters, out _) == ClosureGuardResult.Matched, guard.LastReason);
+            float loss = plan.Step().ToArray()[0];
+            var gradient = plan.Gradients[0].ToArray();
+
+            using var tape = new GradientTape<float>();
+            var eagerLoss = Objective();
+            var eager = tape.ComputeGradients(eagerLoss, parameters)[weight].ToArray();
+            Assert.Equal(eagerLoss.ToArray()[0], loss, 5);
+            Assert.Equal(eager.Length, gradient.Length);
+            for (int i = 0; i < eager.Length; i++) Assert.Equal(eager[i], gradient[i], 5);
+        }
+    }
+}
