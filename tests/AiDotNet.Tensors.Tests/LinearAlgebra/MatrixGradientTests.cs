@@ -245,7 +245,7 @@ public class MatrixGradientTests
     private static Tensor<int> LastRow<T>(Tensor<T> lu)
     {
         int k = Math.Min(lu.Shape[lu.Rank - 2], lu.Shape[lu.Rank - 1]);
-        int[] shape = lu.Shape.ToArray().Take(lu.Rank - 2).Append(k).ToArray();
+        int[] shape = lu.Shape.ToArray().Take(lu.Rank - 2).Concat(new[] { k }).ToArray();
         return new Tensor<int>(Enumerable.Repeat(k - 1, shape.Aggregate(1, (a, b) => a * b)).ToArray(), shape);
     }
 
