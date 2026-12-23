@@ -279,6 +279,30 @@ public class DoublePlanOptimizerParityTests
     }
 
     [Fact]
+    public unsafe void Ftrl_a_step_with_rate_zero_changes_nothing()
+    {
+        // Nine values: the vectorized part and the rest, for both types.
+        double[] w = new double[9], g = new double[9], z = new double[9], n = new double[9];
+        for (int i = 0; i < w.Length; i++) (w[i], g[i], z[i], n[i]) = (0.5 + i, 1.0 - i, 0.25 * i, 2.0 + i);
+        float[] wf = Array.ConvertAll(w, v => (float)v), gf = Array.ConvertAll(g, v => (float)v);
+        float[] zf = Array.ConvertAll(z, v => (float)v), nf = Array.ConvertAll(n, v => (float)v);
+        var before = (W: (double[])w.Clone(), Z: (double[])z.Clone(), N: (double[])n.Clone());
+        fixed (double* pw = w, pg = g, pz = z, pn = n)
+        fixed (float* pwf = wf, pgf = gf, pzf = zf, pnf = nf)
+            foreach (double power in new[] { -0.5, -0.3 })
+            {
+                FusedOptimizer.FTRLUpdateSimd(pw, pg, pz, pn, w.Length, 0.0, 0.1, 0.1, power);
+                FusedOptimizer.FTRLUpdateSimd(pwf, pgf, pzf, pnf, wf.Length, 0f, 0.1f, 0.1f, (float)power);
+            }
+        Assert.Equal(before.W, w);
+        Assert.Equal(before.Z, z);
+        Assert.Equal(before.N, n);
+        Assert.Equal(Array.ConvertAll(before.W, v => (float)v), wf);
+        Assert.Equal(Array.ConvertAll(before.Z, v => (float)v), zf);
+        Assert.Equal(Array.ConvertAll(before.N, v => (float)v), nf);
+    }
+
+    [Fact]
     public void Lbfgs_a_history_deeper_than_4096_is_read_back()
     {
         var extras = new FusedOptimizerExtras { LbfgsMemorySize = 5000 };

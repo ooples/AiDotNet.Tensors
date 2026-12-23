@@ -3045,6 +3045,8 @@ internal static partial class FusedOptimizer
         float* param, float* grad, float* z, float* n, int length,
         float lr, float l1Reg, float l2Reg, float lrPower, float beta = 0f)
     {
+        // A schedule may give rate 0. The update divides by the rate, so that step changes nothing.
+        if (lr == 0f) return;
         int i = 0;
 #if NET5_0_OR_GREATER
         if (Fma.IsSupported && length >= 8)

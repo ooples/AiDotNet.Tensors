@@ -328,8 +328,8 @@ internal static partial class FusedOptimizer
                 pAcc = Fma.MultiplyAdd(p, p, pAcc);
                 gAcc = Fma.MultiplyAdd(g, g, gAcc);
             }
-            paramNorm = SimdKernels.HorizontalSum(pAcc);
-            gradNorm = SimdKernels.HorizontalSum(gAcc);
+            paramNorm = SumOf(pAcc);
+            gradNorm = SumOf(gAcc);
         }
 #endif
         for (; i < length; i++)
@@ -399,7 +399,7 @@ internal static partial class FusedOptimizer
                 Avx.Store(v + i, Fma.MultiplyAdd(vB2, Avx.LoadVector256(v + i), Avx.Multiply(v1mB2, Avx.Multiply(g, g))));
                 pNormAcc = Fma.MultiplyAdd(p, p, pNormAcc);
             }
-            paramNormSq = SimdKernels.HorizontalSum(pNormAcc);
+            paramNormSq = SumOf(pNormAcc);
         }
 #endif
         for (; i < length; i++)
@@ -737,6 +737,8 @@ internal static partial class FusedOptimizer
         double* param, double* grad, double* z, double* n, int length,
         double lr, double l1Reg, double l2Reg, double lrPower, double beta = 0.0)
     {
+        // A schedule may give rate 0. The update divides by the rate, so that step changes nothing.
+        if (lr == 0.0) return;
         int i = 0;
 #if NET5_0_OR_GREATER
         if (Fma.IsSupported && length >= 4)
@@ -852,6 +854,15 @@ internal static partial class FusedOptimizer
             }
         }
     }
+
+#if NET5_0_OR_GREATER
+    [MethodImpl(HotInline)]
+    private static double SumOf(Vector256<double> v)
+    {
+        var pair = Sse2.Add(v.GetLower(), v.GetUpper());
+        return Sse2.AddScalar(pair, Sse2.UnpackHigh(pair, pair)).ToScalar();
+    }
+#endif
 
     /// <summary>Double version of the float <c>ScheduleFreeSgdUpdateSimd</c>: the same update, four values at a time.</summary>
     [MethodImpl(HotInline)]
