@@ -345,7 +345,9 @@ public class DirectPtxSolver4x4Tests
             for (int i = 0; i < matrix.Length; i++)
             {
                 Assert.True(Math.Abs(q.GetDataArray()[i] - actualQ[i]) <= 1e-5f, $"Q[{i}]");
-                Assert.True(Math.Abs(r.GetDataArray()[i] - actualR[i]) <= 1e-4f, $"R[{i}]");
+                // Relative to the matrix, so that a small one is compared as well.
+                float largest = r.GetDataArray().Skip(i / 16 * 16).Take(16).Max(v => Math.Abs(v));
+                Assert.True(Math.Abs(r.GetDataArray()[i] - actualR[i]) <= Math.Min(1e-4f, 2e-5f * largest), $"R[{i}]");
             }
         }
         AssertResource(solver.Audit);
