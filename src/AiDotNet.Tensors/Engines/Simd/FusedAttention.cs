@@ -40,14 +40,16 @@ internal static class FusedAttention
     private const int DecodeStackLimit = 512;
 
     /// <summary>
-    /// Flash Attention forward: O = softmax(Q @ K^T / sqrt(d)) @ V
+    /// Flash Attention forward: O = softmax(Q @ K^T * scale) @ V. Values are <paramref name="valueDim"/> wide,
+    /// or as wide as the keys when it is null.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
     internal static unsafe void FlashAttentionForward(
         [ReadOnlyOperand] float[] q, [ReadOnlyOperand] float[] k, [ReadOnlyOperand] float[] v, float[] output,
         int seqQ, int seqK, int headDim,
-        float scale, bool isCausal = false)
+        float scale, bool isCausal = false, int? valueDim = null)
     {
+        int valueWidth = valueDim ?? headDim;
         int br = Math.Min(DefaultBr, seqQ);
         int bc = Math.Min(DefaultBc, seqK);
 
@@ -59,7 +61,7 @@ internal static class FusedAttention
         var localScores = _tlScores;
         if (localScores is null || localScores.Length < br * bc) _tlScores = localScores = new float[br * bc];
 
-        Array.Clear(output, 0, seqQ * headDim);
+        Array.Clear(output, 0, seqQ * valueWidth);
 
         fixed (float* pQ = q, pK = k, pV = v, pO = output, pScores = localScores,
                pRowMax = rowMax, pRowSum = rowSum)
@@ -87,11 +89,11 @@ internal static class FusedAttention
                     // Step 2: Online softmax + V accumulation with AVX2
                     OnlineSoftmaxAndAccumulate(
                         pScores, pV, pO, pRowMax, pRowSum,
-                        qi, kj, actualBr, actualBc, headDim);
+                        qi, kj, actualBr, actualBc, valueWidth);
                 }
 
                 // Step 3: Normalize output by row sum
-                NormalizeOutput(pO, pRowSum, qi, actualBr, headDim);
+                NormalizeOutput(pO, pRowSum, qi, actualBr, valueWidth);
             }
         }
     }

@@ -1111,6 +1111,64 @@ public class CompiledPlanFollowsWeightsTests
     }
 
     /// <summary>
+    /// The attention kernel must compute what the steps it replaces compute: with their scale and value width, and
+    /// only when nothing else reads the scores or the weights.
+    /// </summary>
+    [Theory]
+    [InlineData(40, 0.158113883f, -1, false, true)]
+    [InlineData(12, 0.158113883f, -1, false, true)]
+    [InlineData(56, 0.158113883f, -1, false, true)] // wider than the keys
+    [InlineData(40, 1f, -1, false, true)] // no scaling step
+    [InlineData(40, 0.5f, -1, false, true)]
+    [InlineData(40, 0.5f, 0, false, false)] // normalized over the queries
+    [InlineData(40, 0.5f, -1, true, false)] // the weights are used again
+    public void FusedAttention_ComputesWhatTheStepsCompute(int valueDim, float scale, int axis, bool weightsReadAgain, bool fused)
+    {
+        var query = Random<float>(1, 35, 40); // more rows than one tile
+        var key = Random<float>(2, 37, 40);
+        Tensor<float> value = Random<float>(3, 37, valueDim), otherValue = Random<float>(4, 37, valueDim);
+        Tensor<float> Forward()
+        {
+            var scores = Engine.TensorMatMul(query, Engine.TensorTranspose(key));
+            if (scale != 1f) scores = Engine.TensorMultiplyScalar(scores, scale);
+            var weights = Engine.Softmax(scores, axis);
+            var h = Engine.TensorMatMul(weights, value);
+            if (weightsReadAgain) h = Engine.TensorAdd(h, Engine.TensorMatMul(weights, otherValue));
+            return Lengthen(h);
+        }
+
+        using var plan = Compile(Forward);
+        Assert.Equal(fused, StepNames(plan).Contains("FlashAttention"));
+        for (int run = 0; run < 2; run++) AssertSame(Forward().ToArray(), plan.Execute().ToArray(), 1e-3);
+    }
+
+    /// <summary>
+    /// The storage of computed queries and keys is reused by later steps, which the attention kernel must not overwrite
+    /// before it has read them.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SelfAttentionOverProjections_MatchesTheSteps(bool keyTransposedFirst)
+    {
+        var input = Random<float>(1, 24, 40);
+        Tensor<float> wq = Random<float>(2, 40, 32), wk = Random<float>(3, 40, 32), wv = Random<float>(4, 40, 32);
+        Tensor<float> Forward()
+        {
+            var k = Engine.TensorMatMul(input, wk);
+            var earlyTranspose = keyTransposedFirst ? Engine.TensorTranspose(k) : null;
+            var v = Engine.TensorMatMul(input, wv);
+            var q = Engine.TensorMatMul(input, wq);
+            var scores = Engine.TensorMatMul(q, earlyTranspose ?? Engine.TensorTranspose(k));
+            var weights = Engine.Softmax(Engine.TensorMultiplyScalar(scores, 0.176776695f), -1);
+            return Lengthen(Engine.TensorMatMul(weights, v));
+        }
+
+        using var plan = Compile(Forward);
+        for (int run = 0; run < 2; run++) AssertSame(Forward().ToArray(), plan.Execute().ToArray(), 1e-3);
+    }
+
+    /// <summary>
     /// Two threads that share a plan already overwrite each other's result, but the first run after a weight got other
     /// storage must not free the arrays the other thread is computing with.
     /// </summary>

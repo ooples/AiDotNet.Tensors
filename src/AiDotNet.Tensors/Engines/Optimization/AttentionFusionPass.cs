@@ -84,13 +84,41 @@ internal sealed class AttentionFusionPass : ICpuOptimizationPass
             return false;
 
         // Verify data dependencies:
-        // QK output feeds into softmax, softmax output feeds into attnV
+        // QK output feeds into softmax (directly or through one multiplication by a constant), softmax output feeds into attnV
         var softmax = steps[softmaxIdx];
-        if (!ReferenceEquals(qk.OutputBuffer, softmax.Inputs[0])
-            && !(softmaxIdx > index + 1 && ReferenceEquals(steps[index + 1].OutputBuffer, softmax.Inputs[0])))
-            return false;
+        float scale = 1f;
+        if (softmaxIdx == index + 1)
+        {
+            if (!ReferenceEquals(qk.OutputBuffer, softmax.Inputs[0])) return false;
+        }
+        else
+        {
+            var scaling = steps[index + 1];
+            if (scaling.OpType != OpType.TensorMultiplyScalar
+                || scaling.SavedState is not { Length: 1 } factors || factors[0] is not float factor
+                || !ReferenceEquals(qk.OutputBuffer, scaling.Inputs[0])
+                || !ReferenceEquals(scaling.OutputBuffer, softmax.Inputs[0]))
+                return false;
+            scale = factor;
+        }
 
         if (!ReferenceEquals(softmax.OutputBuffer, attnV.Inputs[0]))
+            return false;
+
+        // The kernel normalizes over the keys, the last axis.
+        if (softmax.SavedState is not { Length: 1 } axes || axes[0] is not int axis || axis != softmax.Inputs[0].Rank - 1)
+            return false;
+
+        // The fused step doesn't write the scores and weights, so nothing else may read them.
+        for (int s = 0; s < steps.Length; s++)
+        {
+            if (s >= index && s <= softmaxIdx + 1) continue;
+            for (int replaced = index; replaced <= softmaxIdx; replaced++)
+                if (Array.Exists(steps[s].Inputs, input => ReferenceEquals(input, steps[replaced].OutputBuffer)))
+                    return false;
+        }
+        if (ReferenceEquals(attnV.Inputs[1], softmax.OutputBuffer) || ReferenceEquals(attnV.Inputs[1], qk.OutputBuffer)
+            || ReferenceEquals(attnV.Inputs[1], steps[index + 1].OutputBuffer))
             return false;
 
         consumed = softmaxIdx + 2 - index;
@@ -112,13 +140,18 @@ internal sealed class AttentionFusionPass : ICpuOptimizationPass
         // Recover natural K by tracing the transpose that produced the operand; if the
         // operand is not a clean last-two-dim transpose output we cannot prove its
         // layout, so refuse to fuse rather than risk corruption.
-        if (!TryRecoverNaturalKey(steps, index, qk.Inputs[1], out var keyTensor))
+        if (!TryRecoverNaturalKey(steps, index, qk.Inputs[1], out var keyTensor, out int transposeIdx))
             return false;
         var valueTensor = attnV.Inputs[1];
         var finalOutput = attnV.OutputBuffer;
 
-        // Determine if this is batched (4D: [batch*heads, seqQ, headDim]) or 2D
-        bool isBatched = queryTensor.Rank >= 3;
+        // Memory planning gives the storage of Q and K to later outputs, because the original steps no longer read
+        // them. The kernel does: it needs K after the transpose, and Q, K and V while it writes the output.
+        if (finalOutput.SharesStorageWith(queryTensor) || finalOutput.SharesStorageWith(keyTensor)
+            || finalOutput.SharesStorageWith(valueTensor))
+            return false;
+        for (int s = transposeIdx; s < index; s++)
+            if (steps[s].OutputBuffer.SharesStorageWith(keyTensor)) return false;
 
         if (queryTensor.Rank == 2 && keyTensor.Rank == 2 && valueTensor.Rank == 2)
         {
@@ -126,7 +159,8 @@ internal sealed class AttentionFusionPass : ICpuOptimizationPass
             int seqQ = queryTensor._shape[0];
             int headDim = queryTensor._shape[1];
             int seqK = keyTensor._shape[0];
-            float scale = 1f / MathF.Sqrt(headDim);
+            int valueDim = valueTensor._shape[1];
+            if (keyTensor._shape[1] != headDim || valueTensor._shape[0] != seqK) return false;
 
             var capturedQ = queryTensor;
             var capturedK = keyTensor;
@@ -147,7 +181,7 @@ internal sealed class AttentionFusionPass : ICpuOptimizationPass
 
                     FusedAttention.FlashAttentionForward(
                         qArr, kArr, vArr, oArr,
-                        seqQ, seqK, headDim, scale);
+                        seqQ, seqK, headDim, scale, valueDim: valueDim);
                 },
                 finalOutput,
                 new[] { queryTensor, keyTensor, valueTensor },
@@ -179,7 +213,6 @@ internal sealed class AttentionFusionPass : ICpuOptimizationPass
             int seqK = keyTensor._shape[rank - 2];
             int batchHeads = 1;
             for (int i = 0; i < rank - 2; i++) batchHeads *= queryTensor._shape[i];
-            float scale = 1f / MathF.Sqrt(headDim);
 
             // Sanity: K and V must share seqK and headDim with the
             // expected attention layout. The QK step output is the
@@ -216,23 +249,7 @@ internal sealed class AttentionFusionPass : ICpuOptimizationPass
             return true;
         }
 
-        // Last-resort fallback: dispatch fusion (sequential execution)
-        var capturedSteps = new CompiledStep<T>[consumed];
-        Array.Copy(steps, index, capturedSteps, 0, consumed);
-
-        fused = new CompiledStep<T>(
-            "FusedAttention",
-            (eng, output) =>
-            {
-                foreach (var step in capturedSteps)
-                    step.Execute(eng, step.OutputBuffer);
-            },
-            finalOutput,
-            qk.Inputs,
-            null,
-            null);
-
-        return true;
+        return false;
     }
 
     /// <summary>
@@ -248,9 +265,10 @@ internal sealed class AttentionFusionPass : ICpuOptimizationPass
     /// downstream rank checks validate the recovered key's shape, so no extra shape guard is needed here.
     /// </summary>
     private static bool TryRecoverNaturalKey<T>(
-        CompiledStep<T>[] steps, int qkIndex, Tensor<T> keyOperand, out Tensor<T> naturalKey)
+        CompiledStep<T>[] steps, int qkIndex, Tensor<T> keyOperand, out Tensor<T> naturalKey, out int transposeIndex)
     {
         naturalKey = keyOperand;
+        transposeIndex = -1;
 
         for (int s = qkIndex - 1; s >= 0; s--)
         {
@@ -263,6 +281,7 @@ internal sealed class AttentionFusionPass : ICpuOptimizationPass
             if (producer.OpType == OpType.TensorTranspose && producer.Inputs is { Length: >= 1 })
             {
                 naturalKey = producer.Inputs[0];
+                transposeIndex = s;
                 return true;
             }
             return false;
