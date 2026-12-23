@@ -737,6 +737,8 @@ internal static partial class FusedOptimizer
         double* param, double* grad, double* z, double* n, int length,
         double lr, double l1Reg, double l2Reg, double lrPower, double beta = 0.0)
     {
+        // A paused external schedule must leave both accumulators intact. FTRL divides by lr.
+        if (lr == 0.0) return;
         int i = 0;
 #if NET5_0_OR_GREATER
         if (Fma.IsSupported && length >= 4)

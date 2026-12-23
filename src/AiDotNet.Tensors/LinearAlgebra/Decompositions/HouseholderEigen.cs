@@ -30,9 +30,6 @@ internal static class HouseholderEigen
     private const double SmallestScale = 1e-146;
     private const double LargestScale = 1e146;
 
-    // Far below Epsilon times SmallestScale: absorbs denormal leftovers only.
-    private const double Negligible = 1e-290;
-
     // LAPACK allows 30 sweeps per value; two or three are typical.
     private const int MaxSweepsPerValue = 75;
 
@@ -288,7 +285,9 @@ internal static class HouseholderEigen
                 // Rounding noise of a singular matrix can keep an off-diagonal entry above the size of its
                 // neighbours for ever; it is then judged by the size of the matrix, which is as accurate as
                 // the reduction to this form.
-                double negligible = sweep < LocalSweeps ? Negligible : Epsilon * largest;
+                // An independent block can be far smaller than the matrix scale. Use only its
+                // neighbours for the initial split test, even near the underflow limit.
+                double negligible = sweep < LocalSweeps ? 0.0 : Epsilon * largest;
                 int m = l;
                 while (m < n - 1
                     && Math.Abs(e[m]) > negligible + Epsilon * (Math.Abs(d[m]) + Math.Abs(d[m + 1])))

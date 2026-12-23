@@ -14,6 +14,16 @@ namespace AiDotNet.Tensors.Tests.LinearAlgebra;
 /// </remarks>
 public class EighAccuracyTests
 {
+    [Fact]
+    public void TinyIndependentBlock_KeepsItsOffDiagonalCoupling()
+    {
+        var matrix = FromValues(3, new[] { 1e-140, 0, 0, 0, 2e-300, 1e-300, 0, 1e-300, 2e-300 });
+        var values = Linalg.Eigh(matrix).Eigenvalues.GetDataArray();
+        Assert.Equal(1.0, values[0] / 1e-300, 13);
+        Assert.Equal(3.0, values[1] / 1e-300, 13);
+        Assert.Equal(1e-140, values[2]);
+    }
+
     [Theory]
     [InlineData(1e-20)]
     [InlineData(1e-13)]

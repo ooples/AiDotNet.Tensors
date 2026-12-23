@@ -2542,6 +2542,7 @@ internal static partial class FusedOptimizer
         float* param, int* indices, float* values, float* accumulator, float* linear, int nnz,
         float lr, float lrPower, float lambda1, float lambda2)
     {
+        if (lr == 0f) return;
         for (int k = 0; k < nnz; k++)
         {
             int idx = indices[k];
@@ -3045,6 +3046,7 @@ internal static partial class FusedOptimizer
         float* param, float* grad, float* z, float* n, int length,
         float lr, float l1Reg, float l2Reg, float lrPower, float beta = 0f)
     {
+        if (lr == 0f) return;
         int i = 0;
 #if NET5_0_OR_GREATER
         if (Fma.IsSupported && length >= 8)

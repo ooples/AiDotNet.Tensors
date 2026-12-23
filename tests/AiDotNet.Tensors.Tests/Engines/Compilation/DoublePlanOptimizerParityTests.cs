@@ -16,6 +16,33 @@ namespace AiDotNet.Tensors.Tests.Engines.Compilation;
 [Collection("DirectGpuSerial")]
 public class DoublePlanOptimizerParityTests
 {
+    [Theory]
+    [InlineData(-0.5)]
+    [InlineData(-0.25)]
+    public unsafe void Ftrl_ZeroRatePreservesParametersAndState(double power)
+    {
+        const int length = 11;
+        var parameters = Enumerable.Repeat(1.0, length).ToArray();
+        var gradients = Enumerable.Repeat(1.0, length).ToArray();
+        var linear = new double[length];
+        var accumulator = new double[length];
+        linear[1] = 0.5;
+        accumulator[1] = 2.0;
+        fixed (double* w = parameters, g = gradients, z = linear, n = accumulator)
+        {
+            FusedOptimizer.FTRLUpdateSimd(w, g, z, n, length, 0, 0, 0, power);
+            for (int i = 0; i < length; i++)
+            {
+                Assert.Equal(1.0, parameters[i]);
+                Assert.Equal(i == 1 ? 0.5 : 0.0, linear[i]);
+                Assert.Equal(i == 1 ? 2.0 : 0.0, accumulator[i]);
+            }
+            FusedOptimizer.FTRLUpdateSimd(w, g, z, n, length, 0.25, 0, 0, power);
+        }
+        Assert.Equal(0.75, parameters[0], 12);
+        Assert.Equal(0.75, parameters[length - 1], 12);
+    }
+
     private const double B1 = 0.9, B2 = 0.99, Eps = 1e-8;
     private const int Steps = 7;
     private static readonly int[] Lengths = { 11, 3 };

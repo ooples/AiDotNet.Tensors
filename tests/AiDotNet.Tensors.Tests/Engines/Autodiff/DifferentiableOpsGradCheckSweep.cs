@@ -39,6 +39,29 @@ public partial class DifferentiableOpsGradCheckSweep
 
     public DifferentiableOpsGradCheckSweep(ITestOutputHelper output) => _out = output;
 
+    private sealed class BiasOnlyEngine : CpuEngine
+    {
+        public override Tensor<T> LocallyConnectedConv2DBackwardInput<T>(Tensor<T> gradOutput, Tensor<T> weights,
+            int[] inputShape, int[] stride) => throw new InvalidOperationException("Unexpected input gradient.");
+
+        public override Tensor<T> LocallyConnectedConv2DBackwardWeights<T>(Tensor<T> gradOutput, Tensor<T> input,
+            int[] weightsShape, int[] stride) => throw new InvalidOperationException("Unexpected weight gradient.");
+    }
+
+    [Fact]
+    public void LocallyConnectedConv2D_BiasOnlySkipsBothConvolutionGradients()
+    {
+        var engine = new BiasOnlyEngine();
+        var input = new Tensor<double>(new[] { 1, 1, 4, 4 });
+        var weights = new Tensor<double>(new[] { 2, 2, 1, 1, 3, 3 });
+        var bias = new Tensor<double>(new[] { 1 });
+        using var tape = new GradientTape<double>();
+        tape.BindEngineIfUnset(engine);
+        var output = engine.LocallyConnectedConv2D(input, weights, bias, new[] { 1, 1 });
+        var gradients = tape.ComputeGradients(output, new[] { bias });
+        Assert.Equal(4.0, gradients[bias][0]);
+    }
+
     /// <summary>
     /// Ops excluded from the numeric check, with the reason. Anything here is a deliberate,
     /// documented exclusion — not a silent gap.
