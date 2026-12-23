@@ -654,6 +654,8 @@ public static partial class Linalg
     // ═══════════════════════════════════════════════════════════════════════
 
     /// <summary>Solve the general linear system <c>A·X = B</c>.</summary>
+    /// <remarks>Throws an <see cref="ArgumentException"/> when a pivot is exactly zero. A matrix that is singular only up to
+    /// rounding gives a result without correct digits, as in NumPy and PyTorch; <see cref="Cond{T}(Tensor{T}, object)"/> tells.</remarks>
     public static Tensor<T> Solve<T>(Tensor<T> a, Tensor<T> b)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
@@ -668,8 +670,9 @@ public static partial class Linalg
         Computed(b);
         if (typeof(T) == typeof(float) && AiDotNetEngine.Current.TryGet<DirectGpuTensorEngine>(out var gpu))
         {
-            var (direct, _) = gpu.TryGpuSolveVector(
+            var (direct, info) = gpu.TryGpuSolveVector(
                 (Tensor<float>)(object)a, (Tensor<float>)(object)b);
+            if (direct is not null && info is not null) LinearSolvers.ThrowIfSingular(info, a.Rank > 2, "Linalg.Solve");
             result = direct is null ? LinearSolvers.Solve(a, b) : (Tensor<T>)(object)direct;
         }
         else result = LinearSolvers.Solve(a, b);
@@ -690,7 +693,7 @@ public static partial class Linalg
 
         var (solution, info) = SolveExCore(Computed(a), Computed(b));
         NoteOutsideTrace("Linalg.SolveEx", solution, a, b);
-        DifferentiableOps.RecordBinary("Linalg.SolveEx", solution, a, b, LinalgBackward.FirstOrder("Linalg.SolveEx", LinalgBackward.SolveBackward<T>()));
+        DifferentiableOps.RecordBinary("Linalg.SolveEx", solution, a, b, LinalgBackward.FirstOrder("Linalg.SolveEx", LinalgBackward.SolveBackward<T>(info)));
         return (solution, info);
     }
 
@@ -824,6 +827,8 @@ public static partial class Linalg
     // ═══════════════════════════════════════════════════════════════════════
 
     /// <summary>Matrix inverse.</summary>
+    /// <remarks>Throws an <see cref="ArgumentException"/> when a pivot is exactly zero. A matrix that is singular only up to
+    /// rounding gives a result without correct digits, as in NumPy and PyTorch; <see cref="Cond{T}(Tensor{T}, object)"/> tells.</remarks>
     public static Tensor<T> Inv<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
@@ -851,7 +856,7 @@ public static partial class Linalg
 
         var (inverse, info) = InvExCore(Computed(input));
         NoteOutsideTrace("Linalg.InvEx", inverse, input);
-        DifferentiableOps.RecordUnary("Linalg.InvEx", inverse, input, LinalgBackward.FirstOrder("Linalg.InvEx", LinalgBackward.InvBackward<T>()));
+        DifferentiableOps.RecordUnary("Linalg.InvEx", inverse, input, LinalgBackward.FirstOrder("Linalg.InvEx", LinalgBackward.InvBackward<T>(info)));
         return (inverse, info);
     }
 

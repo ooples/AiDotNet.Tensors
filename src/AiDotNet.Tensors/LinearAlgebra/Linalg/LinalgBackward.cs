@@ -121,11 +121,12 @@ internal static partial class LinalgBackward
             // d(det)/dA = det(A) · A⁻ᵀ, grad broadcast over batch.
             var A = inputs[0];
             var detVal = output; // shape: batch
-            var invA = Linalg.Inv(A);
+            var (invA, info) = LinalgInverses.InvEx(A);
             var invAT = Transpose(invA);
             var detBroadcast = BroadcastScalarToMatrix(detVal, A._shape);
             var gradBroadcast = BroadcastScalarToMatrix(gradOutput, A._shape);
             var gradA = ElementwiseProduct(ElementwiseProduct(detBroadcast, gradBroadcast), invAT);
+            CofactorsWhereSingular(info, A, gradOutput, gradA);
             Accumulate(grads, A, gradA);
         };
     }
@@ -136,7 +137,8 @@ internal static partial class LinalgBackward
         {
             // d(log|det(A)|)/dA = A⁻ᵀ. Sign has zero gradient.
             var A = inputs[0];
-            var invA = Linalg.Inv(A);
+            var (invA, info) = LinalgInverses.InvEx(A);
+            invA = ReplaceSingular("Linalg.SlogDet", info, gradOutput, invA);
             var invAT = Transpose(invA);
             var gradBroadcast = BroadcastScalarToMatrix(gradOutput, A._shape);
             var gradA = ElementwiseProduct(gradBroadcast, invAT);
@@ -148,12 +150,12 @@ internal static partial class LinalgBackward
     // Inv — d(A⁻¹)/dA:  gradA = -A⁻ᵀ · gradOutput · A⁻ᵀ
     // ═══════════════════════════════════════════════════════════════════════
 
-    internal static BackwardFunction<T> InvBackward<T>() where T : unmanaged, IEquatable<T>, IComparable<T>
+    internal static BackwardFunction<T> InvBackward<T>(Tensor<int>? info = null) where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         return (gradOutput, inputs, output, savedState, engine, grads) =>
         {
             var A = inputs[0];
-            var invAT = Transpose(output); // output == A⁻¹, so A⁻ᵀ = output.T
+            var invAT = Transpose(info is null ? output : ReplaceSingular("Linalg.InvEx", info, gradOutput, output)); // A⁻ᵀ
             // gradA = -A⁻ᵀ · gradOut · A⁻ᵀ
             var tmp = MatMul(invAT, gradOutput);
             var gradA = MatMul(tmp, invAT);
@@ -168,13 +170,18 @@ internal static partial class LinalgBackward
     //   gradA = -gradB · Xᵀ
     // ═══════════════════════════════════════════════════════════════════════
 
-    internal static BackwardFunction<T> SolveBackward<T>() where T : unmanaged, IEquatable<T>, IComparable<T>
+    internal static BackwardFunction<T> SolveBackward<T>(Tensor<int>? info = null) where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         return (gradOutput, inputs, output, savedState, engine, grads) =>
         {
             var A = inputs[0];
             var B = inputs[1];
             var X = output;
+            if (info is not null)
+            {
+                A = ReplaceSingular("Linalg.SolveEx", info, gradOutput, A, identity: true);
+                X = ReplaceSingular("Linalg.SolveEx", info, gradOutput, X);
+            }
 
             if (typeof(T) == typeof(float) && B.Rank == A.Rank - 1 &&
                 AiDotNetEngine.Current.TryGet<DirectGpuTensorEngine>(out var directGpu))
@@ -184,7 +191,7 @@ internal static partial class LinalgBackward
                     (Tensor<float>)(object)gradOutput);
                 if (directGradA is not null && directGradB is not null)
                 {
-                    Accumulate(grads, A, (Tensor<T>)(object)directGradA);
+                    Accumulate(grads, inputs[0], (Tensor<T>)(object)directGradA);
                     Accumulate(grads, B, (Tensor<T>)(object)directGradB);
                     return;
                 }
@@ -222,7 +229,7 @@ internal static partial class LinalgBackward
                 Negate(gradA);
             }
 
-            Accumulate(grads, A, gradA);
+            Accumulate(grads, inputs[0], gradA);
             Accumulate(grads, B, gradB);
         };
     }

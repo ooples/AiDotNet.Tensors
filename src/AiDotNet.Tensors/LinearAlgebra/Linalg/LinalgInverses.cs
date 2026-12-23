@@ -10,7 +10,7 @@ namespace AiDotNet.Tensors.LinearAlgebra;
 /// <summary>Inv / InvEx / Pinv — inverses and Moore–Penrose pseudoinverse.</summary>
 internal static class LinalgInverses
 {
-    internal static Tensor<T> Inv<T>(Tensor<T> input)
+    internal static Tensor<T> Inv<T>(Tensor<T> input, string method = "Linalg.Inv")
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         // Solve A·X = I via LU factorization.
@@ -19,7 +19,7 @@ internal static class LinalgInverses
         int n = input.Shape[rank - 1];
         if (input.Shape[rank - 2] != n) throw new ArgumentException("Inv needs a square matrix.");
         var eye = Eye<T>(input._shape, n);
-        return LinearSolvers.Solve(input, eye);
+        return LinearSolvers.Solve(input, eye, method);
     }
 
     internal static (Tensor<T> Inverse, Tensor<int> Info) InvEx<T>(Tensor<T> input)

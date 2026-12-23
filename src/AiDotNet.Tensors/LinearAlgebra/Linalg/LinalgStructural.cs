@@ -25,7 +25,7 @@ internal static class LinalgStructural
         if (input.Shape[rank - 2] != m) throw new ArgumentException("MatrixPower needs a square matrix.");
 
         if (n == 0) return Eye<T>(input, m);
-        if (n < 0) return MatrixPower(LinalgInverses.Inv(input), -n);
+        if (n < 0) return MatrixPower(LinalgInverses.Inv(input, "Linalg.MatrixPower"), -n);
 
         // Exponentiation by squaring over matrix multiply.
         Tensor<T> result = Eye<T>(input, m);
@@ -356,7 +356,7 @@ internal static class LinalgStructural
         if (leftSize != rightSize) throw new ArgumentException("TensorInv requires prod(shape[:ind]) == prod(shape[ind:]).");
 
         var reshaped = input.Reshape(new[] { leftSize, rightSize });
-        var inv = LinalgInverses.Inv(reshaped);
+        var inv = LinalgInverses.Inv(reshaped, "Linalg.TensorInv");
         // Output shape: shape[ind:] + shape[:ind].
         var outShape = new int[input.Rank];
         int k = 0;
@@ -384,7 +384,7 @@ internal static class LinalgStructural
 
         var aFlat = a.Reshape(new[] { aRows, aCols });
         var bFlat = b.Reshape(new[] { nB });
-        var x = LinearSolvers.Solve(aFlat, bFlat);
+        var x = LinearSolvers.Solve(aFlat, bFlat, "Linalg.TensorSolve");
 
         // Output shape: a.shape[b.Rank:].
         var outShape = new int[a.Rank - b.Rank];

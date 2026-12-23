@@ -11,7 +11,7 @@ namespace AiDotNet.Tensors.LinearAlgebra.Solvers;
 /// </summary>
 internal static class LinearSolvers
 {
-    internal static Tensor<T> Solve<T>(Tensor<T> a, Tensor<T> b)
+    internal static Tensor<T> Solve<T>(Tensor<T> a, Tensor<T> b, string method = "Linalg.Solve")
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         // Structured-matrix auto-detect: recognise triangular and SPD inputs at
@@ -24,8 +24,10 @@ internal static class LinearSolvers
         switch (structure)
         {
             case MatrixStructure.LowerTriangular:
+                ThrowIfSingular(a, method);
                 return SolveTriangularInternal(a, b, upper: false, transpose: false, unitDiagonal: false);
             case MatrixStructure.UpperTriangular:
+                ThrowIfSingular(a, method);
                 return SolveTriangularInternal(a, b, upper: true, transpose: false, unitDiagonal: false);
             case MatrixStructure.SymmetricPositiveDefinite:
                 var (factor, info) = Decompositions.CholeskyDecomposition.Compute(a, upper: false);
@@ -38,8 +40,7 @@ internal static class LinearSolvers
                 goto default;
             default:
                 var (lu, pivots) = LuDecomposition.Factor(a);
-                if (!GenericLinalg<T>.HasNaN && typeof(T) != typeof(float) && typeof(T) != typeof(double))
-                    ThrowIfSingular(lu);
+                ThrowIfSingular(lu, method);
                 return LuDecomposition.Solve(lu, pivots, b);
         }
     }
@@ -47,25 +48,42 @@ internal static class LinearSolvers
     private enum MatrixStructure { General, LowerTriangular, UpperTriangular, SymmetricPositiveDefinite }
 
     /// <summary>
-    /// Element types without NaN (decimal) cannot signal a singular system through the solution the
-    /// way float/double do, so <see cref="Solve{T}"/> raises instead — the torch.linalg.solve contract.
-    /// <see cref="SolveEx{T}"/> reports the same condition through its info tensor without throwing.
+    /// Throws where a factor has a zero on its diagonal, as numpy.linalg.solve and torch.linalg.solve do.
+    /// <see cref="SolveEx{T}"/> reports the same through its info tensor.
     /// </summary>
-    private static void ThrowIfSingular<T>(Tensor<T> lu)
+    private static void ThrowIfSingular<T>(Tensor<T> factor, string method)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        int rank = lu.Rank;
-        int n = lu.Shape[rank - 1];
-        int batch = 1;
-        for (int i = 0; i < rank - 2; i++) batch *= lu.Shape[i];
-        using var lease = lu.LeaseArray();
-        for (int bi = 0; bi < batch; bi++)
-        {
-            int status = GenericLinalg<T>.FirstZeroDiagonal(lease.Array, bi * n * n, n);
-            if (status != 0)
-                throw new ArgumentException(
-                    $"Solve: the input matrix is singular (U[{status - 1},{status - 1}] is zero).", nameof(lu));
-        }
+        int rank = factor.Rank, n = factor.Shape[rank - 1];
+        if (n == 0) return;
+        using var lease = factor.LeaseReadMemory();
+        var data = ReadOnlyKernelArray.Of(lease.Memory);
+        int batch = factor.Length / (n * n);
+        for (int b = 0; b < batch; b++) ThrowIfSingular(FirstZeroPivot(data, b * n * n, n), b, rank > 2, method);
+    }
+
+    internal static void ThrowIfSingular(Tensor<int> info, bool batched, string method)
+    {
+        ReadOnlySpan<int> pivots = info.ReadFlattened().Span;
+        for (int b = 0; b < pivots.Length; b++) ThrowIfSingular(pivots[b], b, batched, method);
+    }
+
+    private static void ThrowIfSingular(int pivot, int index, bool batched, string method)
+    {
+        if (pivot == 0) return;
+        string which = batched ? $"matrix {index} of the batch" : "the matrix";
+        throw new ArgumentException(
+            $"{method}: {which} is singular (pivot {pivot} is zero). Linalg.SolveEx and Linalg.InvEx report this without throwing.");
+    }
+
+    // One more than the index of the first zero on the diagonal, or 0.
+    private static int FirstZeroPivot<T>([ReadOnlyOperand] T[] factor, int offset, int n)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        if (typeof(T) != typeof(float) && typeof(T) != typeof(double)) return GenericLinalg<T>.FirstZeroDiagonal(factor, offset, n);
+        for (int k = 0; k < n; k++)
+            if (ToDouble(factor[offset + k * n + k]) == 0.0) return k + 1;
+        return 0;
     }
 
     private static MatrixStructure DetectStructure<T>(Tensor<T> a)
@@ -163,20 +181,7 @@ internal static class LinearSolvers
         var iData = iDataLease.Array;
         for (int bi = 0; bi < batch; bi++)
         {
-            int status = 0;
-            if (typeof(T) != typeof(float) && typeof(T) != typeof(double))
-            {
-                status = GenericLinalg<T>.FirstZeroDiagonal(luData, bi * n * n, n);
-            }
-            else
-            {
-                for (int k = 0; k < n; k++)
-                {
-                    double diag = ToDouble(luData[bi * n * n + k * n + k]);
-                    if (diag == 0.0) { status = k + 1; break; }
-                }
-            }
-            iData[bi] = status;
+            iData[bi] = FirstZeroPivot(luData, bi * n * n, n);
         }
         return (x, info);
     }
