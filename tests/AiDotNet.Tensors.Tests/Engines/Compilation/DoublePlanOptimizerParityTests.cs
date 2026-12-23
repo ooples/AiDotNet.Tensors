@@ -83,11 +83,13 @@ public class DoublePlanOptimizerParityTests
         VelocityIncludesLearningRate = velocityHasRate,
     };
 
-    private static (Tensor<double>[] Weights, ICompiledTrainingPlan<double> Plan) Compile(double[] start)
+    private static (Tensor<double>[] Weights, ICompiledTrainingPlan<double> Plan) Compile(double[] start) => Compile(start, out _);
+
+    private static (Tensor<double>[] Weights, ICompiledTrainingPlan<double> Plan) Compile(double[] start, out Tensor<double>[] curvature)
     {
         var engine = new CpuEngine();
         var weights = new Tensor<double>[Lengths.Length];
-        var curvature = new Tensor<double>[Lengths.Length];
+        var scales = curvature = new Tensor<double>[Lengths.Length];
         for (int p = 0, at = 0; p < Lengths.Length; at += Lengths[p], p++)
         {
             weights[p] = new Tensor<double>(new[] { Lengths[p] });
@@ -97,7 +99,7 @@ public class DoublePlanOptimizerParityTests
 
         using var scope = GraphMode.Enable();
         Tensor<double> Loss(int p) =>
-            engine.ReduceSum(engine.TensorMultiply(curvature[p], engine.TensorMultiply(weights[p], weights[p])), null);
+            engine.ReduceSum(engine.TensorMultiply(scales[p], engine.TensorMultiply(weights[p], weights[p])), null);
         engine.TensorAdd(Loss(0), Loss(1));
         return (weights, scope.CompileTraining(weights));
     }
@@ -219,6 +221,84 @@ public class DoublePlanOptimizerParityTests
         using (plan) Assert.Throws<InvalidDataException>(() => plan.ImportOptimizerState(state));
     }
 
+    /// <summary>
+    /// The first five steps fill the ring of three pairs; then the curvature turns negative, so each new pair is rejected.
+    /// A rejected pair used to overwrite the oldest one in use without its reciprocal.
+    /// </summary>
+    [Fact]
+    public void Lbfgs_a_rejected_pair_leaves_the_history_alone()
+    {
+        var extras = Extras(OptimizerType.LBFGS);
+        var signs = new double[] { 1, 1, 1, 1, 1, -1, -1, 1 };
+        var (weights, plan) = Compile(Init, out var curvature);
+        using (plan)
+        {
+            plan.ConfigureOptimizer(OptimizerType.LBFGS, Rate, B1, B2, Eps, 0.0, extras);
+            foreach (double sign in signs)
+            {
+                for (int p = 0, at = 0; p < Lengths.Length; at += Lengths[p], p++)
+                    for (int i = 0; i < Lengths[p]; i++) curvature[p][i] = sign * Curvature[at + i];
+                plan.Step();
+            }
+        }
+        var reference = new Reference(OptimizerType.LBFGS, 0.0, extras) { Signs = signs };
+        AssertClose(reference.Run(signs.Length), Flat(weights), "L-BFGS with rejected pairs");
+        Assert.True(reference.RejectedWithFullHistory > 0, "No pair was rejected while the history was full.");
+    }
+
+    [Fact]
+    public void ScheduleFree_a_skipped_step_restores_the_weights()
+    {
+        var (weights, plan) = Compile(Init, out var curvature);
+        using (plan)
+        {
+            plan.ConfigureOptimizer(OptimizerType.ScheduleFreeSGD, Rate, B1, B2, Eps, 0.0, Extras(OptimizerType.ScheduleFreeSGD));
+            for (int s = 0; s < 3; s++) plan.Step();
+            double[] before = Flat(weights);
+            double finite = curvature[0][0];
+            curvature[0][0] = double.NaN;
+            plan.Step();
+            Assert.Equal(before, Flat(weights));
+
+            curvature[0][0] = finite;
+            plan.Step();
+        }
+        AssertClose(new Reference(OptimizerType.ScheduleFreeSGD, 0.0, Extras(OptimizerType.ScheduleFreeSGD)).Run(4),
+            Flat(weights), "the step after a skipped one");
+    }
+
+    [Fact]
+    public unsafe void ScheduleFree_a_step_with_rate_zero_changes_nothing()
+    {
+        double z = 1.5, x = 1.25, g = 2;
+        Assert.Equal(0.0, FusedOptimizer.ScheduleFreeSgdUpdateSimd(&z, &x, &g, 1, 0.0, 0.0));
+        Assert.Equal((1.5, 1.25), (z, x));
+        float zf = 1.5f, xf = 1.25f, gf = 2;
+        Assert.Equal(0f, FusedOptimizer.ScheduleFreeSgdUpdateSimd(&zf, &xf, &gf, 1, 0f, 0f));
+        Assert.Equal((1.5f, 1.25f), (zf, xf));
+    }
+
+    [Fact]
+    public void Lbfgs_a_history_deeper_than_4096_is_read_back()
+    {
+        var extras = new FusedOptimizerExtras { LbfgsMemorySize = 5000 };
+        var (weights, plan) = Compile(Init);
+        using (plan)
+        {
+            plan.ConfigureOptimizer(OptimizerType.LBFGS, Rate, B1, B2, Eps, 0.0, extras);
+            for (int s = 0; s < 3; s++) plan.Step();
+            byte[] state = plan.ExportOptimizerState() ?? throw new InvalidOperationException("no state");
+            var (resumed, resumedPlan) = Compile(Flat(weights));
+            using (resumedPlan)
+            {
+                resumedPlan.ImportOptimizerState(state);
+                resumedPlan.Step();
+                plan.Step();
+                Assert.Equal(Flat(weights), Flat(resumed));
+            }
+        }
+    }
+
     /// <summary>The updates one element at a time, from their published rules, with no shared code.</summary>
     private sealed class Reference
     {
@@ -231,6 +311,9 @@ public class DoublePlanOptimizerParityTests
         private readonly System.Collections.Generic.List<(double[] S, double[] Y)> _pairs = new();
         private double[]? _lastW, _lastG;
         private double _scalar, _sum;
+
+        public double[]? Signs { get; set; } // of the curvature, one per step
+        public int RejectedWithFullHistory { get; private set; }
 
         public Reference(OptimizerType type, double weightDecay, FusedOptimizerExtras extras)
         {
@@ -253,7 +336,7 @@ public class DoublePlanOptimizerParityTests
             if (_type == OptimizerType.DAdaptationSGD) _scalar = _x.D0;
             for (int t = 1; t <= steps; t++)
             {
-                for (int i = 0; i < _n; i++) _g[i] = 2 * Curvature[i] * _w[i];
+                for (int i = 0; i < _n; i++) _g[i] = 2 * (Signs?[t - 1] ?? 1) * Curvature[i] * _w[i];
                 double lr = Rate.GetLr(t);
                 if (PlanWide.Contains(_type)) StepAll(lr);
                 else
@@ -419,6 +502,7 @@ public class DoublePlanOptimizerParityTests
                     {
                         var pair = (S: _w.Zip(lastW, (a, b) => a - b).ToArray(), Y: _g.Zip(lastG, (a, b) => a - b).ToArray());
                         if (Dot(pair.S, pair.Y) > 1e-10) _pairs.Add(pair);
+                        else if (_pairs.Count == _x.LbfgsMemorySize) RejectedWithFullHistory++;
                         if (_pairs.Count > _x.LbfgsMemorySize) _pairs.RemoveAt(0);
                     }
                     _lastW = (double[])_w.Clone();

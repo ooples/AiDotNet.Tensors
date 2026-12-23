@@ -10,7 +10,6 @@ internal static class FusedOptimizerCheckpointSerializer
     private const int MaxUntrustedScheduleCount = 1_048_576;
     private const int MaxUntrustedScheduleElements = 65_536;
     private const int MaxUntrustedParameterCount = 4_194_304;
-    private const int MaxLbfgsMemorySize = 4096;
     private const long MaxUntrustedMetadataBytes = 16L * 1024 * 1024;
     private const long MaxUntrustedParameterBufferBytes = 256L * 1024 * 1024;
 
@@ -238,9 +237,8 @@ internal static class FusedOptimizerCheckpointSerializer
         if (present != 1) throw new InvalidDataException("Invalid L-BFGS history presence flag.");
         if (checkpoint.OptimizerType != OptimizerType.LBFGS || checkpoint.IsGrouped)
             throw new InvalidDataException("L-BFGS history is required exactly for an ungrouped L-BFGS optimizer.");
+        // Any depth a plan accepts can be read back; the budget check below bounds a corrupt one.
         int memory = Math.Max(1, checkpoint.Extras.LbfgsMemorySize);
-        if (memory > MaxLbfgsMemorySize)
-            throw new InvalidDataException($"L-BFGS history memory size {memory} exceeds maximum {MaxLbfgsMemorySize}.");
         var h = new FusedLbfgsHistoryCheckpoint
         {
             Count = reader.ReadInt32(), Head = reader.ReadInt32(),
@@ -252,10 +250,11 @@ internal static class FusedOptimizerCheckpointSerializer
         int maxVectorWidth = expectedTotalElements is long total && total <= int.MaxValue
             ? (int)total
             : (int)(MaxUntrustedParameterBufferBytes / sizeof(float));
-        h.PrevParam = ReadFloatArray(reader, maxVectorWidth) ?? throw new InvalidDataException("Missing L-BFGS previous parameters.");
+        bool planWidth = expectedTotalElements is not null;
+        h.PrevParam = ReadFloatArray(reader, maxVectorWidth, planWidth) ?? throw new InvalidDataException("Missing L-BFGS previous parameters.");
         if (expectedTotalElements is long exactTotal && h.PrevParam.LongLength != exactTotal)
             throw new InvalidDataException("L-BFGS history width does not match the plan's canonical parameter layout.");
-        h.PrevGrad = ReadFloatArray(reader, h.PrevParam.Length) ?? throw new InvalidDataException("Missing L-BFGS previous gradient.");
+        h.PrevGrad = ReadFloatArray(reader, h.PrevParam.Length, planWidth) ?? throw new InvalidDataException("Missing L-BFGS previous gradient.");
         h.Rho = ReadFloatArray(reader, memory) ?? throw new InvalidDataException("Missing L-BFGS curvature reciprocals.");
         int count = reader.ReadInt32();
         if (count < 0) throw new InvalidDataException("Negative L-BFGS history size.");
@@ -265,8 +264,8 @@ internal static class FusedOptimizerCheckpointSerializer
         h.S = new float[count][]; h.Y = new float[count][];
         for (int i = 0; i < count; i++)
         {
-            h.S[i] = ReadFloatArray(reader, h.PrevParam.Length) ?? throw new InvalidDataException("Missing L-BFGS displacement.");
-            h.Y[i] = ReadFloatArray(reader, h.PrevParam.Length) ?? throw new InvalidDataException("Missing L-BFGS gradient difference.");
+            h.S[i] = ReadFloatArray(reader, h.PrevParam.Length, planWidth) ?? throw new InvalidDataException("Missing L-BFGS displacement.");
+            h.Y[i] = ReadFloatArray(reader, h.PrevParam.Length, planWidth) ?? throw new InvalidDataException("Missing L-BFGS gradient difference.");
         }
         return h;
     }
@@ -320,8 +319,6 @@ internal static class FusedOptimizerCheckpointSerializer
         BinaryReader reader, FusedOptimizerCheckpoint checkpoint, long? expectedTotalElements)
     {
         int memory = checkpoint.OptimizerType == OptimizerType.LBFGS ? Math.Max(1, checkpoint.Extras.LbfgsMemorySize) : 0;
-        if (memory > MaxLbfgsMemorySize)
-            throw new InvalidDataException($"L-BFGS history memory size {memory} exceeds maximum {MaxLbfgsMemorySize}.");
         var state = new FusedDoublePlanState
         {
             HypergradientAdjustment = reader.ReadDouble(), DAdaptationEstimate = reader.ReadDouble(),
@@ -336,21 +333,23 @@ internal static class FusedOptimizerCheckpointSerializer
         int maxWidth = memory == 0 ? 0
             : expectedTotalElements is long total && total <= int.MaxValue ? (int)total
             : (int)(MaxUntrustedParameterBufferBytes / sizeof(double));
-        double[] ReadVector(int maxElements) => ReadDoubleArray(reader, maxElements)
+        // As for the moments, a length equal to the plan's own is trusted beyond the non-seekable budget.
+        bool planWidth = expectedTotalElements is not null;
+        double[] ReadVector(int maxElements, bool canonical) => ReadDoubleArray(reader, maxElements, canonical)
             ?? throw new InvalidDataException("Missing L-BFGS history vector.");
-        state.PrevParam = ReadVector(maxWidth);
+        state.PrevParam = ReadVector(maxWidth, planWidth);
         if (memory != 0 && expectedTotalElements is long exactTotal && state.PrevParam.LongLength != exactTotal)
             throw new InvalidDataException("L-BFGS history width does not match the plan's canonical parameter layout.");
-        state.PrevGrad = ReadVector(state.PrevParam.Length);
-        state.Rho = ReadVector(memory);
+        state.PrevGrad = ReadVector(state.PrevParam.Length, planWidth);
+        state.Rho = ReadVector(memory, canonical: false);
         if (reader.ReadInt32() != memory)
             throw new InvalidDataException("Invalid L-BFGS history dimensions or ring position.");
         EnsureFitsBudget(reader, (long)memory * 2 * sizeof(int), MaxUntrustedMetadataBytes, "L-BFGS history");
         state.S = new double[memory][]; state.Y = new double[memory][];
         for (int i = 0; i < memory; i++)
         {
-            state.S[i] = ReadVector(state.PrevParam.Length);
-            state.Y[i] = ReadVector(state.PrevParam.Length);
+            state.S[i] = ReadVector(state.PrevParam.Length, planWidth);
+            state.Y[i] = ReadVector(state.PrevParam.Length, planWidth);
         }
         return state;
     }

@@ -3425,16 +3425,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // A discarded step must restore the externally-visible x copy or it would still mutate
         // the model despite skipping all optimizer-state updates.
         if (optimizerType == OptimizerType.ScheduleFreeSGD)
-        {
-            for (int p = 0; p < paramArrays.Length; p++)
-            {
-                if (!IsOptimizerParameterActive(p)) continue;
-                var parameters = paramArrays[p];
-                if (parameters is null || parameters.Length == 0) continue;
-                Array.Copy(scheduleFreeEvalCopies[p], 0, parameters, paramOffsets[p], lengths[p]);
-                MarkHostWeightMutated(p);
-            }
-        }
+            CopyIntoActiveWeights(scheduleFreeEvalCopies, paramArrays, paramOffsets, lengths);
 
         MarkOptimizerStepDiscarded();
         return true;
@@ -3670,6 +3661,16 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
 
         MarkOptimizerStepDiscarded();
         return true;
+    }
+
+    private void CopyIntoActiveWeights<TValue>(TValue[][] from, TValue[][] weights, int[] weightOffsets, int[] lengths)
+    {
+        for (int p = 0; p < weights.Length; p++)
+        {
+            if (!IsOptimizerParameterActive(p) || weights[p] is not { Length: > 0 }) continue;
+            Array.Copy(from[p], 0, weights[p], weightOffsets[p], lengths[p]);
+            MarkHostWeightMutated(p);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -8425,8 +8426,6 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 {
                     int o2 = 0;
                     double sy = 0, yy = 0;
-                    var sSlot = S[st.LbfgsHead];
-                    var ySlot = Y[st.LbfgsHead];
                     for (int p = 0; p < paramCount; p++)
                     {
                         int len2 = lengths[p];
@@ -8436,8 +8435,6 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                             {
                                 float sv = pParam[i] - prevX[o2 + i];
                                 float yv = q[o2 + i] - prevG[o2 + i];
-                                sSlot[o2 + i] = sv;
-                                ySlot[o2 + i] = yv;
                                 sy += (double)sv * yv;
                                 yy += (double)yv * yv;
                             }
@@ -8446,9 +8443,26 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
 
                     // Curvature condition. Accepting a pair with s.y <= 0 would make the implicit inverse
                     // Hessian indefinite and the resulting direction can point uphill — the standard guard,
-                    // and the reason L-BFGS stays stable on non-convex objectives.
+                    // and the reason L-BFGS stays stable on non-convex objectives. Only an accepted pair is
+                    // written: once the ring is full, its slot still holds the oldest pair in use.
                     if (sy > 1e-10)
                     {
+                        var sSlot = S[st.LbfgsHead];
+                        var ySlot = Y[st.LbfgsHead];
+                        o2 = 0;
+                        for (int p = 0; p < paramCount; p++)
+                        {
+                            int len2 = lengths[p];
+                            if (!IsOptimizerParameterActive(p) || paramArrays[p].Length == 0) { o2 += len2; continue; }
+                            fixed (float* pParam = &paramArrays[p][paramOffsets[p]])
+                                for (int i = 0; i < len2; i++)
+                                {
+                                    sSlot[o2 + i] = pParam[i] - prevX[o2 + i];
+                                    ySlot[o2 + i] = q[o2 + i] - prevG[o2 + i];
+                                }
+                            o2 += len2;
+                        }
+
                         rho[st.LbfgsHead] = (float)(1.0 / sy);
                         st.LbfgsHead = (st.LbfgsHead + 1) % mem;
                         if (st.LbfgsCount < mem) st.LbfgsCount++;
@@ -10377,6 +10391,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             _optimizerStep++;
             if (TryDiscardNonFiniteOptimizerStep(gradArrays, gradOffsets, paramArrays, lengths))
             {
+                // As the float gate: the forward ran on y, so a skipped step has to put x back.
+                if (optType == OptimizerType.ScheduleFreeSGD) CopyIntoActiveWeights(v, paramArrays, paramOffsets, lengths);
                 return;
             }
             // Bias corrections stepBc1=1-b1^step, stepBc2=1-b2^step are STEP-GLOBAL; compute the

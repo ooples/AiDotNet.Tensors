@@ -103,8 +103,6 @@ internal sealed partial class CompiledTrainingPlan<T>
             {
                 int o2 = 0;
                 double sy = 0, yy = 0;
-                var sSlot = S[state.Head];
-                var ySlot = Y[state.Head];
                 for (int p = 0; p < lengths.Length; p++)
                 {
                     int len2 = lengths[p];
@@ -114,8 +112,6 @@ internal sealed partial class CompiledTrainingPlan<T>
                         {
                             double sv = pParam[i] - prevX[o2 + i];
                             double yv = q[o2 + i] - prevG[o2 + i];
-                            sSlot[o2 + i] = sv;
-                            ySlot[o2 + i] = yv;
                             sy += sv * yv;
                             yy += yv * yv;
                         }
@@ -124,9 +120,26 @@ internal sealed partial class CompiledTrainingPlan<T>
 
                 // Curvature condition. Accepting a pair with s.y <= 0 would make the implicit inverse
                 // Hessian indefinite and the resulting direction can point uphill — the standard guard,
-                // and the reason L-BFGS stays stable on non-convex objectives.
+                // and the reason L-BFGS stays stable on non-convex objectives. Only an accepted pair is
+                // written: once the ring is full, its slot still holds the oldest pair in use.
                 if (sy > 1e-10)
                 {
+                    var sSlot = S[state.Head];
+                    var ySlot = Y[state.Head];
+                    o2 = 0;
+                    for (int p = 0; p < lengths.Length; p++)
+                    {
+                        int len2 = lengths[p];
+                        if (!IsOptimizerParameterActive(p) || weights[p].Length == 0) { o2 += len2; continue; }
+                        fixed (double* pParam = &weights[p][weightOffset[p]])
+                            for (int i = 0; i < len2; i++)
+                            {
+                                sSlot[o2 + i] = pParam[i] - prevX[o2 + i];
+                                ySlot[o2 + i] = q[o2 + i] - prevG[o2 + i];
+                            }
+                        o2 += len2;
+                    }
+
                     rho[state.Head] = (1.0 / sy);
                     state.Head = (state.Head + 1) % mem;
                     if (state.Count < mem) state.Count++;

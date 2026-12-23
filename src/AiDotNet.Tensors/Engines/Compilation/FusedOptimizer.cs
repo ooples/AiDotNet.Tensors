@@ -3262,7 +3262,8 @@ internal static partial class FusedOptimizer
         // most stable choice from the paper; we expose it as the default
         // and let users tune via overloads if they need other (p, q).
         float w_t = lr * lr;
-        float c_t = w_t / (weightSum + w_t);
+        // A step with rate 0 has no weight, also when it is the first one and the sum is still 0.
+        float c_t = w_t > 0f ? w_t / (weightSum + w_t) : 0f;
         float oneMinusC = 1f - c_t;
 
         int i = 0;

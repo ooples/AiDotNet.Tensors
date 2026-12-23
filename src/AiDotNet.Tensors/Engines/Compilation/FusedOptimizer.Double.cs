@@ -860,7 +860,7 @@ internal static partial class FusedOptimizer
         double lr, double weightSum)
     {
         double w_t = lr * lr;
-        double c_t = w_t / (weightSum + w_t);
+        double c_t = w_t > 0.0 ? w_t / (weightSum + w_t) : 0.0; // rate 0 has no weight, also at sum 0
         double oneMinusC = 1.0 - c_t;
 
         int i = 0;
