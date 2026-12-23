@@ -1147,19 +1147,20 @@ public class CompiledPlanFollowsWeightsTests
     /// before it has read them.
     /// </summary>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void SelfAttentionOverProjections_MatchesTheSteps(bool keyTransposedFirst)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void AttentionOverProjections_MatchesTheSteps(bool projectKeys, bool projectValues)
     {
         var input = Random<float>(1, 24, 40);
         Tensor<float> wq = Random<float>(2, 40, 32), wk = Random<float>(3, 40, 32), wv = Random<float>(4, 40, 32);
+        Tensor<float> keys = Random<float>(5, 24, 32), values = Random<float>(6, 24, 32);
         Tensor<float> Forward()
         {
-            var k = Engine.TensorMatMul(input, wk);
-            var earlyTranspose = keyTransposedFirst ? Engine.TensorTranspose(k) : null;
-            var v = Engine.TensorMatMul(input, wv);
+            var k = projectKeys ? Engine.TensorMatMul(input, wk) : keys;
+            var v = projectValues ? Engine.TensorMatMul(input, wv) : values;
             var q = Engine.TensorMatMul(input, wq);
-            var scores = Engine.TensorMatMul(q, earlyTranspose ?? Engine.TensorTranspose(k));
+            var scores = Engine.TensorMatMul(q, Engine.TensorTranspose(k));
             var weights = Engine.Softmax(Engine.TensorMultiplyScalar(scores, 0.176776695f), -1);
             return Lengthen(Engine.TensorMatMul(weights, v));
         }
