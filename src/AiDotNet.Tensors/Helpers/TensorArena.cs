@@ -932,7 +932,7 @@ public sealed class TensorArena : IDisposable
         Interlocked.Decrement(ref s_liveSuspensions);
     }
 
-    internal static IDisposable Suspend(bool sealedScope = false)
+    internal static IDisposable Suspend(bool sealedScope)
     {
         Interlocked.Increment(ref s_liveSuspensions);
         // Linked to the innermost OPEN suspension: scopes other flows disposed are not kept on this flow's chain.
@@ -940,6 +940,10 @@ public sealed class TensorArena : IDisposable
         s_suspension.Value = suspension;
         return suspension;
     }
+
+    // AiDotNet assemblies built against 0.156.0 and earlier call this signature.
+    /// <inheritdoc cref="Suspend(bool)"/>
+    internal static IDisposable Suspend() => Suspend(sealedScope: false);
 
     internal sealed class SuspendScope : IDisposable
     {

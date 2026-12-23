@@ -4,6 +4,7 @@
 #nullable disable
 
 using System;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
@@ -1086,16 +1087,26 @@ public class GradientTapeLeakTests
 
         long start = GC.GetTotalMemory(forceFullCollection: true);
         const int iters = 1000;
-        for (int i = 0; i < iters; i++) Step();
-        GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
-        long end = GC.GetTotalMemory(forceFullCollection: true);
+        // A leak grows with every window; something allocated once shows in a single one.
+        var windows = new List<long>();
+        long end = start;
+        for (int i = 1; i <= iters; i++)
+        {
+            Step();
+            if (i % 100 != 0) continue;
+            GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+            long now = GC.GetTotalMemory(forceFullCollection: true);
+            windows.Add((now - end) / 1024);
+            end = now;
+        }
 
         long perCall = (end - start) / iters;
-        _output.WriteLine($"1000-iter stress test: {perCall} B/call (start={start} end={end})");
+        string growth = $"KB per 100 calls: {string.Join(", ", windows)}";
+        _output.WriteLine($"1000-iter stress test: {perCall} B/call (start={start} end={end}); {growth}");
 
         Assert.True(perCall < 10_000,
             $"Issue #283 1000-iter regression canary: {perCall} B/call exceeds 10 KB/call. " +
-            $"Reporter: \"a fail-fast canary in AiDotNet.Tensors' own test suite that does 1000 Train calls and asserts < 10 KB/call post-Gen2\".");
+            $"Reporter: \"a fail-fast canary in AiDotNet.Tensors' own test suite that does 1000 Train calls and asserts < 10 KB/call post-Gen2\". {growth}");
 
         void Step()
         {

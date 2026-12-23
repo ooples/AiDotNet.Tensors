@@ -144,6 +144,9 @@ internal static class ThreadLocalTensorCache<T>
             bucket.LastTouch = ++_touchCounter;
             // Re-issued to a new owner: drop any release mark the previous owner's data left behind.
             HostSync.ClearReleased(array);
+            // ...and any derived CPU cache built from its previous contents (TryReturn bumped it too; a rent that did
+            // not come through TryReturn still must not hit).
+            Engines.Simd.SimdGemm.NoteArrayReused(array);
             return array;
         }
 

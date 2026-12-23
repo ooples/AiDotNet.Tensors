@@ -2652,6 +2652,20 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     }
 
     /// <summary>
+    /// First statement of every public device-only method (<c>...Gpu</c>). These read a resident buffer directly, so
+    /// they never reach <see cref="ThrowIfNarrowingDouble{T}"/>, and there is no CPU version to return instead.
+    /// </summary>
+    internal static void ThrowIfDoubleHasNoCpuVersion<T>(string method)
+    {
+        if (RefusesDoubleNarrowing<T>())
+            throw new NotSupportedException(
+                method + " computes in single precision on the GPU and has no CPU version, so it does not accept double: "
+                + "the result would be a double holding float accuracy. Use float tensors, or the CPU engine (CpuEngine, or "
+                + "the engine method without the Gpu suffix), which computes in double. To accept single precision, run "
+                + "the call inside a speed-first GpuExecutionPolicyScope or an AutocastScope.");
+    }
+
+    /// <summary>
     /// Whether <see cref="ThrowIfNarrowingDouble{T}"/> would refuse a float upload of a <typeparamref name="T"/>
     /// operand. An override with no try/catch around its float kernel checks this up front and returns its base
     /// (CPU) implementation, so the refusal is a fallback rather than an exception escaping to the caller.
@@ -3209,6 +3223,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </summary>
     private OwnedBuffer UploadTensor<T>(IDirectGpuBackend backend, Tensor<T> tensor)
     {
+        ThrowIfNarrowingDouble<T>();
         // A strided view (permute, slice, nonzero storage offset) shares its source's backing array and
         // device buffer, so every lookup below would return the SOURCE layout, and the host fallback would
         // upload the source's raw storage. Kernels behind this path read the buffer as dense, so a view
@@ -4225,6 +4240,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </summary>
     private OwnedBuffer GetWeightBufferPreferResident<T>(IDirectGpuBackend backend, Tensor<T> weights, PersistentTensorRole role)
     {
+        ThrowIfNarrowingDouble<T>();
         // Against the backend that dispatches the kernel, as GetOrAllocateBuffer does for activations.
         CrossBackendTensors.ResolveIfForeign(weights, backend);
         if (TryBf16StreamingWeight(backend, weights, out var bf16Weight)) return bf16Weight;
@@ -4371,6 +4387,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </summary>
     private OwnedBuffer GetOrCacheWeightBuffer<T>(IDirectGpuBackend backend, [ReadOnlyOperand] T[] data, PersistentTensorRole role, int hostVersion)
     {
+        ThrowIfNarrowingDouble<T>();
         if (data.Length == 0) return EmptyWeightBuffer(backend);
         // A synchronize is illegal inside CUDA graph capture (it aborts the capture, CUDA-900). This path is
         // reachable during capture via TryAliasResidentOutput on a nonresident source under ResidentStepActive,
@@ -4469,6 +4486,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </summary>
     private OwnedBuffer AllocateBufferFromSpan<T>(IDirectGpuBackend backend, ReadOnlySpan<T> data)
     {
+        ThrowIfNarrowingDouble<T>();
         // Convert via numeric operations directly to float array
         // ToFloatSpan has built-in fast path for T=float
         float[] result = new float[data.Length];
@@ -7353,6 +7371,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (rawArr is not null) Helpers.HostSync.Remove(rawArr);
 
         destinationArray = destination.GetLiveBackingArrayOrNull()!;
+        if (destinationArray is not null) Simd.SimdGemm.NoteArrayWritten(destinationArray); // the caller fills it
         return destinationArray is not null;
     }
 
@@ -10003,7 +10022,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             catch (NotSupportedException cex) { GpuLaunchProbe.OnFallback("Conv2DInto", cex); AliasDiag($"Conv2DInto-resident FELLBACK in=[{string.Join(",", input._shape)}]: {cex.GetType().Name}: {cex.Message}"); }
         }
 
-        if (TryGetBackend(out var gpuBackend))
+        if (typeof(T) == typeof(float) && TryGetBackend(out var gpuBackend))
         {
             try
             {
@@ -10030,7 +10049,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 DownloadIntoTensor(gpuBackend, gpuOut, floatOutput);
                 return;
             }
-            catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("TensorLogInto", capabilityGap);
+            catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("Conv2DInto", capabilityGap);
                 // Fall through to CPU
             }
         }
@@ -10422,7 +10441,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     {
         using var __gpuOp = EnterGpuOp();
         // Only use GPU flat copy for axis=0 concat (leading axis — data is contiguous)
-        if (axis == 0 && TryGetBackend(out var gpuBackend) && tensors.Length == 2)
+        if (typeof(T) == typeof(float) && axis == 0 && tensors.Length == 2 && TryGetBackend(out var gpuBackend))
         {
             try
             {
@@ -10452,8 +10471,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     {
         using var __gpuOp = EnterGpuOp();
         // Only use GPU fast path for standard 2D transpose (axes == [1, 0])
-        bool isStandardTranspose = input.Rank == 2 && axes.Length == 2 && axes[0] == 1 && axes[1] == 0;
-        if (isStandardTranspose && TryGetBackend(out var gpuBackend))
+        bool isStandardTranspose = input.Rank == 2 && (axes.Length == 0 || (axes.Length == 2 && axes[0] == 1 && axes[1] == 0));
+        if (typeof(T) == typeof(float) && isStandardTranspose && TryGetBackend(out var gpuBackend))
         {
             try
             {
@@ -11323,6 +11342,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </remarks>
     public Tensor<T> FusedLinearGpu<T>(Tensor<T> input, Tensor<T> weights, Tensor<T>? bias, FusedActivationType activation)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(FusedLinearGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for FusedLinearGpu");
@@ -11626,6 +11646,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </remarks>
     public Tensor<T> UploadToGpu<T>(Tensor<T> tensor, GpuTensorRole role)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(UploadToGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for UploadToGpu");
@@ -11649,6 +11670,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <exception cref="InvalidOperationException">Thrown when no GPU backend is available.</exception>
     public Tensor<T> UploadToGpu<T>(float[] data, int[] shape, GpuTensorRole role)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(UploadToGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for UploadToGpu");
@@ -11675,6 +11697,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <exception cref="ArgumentException">Thrown when an unsupported role is passed (e.g., General, Activation, Gradient).</exception>
     public Tensor<T> GetOrCacheWeightsGpu<T>(Tensor<T> tensor, GpuTensorRole role = GpuTensorRole.Weight)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(GetOrCacheWeightsGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for GetOrCacheWeightsGpu");
@@ -12064,6 +12087,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </remarks>
     public Tensor<T> ActivationGpu<T>(Tensor<T> input, FusedActivationType activation)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(ActivationGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for ActivationGpu");
@@ -12102,6 +12126,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         bool isTraining,
         ulong seed)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(DropoutGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for DropoutGpu");
@@ -12136,6 +12161,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         Tensor<T> mask,
         float dropoutRate)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(DropoutBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for DropoutBackwardGpu");
@@ -12163,6 +12189,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int[] stride,
         out IGpuBuffer gpuIndices)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(MaxPool2DGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for MaxPool2DGpu");
@@ -12214,6 +12241,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int[] poolSize,
         int[] stride)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(MaxPool2DBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for MaxPool2DBackwardGpu");
@@ -12253,6 +12281,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int[] stride,
         out IGpuBuffer gpuIndices)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(MaxPool3DGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for MaxPool3DGpu");
@@ -12305,6 +12334,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int[] poolSize,
         int[] stride)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(MaxPool3DBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for MaxPool3DBackwardGpu");
@@ -12344,6 +12374,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int scaleHeight,
         int scaleWidth)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(NearestNeighborUpsample3DGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for NearestNeighborUpsample3DGpu");
@@ -12393,6 +12424,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int scaleHeight,
         int scaleWidth)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(NearestNeighborUpsample3DBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for NearestNeighborUpsample3DBackwardGpu");
@@ -12430,6 +12462,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int[] poolSize,
         int[] stride)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(AvgPool2DGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for AvgPool2DGpu");
@@ -12477,6 +12510,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int[] poolSize,
         int[] stride)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(AvgPool2DBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for AvgPool2DBackwardGpu");
@@ -12852,6 +12886,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int dilationH, int dilationW,
         FusedActivationType activation)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(FusedConv2DGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for FusedConv2DGpu");
@@ -13042,6 +13077,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int dilationD, int dilationH, int dilationW,
         FusedActivationType activation)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(FusedConv3DGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for FusedConv3DGpu");
@@ -13129,6 +13165,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int outputPadH, int outputPadW,
         FusedActivationType activation)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.FusedConvTranspose2D(input, kernel, bias, strideH, strideW, padH, padW, outputPadH, outputPadW, activation);
         using var __gpuOp = EnterGpuOp();
         // A recording tape (or graph capture) takes the base composition of recorded ops (see FusedConv3D).
         if (IsTapeActive<T>() || Compilation.GraphMode.IsActive)
@@ -13244,6 +13283,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int outputPadH, int outputPadW,
         FusedActivationType activation)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(FusedConvTranspose2DGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for FusedConvTranspose2DGpu");
@@ -13968,6 +14008,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int padH, int padW,
         FusedActivationType activation)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(DepthwiseConv2DGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for DepthwiseConv2DGpu");
@@ -14040,6 +14081,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </summary>
     public override Tensor<T> LocallyConnectedConv2D<T>(Tensor<T> input, Tensor<T> weights, Tensor<T>? bias, int[] stride)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.LocallyConnectedConv2D(input, weights, bias, stride);
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             return base.LocallyConnectedConv2D(input, weights, bias, stride);
@@ -14102,8 +14146,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 // RECORD, and keep the GPU result. Returning raw left this op off the
                 // tape, so the forward stayed correct and neither the input nor the
                 // per-location weights received gradient. Mirrors the CpuEngine call.
-                Autodiff.DifferentiableOps.RecordBinary(
-                    "LocallyConnectedConv2D", result, input, weights,
+                Autodiff.DifferentiableOps.RecordIfActive(
+                    "LocallyConnectedConv2D", result,
+                    bias is null ? new[] { input, weights } : new[] { input, weights, bias },
                     Autodiff.BackwardFunctions<T>.LocallyConnectedConv2DBackward,
                     new object[] { stride });
                 return result;
@@ -14127,6 +14172,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </summary>
     public override Tensor<T> LocallyConnectedConv2DBackwardInput<T>(Tensor<T> gradOutput, Tensor<T> weights, int[] inputShape, int[] stride)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.LocallyConnectedConv2DBackwardInput(gradOutput, weights, inputShape, stride);
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             return base.LocallyConnectedConv2DBackwardInput(gradOutput, weights, inputShape, stride);
@@ -14216,6 +14264,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </summary>
     public override Tensor<T> LocallyConnectedConv2DBackwardWeights<T>(Tensor<T> gradOutput, Tensor<T> input, int[] weightsShape, int[] stride)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.LocallyConnectedConv2DBackwardWeights(gradOutput, input, weightsShape, stride);
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             return base.LocallyConnectedConv2DBackwardWeights(gradOutput, input, weightsShape, stride);
@@ -14273,6 +14324,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </summary>
     public override Tensor<T> LocallyConnectedConv2DBackwardBias<T>(Tensor<T> gradOutput)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.LocallyConnectedConv2DBackwardBias(gradOutput);
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             return base.LocallyConnectedConv2DBackwardBias<T>(gradOutput);
@@ -14322,6 +14376,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int strideH, int strideW,
         FusedActivationType activation)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(LocallyConnectedConv2DGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for LocallyConnectedConv2DGpu");
@@ -14390,6 +14445,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int[] padding,
         int[] dilation)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.DeformableConv2D(input, kernel, offsets, mask, stride, padding, dilation);
         using var __gpuOp = EnterGpuOp();
         // The CUDA/HIP deformable kernels' offset-layout bug is fixed (blocked layout matching the
         // CPU reference), so the GPU path is used again. CPU fallback remains only for genuine
@@ -14507,6 +14565,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int groups,
         int deformGroups)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.DeformableConv2DGrouped(input, kernel, offset, mask, stride, padding, dilation, groups, deformGroups);
         using var __gpuOp = EnterGpuOp();
         if (groups == 1 && deformGroups == 1)
             return DeformableConv2D(input, kernel, offset, mask, stride, padding, dilation);
@@ -14603,6 +14664,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         Tensor<T> gradOutput, Tensor<T> input, Tensor<T> kernel, Tensor<T> offset, Tensor<T>? mask,
         int[] inputShape, int[] stride, int[] padding, int[] dilation, int groups, int deformGroups)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.DeformableConv2DGroupedBackwardInput(gradOutput, input, kernel, offset, mask, inputShape, stride, padding, dilation, groups, deformGroups);
         using var __gpuOp = EnterGpuOp();
         if (groups == 1 && deformGroups == 1)
             return DeformableConv2DBackwardInput(gradOutput, input, kernel, offset, mask, inputShape, stride, padding, dilation);
@@ -14645,6 +14709,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         Tensor<T> gradOutput, Tensor<T> input, Tensor<T> offset, Tensor<T>? mask,
         int[] kernelShape, int[] stride, int[] padding, int[] dilation, int groups, int deformGroups)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.DeformableConv2DGroupedBackwardKernel(gradOutput, input, offset, mask, kernelShape, stride, padding, dilation, groups, deformGroups);
         using var __gpuOp = EnterGpuOp();
         if (groups == 1 && deformGroups == 1)
             return DeformableConv2DBackwardKernel(gradOutput, input, offset, mask, kernelShape, stride, padding, dilation);
@@ -14687,6 +14754,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         Tensor<T> gradOutput, Tensor<T> input, Tensor<T> kernel, Tensor<T> offset, Tensor<T>? mask,
         int[] stride, int[] padding, int[] dilation, int groups, int deformGroups)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.DeformableConv2DGroupedBackwardOffset(gradOutput, input, kernel, offset, mask, stride, padding, dilation, groups, deformGroups);
         using var __gpuOp = EnterGpuOp();
         if (groups == 1 && deformGroups == 1)
             return DeformableConv2DBackwardOffset(gradOutput, input, kernel, offset, mask, stride, padding, dilation);
@@ -14731,6 +14801,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         Tensor<T> gradOutput, Tensor<T> input, Tensor<T> kernel, Tensor<T> offset, Tensor<T> mask,
         int[] stride, int[] padding, int[] dilation, int groups, int deformGroups)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.DeformableConv2DGroupedBackwardMask(gradOutput, input, kernel, offset, mask, stride, padding, dilation, groups, deformGroups);
         using var __gpuOp = EnterGpuOp();
         if (groups == 1 && deformGroups == 1)
             return DeformableConv2DBackwardMask(gradOutput, input, kernel, offset, mask, stride, padding, dilation);
@@ -14781,6 +14854,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int[] padding,
         int[] dilation)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.DeformableConv2DBackwardInput(gradOutput, input, kernel, offsets, mask, inputShape, stride, padding, dilation);
         using var __gpuOp = EnterGpuOp();
         // GPU path restored after the deformable offset-layout kernel fix (see DeformableConv2D).
         if (!TryGetBackend(out var backend))
@@ -14854,6 +14930,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int[] padding,
         int[] dilation)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.DeformableConv2DBackwardKernel(gradOutput, input, offsets, mask, kernelShape, stride, padding, dilation);
         using var __gpuOp = EnterGpuOp();
         // GPU path restored after the deformable offset-layout kernel fix (see DeformableConv2D).
         if (!TryGetBackend(out var backend))
@@ -14927,6 +15006,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int[] padding,
         int[] dilation)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.DeformableConv2DBackwardOffset(gradOutput, input, kernel, offsets, mask, stride, padding, dilation);
         using var __gpuOp = EnterGpuOp();
         // GPU path restored after the deformable offset-layout kernel fix (see DeformableConv2D); this
         // kernel also got the backward_offset blocked-write decode fix so gradOffset matches CPU.
@@ -15002,6 +15084,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int[] padding,
         int[] dilation)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.DeformableConv2DBackwardMask(gradOutput, input, kernel, offsets, mask, stride, padding, dilation);
         using var __gpuOp = EnterGpuOp();
         // GPU path restored after the deformable offset-layout kernel fix (see DeformableConv2D).
         if (mask == null)
@@ -15089,6 +15174,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int groups, int deformGroups,
         FusedActivationType activation)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(DeformableConv2DGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for DeformableConv2DGpu");
@@ -15174,6 +15260,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         out Tensor<T> saveMean,
         out Tensor<T> saveVar)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.FusedBatchNorm(input, gamma, beta, runningMean, runningVar, epsilon, momentum, training, activation, out saveMean, out saveVar);
         using var __gpuOp = EnterGpuOp();
         // A recording tape (or graph capture) takes the base composition of recorded ops (see FusedConv3D).
         if (IsTapeActive<T>() || Compilation.GraphMode.IsActive)
@@ -16594,6 +16683,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         double dropoutRate = 0.0,
         ulong dropoutSeed = 0)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.FlashAttention(query, key, value, scale, isCausal, out softmaxStats, attentionBias, dropoutRate, dropoutSeed);
         Autodiff.AttentionDropoutMask.Validate(dropoutRate, nameof(dropoutRate));
         using var __gpuOp = EnterGpuOp();
         // Same rationale as FusedLinear / GroupedQueryAttention: the GPU
@@ -16863,6 +16955,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         double dropoutRate = 0.0,
         ulong dropoutSeed = 0)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.FlashAttentionBackward(gradOutput, query, key, value, output, softmaxStats, scale, isCausal, out gradQuery, out gradKey, out gradValue, attentionBias, dropoutRate, dropoutSeed);
         Autodiff.AttentionDropoutMask.Validate(dropoutRate, nameof(dropoutRate));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
@@ -16943,6 +17038,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         bool isCausal,
         out Tensor<T> attentionWeights)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.GroupedQueryAttention(query, key, value, numQueriesPerKV, scale, isCausal, out attentionWeights);
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             return base.GroupedQueryAttention(query, key, value, numQueriesPerKV, scale, isCausal, out attentionWeights);
@@ -17007,6 +17105,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         out Tensor<T> gradKey,
         out Tensor<T> gradValue)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.GroupedQueryAttentionBackward(gradOutput, query, key, value, attentionWeights, numQueriesPerKV, scale, out gradQuery, out gradKey, out gradValue);
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             return base.GroupedQueryAttentionBackward(gradOutput, query, key, value, attentionWeights, numQueriesPerKV, scale,
@@ -17098,6 +17199,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         bool isCausal = false,
         float softcap = 0.0f)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(ScaledDotProductAttentionGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for ScaledDotProductAttentionGpu");
@@ -17226,6 +17328,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>Contiguous GPU-resident tensor with the permuted shape.</returns>
     public Tensor<T> PermuteResidentGpu<T>(Tensor<T> tensor, int[] axes)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(PermuteResidentGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for PermuteResidentGpu");
@@ -17243,6 +17346,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public Tensor<T> ApplyRoPEInterleavedGpu<T>(Tensor<T> input, Tensor<T> cos, Tensor<T> sin, int startPosition = 0)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(ApplyRoPEInterleavedGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for ApplyRoPEInterleavedGpu");
@@ -17304,6 +17408,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         out Tensor<T> attentionWeights,
         bool isCausal = false)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(ScaledDotProductAttentionGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for ScaledDotProductAttentionGpu");
@@ -17358,6 +17463,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         double scale,
         bool isCausal = false)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(ScaledDotProductAttentionBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for ScaledDotProductAttentionBackwardGpu");
@@ -17433,6 +17539,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU-resident permuted tensor.</returns>
     public Tensor<T> PermuteGpu<T>(Tensor<T> input, int[] permutation)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(PermuteGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for PermuteGpu");
@@ -17465,6 +17572,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU-resident output tensor.</returns>
     public Tensor<T> BatchedMatMulGpu<T>(Tensor<T> input, Tensor<T> weights)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(BatchedMatMulGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for BatchedMatMulGpu");
@@ -17509,6 +17617,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU-resident reshaped tensor (shares buffer with input).</returns>
     public void CopyGpu<T>(Tensor<T> source, Tensor<T> destination, int size)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(CopyGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for CopyGpu");
@@ -17518,6 +17627,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public void CopyGpu<T>(Tensor<T> source, int srcOffset, Tensor<T> destination, int destOffset, int size)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(CopyGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for CopyGpu");
@@ -17527,6 +17637,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public void FillGpu<T>(Tensor<T> buffer, float value, int size)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(FillGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for FillGpu");
@@ -17549,6 +17660,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU-resident output tensor with bias added.</returns>
     public Tensor<T> AddBiasGpu<T>(Tensor<T> input, Tensor<T> bias)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(AddBiasGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for AddBiasGpu");
@@ -17588,6 +17700,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU-resident upsampled tensor.</returns>
     public Tensor<T> UpsampleGpu<T>(Tensor<T> input, int scaleFactor)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(UpsampleGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for UpsampleGpu");
@@ -17641,6 +17754,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU-resident gradient input tensor with original input shape.</returns>
     public Tensor<T> UpsampleBackwardGpu<T>(Tensor<T> gradOutput, int inputHeight, int inputWidth, int scaleFactor)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(UpsampleBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for UpsampleBackwardGpu");
@@ -19046,6 +19160,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </summary>
     public Tensor<T> TileBatchGpu<T>(Tensor<T> input, int repeats)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(TileBatchGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for TileBatchGpu");
@@ -19084,6 +19199,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </summary>
     public Tensor<T> TileAxisGpu<T>(Tensor<T> input, int axis, int repeats)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(TileAxisGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for TileAxisGpu");
@@ -19120,6 +19236,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </summary>
     public Tensor<T> GlobalMeanPoolGpu<T>(Tensor<T> input)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(GlobalMeanPoolGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for GlobalMeanPoolGpu");
@@ -19182,6 +19299,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </summary>
     public Tensor<T> GlobalMaxPoolGpu<T>(Tensor<T> input, out int[] maxIndices)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(GlobalMaxPoolGpu));
         using var __gpuOp = EnterGpuOp();
         var result = GlobalMaxPoolGpuWithGpuIndices(input, out var gpuIndices);
 
@@ -19212,6 +19330,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU tensor containing the max-pooled values.</returns>
     public Tensor<T> GlobalMaxPoolGpuWithGpuIndices<T>(Tensor<T> input, out Tensor<float>? gpuIndices)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(GlobalMaxPoolGpuWithGpuIndices));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for GlobalMaxPoolGpu");
@@ -19281,6 +19400,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU-resident gradient of same shape as original input.</returns>
     public Tensor<T> GlobalMeanPoolBackwardGpu<T>(Tensor<T> gradOutput, int[] inputShape)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(GlobalMeanPoolBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for GlobalMeanPoolBackwardGpu");
@@ -19370,6 +19490,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU-resident gradient of same shape as original input.</returns>
     public Tensor<T> GlobalMaxPoolBackwardGpu<T>(Tensor<T> gradOutput, int[] maxIndices, int[] inputShape)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(GlobalMaxPoolBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for GlobalMaxPoolBackwardGpu");
@@ -19421,6 +19542,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU tensor containing argmax indices as floats.</returns>
     public Tensor<float> ArgMaxGpu<T>(Tensor<T> input, int axis = -1)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(ArgMaxGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for ArgMaxGpu");
@@ -20561,6 +20683,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         double momentum,
         bool training)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(FusedBatchNormGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for FusedBatchNormGpu");
@@ -20640,6 +20763,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         Tensor<T> beta,
         double epsilon)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(LayerNormGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for LayerNormGpu");
@@ -20721,6 +20845,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         Tensor<T> saveInvVar,
         double epsilon)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(LayerNormBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for LayerNormBackwardGpu");
@@ -20778,6 +20903,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident output tensor with the element-wise sum.</returns>
     public Tensor<T> AddGpu<T>(Tensor<T> a, Tensor<T> b)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(AddGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for AddGpu");
@@ -20799,6 +20925,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident output tensor with the element-wise product.</returns>
     public Tensor<T> MultiplyGpu<T>(Tensor<T> a, Tensor<T> b)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(MultiplyGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for MultiplyGpu");
@@ -20820,6 +20947,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident output tensor with the scaled values.</returns>
     public Tensor<T> ScaleGpu<T>(Tensor<T> input, float scalar)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(ScaleGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for ScaleGpu");
@@ -20840,6 +20968,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident output tensor with softmax applied.</returns>
     public Tensor<T> SoftmaxGpu<T>(Tensor<T> input)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(SoftmaxGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for SoftmaxGpu");
@@ -20866,6 +20995,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident output tensor with the top-k values.</returns>
     public Tensor<T> TopKGpu<T>(Tensor<T> input, int k, out Tensor<int> indices, bool sorted = true)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(TopKGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for TopKGpu");
@@ -20900,6 +21030,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident output tensor with broadcast multiplication.</returns>
     public Tensor<T> BroadcastMultiplyColumnGpu<T>(Tensor<T> input, Tensor<T> weights)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(BroadcastMultiplyColumnGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for BroadcastMultiplyColumnGpu");
@@ -20924,6 +21055,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident output tensor [batch, 1].</returns>
     public Tensor<T> SliceColumnGpu<T>(Tensor<T> input, int columnIndex)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(SliceColumnGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for SliceColumnGpu");
@@ -20965,6 +21097,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident sliced tensor.</returns>
     public Tensor<T> SliceGpu<T>(Tensor<T> input, int axis, int start, int end)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(SliceGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for SliceGpu");
@@ -21035,6 +21168,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int numIterations,
         float epsilon = 1e-12f)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(PowerIterationGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for PowerIterationGpu");
@@ -21111,6 +21245,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </summary>
     public Tensor<T> DivideScalarGpu<T>(Tensor<T> input, float scalar)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(DivideScalarGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for DivideScalarGpu");
@@ -21137,6 +21272,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident output grid [batch, outputHeight, outputWidth, 2].</returns>
     public Tensor<T> AffineGridGpu<T>(Tensor<T> theta, int batch, int outputHeight, int outputWidth)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(AffineGridGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for AffineGridGpu");
@@ -21162,6 +21298,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident output tensor [batch, channels, outHeight, outWidth].</returns>
     public Tensor<T> GridSampleGpu<T>(Tensor<T> input, Tensor<T> grid, int paddingMode = 0, bool alignCorners = false)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(GridSampleGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for GridSampleGpu");
@@ -21208,6 +21345,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int paddingMode = 0,
         bool alignCorners = false)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(GridSampleBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for GridSampleBackwardGpu");
@@ -21246,6 +21384,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident output tensor with ReLU applied.</returns>
     public Tensor<T> ReluGpu<T>(Tensor<T> input)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(ReluGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for ReluGpu");
@@ -21266,6 +21405,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident output tensor with Tanh applied.</returns>
     public Tensor<T> TanhGpu<T>(Tensor<T> input)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(TanhGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for TanhGpu");
@@ -21287,6 +21427,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident output tensor with reduced dimensions.</returns>
     public Tensor<T> SumAxisGpu<T>(Tensor<T> input, int axis)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(SumAxisGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for SumAxisGpu");
@@ -21354,6 +21495,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident output tensor [numIndices, featureSize] with gathered values.</returns>
     public Tensor<T> GatherGpu<T>(Tensor<T> source, IGpuBuffer indices, int numIndices, int featureSize)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(GatherGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for GatherGpu");
@@ -21376,6 +21518,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident output tensor with scattered values.</returns>
     public Tensor<T> ScatterAddGpu<T>(Tensor<T> source, IGpuBuffer indices, int destSize)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(ScatterAddGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for ScatterAddGpu");
@@ -21422,6 +21565,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident tensor filled with zeros.</returns>
     public Tensor<T> ZerosGpu<T>(int[] shape)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(ZerosGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for ZerosGpu");
@@ -21446,6 +21590,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident output tensor with element-wise division.</returns>
     public Tensor<T> DivideByBroadcastGpu<T>(Tensor<T> a, Tensor<T> b)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(DivideByBroadcastGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for DivideByBroadcastGpu");
@@ -21487,7 +21632,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     Tensor<T> IEngine.DropoutBackward<T>(Tensor<T> gradOutput, Tensor<T> mask, double dropoutRate)
     {
         using var __gpuOp = EnterGpuOp();
-        if (!TryGetBackend(out var backend))
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>() || !TryGetBackend(out var backend))
             return base.DropoutBackward(gradOutput, mask, dropoutRate);
 
         using var gradOutBuffer = GetOrAllocateBuffer(backend, gradOutput);
@@ -21521,7 +21667,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (dropoutRate < 0.0 || dropoutRate >= 1.0)
             throw new ArgumentOutOfRangeException(nameof(dropoutRate), dropoutRate, "Dropout rate must be in [0, 1).");
 
-        if (!TryGetBackend(out var backend))
+        // The kernel computes in single precision, so a preserved double takes the CPU version too.
+        if (RefusesDoubleNarrowing<T>() || !TryGetBackend(out var backend))
         {
             // No GPU — fall back to CPU: add bias element-wise then dropout
             return CpuFallbackBiasDropout(input, bias, dropoutRate, training, out mask);
@@ -21759,6 +21906,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </remarks>
     public Tensor<T> EmbeddingLookupGpu<T>(Tensor<T> embeddingTable, Tensor<int> indices)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(EmbeddingLookupGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for EmbeddingLookupGpu");
@@ -21800,6 +21948,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <exception cref="InvalidOperationException">Thrown when no GPU backend is available.</exception>
     public Tensor<T> EmbeddingLookupGpu<T>(Tensor<T> embeddingTableGpu, Tensor<int> indices, int embeddingDim)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(EmbeddingLookupGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for EmbeddingLookupGpu");
@@ -22051,6 +22200,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <exception cref="InvalidOperationException">Thrown when no GPU backend is available.</exception>
     public Tensor<T> EmbeddingBackwardGpu<T>(Tensor<T> gradOutput, Tensor<int> indices, int vocabSize, int embeddingDim)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(EmbeddingBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for EmbeddingBackwardGpu");
@@ -22491,6 +22641,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </summary>
     public override Tensor<T> ReduceMax<T>(Tensor<T> input, int[] axes, bool keepDims, out int[] maxIndices)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.ReduceMax(input, axes, keepDims, out maxIndices);
         using var __gpuOp = EnterGpuOp();
         var safeAxes = axes ?? Array.Empty<int>();
         if (!TryGetBackend(out var backend))
@@ -23226,6 +23379,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     private Tensor<T> ReduceAxisGpu<T>(Tensor<T> input, int[] normalizedAxes, bool keepDims,
         IDirectGpuBackend backend, ReduceOperation op)
     {
+        ThrowIfNarrowingDouble<T>();
         var inputShape = input.Shape._dims;
         int inputRank = inputShape.Length;
 
@@ -23837,6 +23991,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </summary>
     private CsrGpuCache GetOrUploadCsrBuffers<T>(IDirectGpuBackend backend, SparseTensor<T> sparse)
     {
+        ThrowIfNarrowingDouble<T>();
         var key = new CsrCacheKey(sparse, backend);
         if (_csrBufferCache.TryGetValue(key, out var existing))
             return existing;
@@ -23896,6 +24051,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU-resident dense output tensor C [M, N].</returns>
     public Tensor<T> SparseDenseMatMulGpu<T>(SparseTensor<T> sparseA, Tensor<T> denseB)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(SparseDenseMatMulGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for SparseDenseMatMulGpu");
@@ -23942,6 +24098,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU-resident dense output tensor C [M, N].</returns>
     public Tensor<T> SparseDenseMatMulBiasGpu<T>(SparseTensor<T> sparseA, Tensor<T> denseB, Tensor<T> bias)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(SparseDenseMatMulBiasGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for SparseDenseMatMulBiasGpu");
@@ -23999,6 +24156,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int[] targetIndices,
         float[]? edgeValues = null)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(ScatterAddGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for ScatterAddGpu");
@@ -24112,6 +24270,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public Tensor<T> ExpGpu<T>(Tensor<T> input)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(ExpGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for ExpGpu");
@@ -24125,6 +24284,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public Tensor<T> SubtractGpu<T>(Tensor<T> a, Tensor<T> b)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(SubtractGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for SubtractGpu");
@@ -24138,6 +24298,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public Tensor<T> BroadcastMultiplyRowGpu<T>(Tensor<T> input, Tensor<T> weights)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(BroadcastMultiplyRowGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for BroadcastMultiplyRowGpu");
@@ -24153,6 +24314,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public Tensor<T> SinGpu<T>(Tensor<T> input)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(SinGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for SinGpu");
@@ -24166,6 +24328,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public Tensor<T> CosGpu<T>(Tensor<T> input)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(CosGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for CosGpu");
@@ -24179,6 +24342,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public Tensor<T> GreaterThanScalarGpu<T>(Tensor<T> input, float scalar)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(GreaterThanScalarGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for GreaterThanScalarGpu");
@@ -24198,6 +24362,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public Tensor<T> ConcatGpu<T>(Tensor<T>[] inputs, int axis)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(ConcatGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for ConcatGpu");
@@ -24288,6 +24453,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public Tensor<T> ArgMaxAxisGpu<T>(Tensor<T> input, int axis)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(ArgMaxAxisGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for ArgMaxAxisGpu");
@@ -24343,6 +24509,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public Tensor<T> MaxAxisGpu<T>(Tensor<T> input, int axis)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(MaxAxisGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for MaxAxisGpu");
@@ -24380,6 +24547,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public Tensor<T> BroadcastAddGpu<T>(Tensor<T> a, Tensor<T> b)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(BroadcastAddGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for BroadcastAddGpu");
@@ -24423,6 +24591,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident tensor.</returns>
     public Tensor<T> RandomUniformGpu<T>(int[] shape, float min, float max, ulong seed)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(RandomUniformGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for RandomUniformGpu");
@@ -24447,6 +24616,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident tensor.</returns>
     public Tensor<T> RandomNormalGpu<T>(int[] shape, float mean, float stdDev, ulong seed)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(RandomNormalGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for RandomNormalGpu");
@@ -24462,6 +24632,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public Tensor<T> ReshapeGpu<T>(Tensor<T> input, int[] newShape)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(ReshapeGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for ReshapeGpu");
@@ -24482,6 +24653,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public void SgdMomentumUpdateGpu<T>(Tensor<T> param, Tensor<T> gradient, Tensor<T> velocity, float learningRate, float momentum, float weightDecay)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(SgdMomentumUpdateGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for SgdMomentumUpdateGpu");
@@ -24500,6 +24672,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public Tensor<T> RbfKernelGpu<T>(Tensor<T> input, Tensor<T> centers, Tensor<T> widths)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(RbfKernelGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for RbfKernelGpu");
@@ -24537,6 +24710,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public void UpdateTracesGpu<T>(Tensor<T> traces, Tensor<T> spikes, Tensor<T> input, float decay, float threshold)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(UpdateTracesGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for UpdateTracesGpu");
@@ -24556,6 +24730,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         double minWeight,
         double maxWeight)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(StdpUpdateGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for StdpUpdateGpu");
@@ -24602,7 +24777,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // We will download to keep consistency for now, or assume layer manages it.
         // Given UpdateParameters returns void, we should update the CPU tensor too.
 
-        backend.DownloadBuffer(weightsBuffer.Buffer, DirectGpuEngine.ToFloatArray(weights.GetDataArray()));
+        backend.DownloadBuffer(weightsBuffer.Buffer, DirectGpuEngine.ToFloatArray(weights.GetDataArrayForWrite()));
     }
 
     #endregion
@@ -24618,6 +24793,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU-resident transposed tensor [cols, rows].</returns>
     public Tensor<T> TransposeGpu<T>(Tensor<T> input)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(TransposeGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for TransposeGpu");
@@ -24645,6 +24821,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU-resident output tensor C [M, N].</returns>
     public Tensor<T> MatMulGpuTensors<T>(Tensor<T> A, Tensor<T> B)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(MatMulGpuTensors));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for MatMulGpuTensors");
@@ -24675,6 +24852,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU-resident input gradient.</returns>
     public Tensor<T> ReluBackwardGpu<T>(Tensor<T> gradOutput, Tensor<T> input)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(ReluBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for ReluBackwardGpu");
@@ -24697,6 +24875,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU-resident input gradient.</returns>
     public Tensor<T> SigmoidBackwardGpu<T>(Tensor<T> gradOutput, Tensor<T> output)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(SigmoidBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for SigmoidBackwardGpu");
@@ -24719,6 +24898,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU-resident input gradient.</returns>
     public Tensor<T> TanhBackwardGpu<T>(Tensor<T> gradOutput, Tensor<T> output)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(TanhBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for TanhBackwardGpu");
@@ -24742,6 +24922,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU-resident input gradient.</returns>
     public Tensor<T> LeakyReluBackwardGpu<T>(Tensor<T> gradOutput, Tensor<T> input, float alpha = 0.01f)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(LeakyReluBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for LeakyReluBackwardGpu");
@@ -24763,6 +24944,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU-resident input gradient.</returns>
     public Tensor<T> GeluBackwardGpu<T>(Tensor<T> gradOutput, Tensor<T> input)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(GeluBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for GeluBackwardGpu");
@@ -24784,6 +24966,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU-resident input gradient.</returns>
     public Tensor<T> SoftmaxBackwardGpu<T>(Tensor<T> gradOutput, Tensor<T> output)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(SoftmaxBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for SoftmaxBackwardGpu");
@@ -24807,6 +24990,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU-resident input gradient.</returns>
     public Tensor<T> SwishBackwardGpu<T>(Tensor<T> gradOutput, Tensor<T> input)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(SwishBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for SwishBackwardGpu");
@@ -24830,6 +25014,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU-resident input gradient.</returns>
     public Tensor<T> EluBackwardGpu<T>(Tensor<T> gradOutput, Tensor<T> input, Tensor<T> output, float alpha = 1.0f)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(EluBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for EluBackwardGpu");
@@ -24866,6 +25051,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         Tensor<T> saveInvVar,
         float epsilon)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(BatchNormBackwardGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for BatchNormBackwardGpu");
@@ -24944,6 +25130,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int[] padding,
         int[] dilation)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(Conv2DBackwardInputGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for Conv2DBackwardInputGpu");
@@ -25010,6 +25197,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int[] padding,
         int[] dilation)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(Conv2DBackwardKernelGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for Conv2DBackwardKernelGpu");
@@ -25063,6 +25251,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>GPU-resident gradient with respect to bias [outC].</returns>
     public Tensor<T> Conv2DBackwardBiasGpu<T>(Tensor<T> gradOutput)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(Conv2DBackwardBiasGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for Conv2DBackwardBiasGpu");
@@ -25124,6 +25313,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int[] padding,
         int[] outputPadding)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(ConvTranspose2DBackwardInputGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for ConvTranspose2DBackwardInputGpu");
@@ -25178,6 +25368,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int[] padding,
         int[] outputPadding)
     {
+        ThrowIfDoubleHasNoCpuVersion<T>(nameof(ConvTranspose2DBackwardKernelGpu));
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for ConvTranspose2DBackwardKernelGpu");
@@ -33228,6 +33419,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <inheritdoc/>
     public override Tensor<T> ReduceMax<T>(Tensor<T> input, int[] axes, bool keepDims)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.ReduceMax(input, axes ?? Array.Empty<int>(), keepDims);
         using var __gpuOp = EnterGpuOp();
         var safeAxes = axes ?? Array.Empty<int>();
         // Recording a compiled plan: the base ReduceMax records a graph node (its backward scatters into the argmax
@@ -35249,6 +35443,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public override Tensor<T> FusedLinearReLU<T>(Tensor<T> input, Tensor<T> weight, Tensor<T> bias)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.FusedLinearReLU(input, weight, bias);
         // Under a tape, build the pre-activation with the SAME TensorMatMul + TensorBroadcastAdd the unfused chain
         // uses (FusedLinearGradientTests holds the fused gradients to the unfused ones), not the Gemm+BiasAdd below.
         if (IsTapeActive<T>())
@@ -35285,6 +35482,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public override Tensor<T> FusedLinearSigmoid<T>(Tensor<T> input, Tensor<T> weight, Tensor<T> bias)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.FusedLinearSigmoid(input, weight, bias);
         if (IsTapeActive<T>())
         {
             if (TryFusedLinearForwardUnderTape(input, weight, bias, FusedActivationType.Sigmoid) is not { } taped)
@@ -35314,6 +35514,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public override Tensor<T> FusedLinearTanh<T>(Tensor<T> input, Tensor<T> weight, Tensor<T> bias)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.FusedLinearTanh(input, weight, bias);
         if (IsTapeActive<T>())
         {
             if (TryFusedLinearForwardUnderTape(input, weight, bias, FusedActivationType.Tanh) is not { } taped)
@@ -35343,6 +35546,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public override Tensor<T> FusedLinearGELU<T>(Tensor<T> input, Tensor<T> weight, Tensor<T> bias)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.FusedLinearGELU(input, weight, bias);
         if (IsTapeActive<T>())
         {
             if (TryFusedLinearForwardUnderTape(input, weight, bias, FusedActivationType.GELU) is not { } taped)
@@ -35372,6 +35578,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public override Tensor<T> FusedLinearSwish<T>(Tensor<T> input, Tensor<T> weight, Tensor<T> bias)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.FusedLinearSwish(input, weight, bias);
         if (IsTapeActive<T>())
         {
             if (TryFusedLinearForwardUnderTape(input, weight, bias, FusedActivationType.Swish) is not { } taped)
@@ -35628,6 +35837,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     private (OwnedBuffer Real, OwnedBuffer Imaginary) GetOrAllocateSplitComplexBuffers<T>(
         IDirectGpuBackend backend, Tensor<Complex<T>> tensor)
     {
+        ThrowIfNarrowingDouble<T>();
         int n = tensor.Length;
         if (tensor._gpuBufferIsSplitComplex
             && tensor.IsContiguous && tensor._storageOffset == 0
@@ -35692,6 +35902,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// </summary>
     private static float[] InterleaveComplexHost<T>(Tensor<Complex<T>> tensor)
     {
+        ThrowIfNarrowingDouble<T>();
         var ops = MathHelper.GetNumericOperations<T>();
         var source = tensor.ReadFlattened().Span;
         int n = tensor.Length;
@@ -36893,6 +37104,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public override Tensor<T> NativeMagnitudeAndPhase<T>(Tensor<Complex<T>> input, out Tensor<T> phase)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.NativeMagnitudeAndPhase(input, out phase);
         using var __gpuOp = EnterGpuOp();
         if (Compilation.GraphMode.IsActive)
             return base.NativeMagnitudeAndPhase(input, out phase);
@@ -37000,6 +37214,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public override Tensor<Complex<T>> NativeBispectrum<T>(Tensor<Complex<T>> spectrum, int maxF1, int maxF2)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.NativeBispectrum(spectrum, maxF1, maxF2);
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend)) return base.NativeBispectrum(spectrum, maxF1, maxF2);
         if (spectrum.Rank != 1 || maxF1 <= 0 || maxF2 <= 0 || maxF1 + maxF2 - 1 > spectrum.Length)
@@ -37021,6 +37238,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public override Tensor<Complex<T>> NativeTrispectrum<T>(Tensor<Complex<T>> spectrum, int maxF1, int maxF2, int maxF3)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.NativeTrispectrum(spectrum, maxF1, maxF2, maxF3);
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend)) return base.NativeTrispectrum(spectrum, maxF1, maxF2, maxF3);
         if (spectrum.Rank != 1 || maxF1 <= 0 || maxF2 <= 0 || maxF3 <= 0 || maxF1 + maxF2 + maxF3 - 2 > spectrum.Length)
@@ -37214,6 +37434,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     public override Tensor<T> NativeWidebandFeatures<T>(Tensor<T> waveforms, int numSegments, int numBins)
     {
+        // Single-precision kernel: a preserved double is computed by the CPU engine.
+        if (RefusesDoubleNarrowing<T>())
+            return base.NativeWidebandFeatures(waveforms, numSegments, numBins);
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend)) return base.NativeWidebandFeatures(waveforms, numSegments, numBins);
         // Mirror the base CPU preconditions so invalid inputs take the base path (which throws

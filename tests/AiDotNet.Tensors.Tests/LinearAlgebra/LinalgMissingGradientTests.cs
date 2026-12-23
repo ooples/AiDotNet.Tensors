@@ -588,4 +588,70 @@ public class LinalgMissingGradientTests
             for (int j = 0; j < 4; j++) a.GetDataArray()[i * 4 + j] = i == j ? 5 + i : 1.0 / (1 + i + j);
         return a;
     }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CompiledStep_FollowsWritesThroughAViewOnlyBeforeTheRead(bool writeFirst)
+    {
+        var engine = AiDotNetEngine.Current;
+        var weight = Tensor<double>.CreateDefault(new[] { 4, 4 }, 1.5);
+        var trained = new[] { weight };
+        using var scope = GraphMode.EnableTraining(trained);
+        var buffer = Spd();
+        var view = buffer.Reshape(4, 4);
+        if (writeFirst) engine.TensorAddInPlace(buffer, weight);
+        var factors = Linalg.Geqrf(view).A;
+        if (!writeFirst) engine.TensorAddInPlace(buffer, weight);
+        Sum(engine.TensorMultiply(weight, factors));
+        if (writeFirst)
+            Assert.Throws<NotSupportedException>(() => scope.CompileTraining(trained));
+        else
+        {
+            using var plan = scope.CompileTraining(trained);
+            Assert.NotNull(plan);
+        }
+    }
+
+    [Fact]
+    public void CompiledStep_AllowsAnInputOverwrittenWithTrainedValuesAfterwards()
+    {
+        var engine = AiDotNetEngine.Current;
+        var weight = Tensor<double>.CreateDefault(new[] { 4, 4 }, 1.5);
+        var trained = new[] { weight };
+
+        // The factorization is computed before the trained values are written, so it is a constant.
+        using (var scope = GraphMode.EnableTraining(trained))
+        {
+            var buffer = Spd();
+            var factors = Linalg.Geqrf(buffer).A;
+            engine.TensorAddInPlace(buffer, weight);
+            Sum(engine.TensorAdd(engine.TensorMultiply(weight, factors), buffer));
+            using var plan = scope.CompileTraining(trained);
+            Assert.NotNull(plan);
+        }
+
+        // Taken after the write, it depends on the weight.
+        using (var scope = GraphMode.EnableTraining(trained))
+        {
+            var buffer = Spd();
+            engine.TensorAddInPlace(buffer, weight);
+            Sum(engine.TensorMultiply(weight, Linalg.Geqrf(buffer).A));
+            Assert.Throws<NotSupportedException>(() => scope.CompileTraining(trained));
+        }
+    }
+
+    [Fact]
+    public void TwoNorm_TheCallerMayReuseItsDimensions()
+    {
+        var x = Constant(4, 2);
+        var dimensions = new[] { 0 };
+        using var tape = new GradientTape<double>();
+        var loss = Sum(Linalg.VectorNorm(x, 2.0, dimensions));
+        dimensions[0] = 1;
+        double[] actual = tape.ComputeGradients(loss, new[] { x })[x].ReadFlattened().ToArray();
+        using var again = new GradientTape<double>();
+        double[] expected = again.ComputeGradients(Sum(Linalg.VectorNorm(x, 2.0, new[] { 0 })), new[] { x })[x].ReadFlattened().ToArray();
+        Assert.Equal(expected, actual);
+    }
 }

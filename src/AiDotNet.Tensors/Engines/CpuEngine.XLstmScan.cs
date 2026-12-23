@@ -105,14 +105,14 @@ public partial class CpuEngine
                 (double[])(object)qProj.GetDataArray()!, (double[])(object)kProj.GetDataArray()!,
                 (double[])(object)vProj.GetDataArray()!, (double[])(object)iGate.GetDataArray()!,
                 (double[])(object)fGate.GetDataArray()!, (double[])(object)oGate.GetDataArray()!,
-                (double[])(object)output.GetDataArray()!, batch, seqLen, modelDim, numHeads, headDim);
+                (double[])(object)output.GetDataArrayForWrite(), batch, seqLen, modelDim, numHeads, headDim);
         }
         else
         {
             XLstmForwardGeneric<T>(
                 qProj.GetDataArray()!, kProj.GetDataArray()!, vProj.GetDataArray()!,
                 iGate.GetDataArray()!, fGate.GetDataArray()!, oGate.GetDataArray()!,
-                output.GetDataArray()!, batch, seqLen, modelDim, numHeads, headDim);
+                output.GetDataArrayForWrite(), batch, seqLen, modelDim, numHeads, headDim);
         }
 
         if (DifferentiableOps.IsRecording<T>())
@@ -626,7 +626,7 @@ public partial class CpuEngine
         // Under create-graph the gradient must itself be differentiable: differentiate the scan written as recorded ops.
         if (BackwardFunctions<T>.CreatesGraph && XLstmScanBackwardCreateGraph<T>(gradOutput, inputs, engine, grads, numHeads))
             return;
-        if (engine.TryGet<DirectGpuTensorEngine>(out var gpu))
+        if (typeof(T) != typeof(double) && engine.TryGet<DirectGpuTensorEngine>(out var gpu))
         {
             gpu.XLstmDeviceBackward(gradOutput, inputs, numHeads, grads);
             return;

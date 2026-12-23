@@ -147,8 +147,8 @@ internal static class ProgramSerializer
         for (int n = 0; n < nodeCount; n++)
         {
             string opId = r.String();
-            var op = EngineOpCatalog.Find(opId)
-                     ?? throw new ProgramFormatException($"The program uses engine op '{opId}', which this version of AiDotNet.Tensors does not have. Update the package.");
+            var op = EngineOpCatalog.FindRecorded(opId, out var added)
+                     ?? throw new ProgramFormatException($"The program uses engine op '{opId}', which this version of AiDotNet.Tensors does not have. Update the package, or re-export the program if it is older.");
             if (!op.IsTraceable) throw new ProgramFormatException($"Engine op '{opId}' cannot be replayed: {op.UntraceableReason}.");
             int typeArgCount = r.Count(1);
             if (typeArgCount != op.GenericArity) throw new ProgramFormatException($"Node {n} ({op.Name}) has {typeArgCount} type arguments; the op takes {op.GenericArity}.");
@@ -160,8 +160,10 @@ internal static class ProgramSerializer
                     throw new ProgramFormatException($"Node {n} ({op.Name}) names unknown element type '{typeArgs[i]}'.");
             }
             int argCount = r.Count(2);
-            if (argCount != op.Parameters.Count) throw new ProgramFormatException($"Node {n} ({op.Name}) has {argCount} arguments; the op takes {op.Parameters.Count}.");
-            var args = new ProgramArg[argCount];
+            int recordedParameters = op.Parameters.Count - added.Length;
+            if (argCount != recordedParameters) throw new ProgramFormatException($"Node {n} ({op.Name}) has {argCount} arguments; the op takes {recordedParameters}.");
+            var args = new ProgramArg[op.Parameters.Count];
+            added.CopyTo(args, argCount);
             for (int i = 0; i < argCount; i++)
             {
                 string name = r.String();

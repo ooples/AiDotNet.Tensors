@@ -13,7 +13,8 @@ public partial class DirectGpuTensorEngine
     public override Tensor<T> TensorRfftMagnitude<T>(Tensor<T> input, double epsilon = 1e-9)
     {
         var (rows, _, bins) = ValidateRfftMagnitude(input, null, epsilon);
-        if (GraphMode.IsActive) return base.TensorRfftMagnitude(input, epsilon);
+        // There is no double kernel, so the CPU engine computes that, here and in the two methods below.
+        if (GraphMode.IsActive || typeof(T) == typeof(double)) return base.TensorRfftMagnitude(input, epsilon);
         using var operation = EnterGpuOp();
         var backend = RequireRfftBackend<T>();
         int[] shape = (int[])input._shape.Clone();
@@ -29,6 +30,11 @@ public partial class DirectGpuTensorEngine
     /// <inheritdoc/>
     public override void TensorRfftMagnitudeInto<T>(Tensor<T> output, Tensor<T> input, double epsilon = 1e-9)
     {
+        if (typeof(T) == typeof(double))
+        {
+            base.TensorRfftMagnitudeInto(output, input, epsilon);
+            return;
+        }
         var (rows, n, _) = ValidateRfftMagnitude(input, output, epsilon);
         using var operation = EnterGpuOp();
         var backend = RequireRfftBackend<T>();
@@ -52,6 +58,11 @@ public partial class DirectGpuTensorEngine
     public override void TensorRfftMagnitudeBackwardInto<T>(Tensor<T> gradOutput, Tensor<T> input, Tensor<T> gradInput,
         double epsilon = 1e-9, bool accumulate = false)
     {
+        if (typeof(T) == typeof(double))
+        {
+            base.TensorRfftMagnitudeBackwardInto(gradOutput, input, gradInput, epsilon, accumulate);
+            return;
+        }
         var (rows, n, _) = ValidateRfftMagnitudeBackward(gradOutput, input, gradInput, epsilon);
         using var operation = EnterGpuOp();
         var backend = RequireRfftBackend<T>();
@@ -192,6 +203,7 @@ public partial class DirectGpuTensorEngine
 
     internal Tensor<T> CreateRfftMagnitudeGradient<T>(Tensor<T> input)
     {
+        if (typeof(T) == typeof(double)) return TensorAllocator.RentUninitialized<T>(input._shape);
         using var operation = EnterGpuOp();
         var backend = RequireRfftBackend<T>();
         return input.Length == 0 ? TensorAllocator.RentUninitialized<T>(input._shape) : CreateResidentOutput<T>(backend, input._shape);

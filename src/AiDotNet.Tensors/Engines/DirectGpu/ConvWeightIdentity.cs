@@ -13,21 +13,27 @@ namespace AiDotNet.Tensors.Engines.DirectGpu;
 internal static class ConvWeightIdentity
 {
     [ThreadStatic] private static object? t_key;
-    [ThreadStatic] private static int t_version;
+    [ThreadStatic] private static long t_version;
 
     /// <summary>The weights' identity for the current backend call, or false when derived forms must not be cached.</summary>
-    internal static bool TryGet(out object key, out int version)
+    internal static bool TryGet(out object key, out long version)
     {
         key = t_key ?? string.Empty;
         version = t_version;
         return t_key is not null;
     }
 
-    /// <summary>Scopes an identity to one backend call; disposing clears it.</summary>
+    /// <summary>
+    /// Scopes an identity to one backend call; disposing clears it. The version also carries the array's own write
+    /// version: a pooled array that comes back holding another kernel is the same key, and the new storage's
+    /// <paramref name="version"/> restarts at the value the previous owner's transform was recorded at.
+    /// </summary>
     internal static Scope Enter(object? key, int version)
     {
         t_key = key;
-        t_version = version;
+        t_version = key is Array weights
+            ? ((long)version << 32) | (uint)Simd.SimdGemm.WeightArrayVersionForCaching(weights)
+            : (long)version << 32;
         return default;
     }
 

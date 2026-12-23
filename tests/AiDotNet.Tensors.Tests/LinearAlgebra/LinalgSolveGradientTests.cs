@@ -42,6 +42,27 @@ public class LinalgSolveGradientTests
     public void InvEx_GradientMatchesFiniteDifferences(bool batch)
         => Check((a, b) => Linalg.InvEx(a).Inverse, batch ? Matrices(3, 4, 4) : Matrices(4, 4), null);
 
+    // X = B/L² for a factor L of 1e-110 and B of 1e-90 is 1e130, so gradB·Xᵀ would be 1e350.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CholeskySolve_ATinyFactorDoesNotOverflow(bool upper)
+    {
+        const double l = 1e-110, b = 1e-90, seed = 1e-20;
+        var factor = new Tensor<double>(new[] { l, 0, 0, l }, new[] { 2, 2 });
+        var right = new Tensor<double>(new[] { b, b }, new[] { 2, 1 });
+        var engine = AiDotNetEngine.Current;
+        using var tape = new GradientTape<double>();
+        var loss = engine.ReduceSum(engine.TensorMultiplyScalar(Linalg.CholeskySolve(right, factor, upper), seed));
+        double[] actual = tape.ComputeGradients(loss, new[] { factor })[factor].ReadFlattened().ToArray();
+
+        // Loss = seed·Σ Bᵢ/L² on a diagonal factor: −2·seed·b/l³ on the diagonal, and as much on the triangle that is read.
+        const double expected = -2 * seed * b / l / l / l;
+        int other = upper ? 1 : 2;
+        foreach (int i in new[] { 0, 3, other }) Assert.Equal(1.0, actual[i] / expected, 12);
+        Assert.Equal(0.0, actual[3 - other]);
+    }
+
     [Fact]
     public void RidgeRegression_TrainsThroughItsKernel()
     {

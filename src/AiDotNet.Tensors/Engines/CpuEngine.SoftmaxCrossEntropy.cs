@@ -109,8 +109,12 @@ public partial class CpuEngine
 
     /// <summary>What the fused forward leaves for its backward: each row's softmax, log-sum-exp and target mass, and
     /// the supervised-row count the loss was divided by. A compiled step reuses one instance on every replay.</summary>
-    internal sealed class SoftmaxCrossEntropyState
+    internal sealed class SoftmaxCrossEntropyState : ISignatureScratch
     {
+        // Every forward rewrites all of it from the logits and the target, which are the node's inputs, before the
+        // backward reads any of it. So a closure-objective signature compares only the size.
+        int ISignatureScratch.SignatureLength => Probabilities.Length;
+
         public SoftmaxCrossEntropyState(int rows, int cols)
         {
             Probabilities = new float[rows * cols];

@@ -14,12 +14,24 @@ namespace AiDotNet.Tensors.Tests.LinearAlgebra;
 /// </remarks>
 public class EighAccuracyTests
 {
+    [Fact]
+    public void TinyIndependentBlock_KeepsItsOffDiagonalCoupling()
+    {
+        var matrix = FromValues(3, new[] { 1e-140, 0, 0, 0, 2e-300, 1e-300, 0, 1e-300, 2e-300 });
+        var values = Linalg.Eigh(matrix).Eigenvalues.GetDataArray();
+        Assert.Equal(1.0, values[0] / 1e-300, 13);
+        Assert.Equal(3.0, values[1] / 1e-300, 13);
+        Assert.Equal(1e-140, values[2]);
+    }
+
     [Theory]
     [InlineData(1e-20)]
     [InlineData(1e-13)]
     [InlineData(1e-7)]
     [InlineData(1.0)]
     [InlineData(1e8)]
+    [InlineData(1e-200)]
+    [InlineData(1e200)]
     public void Double_ValuesAndVectors_AreRightAtEveryScale(double scale)
     {
         foreach (int n in new[] { 2, 3, 16, 17, 40, 150 })
@@ -134,6 +146,16 @@ public class EighAccuracyTests
         Assert.Equal(3.0, lower[1], 14);
         Assert.Equal(2.0, upper[0], 14);
         Assert.Equal(2.0, upper[1], 14);
+    }
+
+    [Theory]
+    [InlineData(1e300, 1e-100)]
+    [InlineData(1e100, 1e-200)]
+    public void Double_ASeparateSmallEigenvalue_IsNotLostNextToALargeOne(double large, double small)
+    {
+        double[] values = Linalg.Eigh(FromValues(2, new[] { large, 0, 0, small })).Eigenvalues.GetDataArray();
+        Assert.Equal(1.0, values[0] / small, 14);
+        Assert.Equal(1.0, values[1] / large, 14);
     }
 
     [Fact]

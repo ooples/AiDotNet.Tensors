@@ -242,6 +242,8 @@ internal sealed class HostSync
             {
                 _downloading = false;
             }
+            // The download rewrote the array: a form derived from its previous contents is stale.
+            if (key is Array written) Engines.Simd.SimdGemm.NoteArrayWritten(written);
             return true;
         }
     }

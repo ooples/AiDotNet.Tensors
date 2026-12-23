@@ -133,6 +133,30 @@ internal static partial class EngineOpCatalog
         }
         return map.TryGetValue(id, out var d) ? d : null;
     }
+
+    /// <summary>
+    /// Finds the op a saved program recorded, including under the id it had before it gained trailing parameters.
+    /// </summary>
+    /// <param name="id">The recorded id.</param>
+    /// <param name="added">The arguments the recorded call lacks, at the values that keep its result.</param>
+    internal static EngineOpDescriptor? FindRecorded(string id, out ProgramArg[] added)
+    {
+        added = Array.Empty<ProgramArg>();
+        if (Find(id) is { } current) return current;
+
+        // Up to 0.156.0 fused attention had no dropout.
+        if (!id.StartsWith("FlashAttention`1(", StringComparison.Ordinal)
+            && !id.StartsWith("FlashAttentionBackward`1(", StringComparison.Ordinal))
+            return null;
+        var op = Find(id.Substring(0, id.Length - 1) + ",double,ulong)");
+        if (op is null) return null;
+        added = new[]
+        {
+            new ProgramArg("dropoutRate", ProgramArgKind.Literal, literal: 0.0),
+            new ProgramArg("dropoutSeed", ProgramArgKind.Literal, literal: 0L),
+        };
+        return op;
+    }
 }
 
 /// <summary>Receives the outer IEngine calls a <see cref="TracingEngine"/> sees.</summary>

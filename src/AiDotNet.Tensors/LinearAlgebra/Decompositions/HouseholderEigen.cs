@@ -16,14 +16,15 @@ namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
 /// order of operations, so the result does not depend on the number of threads.
 /// </para>
 /// <para>
-/// Matrices are stored by column. The input is divided by its largest absolute value first, so the
-/// convergence test is relative and squares neither overflow nor underflow.
+/// Matrices are stored by column. Scale only when needed to keep squares in range, so that a
+/// much smaller, independent block retains its eigenvalues.
 /// </para>
 /// </remarks>
 internal static class HouseholderEigen
 {
-    // Far below Epsilon times the scaled entries (at most 1): absorbs denormal leftovers only.
-    private const double Negligible = 1e-290;
+    // The largest absolute value the algorithm works with: the square roots of LAPACK's safe minimum and its inverse.
+    private const double SmallestScale = 1e-146;
+    private const double LargestScale = 1e146;
 
     // LAPACK allows 30 sweeps per value; two or three are typical.
     private const int MaxSweepsPerValue = 75;
@@ -51,18 +52,23 @@ internal static class HouseholderEigen
     /// <exception cref="ArithmeticException">Thrown when the sweeps do not converge.</exception>
     internal static (double[] Values, double[] Vectors) Eigh(double[] a, int n)
     {
-        double scale = LargestLower(a, n);
-        if (double.IsNaN(scale) || double.IsInfinity(scale))
+        double largest = LargestLower(a, n);
+        if (double.IsNaN(largest) || double.IsInfinity(largest))
         {
             return (Filled(n, double.NaN), Filled(n * n, double.NaN));
         }
 
-        if (scale == 0.0)
+        if (largest == 0.0)
         {
             return (new double[n], Identity(n));
         }
 
-        Divide(a, scale);
+        double scale = largest > LargestScale ? largest / LargestScale : largest < SmallestScale ? largest / SmallestScale : 1.0;
+        if (scale != 1.0)
+        {
+            Divide(a, scale);
+        }
+
         var d = new double[n];
         var e = new double[n];
         var tau = new double[n];
@@ -250,7 +256,9 @@ internal static class HouseholderEigen
                 // Rounding noise of a singular matrix can keep an off-diagonal entry above the size of its
                 // neighbours for ever; it is then judged by the size of the matrix, which is as accurate as
                 // the reduction to this form.
-                double negligible = sweep < LocalSweeps ? Negligible : Epsilon * largest;
+                // An independent block can be far smaller than the matrix scale. Use only its
+                // neighbours for the initial split test, even near the underflow limit.
+                double negligible = sweep < LocalSweeps ? 0.0 : Epsilon * largest;
                 int m = l;
                 while (m < n - 1
                     && Math.Abs(e[m]) > negligible + Epsilon * (Math.Abs(d[m]) + Math.Abs(d[m + 1])))

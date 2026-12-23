@@ -135,12 +135,12 @@ internal sealed class DataflowFusionPass : ICpuOptimizationPass
             "FusedTwoLayer",
             (eng, output) =>
             {
-                using var inArrLease = capturedInput.LeaseArray();
-                var inArr = (float[])(object)inArrLease.Array;
-                using var w1ArrLease = capturedW1.LeaseArray();
-                var w1Arr = (float[])(object)w1ArrLease.Array;
-                using var w2ArrLease = capturedW2.LeaseArray();
-                var w2Arr = (float[])(object)w2ArrLease.Array;
+                using var inArrLease = capturedInput.LeaseReadMemory();
+                var inArr = (float[])(object)ReadOnlyKernelArray.Of(inArrLease.Memory);
+                using var w1ArrLease = capturedW1.LeaseReadMemory();
+                var w1Arr = (float[])(object)ReadOnlyKernelArray.Of(w1ArrLease.Memory);
+                using var w2ArrLease = capturedW2.LeaseReadMemory();
+                var w2Arr = (float[])(object)ReadOnlyKernelArray.Of(w2ArrLease.Memory);
                 using var outArrLease = output.LeaseArray();
                 var outArr = (float[])(object)outArrLease.Array;
                 // Read actual batch size at replay time (may differ from compile time)

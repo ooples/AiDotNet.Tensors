@@ -7121,7 +7121,7 @@ internal static partial class BackwardFunctions<T>
 
             // Step 1: Fused ReLU mask — pool the masked gradient buffer
             var maskedTensor = Helpers.AutoTensorCache.RentOrAllocate<float>(new[] { M, N });
-            var maskedArr = maskedTensor.GetDataArray();
+            var maskedArr = maskedTensor.GetDataArrayForWrite();
             fixed (float* pG = gArr, pPA = paArr, pM = maskedArr)
             {
                 SimdKernels.ReluBackwardUnsafe(pG, pPA, pM, M * N);
@@ -7129,16 +7129,16 @@ internal static partial class BackwardFunctions<T>
 
             // Step 2 + 3: gradInput[M,K] = masked·Wᵀ and gradWeight[K,N] = inputᵀ·masked, routed as MatMulBackward's.
             var gradInput = Helpers.AutoTensorCache.RentOrAllocate<T>(inputs[0]._shape);
-            var gradInputArr = (float[])(object)gradInput.GetDataArray();
+            var gradInputArr = (float[])(object)gradInput.GetDataArrayForWrite();
             var gradWeight = Helpers.AutoTensorCache.RentOrAllocate<T>(inputs[1]._shape);
-            var gradWeightArr = (float[])(object)gradWeight.GetDataArray();
+            var gradWeightArr = (float[])(object)gradWeight.GetDataArrayForWrite();
 
             BackwardGemmInputGradient(maskedArr, wArr, gradInputArr, M, K, N);
             BackwardGemmWeightGradient(inArr, maskedArr, gradWeightArr, M, K, N);
 
             // Step 4: gradBias = sum(maskedGrad, axis=0) — single SIMD pass, pooled buffer
             var gradBias = Helpers.AutoTensorCache.RentOrAllocate<T>(inputs[2]._shape);
-            var biasArr = (float[])(object)gradBias.GetDataArray();
+            var biasArr = (float[])(object)gradBias.GetDataArrayForWrite();
             Array.Clear(biasArr, 0, N);
             fixed (float* pM = maskedArr, pB = biasArr)
             {
@@ -7259,7 +7259,7 @@ internal static partial class BackwardFunctions<T>
             && (long)inputs[0]._shape[0] * inputs[0]._shape[1] * inputs[1]._shape[1] >= FusedLinearActivationFastPathMinWork)
         {
             FusedLinearActivationBackwardCore(
-                (float[])(object)maskedGrad.GetDataArray(),
+                (float[])(object)maskedGrad.GetDataArrayForWrite(),
                 inputs[0]._shape[0], inputs[0]._shape[1], inputs[1]._shape[1],
                 inputs, grads, engine);
             return;
@@ -7281,7 +7281,7 @@ internal static partial class BackwardFunctions<T>
             && (long)inputs[0]._shape[0] * inputs[0]._shape[1] * inputs[1]._shape[1] >= FusedLinearActivationFastPathMinWork)
         {
             FusedLinearActivationBackwardCore(
-                (float[])(object)maskedGrad.GetDataArray(),
+                (float[])(object)maskedGrad.GetDataArrayForWrite(),
                 inputs[0]._shape[0], inputs[0]._shape[1], inputs[1]._shape[1],
                 inputs, grads, engine);
             return;
@@ -7304,7 +7304,7 @@ internal static partial class BackwardFunctions<T>
             && (long)inputs[0]._shape[0] * inputs[0]._shape[1] * inputs[1]._shape[1] >= FusedLinearActivationFastPathMinWork)
         {
             FusedLinearActivationBackwardCore(
-                (float[])(object)maskedGrad.GetDataArray(),
+                (float[])(object)maskedGrad.GetDataArrayForWrite(),
                 inputs[0]._shape[0], inputs[0]._shape[1], inputs[1]._shape[1],
                 inputs, grads, engine);
             return;
@@ -7327,7 +7327,7 @@ internal static partial class BackwardFunctions<T>
             && (long)inputs[0]._shape[0] * inputs[0]._shape[1] * inputs[1]._shape[1] >= FusedLinearActivationFastPathMinWork)
         {
             FusedLinearActivationBackwardCore(
-                (float[])(object)maskedGrad.GetDataArray(),
+                (float[])(object)maskedGrad.GetDataArrayForWrite(),
                 inputs[0]._shape[0], inputs[0]._shape[1], inputs[1]._shape[1],
                 inputs, grads, engine);
             return;
@@ -8341,12 +8341,27 @@ internal static partial class BackwardFunctions<T>
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
         var stride = (int[])savedState[0];
+        if (inputs.Length > 2 && DifferentiableOps.IsGradientRequired(inputs[2])) // one bias per output channel
+        {
+            var biasGrad = engine.ReduceSum(gradOutput, new[] { 0, 2, 3 });
+            if (inputs[2].Rank != 1) biasGrad = engine.Reshape(biasGrad, inputs[2]._shape);
+            DifferentiableOps.AccumulateGrad(grads, inputs[2], biasGrad, engine);
+        }
+        bool needInput = DifferentiableOps.IsGradientRequired(inputs[0]);
+        bool needWeights = DifferentiableOps.IsGradientRequired(inputs[1]);
+        if (!needInput && !needWeights) return;
         if (CreatesGraph && LocallyConnectedConv2DBackwardCreateGraph(gradOutput, inputs, output, savedState, engine, grads, stride))
             return;
-        var inputGrad = engine.LocallyConnectedConv2DBackwardInput(gradOutput, inputs[1], inputs[0]._shape, stride);
-        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], inputGrad, engine);
-        var weightsGrad = engine.LocallyConnectedConv2DBackwardWeights(gradOutput, inputs[0], inputs[1]._shape, stride);
-        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], weightsGrad, engine);
+        if (needInput)
+        {
+            var inputGrad = engine.LocallyConnectedConv2DBackwardInput(gradOutput, inputs[1], inputs[0]._shape, stride);
+            DifferentiableOps.AccumulateGrad(grads, inputs[0], inputGrad, engine);
+        }
+        if (needWeights)
+        {
+            var weightsGrad = engine.LocallyConnectedConv2DBackwardWeights(gradOutput, inputs[0], inputs[1]._shape, stride);
+            DifferentiableOps.AccumulateGrad(grads, inputs[1], weightsGrad, engine);
+        }
     }
 
     // The create-graph path of LocallyConnectedConv2DBackward, kept out of it so its first-order path allocates no closure.
@@ -8358,7 +8373,9 @@ internal static partial class BackwardFunctions<T>
             IEngine engine,
             Dictionary<Tensor<T>, Tensor<T>> grads,
             int[] stride)
-        => TryMultilinearBackward("LocallyConnectedConv2D", LocallyConnectedConv2DBackward, gradOutput, inputs, output, savedState, engine, grads,
+        // Without the bias: the op is a product of the first two inputs only.
+        => TryMultilinearBackward("LocallyConnectedConv2D", LocallyConnectedConv2DBackward, gradOutput,
+            new[] { inputs[0], inputs[1] }, output, savedState, engine, grads,
             (e, x) => e.LocallyConnectedConv2D(x[0], x[1], null, stride));
 
     /// <summary>RBFKernel backward via engine</summary>

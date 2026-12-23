@@ -443,6 +443,14 @@ internal sealed class TensorStorage<T> : Engines.DirectGpu.IDeviceResultStorage,
         return _data.AsWritableSpan();
     }
 
+    /// <summary>Writes one element; the caller reports the write (see <see cref="VectorBase{T}.WriteElementUnreported"/>).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void WriteElementUnreported(int index, T value)
+    {
+        ThrowIfReadOnlyMapped();
+        _data.WriteElementUnreported(index, value);
+    }
+
     /// <summary><see cref="AsWritableSpan"/> without the escape mark, for leases (which keep the owner alive).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal Span<T> AsWritableSpanUnmarked()

@@ -10318,7 +10318,7 @@ public partial class CpuEngine : ITensorLevelEngine
             var dstF = (Tensor<float>)(object)result;
             dstF.Layout = LinearAlgebra.TensorLayout.Nchwc8;
             Simd.NchwcPool.MaxPoolNchwc8(
-                srcF.GetDataArray(), dstF.GetDataArray(),
+                srcF.GetDataArray(), dstF.GetDataArrayForWrite(),
                 batch, channels, height, width, outputHeight, outputWidth,
                 poolSize, poolSize, stride, stride, padding, padding);
             return result;
@@ -10508,7 +10508,7 @@ public partial class CpuEngine : ITensorLevelEngine
             var dstF = (Tensor<float>)(object)output;
             dstF.Layout = LinearAlgebra.TensorLayout.Nchwc8;
             Simd.NchwcPool.MaxPoolNchwc8(
-                srcF.GetDataArray(), dstF.GetDataArray(),
+                srcF.GetDataArray(), dstF.GetDataArrayForWrite(),
                 batch, channels, height, width, outputHeight, outputWidth,
                 poolSize, poolSize, stride, stride, padding, padding);
             return;
@@ -10632,7 +10632,7 @@ public partial class CpuEngine : ITensorLevelEngine
             var dstF = (Tensor<float>)(object)output;
             dstF.Layout = LinearAlgebra.TensorLayout.Nchwc8;
             Simd.NchwcPool.AvgPoolNchwc8(
-                srcF.GetDataArray(), dstF.GetDataArray(),
+                srcF.GetDataArray(), dstF.GetDataArrayForWrite(),
                 batch, channels, height, width, outputHeight, outputWidth,
                 poolSize, poolSize, stride, stride, padding, padding,
                 countIncludePad: countIncludePad);
@@ -11623,7 +11623,7 @@ public partial class CpuEngine : ITensorLevelEngine
             && UseBatchedConvForward(batch, inChannels, kernelHeight, kernelWidth, strideH, strideW, outputHeight, outputWidth, outChannels))
         {
             Conv2DForwardBatchedFloat(
-                inputData ?? ReadOnlyKernelArray.Of(input.ReadRealized()), kernelData ?? ReadOnlyKernelArray.Of(kernel.ReadRealized()), outputData ?? output.GetDataArray(),
+                inputData ?? ReadOnlyKernelArray.Of(input.ReadRealized()), kernelData ?? ReadOnlyKernelArray.Of(kernel.ReadRealized()), outputData ?? output.GetDataArrayForWrite(),
                 batch, inChannels, height, width, outChannels, kernelHeight, kernelWidth,
                 strideH, strideW, padH, padW, dilationH, dilationW, outputHeight, outputWidth);
             return;
@@ -11644,7 +11644,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         var im2colInput = inputData ?? ReadOnlyKernelArray.Of(input.ReadRealized());
         var im2colKernel = kernelData ?? ReadOnlyKernelArray.Of(kernel.ReadRealized());
-        outputData ??= output.GetDataArray();
+        outputData ??= output.GetDataArrayForWrite();
         Conv2DIm2colGemm(
             im2colInput, im2colKernel, outputData,
             batch, inChannels, height, width,
@@ -14832,8 +14832,8 @@ public partial class CpuEngine : ITensorLevelEngine
         if (b._shape[1] != k || destination._shape[0] != m || destination._shape[1] != n) return false;
         if (typeof(T) == typeof(float))
         {
-            var aData = ((Tensor<float>)(object)a).GetLiveBackingArrayAllowingPaddingOrNull();
-            var bData = ((Tensor<float>)(object)b).GetLiveBackingArrayAllowingPaddingOrNull();
+            var aData = ((Tensor<float>)(object)a).GetReadOnlyLiveBackingArrayAllowingPaddingOrNull();
+            var bData = ((Tensor<float>)(object)b).GetReadOnlyLiveBackingArrayAllowingPaddingOrNull();
             var cData = ((Tensor<float>)(object)destination).GetLiveBackingArrayAllowingPaddingOrNull();
             if (aData is null || bData is null || cData is null) return false;
             Helpers.BlasProvider.GemmEx(m, n, k, aData, 0, k, false, bData, 0, k, true, cData, 0, n);
@@ -14841,8 +14841,8 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         if (typeof(T) == typeof(double))
         {
-            var aData = ((Tensor<double>)(object)a).GetLiveBackingArrayAllowingPaddingOrNull();
-            var bData = ((Tensor<double>)(object)b).GetLiveBackingArrayAllowingPaddingOrNull();
+            var aData = ((Tensor<double>)(object)a).GetReadOnlyLiveBackingArrayAllowingPaddingOrNull();
+            var bData = ((Tensor<double>)(object)b).GetReadOnlyLiveBackingArrayAllowingPaddingOrNull();
             var cData = ((Tensor<double>)(object)destination).GetLiveBackingArrayAllowingPaddingOrNull();
             if (aData is null || bData is null || cData is null) return false;
             Helpers.BlasProvider.GemmEx(m, n, k, aData, 0, k, false, bData, 0, k, true, cData, 0, n);
@@ -16664,7 +16664,7 @@ public partial class CpuEngine : ITensorLevelEngine
         static float[] GetOrBuildTransposedKernel([ReadOnlyOperand] float[] kernel, int rows, int cols)
         {
             long epoch = AiDotNet.Tensors.Engines.Simd.SimdGemm.WeightCacheEpoch;
-            long sourceVersion = AiDotNet.Tensors.Engines.Simd.SimdGemm.WeightArrayVersionOf(kernel);
+            long sourceVersion = AiDotNet.Tensors.Engines.Simd.SimdGemm.WeightArrayVersionForCaching(kernel);
             if (_kernelTransposeCache.TryGetValue(kernel, out var entry)
                 && entry.Epoch == epoch
                 && entry.SourceVersion == sourceVersion)
@@ -16684,6 +16684,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 ? entry.Data
                 : new float[needed];
             TransposeFloatParallel(kernel, 0, kernelT, 0, rows, cols);
+            AiDotNet.Tensors.Engines.Simd.SimdGemm.CountDerivedWeightBuild();
             _kernelTransposeCache.Remove(kernel);
             try
             {
@@ -19561,7 +19562,7 @@ public partial class CpuEngine : ITensorLevelEngine
         // Validate every index first, so a bad one surfaces as an ArgumentException rather than from inside the
         // parallel loop; then scatter per plane. Plane p writes only [p*planeSize, (p+1)*planeSize), so planes are
         // independent, and each plane is walked serially, so accumulation order is fixed.
-        for (int o = 0; o < flatIndices.Length; o++)
+        for (int o = 0; o < maxIndices.Length; o++)
             if ((uint)flatIndices[o] >= (uint)planeSize)
                 throw new ArgumentException(
                     $"Max index {flatIndices[o]} at output {o} is outside the {inputShape[2]}x{inputShape[3]} input plane.",
@@ -20051,7 +20052,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (input == null) throw new ArgumentNullException(nameof(input));
         if (kernel == null) throw new ArgumentNullException(nameof(kernel));
         ValidateDepthwiseGeometry(input._shape, kernel._shape, output._shape, stride, padding, nameof(output));
-        DepthwiseConv2DComputeIntoOutput(input, kernel, stride, padding, output.GetDataArray());
+        DepthwiseConv2DComputeIntoOutput(input, kernel, stride, padding, output.GetDataArrayForWrite());
     }
 
     /// <summary>
@@ -20145,7 +20146,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (typeof(T) == typeof(float))
         {
             dwConvResult = TensorAllocator.RentUninitialized<T>(outputShape0);
-            DepthwiseConv2DComputeIntoOutput(input, kernel, stride, padding, dwConvResult.GetDataArray());
+            DepthwiseConv2DComputeIntoOutput(input, kernel, stride, padding, dwConvResult.GetDataArrayForWrite());
         }
         else
         {
@@ -25828,7 +25829,9 @@ public partial class CpuEngine : ITensorLevelEngine
             }
         });
 
-        DifferentiableOps.RecordBinary("LocallyConnectedConv2D", result, inputOrig, weightsOrig, BackwardFunctions<T>.LocallyConnectedConv2DBackward, new object[] { stride });
+        DifferentiableOps.RecordIfActive("LocallyConnectedConv2D", result,
+            bias is null ? new[] { inputOrig, weightsOrig } : new[] { inputOrig, weightsOrig, bias },
+            BackwardFunctions<T>.LocallyConnectedConv2DBackward, new object[] { stride });
         { var ca = input; var cb = weights; var cc = bias; var cs = stride; AutoTracer.RecordOp("LocallyConnectedConv2D", result, eng => eng.LocallyConnectedConv2D(ca, cb, cc, cs)); }
         return result;
     }
@@ -35630,8 +35633,9 @@ public partial class CpuEngine : ITensorLevelEngine
 
         // Determine output size along scatter dimension
         var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
+        int indexCount = indices.Length;
         int maxIndex = 0;
-        for (int i = 0; i < indicesData.Length; i++)
+        for (int i = 0; i < indexCount; i++)
         {
             if (indicesData[i] > maxIndex) maxIndex = indicesData[i];
         }
@@ -35669,7 +35673,7 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             for (int d = 0; d < srcDimSize; d++)
             {
-                int targetIdx = indicesData[d % indicesData.Length];
+                int targetIdx = indicesData[d % indexCount];
                 if (targetIdx < 0 || targetIdx >= outDimSize) continue;
 
                 if (innerSize >= 8)
@@ -35713,6 +35717,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         var gradOutData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
         var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
+        int indexCount = indices.Length;
         var gradInputData = new T[sourceShape.Aggregate(1, (a, b) => a * b)];
 
         int innerSize = 1;
@@ -35732,7 +35737,7 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             for (int d = 0; d < srcDimSize; d++)
             {
-                int targetIdx = indicesData[d % indicesData.Length];
+                int targetIdx = indicesData[d % indexCount];
                 if (targetIdx < 0 || targetIdx >= outDimSize) continue;
 
                 for (int inner = 0; inner < innerSize; inner++)
@@ -35794,8 +35799,9 @@ public partial class CpuEngine : ITensorLevelEngine
         int actualDim = dim < 0 ? source.Rank + dim : dim;
 
         var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
+        int indexCount = indices.Length;
         int maxIndex = 0;
-        for (int i = 0; i < indicesData.Length; i++)
+        for (int i = 0; i < indexCount; i++)
         {
             if (indicesData[i] > maxIndex) maxIndex = indicesData[i];
         }
@@ -35828,7 +35834,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 for (int d = 0; d < srcDimSize; d++)
                 {
-                    int targetIdx = indicesData[d % indicesData.Length];
+                    int targetIdx = indicesData[d % indexCount];
                     if (targetIdx < 0 || targetIdx >= outDimSize) continue;
                     if (outer == 0) countData[targetIdx]++;
                     int srcBase = outer * srcDimSize * innerSize + d * innerSize;
@@ -35862,7 +35868,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 for (int d = 0; d < srcDimSize; d++)
                 {
-                    int targetIdx = indicesData[d % indicesData.Length];
+                    int targetIdx = indicesData[d % indexCount];
                     if (targetIdx < 0 || targetIdx >= outDimSize) continue;
                     if (outer == 0) countData[targetIdx]++;
                     int srcBase = outer * srcDimSize * innerSize + d * innerSize;
@@ -35897,7 +35903,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 for (int d = 0; d < srcDimSize; d++)
                 {
-                    int targetIdx = indicesData[d % indicesData.Length];
+                    int targetIdx = indicesData[d % indexCount];
                     if (targetIdx < 0 || targetIdx >= outDimSize) continue;
 
                     if (outer == 0) countData[targetIdx]++;
@@ -35956,6 +35962,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         var gradOutData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
         var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
+        int indexCount = indices.Length;
         var countsData = ReadOnlyKernelArray.Of(counts.ReadFlattened());
         var gradInputData = new T[sourceShape.Aggregate(1, (a, b) => a * b)];
 
@@ -35975,7 +35982,7 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             for (int d = 0; d < srcDimSize; d++)
             {
-                int targetIdx = indicesData[d % indicesData.Length];
+                int targetIdx = indicesData[d % indexCount];
                 if (targetIdx < 0 || targetIdx >= outDimSize) continue;
 
                 int count = countsData[targetIdx];
@@ -36015,8 +36022,9 @@ public partial class CpuEngine : ITensorLevelEngine
         int actualDim = dim < 0 ? source.Rank + dim : dim;
 
         var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
+        int indexCount = indices.Length;
         int maxIndex = 0;
-        for (int i = 0; i < indicesData.Length; i++)
+        for (int i = 0; i < indexCount; i++)
         {
             if (indicesData[i] > maxIndex) maxIndex = indicesData[i];
         }
@@ -36053,7 +36061,7 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             for (int d = 0; d < srcDimSize; d++)
             {
-                int targetIdx = indicesData[d % indicesData.Length];
+                int targetIdx = indicesData[d % indexCount];
                 if (targetIdx < 0 || targetIdx >= outDimSize) continue;
 
                 for (int inner = 0; inner < innerSize; inner++)
@@ -36175,8 +36183,9 @@ public partial class CpuEngine : ITensorLevelEngine
         int actualDim = dim < 0 ? source.Rank + dim : dim;
 
         var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
+        int indexCount = indices.Length;
         int maxIndex = 0;
-        for (int i = 0; i < indicesData.Length; i++)
+        for (int i = 0; i < indexCount; i++)
         {
             if (indicesData[i] > maxIndex) maxIndex = indicesData[i];
         }
@@ -36208,7 +36217,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 for (int d = 0; d < srcDimSize; d++)
                 {
                     int idx = outer * srcDimSize * innerSize + d * innerSize + inner;
-                    int group = indicesData[d % indicesData.Length];
+                    int group = indicesData[d % indexCount];
                     if (group >= 0 && group < numGroups && numOps.GreaterThan(sourceData[idx], maxPerGroup[group]))
                     {
                         maxPerGroup[group] = sourceData[idx];
@@ -36222,7 +36231,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 for (int d = 0; d < srcDimSize; d++)
                 {
                     int idx = outer * srcDimSize * innerSize + d * innerSize + inner;
-                    int group = indicesData[d % indicesData.Length];
+                    int group = indicesData[d % indexCount];
                     if (group >= 0 && group < numGroups)
                     {
                         T expVal = numOps.Exp(numOps.Subtract(sourceData[idx], maxPerGroup[group]));
@@ -36235,7 +36244,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 for (int d = 0; d < srcDimSize; d++)
                 {
                     int idx = outer * srcDimSize * innerSize + d * innerSize + inner;
-                    int group = indicesData[d % indicesData.Length];
+                    int group = indicesData[d % indexCount];
                     if (group >= 0 && group < numGroups && !numOps.Equals(sumPerGroup[group], numOps.Zero))
                     {
                         outputData[idx] = numOps.Divide(outputData[idx], sumPerGroup[group]);
@@ -36268,8 +36277,9 @@ public partial class CpuEngine : ITensorLevelEngine
         int actualDim = dim < 0 ? output.Rank + dim : dim;
 
         var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
+        int indexCount = indices.Length;
         int maxIndex = 0;
-        for (int i = 0; i < indicesData.Length; i++)
+        for (int i = 0; i < indexCount; i++)
         {
             if (indicesData[i] > maxIndex) maxIndex = indicesData[i];
         }
@@ -36278,7 +36288,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var gradOutData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
         using var outDataLease = output.LeaseReadMemory();
         var outData = ReadOnlyKernelArray.Of(outDataLease.Memory);
-        var gradInputData = new T[gradOutData.Length];
+        var gradInputData = new T[gradOutput.Length];
 
         int innerSize = 1;
         for (int i = actualDim + 1; i < output.Rank; i++)
@@ -36302,7 +36312,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 for (int d = 0; d < srcDimSize; d++)
                 {
                     int idx = outer * srcDimSize * innerSize + d * innerSize + inner;
-                    int group = indicesData[d % indicesData.Length];
+                    int group = indicesData[d % indexCount];
                     if (group >= 0 && group < numGroups)
                     {
                         sumPerGroup[group] = numOps.Add(sumPerGroup[group], numOps.Multiply(outData[idx], gradOutData[idx]));
@@ -36313,7 +36323,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 for (int d = 0; d < srcDimSize; d++)
                 {
                     int idx = outer * srcDimSize * innerSize + d * innerSize + inner;
-                    int group = indicesData[d % indicesData.Length];
+                    int group = indicesData[d % indexCount];
                     if (group >= 0 && group < numGroups)
                     {
                         gradInputData[idx] = numOps.Multiply(outData[idx], numOps.Subtract(gradOutData[idx], sumPerGroup[group]));
@@ -40186,7 +40196,8 @@ public partial class CpuEngine : ITensorLevelEngine
         var gradData = grad.GetCpuBackingForContiguousWrite(out int gOff)!;
         var upstream = ReadOnlyKernelArray.Of((gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous()).ReadRealized());
         var classData = ReadOnlyKernelArray.Of((classIndices.IsContiguous ? classIndices : classIndices.Contiguous()).ReadRealized());
-        Helpers.CpuParallelSettings.ParallelForOrSerial(0, classData.Length, (long)classData.Length * numClasses, r =>
+        // The label array can be a larger pool bucket. Only the logical rows have gradients.
+        Helpers.CpuParallelSettings.ParallelForOrSerial(0, classIndices.Length, (long)classIndices.Length * numClasses, r =>
         {
             var row = new Span<T>(gradData, gOff + r * numClasses, numClasses);
             row.Clear();
@@ -42127,6 +42138,7 @@ public partial class CpuEngine : ITensorLevelEngine
         int totalElements = destination.Length;
 
         var liveBacking = destination.GetLiveBackingArrayOrNull();
+        if (liveBacking is not null) Simd.SimdGemm.NoteArrayWritten(liveBacking); // filled directly below
         if (liveBacking is not null && totalElements > ParallelThreshold)
         {
             FillRandomNormalArray(liveBacking, totalElements, numOps, meanD, stdD);
@@ -42207,6 +42219,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var random = RandomHelper.ThreadSafeRandom;
 
         var liveBacking = destination.GetLiveBackingArrayOrNull();
+        if (liveBacking is not null) Simd.SimdGemm.NoteArrayWritten(liveBacking); // filled directly below
         if (liveBacking is not null && totalElements > 10000)
         {
             // Chunk-based parallel fill. Each chunk gets a deterministic
@@ -43922,7 +43935,11 @@ public partial class CpuEngine : ITensorLevelEngine
 
         if (DifferentiableOps.IsTapeActiveForThread<T>())
         {
-            Tensor<T>[] outputs = TensorMeshgrid(new[] { x, y }, "xy");
+            // The two-input overload flattens both axes. Record each reshape so gradients
+            // return to the original shapes even when an input is a matrix.
+            var xs = x.Rank == 1 ? x : Reshape(x, new[] { x.Length });
+            var ys = y.Rank == 1 ? y : Reshape(y, new[] { y.Length });
+            Tensor<T>[] outputs = TensorMeshgrid(new[] { xs, ys }, "xy");
             return (outputs[0], outputs[1]);
         }
 
@@ -47468,8 +47485,8 @@ public partial class CpuEngine : ITensorLevelEngine
         // generic contract is arbitrary length, so every row takes the exact n-point transform (Bluestein when needed).
         var outputReal = new Tensor<float>(componentShape);
         var outputImaginary = new Tensor<float>(componentShape);
-        float[] rowReal = outputReal.GetDataArray();
-        float[] rowImaginary = outputImaginary.GetDataArray();
+        float[] rowReal = outputReal.GetDataArrayForWrite();
+        float[] rowImaginary = outputImaginary.GetDataArrayForWrite();
         float scale = inverse ? 1f / n : 1f;
         for (int row = 0; row < real.Length / n; row++)
         {
@@ -51310,7 +51327,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 var srcF = (Tensor<float>)(object)input;
                 var dstF = (Tensor<float>)(object)output;
-                Simd.NchwcPool.GlobalAvgPoolNchwc8(srcF.GetDataArray(), dstF.GetDataArray(),
+                Simd.NchwcPool.GlobalAvgPoolNchwc8(srcF.GetDataArray(), dstF.GetDataArrayForWrite(),
                     batch, channels, inHeight, inWidth);
                 dstF.Layout = LinearAlgebra.TensorLayout.Nchw;
                 return;

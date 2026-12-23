@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Collections.Generic;
-using Stopwatch = System.Diagnostics.Stopwatch;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
@@ -9,6 +8,7 @@ using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Engines.Compilation.Serialization;
 using AiDotNet.Tensors.Engines.Export;
 using AiDotNet.Tensors.LinearAlgebra;
+using Stopwatch = System.Diagnostics.Stopwatch;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -363,11 +363,17 @@ public class ProgramPackagePlanTests : IDisposable
         var stored = new Dictionary<int, object> { [0] = new UnboundTensor(typeof(float), new[] { 1 << 15, 1 << 15 }) };
         var bytes = ProgramSerializer.WriteTensors(stored);
         Assert.True(bytes.Length < 64);
-        long before = GC.GetTotalMemory(false);
-        var unbound = new HashSet<int>();
-        var read = ProgramSerializer.ReadTensors(bytes, unbound, long.MaxValue);
-        Assert.True(GC.GetTotalMemory(false) - before < 1 << 20);
-        Assert.IsType<UnboundTensor>(read[0]);
+        // The heap size is process-wide and other tests allocate meanwhile. Allocations of the read itself show in every
+        // attempt, so the smallest growth is what it needs.
+        long growth = long.MaxValue;
+        for (int attempt = 0; attempt < 20 && growth >= 1 << 20; attempt++)
+        {
+            long before = GC.GetTotalMemory(false);
+            var read = ProgramSerializer.ReadTensors(bytes, new HashSet<int>(), long.MaxValue);
+            growth = Math.Min(growth, GC.GetTotalMemory(false) - before);
+            Assert.IsType<UnboundTensor>(read[0]);
+        }
+        Assert.True(growth < 1 << 20, $"reading a shape-only parameter grew the heap by {growth} bytes");
 
         Assert.Throws<ProgramFormatException>(() => ProgramSerializer.ReadTensors(bytes, new HashSet<int>(), maxUnboundElements: 1 << 20));
         var overflow = ProgramSerializer.WriteTensors(new Dictionary<int, object> { [0] = new UnboundTensor(typeof(float), new[] { int.MaxValue, int.MaxValue, int.MaxValue }) });
@@ -492,4 +498,82 @@ public class ProgramPackagePlanTests : IDisposable
 
     private static byte[] WithChecksum(byte[] body) =>
         body.Concat(BitConverter.GetBytes(XXHash64.Compute(body, 0, body.Length))).ToArray();
+}
+
+/// <summary>
+/// Programs saved by the released 0.156.0 (program format 1) still load and give the results that version gave. The files
+/// and the expected values below were written by the 0.156.0 package, not by this code.
+/// </summary>
+[Collection("CompilationGlobalState")]
+public class ProgramPackageVersion1Tests : IDisposable
+{
+    // x => reshape(tanh(x * w), [batch * 3]) with a dynamic batch, so its reshape target is a symbolic argument.
+    private const string Mlp =
+        "QVROUAIAAQAAAAFTAgAABWZsb2F0EDQ0ODFjZTBlZjE0MGZhY2YFAAAAAAIkVAZUZW5zb3ICAAAABQAAAAQAAAACeDACAiRUBlRlbnNvcgIAAA" +
+        "AEAAAAAwAAAAADAiRUBlRlbnNvcgIAAAAFAAAAAwAAAAADAiRUBlRlbnNvcgIAAAAFAAAAAwAAAAADAiRUBlRlbnNvcgEAAAAPAAAAAAEAAAAA" +
+        "AAAAAQAAAAQAAAABAAAAAnMwAQAAAAIAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAP////8AAAAAAAAAAAQAAAAAAAAAAwAAAGVUZW5zb3JNYXRNdW" +
+        "xgMShBaURvdE5ldC5UZW5zb3JzLkxpbmVhckFsZ2VicmEuVGVuc29yPCEhMD4sQWlEb3ROZXQuVGVuc29ycy5MaW5lYXJBbGdlYnJhLlRlbnNv" +
+        "cjwhITA+KQEAAAACJFQCAAAAAWEAAQAAAAAAAAABYgABAAAAAQAAAAEAAAACAAAA/////zJUYW5oYDEoQWlEb3ROZXQuVGVuc29ycy5MaW5lYX" +
+        "JBbGdlYnJhLlRlbnNvcjwhITA+KQEAAAACJFQBAAAABnRlbnNvcgABAAAAAgAAAAEAAAADAAAA/////ztSZXNoYXBlYDEoQWlEb3ROZXQuVGVu" +
+        "c29ycy5MaW5lYXJBbGdlYnJhLlRlbnNvcjwhITA+LGludFtdKQEAAAACJFQCAAAABnRlbnNvcgABAAAAAwAAAAhuZXdTaGFwZQMBAQAAAAAAAA" +
+        "ADAAAAAAAAAAAAAAAAAAAAAQAAAAQAAAD/////AAAAAAJPAAAAAQAAAAEAAAAFZmxvYXQCAAAABAAAAAMAAAABMAAAAAAAQL8AAAC/AACAvgAA" +
+        "AAAAAIA+AAAAPwAAQD8AAEC/AAAAvwAAgL4AAAAAAACAPkHiIZHNVb3o";
+
+    // x => FlashAttention(x, x, x): recorded before the op had its dropout parameters.
+    private const string Attention =
+        "QVROUAIAAQAAAAFuAgAABWZsb2F0EDQ0ODFjZTBlZjE0MGZhY2YDAAAAAAIkVAZUZW5zb3IEAAAAAQAAAAEAAAADAAAABAAAAAJ4MAMCJFQGVG" +
+        "Vuc29yBAAAAAEAAAABAAAAAwAAAAQAAAAAAwIkVAZUZW5zb3IDAAAAAQAAAAEAAAADAAAAAAEAAAAAAAAAAQAAAAEAAAAAAAAAAQAAAAQAAAD/" +
+        "////AAAAAAAAAAABAAAAAAAAAP////8AAAAAAAAAAAEAAAAAAAAA/////wAAAAAAAAAAAwAAAAAAAAD/////AAAAAAAAAAAEAAAAAAAAAAEAAA" +
+        "CJAkZsYXNoQXR0ZW50aW9uYDEoQWlEb3ROZXQuVGVuc29ycy5MaW5lYXJBbGdlYnJhLlRlbnNvcjwhITA+LEFpRG90TmV0LlRlbnNvcnMuTGlu" +
+        "ZWFyQWxnZWJyYS5UZW5zb3I8ISEwPixBaURvdE5ldC5UZW5zb3JzLkxpbmVhckFsZ2VicmEuVGVuc29yPCEhMD4sU3lzdGVtLk51bGxhYmxlPG" +
+        "RvdWJsZT4sYm9vbCxvdXQgQWlEb3ROZXQuVGVuc29ycy5MaW5lYXJBbGdlYnJhLlRlbnNvcjwhITA+LEFpRG90TmV0LlRlbnNvcnMuTGluZWFy" +
+        "QWxnZWJyYS5UZW5zb3I8ISEwPikBAAAAAiRUBwAAAAVxdWVyeQABAAAAAAAAAANrZXkAAQAAAAAAAAAFdmFsdWUAAQAAAAAAAAAFc2NhbGUECG" +
+        "lzQ2F1c2FsAgEADHNvZnRtYXhTdGF0cwUNYXR0ZW50aW9uQmlhcwQCAAAAAQAAAAIAAAD/////AAAAAAIEAAAAAAAAAIjot+PI8NoU";
+
+    private readonly IEngine _prior = AiDotNetEngine.Current;
+    public ProgramPackageVersion1Tests() { AiDotNetEngine.Current = new CpuEngine(); }
+    public void Dispose() { AiDotNetEngine.Current = _prior; }
+
+    private static Tensor<float> Ramp(params int[] shape)
+    {
+        var t = new Tensor<float>(shape);
+        for (int i = 0; i < t.Length; i++) t[i] = (i % 7 - 3) * 0.25f;
+        return t;
+    }
+
+    private static void AssertClose(float[] expected, float[] actual)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        for (int i = 0; i < expected.Length; i++)
+            Assert.True(Math.Abs(expected[i] - actual[i]) <= 1e-6f, $"[{i}] expected {expected[i]}, got {actual[i]}");
+    }
+
+    private static ProgramPackage Load(string file) => ProgramPackage.Load(new MemoryStream(Convert.FromBase64String(file)));
+
+    [Fact]
+    public void AProgramWithASymbolicArgument_LoadsAndGivesTheSameResult()
+    {
+        // Traced at batch 5 and run at batch 2: the symbolic argument must still follow the batch.
+        AssertClose(
+            new[] { 0.3583574f, 0.41157004f, 0.062418748f, 0.50983f, -0.50983f, -0.3583574f },
+            Load(Mlp).Program.Run(Ramp(2, 4)).ToArray());
+    }
+
+    [Fact]
+    public void AnAttentionCallRecordedWithoutDropout_LoadsAndGivesTheSameResult()
+    {
+        AssertClose(
+            new[] { -0.4546906f, -0.20469058f, 0.045309417f, -0.06388193f, -0.12196981f, 0.12803021f, 0.3780302f, -0.37301856f, -0.4144947f, -0.1644947f, 0.08550532f, -0.091410026f },
+            Load(Attention).Program.Run(Ramp(1, 1, 3, 4)).ToArray());
+    }
+
+    [Fact]
+    public void AVersion1Program_SavesInTheCurrentFormat()
+    {
+        using var saved = new MemoryStream();
+        Load(Attention).Save(saved);
+        saved.Position = 0;
+        var x = Ramp(1, 1, 3, 4);
+        Assert.Equal(Load(Attention).Program.Run(x).ToArray(), ProgramPackage.Load(saved).Program.Run(x).ToArray());
+    }
 }

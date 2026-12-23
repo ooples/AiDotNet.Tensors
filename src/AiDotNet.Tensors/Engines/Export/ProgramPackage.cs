@@ -944,8 +944,9 @@ public sealed class ProgramPackage
         if (containerVersion == 0 || containerVersion > ProgramSerializer.Version)
             throw new ProgramFormatException($"Program package version {containerVersion} is newer than this runtime supports ({ProgramSerializer.Version}).");
         int programVersion = r.Int();
-        if (programVersion != TensorProgram.FormatVersion)
-            throw new ProgramFormatException($"Program format version {programVersion} is not the version this runtime reads ({TensorProgram.FormatVersion}); re-export the program.");
+        // Version 1 wrote a symbolic argument's flags as a bool, which is the array flag of version 2, so it reads the same.
+        if (programVersion < 1 || programVersion > TensorProgram.FormatVersion)
+            throw new ProgramFormatException($"Program format version {programVersion} is not one this runtime reads (1 to {TensorProgram.FormatVersion}); update AiDotNet.Tensors or re-export the program.");
 
         byte[]? programBytes = null, tensorBytes = null;
         var targets = new List<CompiledTarget>();

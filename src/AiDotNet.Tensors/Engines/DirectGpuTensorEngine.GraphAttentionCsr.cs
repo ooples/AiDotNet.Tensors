@@ -77,7 +77,7 @@ public partial class DirectGpuTensorEngine
         Tensor<T> transformed, Tensor<T> attention, CsrGraph graph, double slope, double rate, uint seed)
     {
         using var __gpuOp = EnterGpuOp();
-        if (!TryGetBackend(out var backend))
+        if (typeof(T) == typeof(double) || !TryGetBackend(out var backend)) // no double kernel
             return base.GraphAttentionCsrForward(transformed, attention, graph, slope, rate, seed);
         if (typeof(T) != typeof(float))
             throw new NotSupportedException($"{backend.BackendName} supports GraphAttentionCsr only for Single. Use CpuEngine for {typeof(T).Name}.");
@@ -116,7 +116,7 @@ public partial class DirectGpuTensorEngine
         Tensor<T> gradOutput, Tensor<T> transformed, Tensor<T> attention, CsrGraph graph, double slope, double rate, uint seed)
     {
         using var __gpuOp = EnterGpuOp();
-        if (!TryGetBackend(out var backend))
+        if (typeof(T) == typeof(double) || !TryGetBackend(out var backend))
             return base.GraphAttentionCsrBackward(gradOutput, transformed, attention, graph, slope, rate, seed);
         if (typeof(T) != typeof(float))
             throw new NotSupportedException($"{backend.BackendName} supports GraphAttentionCsr only for Single. Use CpuEngine for {typeof(T).Name}.");

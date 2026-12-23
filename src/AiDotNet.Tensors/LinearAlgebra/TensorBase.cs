@@ -1985,6 +1985,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     {
         using var keepThis = new KeepAliveScope(this);   // holds this while its storage is in use
         _storage.IncrementGpuCacheVersionIfTracked();
+        NoteDerivedCacheWrite();
         // A host-side mutation leaves the shared device copy stale, for every view of this vector. (Under inference
         // mode the version does not advance, which used to leave a stale device copy looking current.)
         // Every view writes into the SAME data vector, so a write through an offset or strided view leaves the shared
@@ -2003,6 +2004,18 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
         }
         System.Threading.Interlocked.Increment(ref _version);
         UniformFillValue = null; // Invalidate: tensor data no longer uniform after mutation
+    }
+
+    /// <summary>
+    /// Invalidates CPU caches of forms derived from this tensor's backing array (transposed convolution kernels, packed
+    /// GEMM panels), which are keyed by the array's identity: a write in place must not leave them serving the old
+    /// values. One volatile read while no such cache has seen any array.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void NoteDerivedCacheWrite()
+    {
+        // Any offset: a write through a view changes the whole array's contents as a cache key sees them.
+        _data.NoteDerivedCacheWrite();
     }
 
     /// <summary>
@@ -2961,7 +2974,8 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
             EnsureOwnedForWrite();
             // Route through _storage so a read-only mmap alias throws rather than faulting on write
             // (transparent for normal tensors — _storage wraps the same Vector as _data).
-            _storage.AsWritableSpan()[GetFlatIndex(indices)] = value;
+            using var keepStorage = new KeepAliveScope(_storage);
+            _storage.WriteElementUnreported(GetFlatIndex(indices), value);
             // Element-level CPU mutation: bump the version counter so cached
             // GPU buffers (DirectGpuTensorEngine activation cache,
             // _gpuBufferVersion) detect the change and re-upload. Public
@@ -3100,11 +3114,8 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
         EnsureOwnedForWrite();
         // Route through _storage so a read-only mmap alias throws rather than faulting on write
         // (transparent for normal tensors — _storage wraps the same Vector as _data).
-        var writable = _storage.AsWritableSpan();
-        if (IsContiguous)
-            writable[flatIndex + _storageOffset] = value;
-        else
-            writable[FlatIndexToStorageIndex(flatIndex)] = value;
+        using var keepStorage = new KeepAliveScope(_storage);
+        _storage.WriteElementUnreported(IsContiguous ? flatIndex + _storageOffset : FlatIndexToStorageIndex(flatIndex), value);
         // Element-level CPU mutation: bump the version counter so cached GPU
         // buffers (DirectGpuTensorEngine activation cache, _gpuBufferVersion)
         // detect the change and re-upload. Without this, the GPU snapshot is
@@ -3359,6 +3370,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     {
         EnsureMaterialized();
         EnsureOwnedForWrite();
+        NoteDerivedCacheWrite();
 
         if (Length == 0) return Span<T>.Empty;
         if (!IsContiguous)
@@ -3386,6 +3398,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
         }
         EnsureMaterialized();
         EnsureOwnedForWrite();
+        NoteDerivedCacheWrite();
 
         if (Length == 0) return Span<T>.Empty;
         if (!IsContiguous)
@@ -3453,6 +3466,17 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     }
 
     /// <summary>
+    /// <see cref="GetDataArray"/> for a caller that writes the array: also invalidates the packed and transposed forms
+    /// cached from it. <see cref="GetDataArray"/> itself does not, because inference reads a layer's weights through it
+    /// on every call and would re-derive them each time.
+    /// </summary>
+    internal T[] GetDataArrayForWrite()
+    {
+        NoteDerivedCacheWrite();
+        return GetDataArray();
+    }
+
+    /// <summary>
     /// <see cref="GetDataArray"/> without the escape mark, for an op that keeps this tensor alive while it uses the
     /// array (its own result, or an input held with a <see cref="KeepAliveScope"/>).
     /// </summary>
@@ -3463,6 +3487,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
         // every normal tensor. Stage 1 conservatively treats this as a write-intent accessor; the
         // read/write split that avoids privatizing on engine reads is Stage 2.
         EnsureOwnedForWrite();
+        NoteDerivedCacheWrite();
         // Eager simple-layout CPU tensors: hand back the backing array
         // directly. Specializations (TryBuildSpecializedForward) capture
         // this reference at compile time and need later writes — notably
@@ -3636,6 +3661,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
         if (_storage.IsReadOnlyMapped)
             throw new InvalidOperationException("The tensor aliases a read-only memory-mapped weight.");
         EnsureOwnedForWrite();
+        NoteDerivedCacheWrite();
         if (Length != 0)
             _ = _storage.AsWritableSpan(); // Drain pending host synchronization before any destination is committed.
     }
@@ -3693,6 +3719,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     internal T[]? GetCpuBackingForContiguousWrite(out int storageOffset)
     {
         EnsureOwnedForWrite();
+        NoteDerivedCacheWrite();
         if (_device != TensorDevice.CPU || !IsContiguous || _storage.IsReadOnlyMapped)
         {
             storageOffset = 0;
@@ -4287,7 +4314,11 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     /// tensor's device buffer in place. A copy-on-write peer (a DeepCopy snapshot) shares the storage, its device
     /// copy and pending download, so without the detach the update reached the snapshot as well.
     /// </summary>
-    internal void EnsureOwnedForDeviceWrite() => EnsureOwnedForWrite();
+    internal void EnsureOwnedForDeviceWrite()
+    {
+        EnsureOwnedForWrite();
+        NoteDerivedCacheWrite();
+    }
 
     /// <summary>True while a copy-on-write peer still shares this tensor's storage (a write must detach first).</summary>
     internal bool HasPendingCopyOnWritePeer => _cowFamily?.RequiresDetach == true;
@@ -4441,7 +4472,11 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     /// captured, because a later write through the retained reference cannot pass through the
     /// normal tensor write guards.
     /// </summary>
-    internal void PrepareForInPlaceWrite() => EnsureOwnedForWrite();
+    internal void PrepareForInPlaceWrite()
+    {
+        EnsureOwnedForWrite();
+        NoteDerivedCacheWrite();
+    }
 
     /// <summary>
     /// Copy-on-write clone: shares the backing storage at O(1) for the plain dense case and

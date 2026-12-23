@@ -162,10 +162,10 @@ internal sealed class SparseLinearFusionPattern : IFusionPattern
                 {
                     // The weight was rewritten and is no longer sparse: dense GEMM on its current values, without the
                     // packed-B cache (that would be another snapshot of a tensor that changes).
-                    var (inArr, outArr) = (DenseArray(capturedInput), output.GetDataArray() as float[]
-                        ?? throw new InvalidOperationException("output data array missing."));
+                    var inArr = ReadOnlyKernelArray.OfExact(capturedInput.ReadFlattened());
+                    var outArr = output.GetDataArrayForWrite();
                     CpuFusedOperations.FusedGemmBiasActivationUnchecked(
-                        inArr, state.Dense!, capturedBias is null ? null : DenseArray(capturedBias), outArr,
+                        inArr, state.Dense!, capturedBias is null ? null : ReadOnlyKernelArray.OfExact(capturedBias.ReadFlattened()), outArr,
                         capturedInput._shape[0], weights.OutputFeatures, weights.InputFeatures, capturedActivation,
                         allowCachedB: false);
                     output.IncrementVersion();
@@ -185,15 +185,8 @@ internal sealed class SparseLinearFusionPattern : IFusionPattern
             savedState: new object[] { weights.RowOffsets, weights.ColIndices, weights.Values, capturedActivation, capturedBias is not null });
     }
 
-    private static float[] DenseArray(Tensor<float> t)
-    {
-        if (t.TryGetContiguousSpan(out var span) && t.GetDataArray() is float[] arr && arr.Length == t.Length)
-            return arr;
-        return t.ToArray();
-    }
-
     /// <summary>
-    /// The CSR snapshot of the weight, keyed by the weight sources' storage mutation versions (#1235). The fusion used
+    /// The CSR snapshot of the weight, kept current with the weight sources (#1235). The fusion used
     /// to snapshot any eager right-hand tensor at compile time and use that forever: an ONNX graph input (all zeros
     /// while the plan was traced) became an empty CSR, so MatMul returned zeros whatever was fed, and a weight updated
     /// after compile (fine-tuning, a loaded checkpoint) kept its stale values. Every execute now compares versions;
@@ -202,10 +195,10 @@ internal sealed class SparseLinearFusionPattern : IFusionPattern
     private sealed class SnapshotState
     {
         private readonly CsrWeights _shape;
-        private readonly int[] _versions;
+        private readonly CompileTimeSources<float> _sources;
         private CsrWeights? _csr;
         private int _rewrites;
-        internal float[]? Dense;
+        [ReadOnlyOperand] internal float[]? Dense;
         /// <summary><see cref="Dense"/> as an [in, out] tensor: the weight itself when there is one source.</summary>
         internal Tensor<float>? DenseWeight;
 
@@ -213,35 +206,30 @@ internal sealed class SparseLinearFusionPattern : IFusionPattern
         {
             _shape = initial;
             _csr = initial;
-            _versions = new int[initial.Sources.Length];
-            for (int i = 0; i < _versions.Length; i++)
-                _versions[i] = initial.Sources[i].StorageMutationVersion;
+            _sources = new CompileTimeSources<float>(initial.Sources);
         }
 
         /// <summary>The CSR to use, or null to run dense on <see cref="Dense"/>.</summary>
         internal CsrWeights? Current()
         {
-            bool changed = false;
-            for (int i = 0; i < _versions.Length; i++)
-                changed |= _shape.Sources[i].StorageMutationVersion != _versions[i];
-            if (!changed)
+            if (!_sources.Changed())
                 return _csr;
 
-            for (int i = 0; i < _versions.Length; i++)
-                _versions[i] = _shape.Sources[i].StorageMutationVersion;
+            _sources.Record();
             // A weight rewritten more than once is being fed per call (a graph input): scanning it for sparsity every
             // execute would cost more than it saves, so a single source stays on the dense path from then on.
             if (++_rewrites >= 2 && _shape.Sources.Length == 1)
             {
                 _csr = null;
-                Dense = DenseArray(_shape.Sources[0]);
+                Dense = ReadOnlyKernelArray.OfExact(_shape.Sources[0].ReadFlattened());
                 DenseWeight = _shape.Sources[0];
                 return null;
             }
-            float[] denseInOut = _shape.Sources.Length == 1
-                ? DenseArray(_shape.Sources[0])
-                : Product(DenseArray(_shape.Sources[0]), DenseArray(_shape.Sources[1]));
-            if (TryDenseInOutToCsr(denseInOut, _shape.InputFeatures, _shape.OutputFeatures, out var rebuilt))
+            var first = ReadOnlyKernelArray.OfExact(_shape.Sources[0].ReadFlattened());
+            var product = _shape.Sources.Length == 1
+                ? null
+                : Product(first, ReadOnlyKernelArray.OfExact(_shape.Sources[1].ReadFlattened()));
+            if (TryDenseInOutToCsr(product ?? first, _shape.InputFeatures, _shape.OutputFeatures, out var rebuilt))
             {
                 _csr = rebuilt;
                 Dense = null;
@@ -250,15 +238,15 @@ internal sealed class SparseLinearFusionPattern : IFusionPattern
             else
             {
                 _csr = null;
-                Dense = denseInOut; // a single weight's live array: dense reads its current values every call
-                DenseWeight = _shape.Sources.Length == 1
+                Dense = product ?? first; // a single weight's live array: dense reads its current values every call
+                DenseWeight = product is null
                     ? _shape.Sources[0]
-                    : new Tensor<float>(denseInOut, new[] { _shape.InputFeatures, _shape.OutputFeatures });
+                    : new Tensor<float>(product, new[] { _shape.InputFeatures, _shape.OutputFeatures });
             }
             return _csr;
         }
 
-        private static float[] Product(float[] left, float[] right)
+        private static float[] Product([ReadOnlyOperand] float[] left, [ReadOnlyOperand] float[] right)
         {
             var product = new float[left.Length];
             for (int i = 0; i < product.Length; i++)
@@ -320,10 +308,9 @@ internal sealed class SparseLinearFusionPattern : IFusionPattern
         if (maskNode.Input0._shape[0] != inFeat)
             return false;
 
-        var left = maskNode.Input0.GetDataArray() as float[];
-        var right = maskNode.Input1.GetDataArray() as float[];
-        if (left is null || right is null)
-            return false;
+        // Reads only: a weight that shares its storage with a copy keeps sharing it.
+        var left = ReadOnlyKernelArray.Of(maskNode.Input0.ReadFlattened());
+        var right = ReadOnlyKernelArray.Of(maskNode.Input1.ReadFlattened());
 
         if (!TryProductInOutToCsr(left, right, inFeat, outFeat, out weights))
             return false;
@@ -341,16 +328,12 @@ internal sealed class SparseLinearFusionPattern : IFusionPattern
         if (dense._shape[0] != inFeat || dense._shape[1] != outFeat)
             return false;
 
-        var data = dense.GetDataArray() as float[];
-        if (data is null)
-            return false;
-
-        return TryDenseInOutToCsr(data, inFeat, outFeat, out weights);
+        return TryDenseInOutToCsr(ReadOnlyKernelArray.Of(dense.ReadFlattened()), inFeat, outFeat, out weights);
     }
 
     private static bool TryProductInOutToCsr(
-        float[] left,
-        float[] right,
+        [ReadOnlyOperand] float[] left,
+        [ReadOnlyOperand] float[] right,
         int inFeat,
         int outFeat,
         out CsrWeights? weights)
@@ -362,7 +345,7 @@ internal sealed class SparseLinearFusionPattern : IFusionPattern
     }
 
     private static bool TryDenseInOutToCsr(
-        float[] denseInOut,
+        [ReadOnlyOperand] float[] denseInOut,
         int inFeat,
         int outFeat,
         out CsrWeights? weights)
