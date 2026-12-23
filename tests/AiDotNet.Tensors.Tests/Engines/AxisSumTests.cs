@@ -207,7 +207,11 @@ public class AxisSumTests
         var actual = sums.ToArray();
         Assert.Equal(expected.Length, actual.Length);
         for (int i = 0; i < expected.Length; i++)
-            Assert.True(Math.Abs(expected[i] - Convert.ToDouble(actual[i])) <= tolerance, $"[{i}] {actual[i]} instead of {expected[i]}");
+        {
+            // The step between neighbouring floats near a large sum can exceed the tolerance.
+            double spacing = typeof(T) == typeof(float) ? Math.Abs(expected[i]) * Math.Pow(2, -23) : 0;
+            Assert.True(Math.Abs(expected[i] - Convert.ToDouble(actual[i])) <= Math.Max(tolerance, spacing), $"[{i}] {actual[i]} instead of {expected[i]}");
+        }
     }
 
     private static double[] Reference<T>(Tensor<T> view, int[] axes, Func<double, double, double> add)
