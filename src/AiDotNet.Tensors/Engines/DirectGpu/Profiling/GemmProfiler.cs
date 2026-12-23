@@ -128,8 +128,8 @@ public sealed class GemmProfiler
     public ProfileResult RunFullProfile()
     {
         var startTime = DateTime.Now;
-        var stopwatch = Stopwatch.StartNew();
-        var entries = new List<GemmProfileEntry>();
+        long startTicks = Stopwatch.GetTimestamp();
+        var entries = new List<GemmProfileEntry>(_config.Sizes.Length);
 
         if (_config.Verbose)
         {
@@ -165,7 +165,7 @@ public sealed class GemmProfiler
             }
         }
 
-        stopwatch.Stop();
+        double durationSec = (Stopwatch.GetTimestamp() - startTicks) / (double)Stopwatch.Frequency;
 
         var result = new ProfileResult
         {
@@ -175,7 +175,7 @@ public sealed class GemmProfiler
             PeakBandwidthGBs = _roofline.PeakBandwidthGBs,
             RidgePoint = _roofline.RidgePoint,
             ProfileStartTime = startTime,
-            ProfileDurationSeconds = stopwatch.Elapsed.TotalSeconds,
+            ProfileDurationSeconds = durationSec,
             Entries = entries
         };
 
@@ -231,21 +231,21 @@ public sealed class GemmProfiler
             }
 
             // Benchmark with timing
-            var totalStopwatch = Stopwatch.StartNew();
-            var execStopwatch = new Stopwatch();
+            long totalStartTicks = Stopwatch.GetTimestamp();
+            long execTicks = 0;
 
             for (int i = 0; i < _config.BenchmarkRuns; i++)
             {
-                execStopwatch.Start();
+                long t0 = Stopwatch.GetTimestamp();
                 _backend.Gemm(bufA, bufB, bufC, m, n, k, 1.0f, 0.0f);
                 _backend.Synchronize();
-                execStopwatch.Stop();
+                execTicks += Stopwatch.GetTimestamp() - t0;
             }
-            totalStopwatch.Stop();
+            long totalTicks = Stopwatch.GetTimestamp() - totalStartTicks;
 
-            // Use TotalMilliseconds * 1000 for net471 compatibility (TotalMicroseconds is .NET 7+)
-            double avgExecTimeUs = (execStopwatch.Elapsed.TotalMilliseconds * 1000.0) / _config.BenchmarkRuns;
-            double avgTotalTimeUs = (totalStopwatch.Elapsed.TotalMilliseconds * 1000.0) / _config.BenchmarkRuns;
+            double usPerTick = 1_000_000.0 / Stopwatch.Frequency;
+            double avgExecTimeUs = (execTicks * usPerTick) / _config.BenchmarkRuns;
+            double avgTotalTimeUs = (totalTicks * usPerTick) / _config.BenchmarkRuns;
             double queueTimeUs = avgTotalTimeUs - avgExecTimeUs;
 
             // Calculate metrics
@@ -253,8 +253,8 @@ public sealed class GemmProfiler
             double execTimeS = avgExecTimeUs / 1_000_000.0;
             double gflops = execTimeS > 0 ? flops / (execTimeS * 1e9) : 0;
 
-            // Memory calculations
-            long bytes = (long)(m * k + k * n + m * n) * sizeof(float);
+            // Memory calculations (64-bit arithmetic to avoid overflow on large dimensions)
+            long bytes = ((long)m * k + (long)k * n + (long)m * n) * sizeof(float);
             double bwGBs = execTimeS > 0 ? bytes / (execTimeS * 1e9) : 0;
             double ai = RooflineAnalyzer.CalculateGemmArithmeticIntensity(m, n, k);
 
@@ -306,8 +306,8 @@ public sealed class GemmProfiler
     public ProfileResult RunRectangularProfile(int[] mSizes, int[] nSizes, int[] kSizes)
     {
         var startTime = DateTime.Now;
-        var stopwatch = Stopwatch.StartNew();
-        var entries = new List<GemmProfileEntry>();
+        long startTicks = Stopwatch.GetTimestamp();
+        var entries = new List<GemmProfileEntry>(_config.Sizes.Length);
 
         if (_config.Verbose)
         {
@@ -343,7 +343,7 @@ public sealed class GemmProfiler
             }
         }
 
-        stopwatch.Stop();
+        double durationSec = (Stopwatch.GetTimestamp() - startTicks) / (double)Stopwatch.Frequency;
 
         return new ProfileResult
         {
@@ -353,7 +353,7 @@ public sealed class GemmProfiler
             PeakBandwidthGBs = _roofline.PeakBandwidthGBs,
             RidgePoint = _roofline.RidgePoint,
             ProfileStartTime = startTime,
-            ProfileDurationSeconds = stopwatch.Elapsed.TotalSeconds,
+            ProfileDurationSeconds = durationSec,
             Entries = entries
         };
     }

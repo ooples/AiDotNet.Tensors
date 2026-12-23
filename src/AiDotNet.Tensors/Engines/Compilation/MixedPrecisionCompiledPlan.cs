@@ -498,7 +498,7 @@ public sealed class MixedPrecisionCompiledPlan : IDisposable
         var eng = _engine;
 
         Forward();
-        float loss = _output.Length > 0 ? _output.ToArray()[0] : 0f;
+        float loss = _output.Length > 0 ? _output.AsSpan()[0] : 0f;
 
         float scale = scaler?.Scale ?? 1f;
         var grads = RunBackward(scale);
@@ -561,7 +561,7 @@ public sealed class MixedPrecisionCompiledPlan : IDisposable
         var eng = _engine;
 
         Forward();
-        float loss = _output.Length > 0 ? _output.ToArray()[0] : 0f;
+        float loss = _output.Length > 0 ? _output.AsSpan()[0] : 0f;
 
         float scale = scaler?.Scale ?? 1f;
         var grads = RunBackward(scale);
@@ -652,7 +652,7 @@ public sealed class MixedPrecisionCompiledPlan : IDisposable
         if (parameters is null) throw new ArgumentNullException(nameof(parameters));
 
         Forward();
-        float loss = _output.Length > 0 ? _output.ToArray()[0] : 0f;
+        float loss = _output.Length > 0 ? _output.AsSpan()[0] : 0f;
 
         float scale = scaler?.Scale ?? 1f;
         var grads = RunBackward(scale);
@@ -712,7 +712,7 @@ public sealed class MixedPrecisionCompiledPlan : IDisposable
         if (fp16Parameters is null) throw new ArgumentNullException(nameof(fp16Parameters));
 
         Forward();
-        float loss = _output.Length > 0 ? _output.ToArray()[0] : 0f;
+        float loss = _output.Length > 0 ? _output.AsSpan()[0] : 0f;
 
         float scale = scaler?.Scale ?? 1f;
         var grads = RunBackward(scale);

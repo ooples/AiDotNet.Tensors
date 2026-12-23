@@ -648,25 +648,56 @@ public sealed class TensorArena : IDisposable
         }
     }
 
-    private static IEnumerable<TensorArena> LocalIssuers() =>
-        Volatile.Read(ref s_localIssuers)
-            .Select(weak => weak.TryGetTarget(out var arena) ? arena : null)
-            .Where(arena => arena is not null)!;
-
     // The registry of arenas holding a local issued set is process-wide: it is written only here, under its gate, by
     // static methods (an arena registers itself on its first local issue and leaves on ForgetLocallyIssued). Entries
     // whose arena was collected are dropped on every write.
     private static void RegisterLocalIssuer(WeakReference<TensorArena> self)
     {
-        var grown = s_localIssuers.Where(weak => weak.TryGetTarget(out _)).ToList();
-        grown.Add(self);
-        Volatile.Write(ref s_localIssuers, grown.ToArray());
+        var current = s_localIssuers;
+        int liveCount = 0;
+        for (int i = 0; i < current.Length; i++)
+        {
+            if (current[i].TryGetTarget(out _)) liveCount++;
+        }
+        var next = new WeakReference<TensorArena>[liveCount + 1];
+        int dst = 0;
+        for (int i = 0; i < current.Length; i++)
+        {
+            if (current[i].TryGetTarget(out _) && dst < liveCount) next[dst++] = current[i];
+        }
+        next[dst++] = self;
+        if (dst != next.Length) Array.Resize(ref next, dst);
+        Volatile.Write(ref s_localIssuers, next);
     }
 
-    private static void UnregisterLocalIssuer(TensorArena arena) =>
-        Volatile.Write(ref s_localIssuers, s_localIssuers
-            .Where(weak => weak.TryGetTarget(out var live) && !ReferenceEquals(live, arena))
-            .ToArray());
+    private static void UnregisterLocalIssuer(TensorArena arena)
+    {
+        var current = s_localIssuers;
+        int liveCount = 0;
+        for (int i = 0; i < current.Length; i++)
+        {
+            if (current[i].TryGetTarget(out var live) && !ReferenceEquals(live, arena)) liveCount++;
+        }
+        if (liveCount == 0)
+        {
+            Volatile.Write(ref s_localIssuers, Array.Empty<WeakReference<TensorArena>>());
+            return;
+        }
+        var next = new WeakReference<TensorArena>[liveCount];
+        int dst = 0;
+        for (int i = 0; i < current.Length; i++)
+        {
+            if (current[i].TryGetTarget(out var live) && !ReferenceEquals(live, arena) && dst < liveCount)
+                next[dst++] = current[i];
+        }
+        if (dst == 0)
+        {
+            Volatile.Write(ref s_localIssuers, Array.Empty<WeakReference<TensorArena>>());
+            return;
+        }
+        if (dst != next.Length) Array.Resize(ref next, dst);
+        Volatile.Write(ref s_localIssuers, next);
+    }
 
     private void MarkIssued(Array array, Type type, int elementCount)
     {
@@ -722,7 +753,13 @@ public sealed class TensorArena : IDisposable
     internal static bool IsArenaIssued(Array array)
     {
         if (s_issuedArrays.TryGetValue(array, out _)) return true;
-        return LocalIssuers().Any(arena => arena.IsLocallyIssued(array));
+        var issuers = Volatile.Read(ref s_localIssuers);
+        for (int i = 0; i < issuers.Length; i++)
+        {
+            if (issuers[i].TryGetTarget(out var arena) && arena.IsLocallyIssued(array))
+                return true;
+        }
+        return false;
     }
 
     // When true, Dispose returns this arena's scratch/ring backing arrays to the
@@ -994,21 +1031,33 @@ public sealed class TensorArena : IDisposable
                 arena.ExtractExistingTensor(tensor, keepPinned: false);
                 if (arena._previous is { } prev) pending.Push(prev);
                 if (arena._restore is { } restore) pending.Push(restore);
-                foreach (var saved in ActivationSavesOf(arena).OfType<TensorArena>())
-                    pending.Push(saved);
+                var saves = ActivationSavesOf(arena);
+                for (int s = 0; s < saves.Length; s++)
+                {
+                    if (saves[s] is TensorArena saved) pending.Push(saved);
+                }
             }
         }
         if (((LinearAlgebra.IBackingArraySource)tensor).TryGetBackingArray(out var localBacking) && localBacking is not null)
         {
-            foreach (var owner in LocalIssuers().Where(o => o.IsLocallyIssued(localBacking) && (visited is null || visited.Add(o))))
-                owner.ExtractExistingTensor(tensor, keepPinned: false);
+            var issuers = Volatile.Read(ref s_localIssuers);
+            for (int i = 0; i < issuers.Length; i++)
+            {
+                if (issuers[i].TryGetTarget(out var owner) && owner.IsLocallyIssued(localBacking) && (visited is null || visited.Add(owner)))
+                    owner.ExtractExistingTensor(tensor, keepPinned: false);
+            }
         }
         if (((LinearAlgebra.IBackingArraySource)tensor).TryGetBackingArray(out var backing)
             && backing is not null
             && s_issuedArrays.TryGetValue(backing, out var chain))
         {
-            foreach (var owner in chain.SnapshotLive().Where(o => visited is null || visited.Add(o)))
-                owner.ExtractExistingTensor(tensor, keepPinned: false);
+            var liveOwners = chain.SnapshotLive();
+            for (int i = 0; i < liveOwners.Length; i++)
+            {
+                var owner = liveOwners[i];
+                if (visited is null || visited.Add(owner))
+                    owner.ExtractExistingTensor(tensor, keepPinned: false);
+            }
         }
     }
 

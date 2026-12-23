@@ -208,8 +208,17 @@ public static class SassScheduler
         var overwritten = SourcesOverwritten(code, effects);
         var (firstUse, firstOverwrite, useInBlock) = NextHazards(code, effects, targets);
         int asyncMask = asyncBoard >= 0 ? 1 << asyncBoard : 0;
-        var boards = Enumerable.Range(0, 6).Where(b => b != asyncBoard).ToArray();
-        int[] shortBoards = boards.Take(ShortBoards).ToArray(), longBoards = boards.Skip(ShortBoards).ToArray();
+        int boardCount = asyncBoard >= 0 && asyncBoard < 6 ? 5 : 6;
+        var boards = new int[boardCount];
+        int bIdx = 0;
+        for (int b = 0; b < 6; b++)
+            if (b != asyncBoard) boards[bIdx++] = b;
+        int shortCount = Math.Min(ShortBoards, boardCount);
+        var shortBoards = new int[shortCount];
+        Array.Copy(boards, 0, shortBoards, 0, shortCount);
+        int longCount = boardCount - shortCount;
+        var longBoards = new int[longCount];
+        if (longCount > 0) Array.Copy(boards, shortCount, longBoards, 0, longCount);
 
         // Scoreboards stay pending across branches (see ScoreState): a branch target starts from the union of what is
         // pending on every edge into it. Forward edges are known when the target is reached; a loop head's back edges
@@ -470,11 +479,25 @@ public static class SassScheduler
                 issueCycle[i] = cycle;
                 if (boundary)
                 {
-                    var kept = canCarry ? readyAt.Where(pair => carried.Contains(pair.Key)).ToList() : null;
-                    readyAt.Clear();
-                    carried.Clear();
-                    if (kept is not null)
-                        foreach (var pair in kept) { readyAt[pair.Key] = pair.Value; carried.Add(pair.Key); }
+                    if (canCarry && carried.Count > 0)
+                    {
+                        var kept = new List<KeyValuePair<int, (long Ready, long Produced)>>(carried.Count);
+                        foreach (var pair in readyAt)
+                            if (carried.Contains(pair.Key)) kept.Add(pair);
+                        readyAt.Clear();
+                        carried.Clear();
+                        for (int ki = 0; ki < kept.Count; ki++)
+                        {
+                            var pair = kept[ki];
+                            readyAt[pair.Key] = pair.Value;
+                            carried.Add(pair.Key);
+                        }
+                    }
+                    else
+                    {
+                        readyAt.Clear();
+                        carried.Clear();
+                    }
                     earlyAt.Clear();
                     predicateWrittenAt.Clear();
                     pipeFreeAt.Clear();
@@ -584,7 +607,16 @@ public static class SassScheduler
                 pass--;   // a re-run is not one of the scoreboard fixpoint's passes
                 continue;
             }
-            if (backOut.All(edge => backEntry.TryGetValue(edge.Key, out var assumed) && assumed.Covers(edge.Value))) return result;
+            bool allCovered = true;
+            foreach (var edge in backOut)
+            {
+                if (!backEntry.TryGetValue(edge.Key, out var assumed) || !assumed.Covers(edge.Value))
+                {
+                    allCovered = false;
+                    break;
+                }
+            }
+            if (allCovered) return result;
             if (pass >= MaxPasses)
             {
                 if (pass > MaxPasses)
@@ -604,8 +636,16 @@ public static class SassScheduler
             int[] Unfrozen(int[] candidates)
             {
                 if (frozen == 0) return candidates;
-                var free = candidates.Where(b => (frozen >> b & 1) == 0).ToArray();
-                return free.Length != 0 ? free : candidates;
+                int freeCount = 0;
+                for (int ci = 0; ci < candidates.Length; ci++)
+                    if (((frozen >> candidates[ci]) & 1) == 0) freeCount++;
+                if (freeCount == 0) return candidates;
+                if (freeCount == candidates.Length) return candidates;
+                var free = new int[freeCount];
+                int fi = 0;
+                for (int ci = 0; ci < candidates.Length; ci++)
+                    if (((frozen >> candidates[ci]) & 1) == 0) free[fi++] = candidates[ci];
+                return free;
             }
 
             // Adds a predecessor's pending scoreboards to the current state. A back edge's set cycles belong to the
@@ -719,16 +759,28 @@ public static class SassScheduler
     // name exactly one scoreboard between them.
     private static int? AsyncScoreboard(IReadOnlyList<SassInstruction> code, SassEffects[] effects)
     {
-        var boards = new HashSet<int>();
+        int boardMask = 0;
+        int firstBoard = -1;
+        int boardCount = 0;
         bool commits = false;
         for (int i = 0; i < code.Count; i++)
         {
-            if (effects[i].Mnemonic == "DEPBAR") boards.Add((int)code[i].Bits(44, 3));
+            if (effects[i].Mnemonic == "DEPBAR")
+            {
+                int b = (int)code[i].Bits(44, 3);
+                int bit = 1 << b;
+                if ((boardMask & bit) == 0)
+                {
+                    boardMask |= bit;
+                    firstBoard = b;
+                    boardCount++;
+                }
+            }
             commits |= effects[i].Mnemonic == "LDGDEPBAR";
         }
-        if (boards.Count == 0 && !commits) return -1;
-        if (boards.Count == 1 && commits) return boards.First();
-        LastDecline = "cp.async: DEPBARs name " + boards.Count + " scoreboards" + (commits ? "" : " and nothing commits to them");
+        if (boardCount == 0 && !commits) return -1;
+        if (boardCount == 1 && commits) return firstBoard;
+        LastDecline = "cp.async: DEPBARs name " + boardCount + " scoreboards" + (commits ? "" : " and nothing commits to them");
         return null;
     }
 
@@ -839,14 +891,27 @@ public static class SassScheduler
 
     // The sources a variable-latency instruction's read scoreboard covers: its vector registers. A uniform operand (an
     // LDS/STS offset) is read at issue: ptxas overwrites one with a UMOV right after the LDS reading it, without a wait.
-    private static IEnumerable<int> VectorSources(in SassInstruction instruction, SassEffects effects) =>
-        Registers(instruction, effects.Reads).Where(r => r < UniformRegisterKey);
+    private static List<int> VectorSources(in SassInstruction instruction, SassEffects effects)
+    {
+        var operands = effects.Reads;
+        var registers = new List<int>(operands.Count);
+        for (int i = 0; i < operands.Count; i++)
+        {
+            var operand = operands[i];
+            if (operand.Uniform) continue;
+            int r = instruction.Register(operand.Field);
+            if (r == SassInstruction.ZeroRegister) continue;
+            for (int k = 0; k < operand.Width; k++) registers.Add(r + k);
+        }
+        return registers;
+    }
 
     private static List<int> Registers(in SassInstruction instruction, IReadOnlyList<SassRegisterOperand> operands)
     {
-        var registers = new List<int>();
-        foreach (var operand in operands)
+        var registers = new List<int>(operands.Count);
+        for (int i = 0; i < operands.Count; i++)
         {
+            var operand = operands[i];
             if (operand.Uniform)
             {
                 int u = instruction.UniformRegister(operand.Field);
@@ -863,10 +928,10 @@ public static class SassScheduler
 
     private static List<int> Predicates(in SassInstruction instruction, IReadOnlyList<int> fields, bool uniform)
     {
-        var predicates = new List<int>();
-        foreach (int field in fields)
+        var predicates = new List<int>(fields.Count);
+        for (int i = 0; i < fields.Count; i++)
         {
-            int p = (int)instruction.Bits(field, 3);
+            int p = (int)instruction.Bits(fields[i], 3);
             if (p != SassInstruction.TruePredicate) predicates.Add((uniform ? UniformPredicateKey : PredicateKey) + p);
         }
         return predicates;
@@ -875,11 +940,25 @@ public static class SassScheduler
     // Waiting on `waitMask` clears those scoreboards from every register's mask.
     private static void Clear(Dictionary<int, int> pending, int waitMask)
     {
-        foreach (int r in pending.Keys.ToList())
+        int count = pending.Count;
+        if (count == 0) return;
+        int[]? rented = count > 32 ? System.Buffers.ArrayPool<int>.Shared.Rent(count) : null;
+        try
         {
-            int left = pending[r] & ~waitMask;
-            if (left == 0) pending.Remove(r);
-            else pending[r] = left;
+            Span<int> keys = rented is not null ? rented.AsSpan(0, count) : stackalloc int[count];
+            int idx = 0;
+            foreach (int k in pending.Keys) keys[idx++] = k;
+            for (int i = 0; i < idx; i++)
+            {
+                int r = keys[i];
+                int left = pending[r] & ~waitMask;
+                if (left == 0) pending.Remove(r);
+                else pending[r] = left;
+            }
+        }
+        finally
+        {
+            if (rented is not null) System.Buffers.ArrayPool<int>.Shared.Return(rented);
         }
     }
 }

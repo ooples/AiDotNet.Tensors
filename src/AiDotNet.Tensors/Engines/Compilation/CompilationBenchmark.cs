@@ -30,16 +30,16 @@ internal sealed class CompilationBenchmark
         long memBefore = GC.GetTotalMemory(true);
         int gen0Before = GC.CollectionCount(0);
 
-        var sw = Stopwatch.StartNew();
+        long t0 = Stopwatch.GetTimestamp();
         for (int i = 0; i < measureIterations; i++)
             plan.Execute();
-        sw.Stop();
+        double elapsedMs = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
 
         long memAfter = GC.GetTotalMemory(false);
         int gen0After = GC.CollectionCount(0);
 
         return new BenchmarkResult(
-            totalMs: sw.Elapsed.TotalMilliseconds,
+            totalMs: elapsedMs,
             iterations: measureIterations,
             allocatedBytes: Math.Max(0, memAfter - memBefore),
             gen0Collections: gen0After - gen0Before);
@@ -59,16 +59,16 @@ internal sealed class CompilationBenchmark
         long memBefore = GC.GetTotalMemory(true);
         int gen0Before = GC.CollectionCount(0);
 
-        var sw = Stopwatch.StartNew();
+        long t0 = Stopwatch.GetTimestamp();
         for (int i = 0; i < measureIterations; i++)
             plan.Step();
-        sw.Stop();
+        double elapsedMs = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
 
         long memAfter = GC.GetTotalMemory(false);
         int gen0After = GC.CollectionCount(0);
 
         return new BenchmarkResult(
-            totalMs: sw.Elapsed.TotalMilliseconds,
+            totalMs: elapsedMs,
             iterations: measureIterations,
             allocatedBytes: Math.Max(0, memAfter - memBefore),
             gen0Collections: gen0After - gen0Before);
@@ -88,16 +88,16 @@ internal sealed class CompilationBenchmark
         long memBefore = GC.GetTotalMemory(true);
         int gen0Before = GC.CollectionCount(0);
 
-        var sw = Stopwatch.StartNew();
+        long t0 = Stopwatch.GetTimestamp();
         for (int i = 0; i < measureIterations; i++)
             action();
-        sw.Stop();
+        double elapsedMs = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
 
         long memAfter = GC.GetTotalMemory(false);
         int gen0After = GC.CollectionCount(0);
 
         return new BenchmarkResult(
-            totalMs: sw.Elapsed.TotalMilliseconds,
+            totalMs: elapsedMs,
             iterations: measureIterations,
             allocatedBytes: Math.Max(0, memAfter - memBefore),
             gen0Collections: gen0After - gen0Before);

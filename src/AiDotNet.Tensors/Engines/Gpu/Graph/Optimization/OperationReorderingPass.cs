@@ -43,9 +43,8 @@ public sealed class OperationReorderingPass : IGraphOptimizationPass
     private static HashSet<int> ComputeCriticalPath(List<ExecutionNode> nodes)
     {
         var criticalPath = new HashSet<int>();
-        var nodeCosts = new Dictionary<int, int>();
+        var nodeCosts = new Dictionary<int, int>(nodes.Count);
 
-        // Compute cost from each node to the end
         void ComputeCostToEnd(ExecutionNode node)
         {
             if (nodeCosts.ContainsKey(node.NodeId))
@@ -53,47 +52,63 @@ public sealed class OperationReorderingPass : IGraphOptimizationPass
                 return;
             }
 
-            foreach (var dep in node.Dependents)
+            int maxDepCost = 0;
+            var dependents = node.Dependents;
+            for (int i = 0; i < dependents.Count; i++)
             {
+                var dep = dependents[i];
                 ComputeCostToEnd(dep);
+                if (nodeCosts.TryGetValue(dep.NodeId, out var c) && c > maxDepCost)
+                {
+                    maxDepCost = c;
+                }
             }
-
-            int maxDepCost = node.Dependents
-                .Select(d => nodeCosts.TryGetValue(d.NodeId, out var c) ? c : 0)
-                .DefaultIfEmpty(0)
-                .Max();
 
             nodeCosts[node.NodeId] = node.EstimatedCost + maxDepCost;
         }
 
-        foreach (var node in nodes)
+        for (int i = 0; i < nodes.Count; i++)
         {
-            ComputeCostToEnd(node);
+            ComputeCostToEnd(nodes[i]);
         }
 
-        // Find nodes on the critical path (highest total cost at each level)
         if (nodes.Count > 0)
         {
-            var maxCost = nodeCosts.Values.Max();
-            var startNodes = nodes.Where(n =>
-                nodeCosts.TryGetValue(n.NodeId, out var c) && c == maxCost).ToList();
+            int maxCost = int.MinValue;
+            foreach (var c in nodeCosts.Values)
+            {
+                if (c > maxCost) maxCost = c;
+            }
 
             void TracePath(ExecutionNode node)
             {
                 criticalPath.Add(node.NodeId);
-
-                if (node.Dependents.Count > 0)
+                var dependents = node.Dependents;
+                if (dependents.Count > 0)
                 {
-                    var nextNode = node.Dependents
-                        .OrderByDescending(d => nodeCosts.TryGetValue(d.NodeId, out var c) ? c : 0)
-                        .First();
-                    TracePath(nextNode);
+                    ExecutionNode best = dependents[0];
+                    int bestCost = nodeCosts.TryGetValue(best.NodeId, out var bc) ? bc : 0;
+                    for (int i = 1; i < dependents.Count; i++)
+                    {
+                        var d = dependents[i];
+                        int dc = nodeCosts.TryGetValue(d.NodeId, out var c) ? c : 0;
+                        if (dc > bestCost)
+                        {
+                            bestCost = dc;
+                            best = d;
+                        }
+                    }
+                    TracePath(best);
                 }
             }
 
-            foreach (var start in startNodes)
+            for (int i = 0; i < nodes.Count; i++)
             {
-                TracePath(start);
+                var n = nodes[i];
+                if (nodeCosts.TryGetValue(n.NodeId, out var c) && c == maxCost)
+                {
+                    TracePath(n);
+                }
             }
         }
 
@@ -104,40 +119,51 @@ public sealed class OperationReorderingPass : IGraphOptimizationPass
         List<ExecutionNode> nodes,
         HashSet<int> criticalPath)
     {
-        // Topological sort with critical path priority
         var visited = new HashSet<int>();
-        var result = new List<ExecutionNode>();
+        var result = new List<ExecutionNode>(nodes.Count);
 
         void Visit(ExecutionNode node)
         {
-            if (visited.Contains(node.NodeId))
+            if (!visited.Add(node.NodeId))
             {
                 return;
             }
 
-            visited.Add(node.NodeId);
-
-            // Visit dependencies first, prioritizing non-critical path
-            var deps = node.Dependencies
-                .OrderBy(d => criticalPath.Contains(d.NodeId) ? 1 : 0)
-                .ThenBy(d => d.EstimatedCost);
-
-            foreach (var dep in deps)
+            var nodeDeps = node.Dependencies;
+            int depCount = nodeDeps.Count;
+            if (depCount == 1)
             {
-                Visit(dep);
+                Visit(nodeDeps[0]);
+            }
+            else if (depCount > 1)
+            {
+                var deps = new List<ExecutionNode>(depCount);
+                for (int i = 0; i < depCount; i++) deps.Add(nodeDeps[i]);
+                deps.Sort((a, b) =>
+                {
+                    int ca = criticalPath.Contains(a.NodeId) ? 1 : 0;
+                    int cb = criticalPath.Contains(b.NodeId) ? 1 : 0;
+                    int cmp = ca.CompareTo(cb);
+                    return cmp != 0 ? cmp : a.EstimatedCost.CompareTo(b.EstimatedCost);
+                });
+                for (int i = 0; i < deps.Count; i++) Visit(deps[i]);
             }
 
             result.Add(node);
         }
 
-        // Start with critical path nodes
-        var sortedNodes = nodes
-            .OrderByDescending(n => criticalPath.Contains(n.NodeId))
-            .ThenByDescending(n => n.EstimatedCost);
-
-        foreach (var node in sortedNodes)
+        var sortedNodes = new List<ExecutionNode>(nodes);
+        sortedNodes.Sort((a, b) =>
         {
-            Visit(node);
+            int ca = criticalPath.Contains(a.NodeId) ? 1 : 0;
+            int cb = criticalPath.Contains(b.NodeId) ? 1 : 0;
+            int cmp = cb.CompareTo(ca);
+            return cmp != 0 ? cmp : b.EstimatedCost.CompareTo(a.EstimatedCost);
+        });
+
+        for (int i = 0; i < sortedNodes.Count; i++)
+        {
+            Visit(sortedNodes[i]);
         }
 
         return result;
@@ -150,38 +176,56 @@ public sealed class OperationReorderingPass : IGraphOptimizationPass
             return nodes;
         }
 
-        var result = new List<ExecutionNode>(nodes);
-        var nodePositions = BuildPositionMap(result);
-
-        // Process H2D transfers: move as early as possible (prefetch)
-        var h2dNodes = result
-            .Where(n => n.NodeType == ExecutionNodeType.TransferH2D)
-            .ToList();
-
-        foreach (var h2d in h2dNodes)
+        List<ExecutionNode>? h2dNodes = null;
+        List<ExecutionNode>? d2hNodes = null;
+        for (int i = 0; i < nodes.Count; i++)
         {
-            int currentPos = nodePositions[h2d.NodeId];
-            int earliestPos = ComputeEarliestValidPosition(h2d, nodePositions);
-
-            if (earliestPos < currentPos)
+            var n = nodes[i];
+            if (n.NodeType == ExecutionNodeType.TransferH2D)
             {
-                MoveNode(result, nodePositions, currentPos, earliestPos);
+                h2dNodes ??= new List<ExecutionNode>();
+                h2dNodes.Add(n);
+            }
+            else if (n.NodeType == ExecutionNodeType.TransferD2H)
+            {
+                d2hNodes ??= new List<ExecutionNode>();
+                d2hNodes.Add(n);
             }
         }
 
-        // Process D2H transfers: move as late as possible (delay until needed)
-        var d2hNodes = result
-            .Where(n => n.NodeType == ExecutionNodeType.TransferD2H)
-            .ToList();
-
-        foreach (var d2h in d2hNodes)
+        if (h2dNodes == null && d2hNodes == null)
         {
-            int currentPos = nodePositions[d2h.NodeId];
-            int latestPos = ComputeLatestValidPosition(d2h, nodePositions, result.Count);
+            return nodes;
+        }
 
-            if (latestPos > currentPos)
+        var result = new List<ExecutionNode>(nodes);
+        var nodePositions = BuildPositionMap(result);
+
+        if (h2dNodes != null)
+        {
+            for (int i = 0; i < h2dNodes.Count; i++)
             {
-                MoveNode(result, nodePositions, currentPos, latestPos);
+                var h2d = h2dNodes[i];
+                int currentPos = nodePositions[h2d.NodeId];
+                int earliestPos = ComputeEarliestValidPosition(h2d, nodePositions);
+                if (earliestPos < currentPos)
+                {
+                    MoveNode(result, nodePositions, currentPos, earliestPos);
+                }
+            }
+        }
+
+        if (d2hNodes != null)
+        {
+            for (int i = 0; i < d2hNodes.Count; i++)
+            {
+                var d2h = d2hNodes[i];
+                int currentPos = nodePositions[d2h.NodeId];
+                int latestPos = ComputeLatestValidPosition(d2h, nodePositions, result.Count);
+                if (latestPos > currentPos)
+                {
+                    MoveNode(result, nodePositions, currentPos, latestPos);
+                }
             }
         }
 
@@ -190,7 +234,7 @@ public sealed class OperationReorderingPass : IGraphOptimizationPass
 
     private static Dictionary<int, int> BuildPositionMap(List<ExecutionNode> nodes)
     {
-        var positions = new Dictionary<int, int>();
+        var positions = new Dictionary<int, int>(nodes.Count);
         for (int i = 0; i < nodes.Count; i++)
         {
             positions[nodes[i].NodeId] = i;

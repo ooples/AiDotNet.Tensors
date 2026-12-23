@@ -229,7 +229,8 @@ public sealed class KernelTuningLifecycle<TConfiguration> where TConfiguration :
         if (observed is null) throw new ArgumentNullException(nameof(observed));
         if (samples is null || samples.Count != _policy.MonitoringSamples) throw new ArgumentException("Unexpected monitoring window size.", nameof(samples));
         if (observedAt == default) throw new ArgumentOutOfRangeException(nameof(observedAt));
-        TimeSpan[] raw = samples.ToArray();
+        var raw = new TimeSpan[samples.Count];
+        for (int i = 0; i < raw.Length; i++) raw[i] = samples[i];
         var timing = KernelTimingStatistics.FromSamples(raw);
         double threshold = observed.Measurement.Timing.P95.TotalMilliseconds * _policy.MaximumP95RegressionRatio;
         if (!KernelTuningMeasurement.IsFinite(threshold))
@@ -252,14 +253,22 @@ public sealed class KernelTuningLifecycle<TConfiguration> where TConfiguration :
                 if (timing.P95.TotalMilliseconds <= threshold)
                 { _breaches = 0; _violatingWindows.Clear(); return null; }
                 if (_violatingWindows.Count == _policy.ConsecutiveBreaches) _violatingWindows.RemoveAt(0);
-                _violatingWindows.Add((observedAt.ToUniversalTime(), raw.Select(value => value.Ticks).ToArray()));
+                var rawTicks = new long[raw.Length];
+                for (int i = 0; i < raw.Length; i++) rawTicks[i] = raw[i].Ticks;
+                _violatingWindows.Add((observedAt.ToUniversalTime(), rawTicks));
                 if (++_breaches < _policy.ConsecutiveBreaches) return null;
+            }
+            var serializedWindows = new object[_violatingWindows.Count];
+            for (int i = 0; i < _violatingWindows.Count; i++)
+            {
+                var window = _violatingWindows[i];
+                serializedWindows[i] = new { ObservedAtUtc = window.At, SampleTicks = window.Ticks };
             }
             byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(new
             {
                 SchemaVersion = RegressionEvidenceSchemaVersion, Envelope = envelope.StableKey, observed.GenomeId, observed.RunStateHash,
                 ObservedAtUtc = observedAt.ToUniversalTime(),
-                Windows = _violatingWindows.Select(window => new { ObservedAtUtc = window.At, SampleTicks = window.Ticks }).ToArray(),
+                Windows = serializedWindows,
                 RequestedPriorArtifactId = priorArtifactId is { Length: > DigestLength } ? "[invalid digest]" : priorArtifactId,
                 BaselineP95Ticks = observed.Measurement.Timing.P95.Ticks, _policy.MaximumP95RegressionRatio,
                 _policy.ConsecutiveBreaches, _policy.MonitoringSamples

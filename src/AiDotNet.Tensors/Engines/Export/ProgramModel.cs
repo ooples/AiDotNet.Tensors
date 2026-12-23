@@ -189,34 +189,157 @@ public sealed class ProgramNode
     /// <inheritdoc/>
     public override string ToString()
     {
-        var outs = Outputs.Count == 0 ? "" : string.Join(", ", Outputs.Select(o => "%" + o)) + " = ";
-        var targs = TypeArguments.Count == 0 ? "" : "<" + string.Join(", ", TypeArguments) + ">";
-        return outs + Op.Name + targs + "(" + string.Join(", ", Args.Select(Format)) + ")";
+        var sb = new System.Text.StringBuilder(64);
+        if (Outputs.Count > 0)
+        {
+            for (int i = 0; i < Outputs.Count; i++)
+            {
+                if (i > 0) sb.Append(", ");
+                sb.Append('%').Append(Outputs[i]);
+            }
+            sb.Append(" = ");
+        }
+        sb.Append(Op.Name);
+        if (TypeArguments.Count > 0)
+        {
+            sb.Append('<');
+            for (int i = 0; i < TypeArguments.Count; i++)
+            {
+                if (i > 0) sb.Append(", ");
+                sb.Append(TypeArguments[i]);
+            }
+            sb.Append('>');
+        }
+        sb.Append('(');
+        for (int i = 0; i < Args.Count; i++)
+        {
+            if (i > 0) sb.Append(", ");
+            AppendArg(sb, Args[i]);
+        }
+        sb.Append(')');
+        return sb.ToString();
     }
 
-    private static string Format(ProgramArg a) => a.Name + ": " + a.Kind switch
+    private static void AppendArg(System.Text.StringBuilder sb, ProgramArg a)
     {
-        ProgramArgKind.Value => "%" + a.Values[0],
-        ProgramArgKind.ValueList => "[" + string.Join(", ", a.Values.Select(v => "%" + v)) + "]",
-        ProgramArgKind.Null => "null",
-        ProgramArgKind.Out => "out",
-        ProgramArgKind.Symbolic => a.SymbolicIsArray ? "[" + string.Join(", ", a.Symbolic!) + "]" : a.Symbolic![0].ToString(),
-        _ => FormatLiteral(a.Literal),
-    };
+        sb.Append(a.Name).Append(": ");
+        switch (a.Kind)
+        {
+            case ProgramArgKind.Value:
+                sb.Append('%').Append(a.Values[0]);
+                break;
+            case ProgramArgKind.ValueList:
+                sb.Append('[');
+                for (int i = 0; i < a.Values.Count; i++)
+                {
+                    if (i > 0) sb.Append(", ");
+                    sb.Append('%').Append(a.Values[i]);
+                }
+                sb.Append(']');
+                break;
+            case ProgramArgKind.Null:
+                sb.Append("null");
+                break;
+            case ProgramArgKind.Out:
+                sb.Append("out");
+                break;
+            case ProgramArgKind.Symbolic:
+                var sym = a.Symbolic;
+                if (sym is not null)
+                {
+                    if (a.SymbolicIsArray)
+                    {
+                        sb.Append('[');
+                        for (int i = 0; i < sym.Count; i++)
+                        {
+                            if (i > 0) sb.Append(", ");
+                            sb.Append(sym[i].ToString());
+                        }
+                        sb.Append(']');
+                    }
+                    else
+                    {
+                        sb.Append(sym[0].ToString());
+                    }
+                }
+                break;
+            default:
+                AppendLiteral(sb, a.Literal);
+                break;
+        }
+    }
 
-    internal static string FormatLiteral(object? v) => v switch
+    internal static string FormatLiteral(object? v)
     {
-        null => "null",
-        string s => "\"" + s + "\"",
-        bool b => b ? "true" : "false",
-        double d => d.ToString("R", CultureInfo.InvariantCulture),
-        float f => f.ToString("R", CultureInfo.InvariantCulture) + "f",
-        long l => l.ToString(CultureInfo.InvariantCulture) + "L",
-        EnumLiteral e => e.ToString(),
-        Array arr => "[" + string.Join(", ", arr.Cast<object?>().Select(FormatLiteral)) + "]",
-        IFormattable f => f.ToString(null, CultureInfo.InvariantCulture),
-        _ => v.ToString() ?? "",
-    };
+        if (v is null) return "null";
+        if (v is string s) return "\"" + s + "\"";
+        if (v is bool b) return b ? "true" : "false";
+        if (v is double d) return d.ToString("R", CultureInfo.InvariantCulture);
+        if (v is float f) return f.ToString("R", CultureInfo.InvariantCulture) + "f";
+        if (v is long l) return l.ToString(CultureInfo.InvariantCulture) + "L";
+        if (v is EnumLiteral e) return e.ToString();
+        if (v is Array arr)
+        {
+            var sb = new System.Text.StringBuilder(arr.Length * 6 + 2);
+            AppendArrayLiteral(sb, arr);
+            return sb.ToString();
+        }
+        if (v is IFormattable formattable) return formattable.ToString(null, CultureInfo.InvariantCulture);
+        return v.ToString() ?? "";
+    }
+
+    private static void AppendLiteral(System.Text.StringBuilder sb, object? v)
+    {
+        if (v is null) { sb.Append("null"); return; }
+        if (v is string s) { sb.Append('"').Append(s).Append('"'); return; }
+        if (v is bool b) { sb.Append(b ? "true" : "false"); return; }
+        if (v is double d) { sb.Append(d.ToString("R", CultureInfo.InvariantCulture)); return; }
+        if (v is float f) { sb.Append(f.ToString("R", CultureInfo.InvariantCulture)).Append('f'); return; }
+        if (v is long l) { sb.Append(l.ToString(CultureInfo.InvariantCulture)).Append('L'); return; }
+        if (v is EnumLiteral e) { sb.Append('.').Append(e.Member); return; }
+        if (v is Array arr) { AppendArrayLiteral(sb, arr); return; }
+        if (v is IFormattable formattable) { sb.Append(formattable.ToString(null, CultureInfo.InvariantCulture)); return; }
+        sb.Append(v.ToString() ?? "");
+    }
+
+    private static void AppendArrayLiteral(System.Text.StringBuilder sb, Array arr)
+    {
+        sb.Append('[');
+        if (arr is int[] intArr)
+        {
+            for (int i = 0; i < intArr.Length; i++)
+            {
+                if (i > 0) sb.Append(", ");
+                sb.Append(intArr[i].ToString(CultureInfo.InvariantCulture));
+            }
+        }
+        else if (arr is float[] floatArr)
+        {
+            for (int i = 0; i < floatArr.Length; i++)
+            {
+                if (i > 0) sb.Append(", ");
+                sb.Append(floatArr[i].ToString("R", CultureInfo.InvariantCulture)).Append('f');
+            }
+        }
+        else if (arr is double[] dblArr)
+        {
+            for (int i = 0; i < dblArr.Length; i++)
+            {
+                if (i > 0) sb.Append(", ");
+                sb.Append(dblArr[i].ToString("R", CultureInfo.InvariantCulture));
+            }
+        }
+        else
+        {
+            int len = arr.Length;
+            for (int i = 0; i < len; i++)
+            {
+                if (i > 0) sb.Append(", ");
+                AppendLiteral(sb, arr.GetValue(i));
+            }
+        }
+        sb.Append(']');
+    }
 }
 
 /// <summary>An enum argument stored by member name, so a saved program never names a type to load.</summary>

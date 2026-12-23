@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 
@@ -163,12 +164,31 @@ public sealed class KernelTuningPairedEvidence
             throw new ArgumentOutOfRangeException(nameof(calibratedNoiseRatio));
 
         _samples = Array.AsReadOnly(copy);
-        CandidateTiming = KernelTimingStatistics.FromSamples(copy.Select(item => item.Candidate));
-        IncumbentTiming = KernelTimingStatistics.FromSamples(copy.Select(item => item.Incumbent));
-        double[] speedups = copy.Select(item => item.Speedup).OrderBy(value => value).ToArray();
-        MedianSpeedup = Median(speedups);
-        int lowerIndex = Math.Max(0, (int)Math.Floor(speedups.Length * 0.05d));
-        LowerSpeedupBound = speedups[lowerIndex];
+        int n = copy.Length;
+        TimeSpan[] candBuf = new TimeSpan[n];
+        TimeSpan[] incBuf = new TimeSpan[n];
+        double[] speedups = ArrayPool<double>.Shared.Rent(n);
+        try
+        {
+            for (int i = 0; i < n; i++)
+            {
+                candBuf[i] = copy[i].Candidate;
+                incBuf[i] = copy[i].Incumbent;
+                speedups[i] = copy[i].Speedup;
+            }
+            CandidateTiming = KernelTimingStatistics.FromSamples(candBuf);
+            IncumbentTiming = KernelTimingStatistics.FromSamples(incBuf);
+            Array.Sort(speedups, 0, n);
+            MedianSpeedup = (n & 1) == 0
+                ? (speedups[n / 2 - 1] + speedups[n / 2]) / 2d
+                : speedups[n / 2];
+            int lowerIndex = Math.Max(0, (int)Math.Floor(n * 0.05d));
+            LowerSpeedupBound = speedups[lowerIndex];
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(speedups);
+        }
         CalibratedNoiseRatio = calibratedNoiseRatio;
     }
 
@@ -190,15 +210,36 @@ public sealed class KernelTuningPairedEvidence
     internal static double SymmetricNoiseRatio(IEnumerable<KernelTuningPairedSample> controlSamples)
     {
         if (controlSamples is null) throw new ArgumentNullException(nameof(controlSamples));
-        double[] deviations = controlSamples
-            .Select(item => Math.Max(item.Speedup, 1d / item.Speedup))
-            .OrderBy(value => value)
-            .ToArray();
-        if (deviations.Length < MinimumSampleCount)
-            throw new ArgumentException(
-                $"At least {MinimumSampleCount} paired control samples are required.", nameof(controlSamples));
-        int p95Index = Math.Max(0, (int)Math.Ceiling(deviations.Length * 0.95d) - 1);
-        return deviations[p95Index];
+        int count = controlSamples is ICollection<KernelTuningPairedSample> col ? col.Count
+            : controlSamples is IReadOnlyCollection<KernelTuningPairedSample> rcol ? rcol.Count
+            : -1;
+        double[] buf = ArrayPool<double>.Shared.Rent(count > 0 ? count : 16);
+        int n = 0;
+        try
+        {
+            foreach (var item in controlSamples)
+            {
+                if (n == buf.Length)
+                {
+                    double[] next = ArrayPool<double>.Shared.Rent(buf.Length * 2);
+                    Array.Copy(buf, next, n);
+                    ArrayPool<double>.Shared.Return(buf);
+                    buf = next;
+                }
+                double sp = item.Speedup;
+                buf[n++] = Math.Max(sp, 1d / sp);
+            }
+            if (n < MinimumSampleCount)
+                throw new ArgumentException(
+                    $"At least {MinimumSampleCount} paired control samples are required.", nameof(controlSamples));
+            Array.Sort(buf, 0, n);
+            int p95Index = Math.Max(0, (int)Math.Ceiling(n * 0.95d) - 1);
+            return buf[p95Index];
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(buf);
+        }
     }
 
     private static double Median(IReadOnlyList<double> sorted) => sorted.Count % 2 == 0

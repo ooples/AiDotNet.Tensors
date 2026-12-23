@@ -107,6 +107,17 @@ public class RecordingGpuBackend : DelegatingGpuBackend, ISparseRoutingBackend
     /// <summary>
     /// Records a kernel operation or executes it immediately based on recording state.
     /// </summary>
+    private Tensor<float>[] WrapBuffers(IGpuBuffer[] buffers, GpuTensorRole role)
+    {
+        if (buffers.Length == 0) return Array.Empty<Tensor<float>>();
+        var result = new Tensor<float>[buffers.Length];
+        for (int i = 0; i < buffers.Length; i++)
+        {
+            result[i] = CreateTensorWrapper(buffers[i], role);
+        }
+        return result;
+    }
+
     private void RecordOrExecute(
         KernelType kernelType,
         IGpuBuffer[] inputs,
@@ -116,8 +127,8 @@ public class RecordingGpuBackend : DelegatingGpuBackend, ISparseRoutingBackend
     {
         if (_isRecording && _graphBuilder != null)
         {
-            var inputTensors = inputs.Select(b => CreateTensorWrapper(b, GpuTensorRole.Input)).ToArray();
-            var outputTensors = outputs.Select(b => CreateTensorWrapper(b, GpuTensorRole.Output)).ToArray();
+            var inputTensors = WrapBuffers(inputs, GpuTensorRole.Input);
+            var outputTensors = WrapBuffers(outputs, GpuTensorRole.Output);
 
             // Capture the action to execute later
             Action<IDirectGpuBackend, IGpuStream?> deferredAction = (backend, stream) => executeAction();
@@ -207,7 +218,12 @@ public class RecordingGpuBackend : DelegatingGpuBackend, ISparseRoutingBackend
         {
             var output = Inner.AllocateBuffer(M * N);
 
-            var inputTensors = new[] { A, B, bias }.Select(b => CreateTensorWrapper(b, GpuTensorRole.Input)).ToArray();
+            var inputTensors = new[]
+            {
+                CreateTensorWrapper(A, GpuTensorRole.Input),
+                CreateTensorWrapper(B, GpuTensorRole.Input),
+                CreateTensorWrapper(bias, GpuTensorRole.Input)
+            };
             var outputTensor = CreateTensorWrapper(output, GpuTensorRole.Output);
 
             Action<IDirectGpuBackend, IGpuStream?> action = (backend, stream) =>
@@ -236,7 +252,12 @@ public class RecordingGpuBackend : DelegatingGpuBackend, ISparseRoutingBackend
         {
             var output = Inner.AllocateBuffer(M * N);
 
-            var inputTensors = new[] { A, B, bias }.Select(b => CreateTensorWrapper(b, GpuTensorRole.Input)).ToArray();
+            var inputTensors = new[]
+            {
+                CreateTensorWrapper(A, GpuTensorRole.Input),
+                CreateTensorWrapper(B, GpuTensorRole.Input),
+                CreateTensorWrapper(bias, GpuTensorRole.Input)
+            };
             var outputTensor = CreateTensorWrapper(output, GpuTensorRole.Output);
 
             Action<IDirectGpuBackend, IGpuStream?> action = (backend, stream) =>
@@ -265,7 +286,12 @@ public class RecordingGpuBackend : DelegatingGpuBackend, ISparseRoutingBackend
         {
             var output = Inner.AllocateBuffer(M * N);
 
-            var inputTensors = new[] { A, B, bias }.Select(b => CreateTensorWrapper(b, GpuTensorRole.Input)).ToArray();
+            var inputTensors = new[]
+            {
+                CreateTensorWrapper(A, GpuTensorRole.Input),
+                CreateTensorWrapper(B, GpuTensorRole.Input),
+                CreateTensorWrapper(bias, GpuTensorRole.Input)
+            };
             var outputTensor = CreateTensorWrapper(output, GpuTensorRole.Output);
 
             Action<IDirectGpuBackend, IGpuStream?> action = (backend, stream) =>
@@ -294,7 +320,12 @@ public class RecordingGpuBackend : DelegatingGpuBackend, ISparseRoutingBackend
         {
             var output = Inner.AllocateBuffer(M * N);
 
-            var inputTensors = new[] { A, B, bias }.Select(b => CreateTensorWrapper(b, GpuTensorRole.Input)).ToArray();
+            var inputTensors = new[]
+            {
+                CreateTensorWrapper(A, GpuTensorRole.Input),
+                CreateTensorWrapper(B, GpuTensorRole.Input),
+                CreateTensorWrapper(bias, GpuTensorRole.Input)
+            };
             var outputTensor = CreateTensorWrapper(output, GpuTensorRole.Output);
 
             Action<IDirectGpuBackend, IGpuStream?> action = (backend, stream) =>
@@ -323,7 +354,12 @@ public class RecordingGpuBackend : DelegatingGpuBackend, ISparseRoutingBackend
         {
             var output = Inner.AllocateBuffer(M * N);
 
-            var inputTensors = new[] { A, B, bias }.Select(b => CreateTensorWrapper(b, GpuTensorRole.Input)).ToArray();
+            var inputTensors = new[]
+            {
+                CreateTensorWrapper(A, GpuTensorRole.Input),
+                CreateTensorWrapper(B, GpuTensorRole.Input),
+                CreateTensorWrapper(bias, GpuTensorRole.Input)
+            };
             var outputTensor = CreateTensorWrapper(output, GpuTensorRole.Output);
 
             Action<IDirectGpuBackend, IGpuStream?> action = (backend, stream) =>

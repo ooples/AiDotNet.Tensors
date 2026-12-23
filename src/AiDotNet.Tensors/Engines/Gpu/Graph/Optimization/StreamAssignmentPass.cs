@@ -60,15 +60,11 @@ public sealed class StreamAssignmentPass : IGraphOptimizationPass
 
     private static Dictionary<int, int> ComputeNodeLevels(List<ExecutionNode> nodes)
     {
-        var levels = new Dictionary<int, int>();
-
-        // Compute topological order with cycle detection using three-color DFS
-        // - Not visited: node not in visiting or visited
-        // - Visiting (gray): node is in visiting set (currently on recursion stack)
-        // - Visited (black): node is in visited set (fully processed)
+        int n = nodes.Count;
+        var levels = new Dictionary<int, int>(n);
         var visiting = new HashSet<int>();
         var visited = new HashSet<int>();
-        var order = new List<ExecutionNode>();
+        var order = new List<ExecutionNode>(n);
 
         bool Visit(ExecutionNode node)
         {
@@ -170,112 +166,120 @@ public sealed class StreamAssignmentPass : IGraphOptimizationPass
         List<ExecutionNode> nodes,
         Dictionary<int, int> nodeLevels)
     {
-        var result = new List<ExecutionNode>();
-
-        // Get unique streams (excluding null)
-        var uniqueStreams = nodes
-            .Select(n => n.AssignedStream)
-            .Where(s => s != null)
-            .Distinct()
-            .ToList();
-
-        if (uniqueStreams.Count <= 1)
+        // Fast check: if <= 1 distinct non-null stream, no explicit sync needed
+        IGpuStream? firstStream = null;
+        bool hasMultipleStreams = false;
+        for (int i = 0; i < nodes.Count; i++)
         {
-            // Single stream (or all null), no explicit sync needed
+            var s = nodes[i].AssignedStream;
+            if (s == null) continue;
+            if (firstStream == null) firstStream = s;
+            else if (!ReferenceEquals(firstStream, s) && !firstStream.Equals(s))
+            {
+                hasMultipleStreams = true;
+                break;
+            }
+        }
+
+        if (!hasMultipleStreams)
+        {
             return nodes;
         }
 
-        // Group nodes by level
-        var levelGroups = nodes
-            .GroupBy(n => nodeLevels.TryGetValue(n.NodeId, out var l) ? l : 0)
-            .OrderBy(g => g.Key)
-            .ToList();
-
-        // Track which streams have been used at each level for sync point insertion
-        var lastLevelWithActivity = new Dictionary<IGpuStream, int>();
-
-        foreach (var levelGroup in levelGroups)
+        int maxLevel = 0;
+        for (int i = 0; i < nodes.Count; i++)
         {
-            int currentLevel = levelGroup.Key;
-            var levelNodes = levelGroup.ToList();
+            if (nodeLevels.TryGetValue(nodes[i].NodeId, out var l) && l > maxLevel)
+                maxLevel = l;
+        }
 
-            // Collect all cross-stream dependencies for this level
-            var crossStreamSyncNeeded = new Dictionary<IGpuStream, HashSet<IGpuStream>>();
-
-            foreach (var node in levelNodes)
+        var buckets = new List<ExecutionNode>?[maxLevel + 1];
+        for (int i = 0; i < nodes.Count; i++)
+        {
+            var node = nodes[i];
+            int l = nodeLevels.TryGetValue(node.NodeId, out var lv) ? lv : 0;
+            var bucket = buckets[l];
+            if (bucket == null)
             {
-                if (node.AssignedStream == null)
+                bucket = new List<ExecutionNode>();
+                buckets[l] = bucket;
+            }
+            bucket.Add(node);
+        }
+
+        var result = new List<ExecutionNode>(nodes.Count + 8);
+        var lastNodeOnStream = new Dictionary<IGpuStream, ExecutionNode>();
+        var crossStreamSyncNeeded = new Dictionary<IGpuStream, HashSet<IGpuStream>>();
+
+        for (int level = 0; level <= maxLevel; level++)
+        {
+            var levelNodes = buckets[level];
+            if (levelNodes == null || levelNodes.Count == 0) continue;
+
+            crossStreamSyncNeeded.Clear();
+
+            for (int i = 0; i < levelNodes.Count; i++)
+            {
+                var node = levelNodes[i];
+                var nodeStream = node.AssignedStream;
+                if (nodeStream == null) continue;
+
+                var deps = node.Dependencies;
+                for (int d = 0; d < deps.Count; d++)
                 {
-                    continue;
-                }
-
-                // Find dependencies on other streams
-                var crossStreamDeps = node.Dependencies
-                    .Where(d => d.AssignedStream != null &&
-                                d.AssignedStream != node.AssignedStream)
-                    .ToList();
-
-                if (crossStreamDeps.Count > 0)
-                {
-                    if (!crossStreamSyncNeeded.TryGetValue(node.AssignedStream, out var waitForStreams))
+                    var depStream = deps[d].AssignedStream;
+                    if (depStream != null && !depStream.Equals(nodeStream))
                     {
-                        waitForStreams = new HashSet<IGpuStream>();
-                        crossStreamSyncNeeded[node.AssignedStream] = waitForStreams;
-                    }
-
-                    foreach (var dep in crossStreamDeps)
-                    {
-                        if (dep.AssignedStream != null)
+                        if (!crossStreamSyncNeeded.TryGetValue(nodeStream, out var waitForStreams))
                         {
-                            waitForStreams.Add(dep.AssignedStream);
+                            waitForStreams = new HashSet<IGpuStream>();
+                            crossStreamSyncNeeded[nodeStream] = waitForStreams;
                         }
+                        waitForStreams.Add(depStream);
                     }
                 }
             }
 
-            // Insert barrier nodes for cross-stream synchronization before the level's nodes
             foreach (var kvp in crossStreamSyncNeeded)
             {
                 IGpuStream targetStream = kvp.Key;
-                var streamsToWaitFor = kvp.Value.ToList();
+                var streamsSet = kvp.Value;
+                if (streamsSet.Count == 0) continue;
 
-                if (streamsToWaitFor.Count > 0)
+                var streamsToWaitFor = new List<IGpuStream>(streamsSet.Count);
+                foreach (var s in streamsSet) streamsToWaitFor.Add(s);
+
+                var barrier = new BarrierNode(streamsToWaitFor);
+                barrier.AssignedStream = targetStream;
+
+                for (int sIdx = 0; sIdx < streamsToWaitFor.Count; sIdx++)
                 {
-                    // Create a barrier node that synchronizes the required streams
-                    var barrier = new BarrierNode(streamsToWaitFor);
-                    barrier.AssignedStream = targetStream;
-
-                    // Add dependencies on the last nodes from the source streams
-                    foreach (var srcStream in streamsToWaitFor)
+                    if (lastNodeOnStream.TryGetValue(streamsToWaitFor[sIdx], out var lastNode))
                     {
-                        var lastNodeOnStream = result
-                            .LastOrDefault(n => n.AssignedStream == srcStream);
-
-                        if (lastNodeOnStream != null)
-                        {
-                            barrier.AddDependency(lastNodeOnStream);
-                        }
+                        barrier.AddDependency(lastNode);
                     }
+                }
 
-                    result.Add(barrier);
+                result.Add(barrier);
+                lastNodeOnStream[targetStream] = barrier;
 
-                    // Make nodes on this stream at this level depend on the barrier
-                    foreach (var node in levelNodes.Where(n => n.AssignedStream == targetStream))
+                for (int i = 0; i < levelNodes.Count; i++)
+                {
+                    var node = levelNodes[i];
+                    if (node.AssignedStream != null && node.AssignedStream.Equals(targetStream))
                     {
                         node.AddDependency(barrier);
                     }
                 }
             }
 
-            // Add all nodes for this level
-            foreach (var node in levelNodes)
+            for (int i = 0; i < levelNodes.Count; i++)
             {
+                var node = levelNodes[i];
                 result.Add(node);
-
-                // Track stream activity
                 if (node.AssignedStream != null)
                 {
-                    lastLevelWithActivity[node.AssignedStream] = currentLevel;
+                    lastNodeOnStream[node.AssignedStream] = node;
                 }
             }
         }

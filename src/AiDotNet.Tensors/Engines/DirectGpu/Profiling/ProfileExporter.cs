@@ -12,6 +12,20 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.Profiling;
 /// </summary>
 public static class ProfileExporter
 {
+    private static readonly JsonSerializerOptions s_jsonIndented = new JsonSerializerOptions
+    {
+        WriteIndented = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    private static readonly JsonSerializerOptions s_jsonCompact = new JsonSerializerOptions
+    {
+        WriteIndented = false,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
     /// <summary>
     /// Exports a ProfileResult to JSON format.
     /// </summary>
@@ -20,14 +34,7 @@ public static class ProfileExporter
     /// <returns>JSON string representation.</returns>
     public static string ToJson(ProfileResult result, bool indented = true)
     {
-        var options = new JsonSerializerOptions
-        {
-            WriteIndented = indented,
-            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-            Converters = { new JsonStringEnumConverter() }
-        };
-
-        return JsonSerializer.Serialize(result, options);
+        return JsonSerializer.Serialize(result, indented ? s_jsonIndented : s_jsonCompact);
     }
 
     /// <summary>
@@ -50,7 +57,8 @@ public static class ProfileExporter
     /// <returns>CSV string representation.</returns>
     public static string ToCsv(ProfileResult result, bool includeHeader = true)
     {
-        var sb = new StringBuilder();
+        var entries = result.Entries;
+        var sb = new StringBuilder(entries.Count * 128 + (includeHeader ? 200 : 16));
 
         if (includeHeader)
         {
@@ -60,30 +68,35 @@ public static class ProfileExporter
                           "OccupancyPct,LimitingFactor");
         }
 
-        foreach (var entry in result.Entries)
+        var inv = CultureInfo.InvariantCulture;
+        for (int i = 0; i < entries.Count; i++)
         {
-            var fields = new string[]
+            var entry = entries[i];
+            sb.Append(entry.M.ToString(inv)).Append(',');
+            sb.Append(entry.N.ToString(inv)).Append(',');
+            sb.Append(entry.K.ToString(inv)).Append(',');
+            sb.Append(entry.Gflops.ToString("F2", inv)).Append(',');
+            sb.Append(entry.EfficiencyPercent.ToString("F2", inv)).Append(',');
+            sb.Append(entry.MemoryBandwidthGBs.ToString("F2", inv)).Append(',');
+            sb.Append(entry.ArithmeticIntensity.ToString("F4", inv)).Append(',');
+            sb.Append(entry.RooflineLimitGflops.ToString("F2", inv)).Append(',');
+            sb.Append(entry.QueueTimeUs.ToString("F2", inv)).Append(',');
+            sb.Append(entry.SubmitToStartUs.ToString("F2", inv)).Append(',');
+            sb.Append(entry.ExecutionTimeUs.ToString("F2", inv)).Append(',');
+            sb.Append(entry.TotalTimeUs.ToString("F2", inv)).Append(',');
+            sb.Append(entry.LaunchOverheadPercent.ToString("F2", inv)).Append(',');
+            sb.Append(entry.Bottleneck).Append(',');
+            sb.Append(entry.RecommendedAction).Append(',');
+            if (entry.Occupancy != null)
             {
-                entry.M.ToString(CultureInfo.InvariantCulture),
-                entry.N.ToString(CultureInfo.InvariantCulture),
-                entry.K.ToString(CultureInfo.InvariantCulture),
-                entry.Gflops.ToString("F2", CultureInfo.InvariantCulture),
-                entry.EfficiencyPercent.ToString("F2", CultureInfo.InvariantCulture),
-                entry.MemoryBandwidthGBs.ToString("F2", CultureInfo.InvariantCulture),
-                entry.ArithmeticIntensity.ToString("F4", CultureInfo.InvariantCulture),
-                entry.RooflineLimitGflops.ToString("F2", CultureInfo.InvariantCulture),
-                entry.QueueTimeUs.ToString("F2", CultureInfo.InvariantCulture),
-                entry.SubmitToStartUs.ToString("F2", CultureInfo.InvariantCulture),
-                entry.ExecutionTimeUs.ToString("F2", CultureInfo.InvariantCulture),
-                entry.TotalTimeUs.ToString("F2", CultureInfo.InvariantCulture),
-                entry.LaunchOverheadPercent.ToString("F2", CultureInfo.InvariantCulture),
-                entry.Bottleneck.ToString(),
-                entry.RecommendedAction.ToString(),
-                entry.Occupancy?.TheoreticalOccupancy.ToString("F1", CultureInfo.InvariantCulture) ?? "",
-                entry.Occupancy?.LimitingFactor.ToString() ?? ""
-            };
-
-            sb.AppendLine(string.Join(",", fields));
+                sb.Append(entry.Occupancy.TheoreticalOccupancy.ToString("F1", inv)).Append(',');
+                sb.Append(entry.Occupancy.LimitingFactor);
+            }
+            else
+            {
+                sb.Append(',');
+            }
+            sb.AppendLine();
         }
 
         return sb.ToString();
@@ -141,8 +154,11 @@ public static class ProfileExporter
         sb.AppendLine("| Size | GFLOPS | Efficiency | BW (GB/s) | AI (F/B) | Bottleneck | Action |");
         sb.AppendLine("|------|--------|------------|-----------|----------|------------|--------|");
 
-        foreach (var entry in result.Entries.OrderBy(e => e.M * e.N * e.K))
+        var sortedEntries = result.Entries.ToArray();
+        Array.Sort(sortedEntries, static (a, b) => ((long)a.M * a.N * a.K).CompareTo((long)b.M * b.N * b.K));
+        for (int i = 0; i < sortedEntries.Length; i++)
         {
+            var entry = sortedEntries[i];
             string sizeStr = entry.M == entry.N && entry.N == entry.K
                 ? entry.M.ToString()
                 : $"{entry.M}x{entry.N}x{entry.K}";
@@ -157,12 +173,24 @@ public static class ProfileExporter
         sb.AppendLine();
 
         var groups = result.GetBottleneckGroups();
-        foreach (var group in groups.OrderByDescending(g => g.Value.Count))
+        var sortedGroups = new KeyValuePair<BottleneckType, List<GemmProfileEntry>>[groups.Count];
+        int gIdx = 0;
+        foreach (var kv in groups) sortedGroups[gIdx++] = kv;
+        Array.Sort(sortedGroups, static (a, b) => b.Value.Count.CompareTo(a.Value.Count));
+        for (int g = 0; g < sortedGroups.Length; g++)
         {
-            sb.AppendLine($"### {group.Key}");
+            var group = sortedGroups[g];
+            sb.Append("### ").AppendLine(group.Key.ToString());
             sb.AppendLine();
-            sb.AppendLine($"- **Count**: {group.Value.Count} sizes");
-            sb.AppendLine($"- **Sizes**: {string.Join(", ", group.Value.Select(e => e.M.ToString()))}");
+            sb.Append("- **Count**: ").Append(group.Value.Count).AppendLine(" sizes");
+            sb.Append("- **Sizes**: ");
+            var list = group.Value;
+            for (int j = 0; j < list.Count; j++)
+            {
+                if (j > 0) sb.Append(", ");
+                sb.Append(list[j].M);
+            }
+            sb.AppendLine();
             sb.AppendLine();
         }
 
@@ -234,29 +262,96 @@ public static class ProfileExporter
         sb.AppendLine($"Best: {result.BestGflops:F0} GFLOPS ({result.BestEfficiencyPercent:F1}%)");
         sb.AppendLine();
 
-        // Show size categories
-        var smallSizes = result.Entries.Where(e => e.M <= 512).ToList();
-        var mediumSizes = result.Entries.Where(e => e.M > 512 && e.M <= 2048).ToList();
-        var largeSizes = result.Entries.Where(e => e.M > 2048).ToList();
-
-        if (smallSizes.Count > 0)
+        // Show size categories in a single pass without intermediate lists or GroupBy allocations
+        var entries = result.Entries;
+        int smallCount = 0, medCount = 0, largeCount = 0;
+        double smallGflops = 0, medGflops = 0, largeGflops = 0;
+        const int BottleneckSlots = 6;
+        Span<int> smallCounts = stackalloc int[BottleneckSlots];
+        Span<int> medCounts = stackalloc int[BottleneckSlots];
+        Span<int> largeCounts = stackalloc int[BottleneckSlots];
+        Span<int> smallFirst = stackalloc int[BottleneckSlots];
+        Span<int> medFirst = stackalloc int[BottleneckSlots];
+        Span<int> largeFirst = stackalloc int[BottleneckSlots];
+        for (int b = 0; b < BottleneckSlots; b++)
         {
-            sb.AppendLine($"Small (<=512): {smallSizes.Average(e => e.Gflops):F0} avg GFLOPS, " +
-                          $"typical: {smallSizes.GroupBy(e => e.Bottleneck).OrderByDescending(g => g.Count()).First().Key}");
+            smallFirst[b] = -1;
+            medFirst[b] = -1;
+            largeFirst[b] = -1;
         }
 
-        if (mediumSizes.Count > 0)
+        for (int i = 0; i < entries.Count; i++)
         {
-            sb.AppendLine($"Medium (513-2048): {mediumSizes.Average(e => e.Gflops):F0} avg GFLOPS, " +
-                          $"typical: {mediumSizes.GroupBy(e => e.Bottleneck).OrderByDescending(g => g.Count()).First().Key}");
+            var e = entries[i];
+            int bi = (int)e.Bottleneck;
+            if (e.M <= 512)
+            {
+                smallCount++;
+                smallGflops += e.Gflops;
+                if ((uint)bi < BottleneckSlots)
+                {
+                    if (smallFirst[bi] < 0) smallFirst[bi] = i;
+                    smallCounts[bi]++;
+                }
+            }
+            else if (e.M <= 2048)
+            {
+                medCount++;
+                medGflops += e.Gflops;
+                if ((uint)bi < BottleneckSlots)
+                {
+                    if (medFirst[bi] < 0) medFirst[bi] = i;
+                    medCounts[bi]++;
+                }
+            }
+            else
+            {
+                largeCount++;
+                largeGflops += e.Gflops;
+                if ((uint)bi < BottleneckSlots)
+                {
+                    if (largeFirst[bi] < 0) largeFirst[bi] = i;
+                    largeCounts[bi]++;
+                }
+            }
         }
 
-        if (largeSizes.Count > 0)
+        if (smallCount > 0)
         {
-            sb.AppendLine($"Large (>2048): {largeSizes.Average(e => e.Gflops):F0} avg GFLOPS, " +
-                          $"typical: {largeSizes.GroupBy(e => e.Bottleneck).OrderByDescending(g => g.Count()).First().Key}");
+            sb.AppendLine($"Small (<=512): {smallGflops / smallCount:F0} avg GFLOPS, " +
+                          $"typical: {MostFrequentBottleneck(smallCounts, smallFirst)}");
+        }
+
+        if (medCount > 0)
+        {
+            sb.AppendLine($"Medium (513-2048): {medGflops / medCount:F0} avg GFLOPS, " +
+                          $"typical: {MostFrequentBottleneck(medCounts, medFirst)}");
+        }
+
+        if (largeCount > 0)
+        {
+            sb.AppendLine($"Large (>2048): {largeGflops / largeCount:F0} avg GFLOPS, " +
+                          $"typical: {MostFrequentBottleneck(largeCounts, largeFirst)}");
         }
 
         return sb.ToString();
+    }
+
+    private static BottleneckType MostFrequentBottleneck(ReadOnlySpan<int> counts, ReadOnlySpan<int> firstSeen)
+    {
+        int bestIdx = 0;
+        int bestCount = -1;
+        int bestOrder = int.MaxValue;
+        for (int i = 0; i < counts.Length; i++)
+        {
+            int c = counts[i];
+            if (c > bestCount || (c == bestCount && c > 0 && firstSeen[i] < bestOrder))
+            {
+                bestCount = c;
+                bestIdx = i;
+                bestOrder = firstSeen[i];
+            }
+        }
+        return (BottleneckType)bestIdx;
     }
 }

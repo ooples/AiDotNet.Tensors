@@ -18,16 +18,25 @@ internal static partial class BackwardFunctions<T>
     internal static Tensor<T> ArgmaxScatterRecorded(Tensor<T> gradOutput, int[] inputShape, int[] argmax)
     {
         int inputLength = 1;
-        foreach (int d in inputShape) inputLength *= d;
-        var to = new List<int>(argmax.Length);
-        var from = new List<int>(argmax.Length);
+        for (int i = 0; i < inputShape.Length; i++) inputLength *= inputShape[i];
+        int count = 0;
         for (int i = 0; i < argmax.Length; i++)
         {
-            if (argmax[i] < 0 || argmax[i] >= inputLength) continue;
-            to.Add(argmax[i]);
-            from.Add(i);
+            int idx = argmax[i];
+            if ((uint)idx < (uint)inputLength) count++;
         }
-        return SparseMap(gradOutput, (int[])inputShape.Clone(), to.ToArray(), from.ToArray(), null);
+        var to = new int[count];
+        var from = new int[count];
+        int pos = 0;
+        for (int i = 0; i < argmax.Length; i++)
+        {
+            int idx = argmax[i];
+            if ((uint)idx >= (uint)inputLength) continue;
+            to[pos] = idx;
+            from[pos] = i;
+            pos++;
+        }
+        return SparseMap(gradOutput, (int[])inputShape.Clone(), to, from, null);
     }
 
     /// <summary>
@@ -46,19 +55,27 @@ internal static partial class BackwardFunctions<T>
     /// <summary>Gathers rows of a [rows, cols]-major tensor: out[i, c] = x[index[i], c], 0 for an invalid index.</summary>
     private static Tensor<T> GatherRowsRecorded(Tensor<T> x, int rows, int cols, int[] index, int[] outputShape, int rowOffset = 0)
     {
-        var to = new List<int>(index.Length * cols);
-        var from = new List<int>(index.Length * cols);
+        int validRows = 0;
+        for (int i = 0; i < index.Length; i++)
+            if ((uint)index[i] < (uint)rows) validRows++;
+        int total = validRows * cols;
+        var to = new int[total];
+        var from = new int[total];
+        int pos = 0;
         for (int i = 0; i < index.Length; i++)
         {
             int n = index[i];
-            if (n < 0 || n >= rows) continue;
+            if ((uint)n >= (uint)rows) continue;
+            int toBase = i * cols;
+            int fromBase = (rowOffset + n) * cols;
             for (int c = 0; c < cols; c++)
             {
-                to.Add(i * cols + c);
-                from.Add((rowOffset + n) * cols + c);
+                to[pos] = toBase + c;
+                from[pos] = fromBase + c;
+                pos++;
             }
         }
-        return SparseMap(x, outputShape, to.ToArray(), from.ToArray(), null);
+        return SparseMap(x, outputShape, to, from, null);
     }
 
     /// <summary>x·Wᵀ + b over [rows, in]·[out, in] with b [out], as recorded ops.</summary>
@@ -74,20 +91,27 @@ internal static partial class BackwardFunctions<T>
         Tensor<T> weights, Tensor<T> bias)
     {
         int vertices = vertexFeatures._shape[0], channels = vertexFeatures._shape[1];
-        var to = new List<int>();
-        var from = new List<int>();
-        for (int v = 0; v < vertices; v++)
-            for (int s = 0; s < spiralLength; s++)
+        int valid = 0;
+        int totalSlots = vertices * spiralLength;
+        for (int slot = 0; slot < totalSlots; slot++)
+            if ((uint)spiralIndices[slot] < (uint)vertices) valid++;
+        var to = new int[valid * channels];
+        var from = new int[valid * channels];
+        int pos = 0;
+        for (int slot = 0; slot < totalSlots; slot++)
+        {
+            int n = spiralIndices[slot];
+            if ((uint)n >= (uint)vertices) continue;
+            int toBase = slot * channels;
+            int fromBase = n * channels;
+            for (int c = 0; c < channels; c++)
             {
-                int n = spiralIndices[v * spiralLength + s];
-                if (n < 0 || n >= vertices) continue;
-                for (int c = 0; c < channels; c++)
-                {
-                    to.Add((v * spiralLength + s) * channels + c);
-                    from.Add(n * channels + c);
-                }
+                to[pos] = toBase + c;
+                from[pos] = fromBase + c;
+                pos++;
             }
-        var gathered = SparseMap(vertexFeatures, new[] { vertices, spiralLength * channels }, to.ToArray(), from.ToArray(), null);
+        }
+        var gathered = SparseMap(vertexFeatures, new[] { vertices, spiralLength * channels }, to, from, null);
         return LinearRowsRecorded(e, gathered, weights, bias);
     }
 
@@ -233,27 +257,37 @@ internal static partial class BackwardFunctions<T>
         for (int i = 0; i < shift.Length; i++) shift[i] = tgtIdx[i] >= 0 ? groupMax[tgtIdx[i]] : 0;
         var numerators = e.TensorExp(e.TensorSubtract(scores, RoIAlignPlan.FromDoubles<T>(shift, new[] { batch * edges })));
 
-        var toNode = new List<int>();
-        var fromEdge = new List<int>();
+        int validTargets = 0;
         for (int i = 0; i < tgtIdx.Length; i++)
-            if (tgtIdx[i] >= 0) { toNode.Add(tgtIdx[i]); fromEdge.Add(i); }
-        var sums = SparseMap(numerators, new[] { batch * n }, toNode.ToArray(), fromEdge.ToArray(), null);
+            if (tgtIdx[i] >= 0) validTargets++;
+        var toNode = new int[validTargets];
+        var fromEdge = new int[validTargets];
+        int edgePos = 0;
+        for (int i = 0; i < tgtIdx.Length; i++)
+            if (tgtIdx[i] >= 0) { toNode[edgePos] = tgtIdx[i]; fromEdge[edgePos] = i; edgePos++; }
+        var sums = SparseMap(numerators, new[] { batch * n }, toNode, fromEdge, null);
         // Each edge's denominator; an edge with no valid target contributes nothing, so its denominator is 1.
         var invalid = new double[batch * edges];
         for (int i = 0; i < invalid.Length; i++) invalid[i] = tgtIdx[i] >= 0 ? 0 : 1;
-        var denominators = e.TensorAdd(SparseMap(sums, new[] { batch * edges }, fromEdge.ToArray(), toNode.ToArray(), null),
+        var denominators = e.TensorAdd(SparseMap(sums, new[] { batch * edges }, fromEdge, toNode, null),
             RoIAlignPlan.FromDoubles<T>(invalid, new[] { batch * edges }));
         var weights = e.TensorDivide(numerators, denominators);
 
         var weighted = e.TensorMultiply(hs, e.TensorBroadcastTo(e.Reshape(weights, new[] { batch * edges, 1 }), rowsShape));
-        var to = new List<int>();
-        var from = new List<int>();
+        int validPairs = 0;
+        for (int i = 0; i < tgtIdx.Length; i++)
+            if (tgtIdx[i] >= 0 && srcIdx[i] >= 0) validPairs++;
+        var to = new int[validPairs * features];
+        var from = new int[validPairs * features];
+        int pairPos = 0;
         for (int i = 0; i < tgtIdx.Length; i++)
         {
             if (tgtIdx[i] < 0 || srcIdx[i] < 0) continue;
-            for (int c = 0; c < features; c++) { to.Add(tgtIdx[i] * features + c); from.Add(i * features + c); }
+            int toBase = tgtIdx[i] * features;
+            int fromBase = i * features;
+            for (int c = 0; c < features; c++) { to[pairPos] = toBase + c; from[pairPos] = fromBase + c; pairPos++; }
         }
-        return SparseMap(weighted, new[] { batch, n, features }, to.ToArray(), from.ToArray(), null);
+        return SparseMap(weighted, new[] { batch, n, features }, to, from, null);
     }
 
     /// <summary>

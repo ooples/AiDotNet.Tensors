@@ -24,9 +24,47 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.Telemetry;
 /// </remarks>
 public sealed class GpuProfileCache
 {
+    private static readonly JsonSerializerOptions s_jsonIndented = new() { WriteIndented = true };
+
+    private readonly struct ProfileCacheKey : IEquatable<ProfileCacheKey>
+    {
+        public readonly string Vendor;
+        public readonly string Model;
+        public readonly int MinDim;
+        public readonly int MaxDim;
+
+        public ProfileCacheKey(string vendor, string model, int minDim, int maxDim)
+        {
+            Vendor = vendor;
+            Model = model;
+            MinDim = minDim;
+            MaxDim = maxDim;
+        }
+
+        public bool Equals(ProfileCacheKey other)
+            => MinDim == other.MinDim
+            && MaxDim == other.MaxDim
+            && string.Equals(Vendor, other.Vendor, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(Model, other.Model, StringComparison.OrdinalIgnoreCase);
+
+        public override bool Equals(object? obj) => obj is ProfileCacheKey other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                int h = StringComparer.OrdinalIgnoreCase.GetHashCode(Vendor ?? string.Empty);
+                h = (h * 397) ^ StringComparer.OrdinalIgnoreCase.GetHashCode(Model ?? string.Empty);
+                h = (h * 397) ^ MinDim;
+                h = (h * 397) ^ MaxDim;
+                return h;
+            }
+        }
+    }
+
     private readonly string _cacheFilePath;
     private readonly object _lock = new();
-    private Dictionary<string, CachedProfile> _profiles;
+    private Dictionary<ProfileCacheKey, CachedProfile> _profiles;
     private bool _isDirty;
 
     /// <summary>
@@ -72,7 +110,7 @@ public sealed class GpuProfileCache
     {
         var directory = cacheDirectory ?? DefaultCacheDirectory;
         _cacheFilePath = Path.Combine(directory, "gpu_profiles.json");
-        _profiles = new Dictionary<string, CachedProfile>(StringComparer.OrdinalIgnoreCase);
+        _profiles = new Dictionary<ProfileCacheKey, CachedProfile>();
 
         LoadFromDisk();
     }
@@ -87,7 +125,7 @@ public sealed class GpuProfileCache
     /// <returns>The cached profile, or null if not found.</returns>
     public CachedProfile? GetProfile(string gpuVendor, string gpuModel, int minDimension, int maxDimension)
     {
-        var key = GenerateKey(gpuVendor, gpuModel, minDimension, maxDimension);
+        var key = new ProfileCacheKey(gpuVendor, gpuModel, minDimension, maxDimension);
 
         lock (_lock)
         {
@@ -123,7 +161,7 @@ public sealed class GpuProfileCache
         double gflops,
         double efficiencyPercent)
     {
-        var key = GenerateKey(gpuVendor, gpuModel, minDimension, maxDimension);
+        var key = new ProfileCacheKey(gpuVendor, gpuModel, minDimension, maxDimension);
         var profile = new CachedProfile
         {
             GpuVendor = gpuVendor,
@@ -199,16 +237,25 @@ public sealed class GpuProfileCache
 
             if (loaded is not null)
             {
+                var map = new Dictionary<ProfileCacheKey, CachedProfile>(loaded.Count);
+                foreach (var kv in loaded)
+                {
+                    var p = kv.Value;
+                    if (p is not null)
+                    {
+                        map[new ProfileCacheKey(p.GpuVendor, p.GpuModel, p.MinDimension, p.MaxDimension)] = p;
+                    }
+                }
                 lock (_lock)
                 {
-                    _profiles = loaded;
+                    _profiles = map;
                 }
             }
         }
         catch
         {
             // Ignore cache loading errors - start fresh
-            _profiles = new Dictionary<string, CachedProfile>(StringComparer.OrdinalIgnoreCase);
+            _profiles = new Dictionary<ProfileCacheKey, CachedProfile>();
         }
     }
 
@@ -230,7 +277,12 @@ public sealed class GpuProfileCache
                     return;
                 }
 
-                snapshot = new Dictionary<string, CachedProfile>(_profiles, StringComparer.OrdinalIgnoreCase);
+                snapshot = new Dictionary<string, CachedProfile>(_profiles.Count, StringComparer.OrdinalIgnoreCase);
+                foreach (var kv in _profiles)
+                {
+                    var p = kv.Value;
+                    snapshot[GenerateKey(p.GpuVendor, p.GpuModel, p.MinDimension, p.MaxDimension)] = p;
+                }
                 _isDirty = false;
             }
 
@@ -240,8 +292,7 @@ public sealed class GpuProfileCache
                 Directory.CreateDirectory(directory);
             }
 
-            var options = new JsonSerializerOptions { WriteIndented = true };
-            var json = JsonSerializer.Serialize(snapshot, options);
+            var json = JsonSerializer.Serialize(snapshot, s_jsonIndented);
             File.WriteAllText(_cacheFilePath, json);
         }
         catch
