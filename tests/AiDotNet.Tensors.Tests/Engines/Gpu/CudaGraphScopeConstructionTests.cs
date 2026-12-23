@@ -154,6 +154,19 @@ public class CudaGraphScopeConstructionTests
                 CudaNativeBindings.cuMemcpyDtoDAsync(
                     dstCapturedDevice, srcDevice, byteCount, stream));
 
+            // Another thread cannot end the capture, and trying leaves it as it was.
+            Exception? ended = null, disposed = null;
+            var other = new System.Threading.Thread(() =>
+            {
+                ended = Record.Exception(scope.EndCapture);
+                disposed = Record.Exception(scope.Dispose);
+            });
+            other.Start();
+            other.Join();
+            Assert.IsType<InvalidOperationException>(ended);
+            Assert.IsType<InvalidOperationException>(disposed);
+            Assert.True(scope.IsCapturing);
+
             scope.EndCapture();
             Assert.True(scope.HasGraph);
 
