@@ -96,8 +96,10 @@ internal static class LeastSquares
             Check(inputs[0], inputs[1], out var size, out int[] batchShape);
             int batch = batchShape.Aggregate(1, (x, y) => x * y);
             int[] ranks = ReadOnlyKernelArray.Of(((Tensor<int>)savedState[0]).ReadFlattened());
+            double[] incoming = ToDoubles(gradOutput, "gradient");
+            int length = size.N * size.Columns;
             for (int index = 0; index < batch; index++)
-                if (ranks[index] < size.K)
+                if (ranks[index] < size.K && !LinalgBackward.IsZero(incoming.AsSpan(index * length, length)))
                     throw new InvalidOperationException(
                         $"The gradient of Linalg.Lstsq does not exist for matrix {index} of the batch: its rank is {ranks[index]}, less than " +
                         $"{size.K}, and the solution jumps when the rank changes. Remove dependent columns, or train through Linalg.Solve on a " +
@@ -106,11 +108,12 @@ internal static class LeastSquares
             var gradA = new Tensor<T>(inputs[0].Shape.ToArray());
             var gradB = new Tensor<T>(inputs[1].Shape.ToArray());
             double[] matrices = ToDoubles(inputs[0], "a"), targets = ToDoubles(inputs[1], "b");
-            double[] solutions = ToDoubles(output, "solution"), incoming = ToDoubles(gradOutput, "gradient");
+            double[] solutions = ToDoubles(output, "solution");
             using var aLease = gradA.LeaseArray();
             using var bLease = gradB.LeaseArray();
             for (int index = 0; index < batch; index++)
             {
+                if (LinalgBackward.IsZero(incoming.AsSpan(index * length, length))) continue;
                 double[] matrix = ByColumn(matrices, index, size.M, size.N);
                 double[] x = ByColumn(solutions, index, size.N, size.Columns), g = ByColumn(incoming, index, size.N, size.Columns);
                 var (ga, gb) = Gradient(matrix, ByColumn(targets, index, size.M, size.Columns), x, g, size);
@@ -209,7 +212,7 @@ internal static class LeastSquares
         if (!tall) b = Reorder(b, m, columns, order, false);
         var (u, s, v) = DivideAndConquerSvd.Compute(a, m, n, full: false, divide);
         int rank = 0;
-        double limit = Math.Max(cutoff * s[0], double.Epsilon);
+        double limit = cutoff * s[0];
         while (rank < k && s[rank] > limit) rank++;
         var x = new double[n * columns];
         if (rank == 0) return (x, 0, s);

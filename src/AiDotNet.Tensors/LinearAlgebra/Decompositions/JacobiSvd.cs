@@ -22,7 +22,7 @@ namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
 /// Matrices are stored by column.
 /// </para>
 /// </remarks>
-internal static class JacobiSvd
+internal static partial class JacobiSvd
 {
     private const int MaxSweeps = 60;
     private const int ColumnBlock = 24;
@@ -58,14 +58,25 @@ internal static class JacobiSvd
     private static (double[] U, double[] S, double[] V) ComputeTall(double[] a, int m, int n, int uColumns)
     {
         double largest = 0.0;
+        double smallest = double.MaxValue;
         for (int i = 0; i < a.Length; i++)
         {
-            largest = Math.Max(largest, Math.Abs(a[i]));
+            double size = Math.Abs(a[i]);
+            largest = Math.Max(largest, size);
+            if (size != 0.0)
+            {
+                smallest = Math.Min(smallest, size);
+            }
         }
 
         if (double.IsNaN(largest) || double.IsInfinity(largest))
         {
             return (Filled(m * uColumns, double.NaN), Filled(n, double.NaN), Filled(n * n, double.NaN));
+        }
+
+        if (NeedsWideRange(smallest, largest))
+        {
+            return ComputeWide(a, m, n, uColumns);
         }
 
         // The largest entry becomes about 2^180: its square is far from overflow, and what falls below Vanishing

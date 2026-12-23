@@ -44,9 +44,16 @@ public class SpectralGradientTests
     [MemberData(nameof(EighCases))]
     public void Eigh_InFloat_MatchesPyTorch(string name)
     {
-        if (name == "CloseValues") return; // Equal in float; see the test for equal values.
         var (a, w, values, vectors, _) = SpectralGradientData.Eigh[name];
         var x = ToTensor(a, v => (float)v);
+        if (name == "CloseValues")
+        {
+            // Equal in float, so the vectors have no gradient.
+            var error = Assert.Throws<InvalidOperationException>(() => FloatGradient(x, t => Linalg.Eigh(t).Eigenvectors, w, true));
+            Assert.Contains("equal up to rounding", error.Message, StringComparison.Ordinal);
+            return;
+        }
+
         AssertClose(values, FloatGradient(x, t => Linalg.Eigh(t).Eigenvalues, Block(w, 1, a.GetLength(0)), false), 1e-5);
         AssertClose(vectors, FloatGradient(x, t => Linalg.Eigh(t).Eigenvectors, w, true), 1e-4);
     }

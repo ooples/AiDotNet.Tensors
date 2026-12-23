@@ -19,7 +19,7 @@ internal static partial class LinalgBackward
             int m = size.M, n = size.N, k = size.K;
             double[] permutation = ToDoubles((Tensor<T>)savedState[0]), own = ToDoubles(output), other = ToDoubles((Tensor<T>)savedState[1]);
             double[] l = lower ? own : other, u = lower ? other : own, incoming = ToDoubles(gradOutput);
-            Accumulate(grads, inputs[0], ForEachMatrix(inputs[0], (b, target) =>
+            Accumulate(grads, inputs[0], ForEachMatrix(inputs[0], incoming, (b, target) =>
             {
                 double[] packed = new double[m * n], g = new double[m * n];
                 for (int i = 0; i < m; i++)
@@ -43,7 +43,7 @@ internal static partial class LinalgBackward
             int length = size.M * size.N;
             double[] packed = ToDoubles(output), incoming = ToDoubles(gradOutput);
             int[] pivots = ReadOnlyKernelArray.Of(((Tensor<int>)savedState[0]).ReadFlattened());
-            Accumulate(grads, inputs[0], ForEachMatrix(inputs[0], (b, target) => LuGradient(
+            Accumulate(grads, inputs[0], ForEachMatrix(inputs[0], incoming, (b, target) => LuGradient(
                 packed.AsSpan(b * length, length).ToArray(), RowOrder(pivots, b, size.M, size.K),
                 incoming.AsSpan(b * length, length).ToArray(), size, b, target)));
         };
@@ -161,7 +161,7 @@ internal static partial class LinalgBackward
             var other = savedState.Length > 0 ? (Tensor<T>)savedState[0] : EigDecomposition.Compute(inputs[0]).EigenvectorsReIm;
             Complex[] vectors = ToComplex(ofVectors ? output : other), incoming = ToComplex(gradOutput);
             Complex[]? values = ofVectors ? ToComplex(other) : null;
-            Accumulate(grads, inputs[0], ForEachMatrix(inputs[0], (b, target) =>
+            Accumulate(grads, inputs[0], ForEachMatrix(inputs[0], ToDoubles(gradOutput), (b, target) =>
             {
                 Complex[] v = vectors.AsSpan(b * n * n, n * n).ToArray(), x = new Complex[n * n];
                 if (values is null)

@@ -159,8 +159,8 @@ public class LstsqReferenceTests
         Assert.Equal(expected.Length, actual.Length);
         if (expected.Length == 0) return;
         double limit = tolerance * Math.Max(expected.Max(v => Math.Abs(v)), 1e-300);
-        // Residuals and solutions that are zero come out as rounding noise.
-        if (expected.All(v => Math.Abs(v) < 1e-14)) limit = tolerance;
+        // Residuals that are zero come out as rounding noise, in the reference as well. Smaller numbers belong to a scaled problem.
+        if (expected.All(v => v == 0.0 || Math.Abs(v) is < 1e-14 and > 1e-60)) limit = tolerance;
         for (int i = 0; i < expected.Length; i++) Assert.InRange(actual[i], expected[i] - limit, expected[i] + limit);
     }
 }

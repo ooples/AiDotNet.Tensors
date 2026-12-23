@@ -64,10 +64,11 @@ internal static partial class LinalgBackward
             var block = new double[m * n];
             for (int b = 0; b < starts.Length && block.Length > 0; b++)
             {
+                if (incoming[b] == 0.0) continue;
                 for (int i = 0; i < m; i++)
                     for (int j = 0; j < n; j++) block[i * n + j] = a[starts[b] + i * down + j * along];
                 double[] slope = Order(ord) is var order && Spectral(order)
-                    ? NormFromValues(Kept(kept, b), m, n, order, Rounding<T>())
+                    ? NormFromValues(Kept(kept, b), block, m, n, order, Rounding<T>())
                     : NormFromSums(block, m, n, (double)order);
                 for (int i = 0; i < m; i++)
                     for (int j = 0; j < n; j++) result[starts[b] + i * down + j * along] = incoming[b] * slope[i * n + j];
@@ -82,7 +83,7 @@ internal static partial class LinalgBackward
         {
             int rank = inputs[0].Rank, m = inputs[0].Shape[rank - 2], n = inputs[0].Shape[rank - 1];
             double[] a = ToDoubles(inputs[0]), incoming = ToDoubles(gradOutput), values = ToDoubles(output);
-            Accumulate(grads, inputs[0], ForEachMatrix(inputs[0], (b, target) =>
+            Accumulate(grads, inputs[0], ForEachMatrix(inputs[0], incoming, (b, target) =>
             {
                 if (double.IsNaN(values[b]) || double.IsInfinity(values[b]))
                     throw new InvalidOperationException(
@@ -108,7 +109,7 @@ internal static partial class LinalgBackward
             int rank = inputs[0].Rank, m = inputs[0].Shape[rank - 2], n = inputs[0].Shape[rank - 1], k = Math.Min(m, n);
             double[] a = ToDoubles(inputs[0]), pinv = ToDoubles(output), incoming = ToDoubles(gradOutput);
             double cutoff = rcond ?? Math.Max(m, n) * Rounding<T>();
-            Accumulate(grads, inputs[0], ForEachMatrix(inputs[0], (b, target) =>
+            Accumulate(grads, inputs[0], ForEachMatrix(inputs[0], incoming, (b, target) =>
             {
                 double[] s = Kept(kept, b).S;
                 if (s[k - 1] <= cutoff * s[0])
@@ -159,13 +160,39 @@ internal static partial class LinalgBackward
         => (kept ?? throw new InvalidOperationException("The singular vectors were not kept, because no tape recorded the call."))[block];
 
     // The slopes are for "nuc", 2 and -2.
-    private static double[] NormFromValues((double[] U, double[] S, double[] Vh) factors, int m, int n, object ord, double rounding)
+    private static double[] NormFromValues(
+        (double[] U, double[] S, double[] Vh) factors, double[] a, int m, int n, object ord, double rounding)
     {
         double[] s = factors.S;
-        // Of the possible slopes of a singular value of zero in "nuc", the one that does not depend on its vectors.
+        if (ord is not string) return FromFactors(factors.U, Share(s, ord is 2.0), factors.Vh, m, n);
         double tolerance = EqualWithin * rounding * s[0];
-        double[] slopes = ord is string ? s.Select(v => v > tolerance ? 1.0 : 0.0).ToArray() : Share(s, ord is 2.0);
-        return FromFactors(factors.U, slopes, factors.Vh, m, n);
+        if (s[0] != 0.0 && s[s.Length - 1] <= tolerance && IsBadlyScaledOnly(a, m, n, rounding))
+        {
+            // No value is zero, and Jacobi rotations find the vectors of the small ones as well.
+            var (u, _, vh) = SvdWrapper.Full(new Tensor<double>((double[])a.Clone(), new[] { m, n }), false, SvdMethod.Jacobi);
+            return FromFactors(ToDoubles(u), s.Select(_ => 1.0).ToArray(), ToDoubles(vh), m, n);
+        }
+
+        // Of the possible slopes of a singular value of zero, the one that does not depend on its vectors.
+        return FromFactors(factors.U, s.Select(v => v > tolerance ? 1.0 : 0.0).ToArray(), factors.Vh, m, n);
+    }
+
+    // Whether the matrix has full rank beyond rounding once its rows and columns are scaled to a common size: then its small
+    // singular values come from small rows or columns, not from rounding.
+    private static bool IsBadlyScaledOnly(double[] a, int m, int n, double rounding)
+    {
+        var scaled = (double[])a.Clone();
+        for (int i = 0; i < m; i++) Scale(i * n, 1, n);
+        for (int j = 0; j < n; j++) Scale(j, n, m);
+        double[] s = ToDoubles(SvdWrapper.Full(new Tensor<double>(scaled, new[] { m, n }), false).S);
+        return s[s.Length - 1] > EqualWithin * rounding * s[0];
+
+        void Scale(int start, int step, int count)
+        {
+            double largest = 0.0;
+            for (int i = 0; i < count; i++) largest = Math.Max(largest, Math.Abs(scaled[start + i * step]));
+            for (int i = 0; i < count && largest != 0.0; i++) scaled[start + i * step] /= largest;
+        }
     }
 
     private static double[] NormFromSums(double[] a, int m, int n, double p)

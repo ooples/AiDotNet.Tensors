@@ -183,6 +183,8 @@ internal static class LinalgNorms
                     var sv = KeptFactors<T>.Values(SliceBatch(input, b, m, n), method, kept);
                     using var svLease = sv.LeaseReadMemory();
                     var svD = ReadOnlyKernelArray.Of(svLease.Memory);
+                    if (sv.Length == 0 && p < 0.0)
+                        throw new ArgumentException("The norm of order -2 is the smallest singular value, and an empty matrix has none.", nameof(input));
                     val = sv.Length == 0 ? 0.0 : ToDouble(svD[p > 0.0 ? 0 : sv.Length - 1]);
                 }
                 else
@@ -307,7 +309,9 @@ internal static class LinalgNorms
         var inData = ReadOnlyKernelArray.Of(inDataLease.Memory);
         var outShape = result._shape;
         var inShape = input._shape;
-        var inStrides = input._strides;
+        // The data is in logical order, also for a view.
+        Span<int> inStrides = rank <= 16 ? stackalloc int[rank] : new int[rank];
+        for (int i = rank - 1, step = 1; i >= 0; step *= inShape[i--]) inStrides[i] = step;
 
         int totalOut = result.Length;
         Span<int> outCoord = outShape.Length <= 16 ? stackalloc int[outShape.Length] : new int[outShape.Length];

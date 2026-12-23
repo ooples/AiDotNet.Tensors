@@ -23,6 +23,9 @@ internal static class DenseKernels
     private const double NearlyDenormal = 1e-280;
     private const double DenormalScale = 2.037035976334486e90;
 
+    // From here on the sum of two numbers can overflow.
+    private const double NearlyInfinite = 1e300;
+
     /// <summary>Reflectors that are collected into one matrix product.</summary>
     internal const int ReflectorBlock = 32;
 
@@ -283,18 +286,22 @@ internal static class DenseKernels
         }
 
         double norm = Hypot(alpha, below);
-        if (norm < NearlyDenormal)
+        x[offset] = alpha;
+        bool nearlyInfinite = norm > NearlyInfinite && AreFinite(x, offset, length);
+        if (norm < NearlyDenormal || nearlyInfinite)
         {
-            // Denormal numbers have few digits, so the vector is formed from a scaled copy.
-            x[offset] = alpha;
+            // Denormal numbers have few digits and the largest ones overflow, so the vector is formed from a scaled copy.
+            double scale = nearlyInfinite ? 1.0 / DenormalScale : DenormalScale;
             for (int i = 0; i < length; i++)
             {
-                x[offset + i] *= DenormalScale;
+                x[offset + i] *= scale;
             }
 
             var (scaledBeta, factor) = MakeReflector(x, offset, length);
-            return (scaledBeta / DenormalScale, factor);
+            return (scaledBeta / scale, factor);
         }
+
+        x[offset] = 1.0;
 
         double beta = alpha >= 0.0 ? -norm : norm;
         double head = alpha - beta;
@@ -304,6 +311,19 @@ internal static class DenseKernels
         }
 
         return (beta, (beta - alpha) / beta);
+    }
+
+    private static bool AreFinite(double[] x, int offset, int length)
+    {
+        for (int i = 0; i < length; i++)
+        {
+            if (double.IsNaN(x[offset + i]) || double.IsInfinity(x[offset + i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>x becomes x - tau (v . x) v.</summary>

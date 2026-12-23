@@ -71,6 +71,13 @@ internal static partial class LinalgBackward
         => (gradOutput, inputs, output, savedState, engine, grads) =>
         {
             int count = inputs.Length;
+            if (count == 1)
+            {
+                // The result is the only factor, which may be a vector.
+                Accumulate(grads, inputs[0], gradOutput);
+                return;
+            }
+
             double[][] factors = inputs.Select(ToDoubles).ToArray();
             int[] rows = inputs.Select(x => x.Shape[x.Rank - 2]).ToArray(), columns = inputs.Select(x => x.Shape[x.Rank - 1]).ToArray();
             int m = rows[0], n = columns[count - 1];

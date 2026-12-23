@@ -54,6 +54,63 @@ public class JacobiSvdTests
         }
     }
 
+    // Singular values of the matrix below, whose columns span the range of double, by mpmath with 1400 digits (mp.svd_r).
+    private static readonly double[] FullRangeValues =
+    {
+        3.8729833462074171e+294, 3.9097900625651668e+210, 3.1562517394196294e+126, 3.3987978623478387e+42,
+        2.5316134943519356e-42, 2.2670649772380585e-126, 1.5082904565434951e-210, 1.5253077566878116e-294,
+    };
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Double_OverTheWholeRange_EveryValueIsAccurateRelativeToItself(bool transpose)
+    {
+        const int n = 8;
+        double[] powers = { 1e294, 1e210, 1e126, 1e42, 1e-42, 1e-126, 1e-210, 1e-294 };
+        var a = new double[n * n];
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < n; j++)
+            {
+                int column = 7 - j; // The smallest first.
+                a[transpose ? j * n + i : i * n + j] =
+                    ((13 * i * i + 7 * column * column * column + 5 * i * column) % 17 - 8) / 4.0 * powers[column];
+            }
+
+        var (u, s, vh) = Linalg.Svd(FromValues(n, n, a), SvdMethod.Jacobi, false);
+        for (int k = 0; k < n; k++)
+            Assert.True(Math.Abs(s.GetDataArray()[k] / FullRangeValues[k] - 1.0) < 1e-13, $"value {k} is {s.GetDataArray()[k]:R}");
+        foreach (var vectors in new[] { u, vh })
+        {
+            double[] v = vectors.GetDataArray();
+            for (int p = 0; p < n; p++)
+                for (int q = 0; q < n; q++)
+                {
+                    double rows = Enumerable.Range(0, n).Sum(i => v[p * n + i] * v[q * n + i]);
+                    Assert.InRange(rows - (p == q ? 1.0 : 0.0), -1e-14, 1e-14);
+                }
+        }
+
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < n; j++)
+            {
+                double product = Enumerable.Range(0, n)
+                    .Sum(k => u.GetDataArray()[i * n + k] * (s.GetDataArray()[k] / FullRangeValues[0]) * vh.GetDataArray()[k * n + j]);
+                Assert.InRange(product - a[i * n + j] / FullRangeValues[0], -1e-14, 1e-14);
+            }
+    }
+
+    [Theory]
+    [InlineData(1e300, 1e-300)]
+    [InlineData(1e-300, 1e300)]
+    [InlineData(1.7e308, 1e-300)]
+    public void Double_Diagonal_KeepsBothValues(double first, double second)
+    {
+        double[] s = Linalg.Svd(FromValues(2, 2, new[] { first, 0.0, 0.0, second }), SvdMethod.Jacobi, false).S.GetDataArray();
+        Assert.InRange(s[0] / Math.Max(first, second), 1.0 - 1e-14, 1.0 + 1e-14);
+        Assert.InRange(s[1] / Math.Min(first, second), 1.0 - 1e-14, 1.0 + 1e-14);
+    }
+
     [Theory]
     [InlineData(1, 1, 1.0)]
     [InlineData(1, 7, 1.0)]

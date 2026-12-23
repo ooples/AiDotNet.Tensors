@@ -729,6 +729,7 @@ public static partial class Linalg
     {
         if (driver != "gels" && driver != "gelsy" && driver != "gelsd" && driver != "gelss")
             throw new ArgumentException($"Unknown Lstsq driver '{driver}'.", nameof(driver));
+        GenericLinalg<T>.EnsureSupported("Linalg.Lstsq");
         // The kernel solves by elimination and does not measure the rank, so it can stand in for gels only.
         if (driver == "gels" && typeof(T) == typeof(float) && AiDotNetEngine.Current.TryGet<DirectGpuTensorEngine>(out var gpu))
         {
@@ -947,7 +948,7 @@ public static partial class Linalg
     {
         if (GraphMode.IsActive)
         {
-            var (input0, ord0, dim0, keepDim0) = (input, ord, dim, keepDim);
+            var (input0, ord0, dim0, keepDim0) = (input, ord, Copy(dim), keepDim);
             if (Traced("Linalg.Norm", _ => Norm(input0, ord0, dim0, keepDim0), out var traced, input0)) return traced;
         }
 
@@ -969,7 +970,7 @@ public static partial class Linalg
     {
         if (GraphMode.IsActive)
         {
-            var (input0, method0, ord0, dim0, keepDim0) = (input, method, ord, dim, keepDim);
+            var (input0, method0, ord0, dim0, keepDim0) = (input, method, ord, Copy(dim), keepDim);
             if (Traced("Linalg.Norm", _ => Norm(input0, method0, ord0, dim0, keepDim0), out var traced, input0)) return traced;
         }
 
@@ -994,7 +995,7 @@ public static partial class Linalg
     {
         if (GraphMode.IsActive)
         {
-            var (input0, ord0, dim0, keepDim0) = (input, ord, dim, keepDim);
+            var (input0, ord0, dim0, keepDim0) = (input, ord, Copy(dim), keepDim);
             if (Traced("Linalg.VectorNorm", _ => VectorNorm(input0, ord0, dim0, keepDim0), out var traced, input0)) return traced;
         }
 
@@ -1009,7 +1010,7 @@ public static partial class Linalg
     {
         if (GraphMode.IsActive)
         {
-            var (input0, ord0, dim0, keepDim0) = (input, ord, dim, keepDim);
+            var (input0, ord0, dim0, keepDim0) = (input, ord, Copy(dim), keepDim);
             if (Traced("Linalg.MatrixNorm", _ => MatrixNorm(input0, ord0, dim0, keepDim0), out var traced, input0)) return traced;
         }
 
@@ -1031,7 +1032,7 @@ public static partial class Linalg
     {
         if (GraphMode.IsActive)
         {
-            var (input0, method0, ord0, dim0, keepDim0) = (input, method, ord, dim, keepDim);
+            var (input0, method0, ord0, dim0, keepDim0) = (input, method, ord, Copy(dim), keepDim);
             if (Traced("Linalg.MatrixNorm", _ => MatrixNorm(input0, method0, ord0, dim0, keepDim0), out var traced, input0)) return traced;
         }
 
@@ -1043,17 +1044,21 @@ public static partial class Linalg
 
     private static readonly int[] LastTwo = { -2, -1 };
 
+    // What runs after the call needs its own dimensions: the caller may reuse the array.
+    [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(nameof(dim))]
+    private static int[]? Copy(int[]? dim) => (int[]?)dim?.Clone();
+
     private static void RecordVectorNorm<T>(string method, Tensor<T> result, Tensor<T> input, double ord, int[]? dim)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => RecordWhereItExists(method, result, input, LinalgBackward.EntryNormBackward<T>(ord, dim));
+        => RecordWhereItExists(method, result, input, LinalgBackward.EntryNormBackward<T>(ord, Copy(dim)));
 
     // The Frobenius norm of a matrix is the 2-norm of its entries.
     private static void RecordMatrixNorm<T>(
         string method, Tensor<T> result, Tensor<T> input, object? ord, int[]? dim, KeptFactors<T>? kept)
         where T : unmanaged, IEquatable<T>, IComparable<T>
         => RecordWhereItExists(method, result, input, ord is null or "fro"
-            ? LinalgBackward.EntryNormBackward<T>(2.0, dim ?? LastTwo)
-            : LinalgBackward.MatrixNormBackward<T>(ord, dim ?? LastTwo, kept));
+            ? LinalgBackward.EntryNormBackward<T>(2.0, Copy(dim) ?? LastTwo)
+            : LinalgBackward.MatrixNormBackward<T>(ord, Copy(dim) ?? LastTwo, kept));
 
     // ═══════════════════════════════════════════════════════════════════════
     // STRUCTURAL
@@ -1224,7 +1229,7 @@ public static partial class Linalg
     {
         if (GraphMode.IsActive)
         {
-            var (a0, b0, dims0) = (a, b, dims);
+            var (a0, b0, dims0) = (a, b, Copy(dims));
             if (Traced("Linalg.TensorSolve", _ => TensorSolve(a0, b0, dims0), out var traced, a0, b0)) return traced;
         }
 

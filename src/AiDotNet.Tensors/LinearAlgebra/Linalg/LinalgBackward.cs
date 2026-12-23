@@ -456,6 +456,13 @@ internal static partial class LinalgBackward
         {
             double[] qD = ReadBlock(q, b, m, k);
             double[] rD = ReadBlock(r, b, k, n);
+
+            // Entries of gradR below the diagonal belong to constant zeros of R.
+            var gR = gradR is null ? new double[k * n] : ReadBlock(gradR, b, k, n);
+            for (int i = 0; i < k; i++) Array.Clear(gR, i * n, i);
+            double[] gQ = gradQ is null ? new double[m * k] : ReadBlock(gradQ, b, m, k);
+            if (IsZero(gR) && IsZero(gQ)) continue;
+
             for (int i = 0; i < k; i++)
                 if (rD[i * n + i] == 0.0)
                     throw new InvalidOperationException(
@@ -463,11 +470,6 @@ internal static partial class LinalgBackward
                         $"combination of the columns before it (R[{i}, {i}] is zero). Remove or reorder dependent " +
                         "columns before calling Linalg.QR, or train through Linalg.Solve on a regularized system " +
                         "instead.");
-
-            // Entries of gradR below the diagonal belong to constant zeros of R.
-            var gR = gradR is null ? new double[k * n] : ReadBlock(gradR, b, k, n);
-            for (int i = 0; i < k; i++) Array.Clear(gR, i * n, i);
-            double[] gQ = gradQ is null ? new double[m * k] : ReadBlock(gradQ, b, m, k);
 
             double[] first = MatMulD(gR, TransposeD(rD, k, n), k, n, k);
             double[] second = MatMulD(TransposeD(qD, m, k), gQ, k, m, k);

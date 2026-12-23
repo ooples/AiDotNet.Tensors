@@ -79,8 +79,10 @@ public static partial class Linalg
     }
 
     private static Tensor<T> Packed<T>(IEngine engine, params Tensor<T>[] parts)
-        => engine.TensorConcatenate(
-            parts.Where(part => part.Length > 0).Select(part => engine.Reshape(part, new[] { part.Length })).ToArray());
+    {
+        var filled = parts.Where(part => part.Length > 0).Select(part => engine.Reshape(part, new[] { part.Length })).ToArray();
+        return filled.Length == 0 ? new Tensor<T>(new[] { 0 }) : engine.TensorConcatenate(filled);
+    }
 
     // The part of a packed result at the offset, which moves past it.
     private static Tensor<T> Next<T>(Tensor<T> packed, ref int offset, int[] shape)

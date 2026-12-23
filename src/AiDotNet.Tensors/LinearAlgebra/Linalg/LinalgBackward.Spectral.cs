@@ -46,7 +46,7 @@ internal static partial class LinalgBackward
         {
             int n = output.Shape[output.Rank - 1];
             double[] vectors = ToDoubles(output), gradV = ToDoubles(gradOutput), values = ToDoubles((Tensor<T>)savedState[0]);
-            Accumulate(grads, inputs[0], ForEachMatrix(inputs[0], (b, target) =>
+            Accumulate(grads, inputs[0], ForEachMatrix(inputs[0], gradV, (b, target) =>
             {
                 var v = vectors.AsSpan(b * n * n);
                 var w = values.AsSpan(b * n, n);
@@ -88,7 +88,7 @@ internal static partial class LinalgBackward
             int m = size.M, n = size.N, k = size.K, columns = size.UColumns;
             double[] left = ToDoubles(output), gradU = ToDoubles(gradOutput);
             double[] values = ToDoubles((Tensor<T>)savedState[0]), right = ToDoubles((Tensor<T>)savedState[1]);
-            Accumulate(grads, inputs[0], ForEachMatrix(inputs[0], (b, target) =>
+            Accumulate(grads, inputs[0], ForEachMatrix(inputs[0], gradU, (b, target) =>
             {
                 var u = left.AsSpan(b * m * columns);
                 var gu = gradU.AsSpan(b * m * columns, m * columns);
@@ -128,7 +128,7 @@ internal static partial class LinalgBackward
             int m = size.M, n = size.N, k = size.K, rows = size.VRows;
             double[] right = ToDoubles(output), gradVh = ToDoubles(gradOutput);
             double[] left = ToDoubles((Tensor<T>)savedState[0]), values = ToDoubles((Tensor<T>)savedState[1]);
-            Accumulate(grads, inputs[0], ForEachMatrix(inputs[0], (b, target) =>
+            Accumulate(grads, inputs[0], ForEachMatrix(inputs[0], gradVh, (b, target) =>
             {
                 var vh = right.AsSpan(b * rows * n);
                 var gv = gradVh.AsSpan(b * rows * n, rows * n);
@@ -197,6 +197,29 @@ internal static partial class LinalgBackward
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// The same, with zeros for every matrix whose part of <paramref name="incoming"/> is zero: the loss does not use its
+    /// result, so it does not matter whether the derivative exists.
+    /// </summary>
+    private static Tensor<T> ForEachMatrix<T>(Tensor<T> input, double[] incoming, MatrixGradient body)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        int batch = 1;
+        for (int i = 0; i < input.Rank - 2; i++) batch *= input.Shape[i];
+        int length = incoming.Length / Math.Max(1, batch);
+        return ForEachMatrix(input, (b, target) =>
+        {
+            if (!IsZero(incoming.AsSpan(b * length, length))) body(b, target);
+        });
+    }
+
+    internal static bool IsZero(ReadOnlySpan<double> values)
+    {
+        foreach (double value in values)
+            if (value != 0.0) return false;
+        return true;
     }
 
     private static double[] ToDoubles<T>(Tensor<T> source) where T : unmanaged, IEquatable<T>, IComparable<T>
