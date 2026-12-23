@@ -753,3 +753,248 @@ public class PooledArrayDerivedWeightCacheTests
         Assert.Equal(steps, SimdGemm.DerivedWeightBuildsOnThisThread - before);
     }
 }
+
+/// <summary>
+/// A compiled plan must follow its weights: one that shares its storage with a copy keeps sharing it until it is written,
+/// and whatever a step computed ahead of time (packed, merged with a batch normalization, sparse, factored) is computed
+/// again after a write. The reference is the eager engine on the same tensors.
+/// </summary>
+[Collection("EngineCurrentGlobalState")]
+public class CompiledPlanFollowsWeightsTests
+{
+    private static readonly CpuEngine Engine = new();
+
+    private static Tensor<T> Random<T>(int seed, params int[] shape)
+    {
+        var random = new Random(seed);
+        var ops = MathHelper.GetNumericOperations<T>();
+        int length = 1;
+        foreach (int d in shape) length *= d;
+        var values = new T[length];
+        for (int i = 0; i < length; i++) values[i] = ops.FromDouble(random.NextDouble() * 2 - 1);
+        return new Tensor<T>(values, shape);
+    }
+
+    private static CompiledInferencePlan<T> Compile<T>(Func<Tensor<T>> forward)
+    {
+        using var scope = GraphMode.Enable();
+        return scope.CompileInference<T>(forward());
+    }
+
+    private static string[] StepNames<T>(CompiledInferencePlan<T> plan) => Array.ConvertAll(plan.Steps, step => step.OpName);
+
+    private static void AssertSame<T>(T[] expected, T[] actual, double tolerance = 1e-4)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        for (int i = 0; i < expected.Length; i++)
+        {
+            double e = Convert.ToDouble(expected[i]), a = Convert.ToDouble(actual[i]);
+            Assert.True(Math.Abs(e - a) <= tolerance * (1 + Math.Abs(e)), $"[{i}] expected {e}, got {a}");
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void AWeightSharedWithACopy_IsReadWithoutDetachingIt(bool batched, bool vectorWasRead)
+    {
+        SharedWeight<float>(batched, vectorWasRead);
+        SharedWeight<double>(batched, vectorWasRead);
+    }
+
+    private static void SharedWeight<T>(bool batched, bool vectorWasRead)
+    {
+        var input = batched ? Random<T>(1, 2, 3, 4) : Random<T>(1, 6, 4);
+        var weight = Random<T>(2, 4, 5);
+        if (vectorWasRead) _ = weight.DataVector; // training does this; it installs the write guard
+        var copy = (Tensor<T>)weight.CloneShared();
+        using var plan = Compile(() => Engine.TensorMatMul(input, weight));
+        using var planOfCopy = Compile(() => Engine.TensorMatMul(input, copy));
+
+        var before = Engine.TensorMatMul(input, weight).ToArray();
+        AssertSame(before, plan.Execute().ToArray());
+        AssertSame(before, planOfCopy.Execute().ToArray());
+        Assert.True(weight.IsCowShared && copy.IsCowShared, "compiling or running a plan copied the weight");
+        Assert.Same(weight.StorageIdentity, copy.StorageIdentity);
+
+        weight.CopyFromArray(Random<T>(3, 4, 5).ToArray()); // gives the weight storage of its own
+        var after = Engine.TensorMatMul(input, weight).ToArray();
+        Assert.NotEqual(before, after);
+        AssertSame(after, plan.Execute().ToArray());
+        AssertSame(before, planOfCopy.Execute().ToArray());
+        AssertSame(before, Engine.TensorMatMul(input, copy).ToArray());
+
+        weight.CopyFromArray(Random<T>(4, 4, 5).ToArray()); // in place from here on
+        AssertSame(Engine.TensorMatMul(input, weight).ToArray(), plan.Execute().ToArray());
+        AssertSame(before, planOfCopy.Execute().ToArray());
+    }
+
+    [Fact]
+    public void ACopyTakenAfterCompiling_IsNotChangedByTraining()
+    {
+        var input = Random<float>(1, 6, 4);
+        var weight = Random<float>(2, 4, 5);
+        using var plan = CompileTraining(input, weight, frozen: null);
+        plan.Step();
+        var copy = (Tensor<float>)weight.CloneShared();
+        var kept = copy.ToArray();
+        plan.Step();
+        Assert.NotEqual(kept, weight.ToArray());
+        Assert.Equal(kept, copy.ToArray());
+    }
+
+    [Fact]
+    public void AFrozenSharedWeightInATrainingPlan_IsRead_AndAWriteToItIsReported()
+    {
+        var input = Random<float>(1, 2, 3, 4);
+        var weight = Random<float>(2, 5, 5);
+        var frozen = Random<float>(3, 4, 5);
+        _ = frozen.DataVector;
+        var copy = (Tensor<float>)frozen.CloneShared();
+        var kept = copy.ToArray();
+        using var plan = CompileTraining(input, weight, frozen);
+        plan.Step();
+        Assert.True(frozen.IsCowShared);
+
+        frozen.CopyFromArray(Random<float>(4, 4, 5).ToArray());
+        var error = Assert.Throws<InvalidOperationException>(() => { plan.Step(); });
+        Assert.Contains("compile it again", error.Message);
+        Assert.Equal(kept, copy.ToArray());
+    }
+
+    private static ICompiledTrainingPlan<float> CompileTraining(Tensor<float> input, Tensor<float> weight, Tensor<float>? frozen)
+    {
+        ICompiledTrainingPlan<float> plan;
+        using (var scope = GraphMode.EnableTraining(new[] { weight }))
+        {
+            var hidden = frozen is null ? input : Engine.TensorMatMul(input, frozen);
+            var output = Engine.TensorMatMul(hidden, weight);
+            var loss = Engine.ReduceSum(Engine.TensorMultiply(output, output), null);
+            plan = scope.CompileTraining(new[] { weight }, loss);
+        }
+        plan.ConfigureOptimizer(OptimizerType.SGD, 0.01);
+        return plan;
+    }
+
+    /// <summary>The ways a weight changes: an optimizer, the caller, and a loaded checkpoint.</summary>
+    private static void Change(string how, Tensor<float> weight, float[] values)
+    {
+        switch (how)
+        {
+            case "optimizer":
+                using (var plan = CompileTraining(Random<float>(9, 3, weight._shape[0]), weight, frozen: null)) plan.Step();
+                break;
+            case "span": values.AsSpan().CopyTo(weight.AsWritableSpan()); break;
+            case "indexer": for (int i = 0; i < values.Length; i++) weight[i] = values[i]; break;
+            case "vector": values.AsSpan().CopyTo(weight.DataVector.AsWritableSpan()); break;
+            case "copy": weight.CopyFromArray(values); break;
+            case "newStorage": weight.RebindStorageFrom(new Tensor<float>(values, (int[])weight._shape.Clone())); break;
+            default: throw new ArgumentOutOfRangeException(nameof(how), how, null);
+        }
+    }
+
+    private static void FollowsEveryChange(string how, Tensor<float> weight, Func<Tensor<float>> forward, Func<int, float[]> values,
+        string? stepName = null, double tolerance = 1e-4)
+    {
+        using var plan = Compile(forward);
+        if (stepName is not null) Assert.Contains(stepName, StepNames(plan));
+        AssertSame(forward().ToArray(), plan.Execute().ToArray(), tolerance);
+        for (int round = 1; round <= 3; round++) // more than one: each change must be noticed, not only the first
+        {
+            var before = plan.Execute().ToArray();
+            Change(how, weight, values(round));
+            var expected = forward().ToArray();
+            Assert.NotEqual(before, expected);
+            AssertSame(expected, plan.Execute().ToArray(), tolerance);
+            AssertSame(expected, plan.Execute().ToArray(), tolerance);
+        }
+    }
+
+    [Theory]
+    [InlineData("optimizer")]
+    [InlineData("span")]
+    [InlineData("indexer")]
+    [InlineData("vector")]
+    [InlineData("copy")]
+    [InlineData("newStorage")]
+    public void APackedMatrix_FollowsTheWeight(string how)
+    {
+        var input = Random<float>(1, 64, 128);
+        var weight = Random<float>(2, 128, 96);
+        FollowsEveryChange(how, weight, () => Engine.TensorMatMul(input, weight), round => Random<float>(10 + round, 128, 96).ToArray());
+    }
+
+    [Theory]
+    [InlineData("optimizer")]
+    [InlineData("span")]
+    [InlineData("copy")]
+    [InlineData("newStorage")]
+    public void ASparseWeight_FollowsTheWeight(string how)
+    {
+        var input = Random<float>(1, 6, 16);
+        float[] Sparse(int round)
+        {
+            var values = new float[16 * 12];
+            values[round] = 1 + round;
+            values[40 + round] = -2;
+            return values;
+        }
+        var weight = new Tensor<float>(Sparse(0), new[] { 16, 12 });
+        FollowsEveryChange(how, weight, () => Engine.TensorMatMul(input, weight), Sparse);
+    }
+
+    [Theory]
+    [InlineData("kernel", "span")]
+    [InlineData("kernel", "copy")]
+    [InlineData("kernel", "newStorage")]
+    [InlineData("scale", "span")]
+    [InlineData("shift", "indexer")]
+    [InlineData("mean", "copy")]
+    [InlineData("variance", "vector")]
+    public void AConvolutionMergedWithItsBatchNorm_FollowsEverySource(string source, string how)
+    {
+        var input = Random<float>(1, 2, 3, 8, 8);
+        var kernel = Random<float>(2, 4, 3, 3, 3);
+        Tensor<float> scale = Random<float>(3, 4), shift = Random<float>(4, 4), mean = Random<float>(5, 4);
+        float[] Variance(int round) => new[] { 0.5f + round, 1f + round, 1.5f + round, 2f + round };
+        var variance = new Tensor<float>(Variance(0), new[] { 4 });
+        var changed = source switch { "kernel" => kernel, "scale" => scale, "shift" => shift, "mean" => mean, _ => variance };
+        // Fusion runs only in plans of at least eight steps.
+        Tensor<float> Forward()
+        {
+            var h = Engine.BatchNormInference(Engine.Conv2D(input, kernel, new[] { 1, 1 }, new[] { 1, 1 }, new[] { 1, 1 }),
+                scale, shift, mean, variance, 1e-5);
+            for (int i = 0; i < 7; i++) h = Engine.TensorMultiplyScalar(Engine.Tanh(h), 1.5f);
+            return h;
+        }
+        FollowsEveryChange(how, changed, Forward,
+            round => source == "variance" ? Variance(round) : Random<float>(20 + round, changed._shape).ToArray(),
+            stepName: "FusedConvBnReLU");
+    }
+
+    [Theory]
+    [InlineData("span")]
+    [InlineData("copy")]
+    [InlineData("newStorage")]
+    public void AFactoredMatrix_FollowsTheWeight(string how)
+    {
+        var input = Random<float>(1, 6, 40);
+        float[] LowRank(int round) => Engine.TensorMatMul(Random<float>(30 + round, 40, 2), Random<float>(50 + round, 2, 36)).ToArray();
+        var weight = new Tensor<float>(LowRank(0), new[] { 40, 36 });
+        Tensor<float> Forward()
+        {
+            var h = Engine.TensorMatMul(input, weight);
+            for (int i = 0; i < 7; i++) h = Engine.TensorMultiplyScalar(Engine.Tanh(h), 1.5f);
+            return h;
+        }
+        AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions.SetCurrent(
+            new AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions { EnableSpectralDecomposition = true });
+        try
+        {
+            FollowsEveryChange(how, weight, Forward, LowRank, stepName: "SpectralMatMul", tolerance: 1e-3);
+        }
+        finally { AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions.SetCurrent(null); }
+    }
+}

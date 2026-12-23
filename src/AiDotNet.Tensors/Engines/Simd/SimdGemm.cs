@@ -530,6 +530,13 @@ internal static partial class SimdGemm
     }
 
     /// <summary>
+    /// The version entry of <paramref name="weights"/>, for a holder that compares it on every use: one field read
+    /// instead of a table lookup. Read its version before the array's contents.
+    /// </summary>
+    internal static WeightArrayVersion VersionEntryForCaching([ReadOnlyOperand] System.Array weights)
+        => PublishedEntryOf(weights);
+
+    /// <summary>
     /// <paramref name="array"/> is written through a reference no tensor accessor sees: a compiled plan's closures
     /// capture their output and gradient arrays once and refill them every step, and a DLPack consumer holds the
     /// address. No derived form of it is reused from here on, until the array changes owner

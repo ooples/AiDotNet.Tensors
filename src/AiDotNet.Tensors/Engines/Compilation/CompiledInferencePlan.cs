@@ -107,7 +107,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     // otherwise a host read after a replay returned the previous execution's values.
     private Tensor<T>[] _retainedOutputs = Array.Empty<Tensor<T>>();
     private Engines.DirectGpu.IGpuBuffer?[] _capturedRetainedBuffers = Array.Empty<Engines.DirectGpu.IGpuBuffer?>();
-    private readonly List<GCHandle> _pinnedHandles = new();
+    private readonly CompiledTrainingPlan<T>.SpecializedForwards? _specialized;
     private TensorStorageLeaseSet? _storageLeases;
 
     // Source plans that were stitched to form this plan â€” empty for plans
@@ -236,7 +236,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         IEngine engine,
         int[] inputShape,
         Tensor<T>? compiledInputTensor,
-        List<GCHandle>? handles = null,
+        CompiledTrainingPlan<T>.SpecializedForwards? specialized = null,
         CompiledInferencePlan<T>[]? sourcePlans = null,
         Tensor<T>[]? compiledInputTensors = null,
         bool containsCrossEngineSteps = false,
@@ -254,8 +254,8 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             : new[] { compiledInputTensor };
         _sourcePlans = sourcePlans ?? Array.Empty<CompiledInferencePlan<T>>();
         _storageLeases = storageLeases;
-        if (handles is not null)
-            _pinnedHandles.AddRange(handles);
+        _specialized = specialized;
+        if (specialized is not null) specialized.Rebuilt = RefreshStorageLeasesAfterRebind;
         foreach (var step in steps) CompiledStep<T>.MarkRewrittenEveryExecution(step.OutputBuffer);
     }
 
@@ -326,7 +326,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         // whose mutable input is `step.Inputs[1]` (i.e. the second matmul
         // operand) silently regresses to stale-packed-B after SetInputs(),
         // undoing the correctness fix this PR ships.
-        var pinnedHandles = new List<GCHandle>();
+        var specializedForwards = new CompiledTrainingPlan<T>.SpecializedForwards();
         TensorStorageLeaseSet? storageLeases = null;
         try
         {
@@ -336,7 +336,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             {
                 var step = steps[i];
                 bool allowCachedB = !IsMutableSecondMatMulInput(step, compiledInputTensors, producedStorages);
-                var spec = CompiledTrainingPlan<T>.TryBuildSpecializedForward(step, pinnedHandles, allowCachedB);
+                var spec = specializedForwards.TryBuild(step, allowCachedB);
                 if (spec != null)
                 {
                     var output = step.OutputBuffer;
@@ -361,7 +361,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             storageLeases = CaptureStorageLeases(specialized, finalOutput, compiledInputTensors);
             var plan = new CompiledInferencePlan<T>(
                 specialized, finalOutput, engine, inputShape,
-                handles: pinnedHandles,
+                specialized: specializedForwards,
                 compiledInputTensor: compiledInputTensors.Length > 0 ? compiledInputTensors[0] : null,
                 compiledInputTensors: compiledInputTensors,
                 storageLeases: storageLeases);
@@ -371,8 +371,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         catch
         {
             storageLeases?.Dispose();
-            foreach (var handle in pinnedHandles)
-                if (handle.IsAllocated) handle.Free();
+            specializedForwards.Dispose();
             throw;
         }
     }
@@ -1048,7 +1047,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             engine: _engine,
             inputShape: (int[])_compiledInputShape.Clone(),
             compiledInputTensor: _compiledInputTensors.Length > 0 ? _compiledInputTensors[0] : null,
-            handles: null,
+            specialized: null,
             sourcePlans: stitchedSources,
             // A stitched plan contains cross-engine steps if THIS stitch crosses engines or either operand
             // already did â€” so graph capture stays disabled for the whole chain, not just the first hop.
@@ -2098,12 +2097,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
 
     private void ReleasePinnedStorage()
     {
-        foreach (var handle in _pinnedHandles)
-        {
-            if (handle.IsAllocated)
-                handle.Free();
-        }
-        _pinnedHandles.Clear();
+        _specialized?.Dispose();
         _storageLeases?.Dispose();
         _storageLeases = null;
     }
@@ -2358,8 +2352,8 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             }
         }
 
-        // Track GCHandles for cleanup on Dispose
-        var pinnedHandles = new List<GCHandle>();
+        // Owns the pinned arrays of the specialized steps until the plan is disposed
+        var specializedForwards = new CompiledTrainingPlan<T>.SpecializedForwards();
 
         // Determine the mutable plan input from the caller's existing API
         // contract. If the Tensor<T> cache overload supplied an explicit
@@ -2518,7 +2512,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             }
 
             bool allowCachedB = !IsMutableSecondMatMulInput(step, mutableInputs, producedStorages);
-            var specialized = CompiledTrainingPlan<T>.TryBuildSpecializedForward(step, pinnedHandles, allowCachedB);
+            var specialized = specializedForwards.TryBuild(step, allowCachedB);
             if (specialized != null)
             {
                 // Wrap the specialized action as a CompiledStep with the optimized execute
@@ -2539,7 +2533,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         }
 
         // Run CPU-level optimization passes (spectral decomposition, dataflow fusion)
-        var optimizedSteps = hostSpecialize ? RunCpuOptimizationPasses(specializedSteps, engine, protectedOutputs) : specializedSteps;
+        var optimizedSteps = hostSpecialize ? RunCpuOptimizationPasses(specializedSteps, engine, protectedOutputs, mutableInputs) : specializedSteps;
 
         // Clear LazySource on all compiled output tensors to prevent auto-materialization
         // from re-triggering lazy graph execution after compilation
@@ -2585,7 +2579,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         try
         {
             var plan = new CompiledInferencePlan<T>(
-                optimizedSteps, finalOutput, engine, inputShape, inputTensor, pinnedHandles,
+                optimizedSteps, finalOutput, engine, inputShape, inputTensor, specializedForwards,
                 compiledInputTensors: compiledInputTensors,
                 storageLeases: storageLeases);
             plan._stateTensors = stateTensors;
@@ -2821,7 +2815,8 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     /// Currently: spectral decomposition (Phase A) and dataflow fusion (Phase B).
     /// Each pass is independently toggleable via TensorCodecOptions.
     /// </summary>
-    private static CompiledStep<T>[] RunCpuOptimizationPasses(CompiledStep<T>[] steps, IEngine engine, List<Tensor<T>> protectedOutputs)
+    private static CompiledStep<T>[] RunCpuOptimizationPasses(CompiledStep<T>[] steps, IEngine engine, List<Tensor<T>> protectedOutputs,
+        Tensor<T>[] mutableInputs)
     {
         // A/B testing showed that optimization passes have net NEGATIVE value for small-to-medium
         // inference plans. The raw compiled plan (direct BLAS/SIMD dispatch) is already 300-4500x
@@ -2873,11 +2868,78 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             if (gpuPlan && pass is not (ConstantFoldingPass or ForwardCSEPass)) continue;
             var optimized = pass is PointwiseFusionPass pointwise
                 ? pointwise.TryOptimize(current, engine, protectedOutputs) : pass.TryOptimize(current, engine);
+            // These two compute new weights from the traced ones while the plan is compiled. The other passes read the
+            // tensors when a step runs.
+            if (optimized is not null && pass is ConvBnFusionPass or SpectralDecompositionPass)
+                optimized = KeepComputedWeightsCurrent(current, optimized, pass, engine, mutableInputs);
             if (optimized != null && protectedOutputs.All(output =>
                     !current.Any(step => ReferenceEquals(step.OutputBuffer, output))
                     || optimized.Any(step => ReferenceEquals(step.OutputBuffer, output))))
                 current = optimized;
         }
         return current;
+    }
+
+    /// <summary>
+    /// Registers the sources of every step <paramref name="pass"/> computed weights for, so that the step is computed
+    /// again when one of them was written since: by an optimizer, by the caller or by loading a checkpoint. A step whose
+    /// sources the plan itself produces, or gets as an input, has no fixed weights to compute from and stays as it was.
+    /// </summary>
+    private static CompiledStep<T>[] KeepComputedWeightsCurrent(CompiledStep<T>[] before, CompiledStep<T>[] after,
+        ICpuOptimizationPass pass, IEngine engine, Tensor<T>[] mutableInputs)
+    {
+        var changing = ProducedStorages(before);
+        foreach (var input in mutableInputs) changing.Add(input.StorageIdentity);
+        var unchanged = new HashSet<CompiledStep<T>>(before, ReferenceEqualityComparer<CompiledStep<T>>.Instance);
+        var result = new List<CompiledStep<T>>(after.Length);
+        int next = 0;
+        foreach (var step in after)
+        {
+            // Both passes replace a run of steps by one that writes the output of the run's last step.
+            int last = next;
+            while (last < before.Length && !ReferenceEquals(before[last].OutputBuffer, step.OutputBuffer)) last++;
+            if (last == before.Length)
+                throw new InvalidOperationException($"{pass.Name} returned a step whose output none of its source steps writes.");
+            var group = before.Skip(next).Take(last - next + 1).ToArray();
+            next = last + 1;
+            if (unchanged.Contains(step))
+            {
+                result.AddRange(group);
+                continue;
+            }
+
+            var data = group[0].Inputs[0];
+            var sources = group.SelectMany(source => source.Inputs)
+                .Where(input => !ReferenceEquals(input, data) && !group.Any(source => ReferenceEquals(source.OutputBuffer, input)))
+                .Distinct(ReferenceEqualityComparer<Tensor<T>>.Instance).ToArray();
+            if (sources.Any(source => changing.Contains(source.StorageIdentity))) result.AddRange(group);
+            else result.Add(RecomputedWhenChanged(step, group, sources, pass, engine));
+        }
+        return result.ToArray();
+    }
+
+    private static CompiledStep<T> RecomputedWhenChanged(CompiledStep<T> step, CompiledStep<T>[] group, Tensor<T>[] sources,
+        ICpuOptimizationPass pass, IEngine engine)
+    {
+        var computedFrom = new CompileTimeSources<T>(sources);
+        CompiledStep<T>? current = step;
+        return new CompiledStep<T>(
+            step.OpName,
+            (eng, output) =>
+            {
+                if (computedFrom.Changed())
+                {
+                    computedFrom.Record();
+                    // Null when the new values no longer allow it: the steps it replaced run instead.
+                    current = !computedFrom.RewrittenWithoutNotice
+                        && pass.TryOptimize(group, engine) is { Length: 1 } again ? again[0] : null;
+                }
+                if (current is not null) current.Execute(eng, output);
+                else foreach (var source in group) source.Execute(eng, source.OutputBuffer);
+            },
+            step.OutputBuffer,
+            step.Inputs,
+            step.BackwardFn,
+            step.SavedState);
     }
 }

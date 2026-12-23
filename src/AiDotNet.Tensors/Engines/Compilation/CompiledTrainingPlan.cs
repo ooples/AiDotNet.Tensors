@@ -601,6 +601,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         _forwardEmitKinds = forwardEmitKinds;
         _forwardFixedActions = forwardFixedActions;
         _storageLeases = storageLeases;
+        _sharedLeaves = SharedLeavesOf(forwardSteps, engine);
         _fusedStepIndices = fusedStepIndices;
         _fusedForwardActions = fusedForwardActions;
         _lossGradDest = lossGradDest;
@@ -4852,6 +4853,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 + "The plan replaced the linear or activation backward that reports statistics with a fused or analytic "
                 + "lowering, so the capture would receive nothing. Watch the weights before compiling the plan, or compile "
                 + "it again after Watch.");
+        ThrowIfASharedLeafWasRewritten();
         ResolvePingPongClaims(force: false);
         RebindOptimizerParametersAfterMigration();
         // The pre-step parameter upload and mark reset are part of the step: under the lock, so a concurrent caller
@@ -13257,8 +13259,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 if (dC is null)
                 {
                     dC = TryGetLiveFloatBacking(gradOut);
-                    aData = TryGetLiveFloatBacking(a);
-                    bData = TryGetLiveFloatBacking(b);
+                    aData = TryReadLiveFloatBacking(a);
+                    bData = TryReadLiveFloatBacking(b);
                     dA = TryGetLiveFloatBacking(gradA);
                     dB = TryGetLiveFloatBacking(gradB);
                 }
@@ -13283,8 +13285,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 if (dC is null)
                 {
                     dC = TryGetLiveDoubleBacking(gradOut);
-                    aData = TryGetLiveDoubleBacking(a);
-                    bData = TryGetLiveDoubleBacking(b);
+                    aData = TryReadLiveDoubleBacking(a);
+                    bData = TryReadLiveDoubleBacking(b);
                     dA = TryGetLiveDoubleBacking(gradA);
                     dB = TryGetLiveDoubleBacking(gradB);
                 }
@@ -13387,8 +13389,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             return false;
         if (typeof(T) == typeof(float))
         {
-            if (TryGetLiveFloatBacking(destination) is not float[] d || TryGetLiveFloatBacking(left) is not float[] l
-                || TryGetLiveFloatBacking(right) is not float[] r)
+            if (TryGetLiveFloatBacking(destination) is not float[] d || TryReadLiveFloatBacking(left) is not float[] l
+                || TryReadLiveFloatBacking(right) is not float[] r)
                 return false;
             var dst = new Span<float>(d, 0, n);
             var ls = new ReadOnlySpan<float>(l, 0, n);
@@ -13409,8 +13411,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         }
         if (typeof(T) == typeof(double))
         {
-            if (TryGetLiveDoubleBacking(destination) is not double[] d || TryGetLiveDoubleBacking(left) is not double[] l
-                || TryGetLiveDoubleBacking(right) is not double[] r)
+            if (TryGetLiveDoubleBacking(destination) is not double[] d || TryReadLiveDoubleBacking(left) is not double[] l
+                || TryReadLiveDoubleBacking(right) is not double[] r)
                 return false;
             if (accumulate) for (int i = 0; i < n; i++) d[i] += l[i] * r[i];
             else for (int i = 0; i < n; i++) d[i] = l[i] * r[i];
@@ -13418,6 +13420,30 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         }
         return false;
     }
+
+    /// <summary>
+    /// <see cref="TryGetLiveFloatBacking"/> for an operand a kernel only reads. The writing accessor refuses a weight
+    /// that shares its storage copy-on-write; reading one needs no copy. The array must never be written, and whoever
+    /// keeps it must notice when the tensor is given another one (see <see cref="SpecializedForwards"/>).
+    /// </summary>
+    private static float[]? TryReadLiveFloatBacking(Tensor<T> tensor)
+    {
+        MaterializeIfGradPlaceholder(tensor);
+        return ((Tensor<float>)(object)tensor).GetReadOnlyLiveBackingArrayAllowingPaddingOrNull();
+    }
+
+    /// <summary>The FP64 form of <see cref="TryReadLiveFloatBacking"/>.</summary>
+    private static double[]? TryReadLiveDoubleBacking(Tensor<T> tensor)
+    {
+        MaterializeIfGradPlaceholder(tensor);
+        return ((Tensor<double>)(object)tensor).GetReadOnlyLiveBackingArrayAllowingPaddingOrNull();
+    }
+
+    /// <summary><see cref="GetPinnableFloatBacking"/> for an operand a kernel only reads.</summary>
+    private static float[] PinnableFloatInput(Tensor<float> t)
+        => TryReadLiveFloatBacking((Tensor<T>)(object)t)
+            ?? throw new InvalidOperationException(
+                "A compiled specialization attempted to read a tensor without zero-offset live FP32 storage.");
 
     private static float[]? TryGetLiveFloatBacking(Tensor<T> tensor)
     {
@@ -13495,6 +13521,118 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     }
 
     /// <summary>
+    /// The specialized steps of one inference plan, with the pins they hold. A specialized step keeps the arrays of its
+    /// tensors, but a tensor can be given another array while the plan lives: a weight that shares its storage with a
+    /// copy moves to one of its own at its first write. Each step therefore compares the storages before it runs and is
+    /// built again when one was replaced. The check sits in the step, so every way of running a plan has it.
+    /// </summary>
+    internal sealed class SpecializedForwards : IDisposable
+    {
+        private readonly List<Bound> _steps = new();
+
+        /// <summary>Runs after a step was built again: the plan's storage leases must cover the new arrays.</summary>
+        internal Action? Rebuilt { get; set; }
+
+        /// <summary>The specialized form of <paramref name="step"/>, or null when it has none.</summary>
+        internal Action<IEngine>? TryBuild(CompiledStep<T> step, bool allowCachedB)
+        {
+            var bound = new Bound(this, step, allowCachedB);
+            if (!bound.Build())
+            {
+                bound.Release();
+                return null;
+            }
+            _steps.Add(bound);
+            return bound.Run;
+        }
+
+        public void Dispose()
+        {
+            foreach (var step in _steps) step.Release();
+            _steps.Clear();
+        }
+
+        private sealed class Bound
+        {
+            private readonly SpecializedForwards _owner;
+            private readonly CompiledStep<T> _step;
+            private readonly bool _allowCachedB;
+            private readonly object[] _inputStorages;
+            private readonly List<GCHandle> _pins = new();
+            private object? _outputStorage;
+            private Action<IEngine>? _run;
+
+            internal Bound(SpecializedForwards owner, CompiledStep<T> step, bool allowCachedB)
+            {
+                _owner = owner;
+                _step = step;
+                _allowCachedB = allowCachedB;
+                _inputStorages = new object[step.Inputs.Length];
+            }
+
+            internal bool Build()
+            {
+                Release();
+                _run = TryBuildSpecializedForward(_step, _pins, _allowCachedB);
+                for (int i = 0; i < _inputStorages.Length; i++) _inputStorages[i] = _step.Inputs[i].StorageIdentity;
+                _outputStorage = _step.OutputBuffer.StorageIdentity;
+                return _run is not null;
+            }
+
+            internal void Run(IEngine engine)
+            {
+                if (StorageReplaced())
+                {
+                    Build();
+                    CompiledStep<T>.MarkRewrittenEveryExecution(_step.OutputBuffer);
+                    _owner.Rebuilt?.Invoke();
+                }
+                if (_run is { } run) run(engine);
+                else _step.Execute(engine, _step.OutputBuffer);
+            }
+
+            internal void Release()
+            {
+                foreach (var pin in _pins)
+                    if (pin.IsAllocated) pin.Free();
+                _pins.Clear();
+                _run = null;
+            }
+
+            private bool StorageReplaced()
+            {
+                if (!ReferenceEquals(_outputStorage, _step.OutputBuffer.StorageIdentity)) return true;
+                var inputs = _step.Inputs;
+                for (int i = 0; i < inputs.Length; i++)
+                    if (!ReferenceEquals(_inputStorages[i], inputs[i].StorageIdentity)) return true;
+                return false;
+            }
+        }
+    }
+
+    // The leaves other than parameters that shared their storage with a copy when this CPU plan was compiled, and that
+    // storage. A parameter is detached before the trace; these are only read, but the plan's kernels keep their arrays.
+    private readonly (Tensor<T> Leaf, object Storage)[] _sharedLeaves;
+
+    private static (Tensor<T> Leaf, object Storage)[] SharedLeavesOf(CompiledStep<T>[]? steps, IEngine engine)
+    {
+        if (steps is null || engine.TryGet<DirectGpuTensorEngine>(out _)) return Array.Empty<(Tensor<T>, object)>();
+        return steps.SelectMany(step => step.Inputs).Where(input => input.HasPendingCopyOnWritePeer)
+            .Distinct(ReferenceEqualityComparer<Tensor<T>>.Instance)
+            .Select(input => (input, input.StorageIdentity)).ToArray();
+    }
+
+    private void ThrowIfASharedLeafWasRewritten()
+    {
+        foreach (var (leaf, storage) in _sharedLeaves)
+            if (!ReferenceEquals(leaf.StorageIdentity, storage))
+                throw new InvalidOperationException(
+                    "A tensor this training plan only reads shared its storage with a copy when the plan was compiled and "
+                    + "was written since, which gave it storage of its own. The plan would still read the old values: "
+                    + "compile it again.");
+    }
+
+    /// <summary>
     /// Generates a specialized forward delegate that bypasses engine dispatch overhead.
     /// Calls BLAS/SIMD directly into the pre-allocated output buffer.
     /// Eliminates: GraphMode check, tape recording, shape validation, DifferentiableOps.
@@ -13526,7 +13664,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             if (TryGetLiveFloatBacking(step.OutputBuffer) is null)
                 return null;
             for (int i = 0; i < step.Inputs.Length; i++)
-                if (TryGetLiveFloatBacking(step.Inputs[i]) is null)
+                if (TryReadLiveFloatBacking(step.Inputs[i]) is null)
                     return null;
         }
         else
@@ -13534,7 +13672,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             if (TryGetLiveDoubleBacking(step.OutputBuffer) is null)
                 return null;
             for (int i = 0; i < step.Inputs.Length; i++)
-                if (TryGetLiveDoubleBacking(step.Inputs[i]) is null)
+                if (TryReadLiveDoubleBacking(step.Inputs[i]) is null)
                     return null;
         }
 
@@ -13551,8 +13689,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
 
             // Bind only verified live storage. A copied output would make the
             // kernel appear successful while leaving the tensor unchanged.
-            var cA = TryGetLiveDoubleBacking(inputA);
-            var cB = TryGetLiveDoubleBacking(inputB);
+            var cA = TryReadLiveDoubleBacking(inputA);
+            var cB = TryReadLiveDoubleBacking(inputB);
             var cOut = TryGetLiveDoubleBacking(output);
             if (cA is null || cB is null || cOut is null)
                 return null;
@@ -13597,8 +13735,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             // Bind the verified live arrays. GetDataArray() is not safe for a
             // cached closure: pool-padded tensors return a detached logical
             // copy, which would stale-read updated weights or orphan writes.
-            var cA = TryGetLiveFloatBacking(inputA)!;
-            var cB = TryGetLiveFloatBacking(inputB)!;
+            var cA = TryReadLiveFloatBacking(inputA)!;
+            var cB = TryReadLiveFloatBacking(inputB)!;
             var cOut = TryGetLiveFloatBacking(output)!;
 
             if (N == 1)
@@ -13617,15 +13755,27 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 // weight moves every later EAGER TensorMatMul on it onto this
                 // packed kernel, whose summation order differs, so eager results
                 // would depend on whether some plan had ever been compiled.
-                var capturedB = Engines.BlasManaged.FrozenWeightRegistry.TryGetHandle(inputB)
+                var packedFrom = new CompileTimeSources<T>(inputB);
+                Engines.BlasManaged.WeightPackHandle? packedB = Engines.BlasManaged.FrozenWeightRegistry.TryGetHandle(inputB)
                     ?? Engines.BlasManaged.BlasManaged.PrePackB<float>(
                         new ReadOnlySpan<float>(cB), N, transB: false, k: K, n: N);
-                return eng => Engines.BlasManaged.BlasManaged.Gemm<float>(
-                    new ReadOnlySpan<float>(cA), K, false,
-                    new ReadOnlySpan<float>(cB), N, false,
-                    new Span<float>(cOut), N,
-                    M, N, K,
-                    new Engines.BlasManaged.BlasOptions<float> { PackedB = capturedB });
+                return eng =>
+                {
+                    // A weight written in place since (a training step, a loaded checkpoint) is packed again. One that
+                    // is rewritten without notice is packed by the product itself, every time.
+                    if (packedFrom.Changed())
+                    {
+                        packedFrom.Record();
+                        packedB = packedFrom.RewrittenWithoutNotice ? null : Engines.BlasManaged.BlasManaged.PrePackB<float>(
+                            new ReadOnlySpan<float>(cB), N, transB: false, k: K, n: N);
+                    }
+                    Engines.BlasManaged.BlasManaged.Gemm<float>(
+                        new ReadOnlySpan<float>(cA), K, false,
+                        new ReadOnlySpan<float>(cB), N, false,
+                        new Span<float>(cOut), N,
+                        M, N, K,
+                        new Engines.BlasManaged.BlasOptions<float> { PackedB = packedB });
+                };
             }
 
             // Training plan path: parameters (B) are updated in-place between
@@ -13715,7 +13865,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     return null;
                 // Pinned path: GCHandle once at compile time
                 var inH = PinAndTrack(
-                    GetPinnableFloatBacking((Tensor<float>)(object)input), handleTracker);
+                    PinnableFloatInput((Tensor<float>)(object)input), handleTracker);
                 int len = input.Length;
 
                 // For large arrays, use parallel chunked reduction (matches TensorSum)
@@ -13784,7 +13934,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     var inputLengths = new int[step.Inputs.Length];
                     for (int j = 0; j < step.Inputs.Length; j++)
                     {
-                        inputArrays[j] = TryGetLiveFloatBacking(step.Inputs[j])!;
+                        inputArrays[j] = TryReadLiveFloatBacking(step.Inputs[j])!;
                         inputLengths[j] = step.Inputs[j].Length;
                     }
                     var outArr = TryGetLiveFloatBacking(step.OutputBuffer)!;
@@ -13811,7 +13961,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var input = step.Inputs[0];
             var output = step.OutputBuffer;
-            var inH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)input), handleTracker);
+            var inH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)input), handleTracker);
             int len = input.Length;
             var cOut = TryGetLiveFloatBacking(output)!;
 
@@ -13839,8 +13989,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && typeof(T) == typeof(float))
         {
             var a = step.Inputs[0]; var b = step.Inputs[1]; var o = step.OutputBuffer;
-            var aH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)a), handleTracker);
-            var bH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)b), handleTracker);
+            var aH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)a), handleTracker);
+            var bH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)b), handleTracker);
             var oH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = a.Length;
             return BuildParallelBinaryKernel(aH, bH, oH, len,
@@ -13859,8 +14009,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && typeof(T) == typeof(float))
         {
             var a = step.Inputs[0]; var b = step.Inputs[1]; var o = step.OutputBuffer;
-            var aH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)a), handleTracker);
-            var bH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)b), handleTracker);
+            var aH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)a), handleTracker);
+            var bH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)b), handleTracker);
             var oH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = a.Length;
             return BuildParallelBinaryKernel(aH, bH, oH, len,
@@ -13879,8 +14029,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && typeof(T) == typeof(float))
         {
             var a = step.Inputs[0]; var b = step.Inputs[1]; var o = step.OutputBuffer;
-            var aH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)a), handleTracker);
-            var bH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)b), handleTracker);
+            var aH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)a), handleTracker);
+            var bH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)b), handleTracker);
             var oH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = a.Length;
             return BuildParallelBinaryKernel(aH, bH, oH, len,
@@ -13902,7 +14052,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -13936,7 +14086,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && typeof(T) == typeof(float))
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
-            var inH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+            var inH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
             return eng => { unsafe { SimdKernels.NegateUnsafe((float*)inH.AddrOfPinnedObject(), (float*)outH.AddrOfPinnedObject(), len); } };
@@ -13961,7 +14111,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -13989,7 +14139,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             // Pin arrays once at compile time — GCHandles survive across replays
             var inHandle = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outHandle = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14017,9 +14167,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             // copy for pool-padded tensors and views. A copied output silently drops
             // every replay write (AiDotNet#1346/Tensors#396); copied inputs also go
             // stale after the trace. Unsupported layouts use the generic engine path.
-            var inArr = TryGetLiveFloatBacking(input);
-            var wArr = TryGetLiveFloatBacking(weights);
-            var bArr = TryGetLiveFloatBacking(bias);
+            var inArr = TryReadLiveFloatBacking(input);
+            var wArr = TryReadLiveFloatBacking(weights);
+            var bArr = TryReadLiveFloatBacking(bias);
             var oArr = TryGetLiveFloatBacking(o);
             if (inArr is null || wArr is null || bArr is null || oArr is null)
                 return null;
@@ -14109,7 +14259,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14138,7 +14288,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             float alphaF = step.SavedState != null && step.SavedState.Length > 0 ? (float)(double)step.SavedState[0] : 1.0f;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14161,7 +14311,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14183,7 +14333,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14210,7 +14360,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14307,8 +14457,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && typeof(T) == typeof(float))
         {
             var a = step.Inputs[0]; var b = step.Inputs[1]; var o = step.OutputBuffer;
-            var aH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)a), handleTracker);
-            var bH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)b), handleTracker);
+            var aH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)a), handleTracker);
+            var bH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)b), handleTracker);
             var oH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = a.Length;
             return eng =>
@@ -14561,7 +14711,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int rows = inp._shape[0], cols = inp._shape[1];
@@ -14593,7 +14743,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             if (cOut is null)
                 return null;
             var inHandle = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             int len = inp.Length;
             return eng =>
             {
@@ -14632,7 +14782,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14648,7 +14798,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14664,7 +14814,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14680,7 +14830,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14696,7 +14846,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14711,7 +14861,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && typeof(T) == typeof(float))
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
-            var inH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+            var inH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
             return eng => { unsafe { SimdKernels.ReciprocalUnsafe((float*)inH.AddrOfPinnedObject(), (float*)outH.AddrOfPinnedObject(), len); } };
@@ -14722,7 +14872,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && typeof(T) == typeof(float))
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
-            var inH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+            var inH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
             return eng => { unsafe { SimdKernels.FloorUnsafe((float*)inH.AddrOfPinnedObject(), (float*)outH.AddrOfPinnedObject(), len); } };
@@ -14733,7 +14883,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && typeof(T) == typeof(float))
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
-            var inH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+            var inH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
             return eng => { unsafe { SimdKernels.CeilingUnsafe((float*)inH.AddrOfPinnedObject(), (float*)outH.AddrOfPinnedObject(), len); } };
@@ -14744,7 +14894,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && typeof(T) == typeof(float))
         {
             var inp = step.Inputs[0]; var o = step.OutputBuffer;
-            var inH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+            var inH = PinAndTrack(PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
             return eng => { unsafe { SimdKernels.RoundUnsafe((float*)inH.AddrOfPinnedObject(), (float*)outH.AddrOfPinnedObject(), len); } };
@@ -14757,9 +14907,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             var a = step.Inputs[0]; var b = step.Inputs[1]; var o = step.OutputBuffer;
             var aH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)a), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)a), handleTracker);
             var bH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)b), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)b), handleTracker);
             var oH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = a.Length;
@@ -14777,7 +14927,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             float fMin = step.SavedState != null && step.SavedState.Length >= 2 ? Convert.ToSingle(step.SavedState[0]) : float.MinValue;
             float fMax = step.SavedState != null && step.SavedState.Length >= 2 ? Convert.ToSingle(step.SavedState[1]) : float.MaxValue;
             var inH = PinAndTrack(
-                GetPinnableFloatBacking((Tensor<float>)(object)inp), handleTracker);
+                PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             var outH = PinAndTrack(
                 GetPinnableFloatBacking((Tensor<float>)(object)o), handleTracker);
             int len = inp.Length;
@@ -14793,8 +14943,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && typeof(T) == typeof(float))
         {
             var pred = step.Inputs[0]; var target = step.Inputs[1]; var o = step.OutputBuffer;
-            var pArr = TryGetLiveFloatBacking(pred)!;
-            var tArr = TryGetLiveFloatBacking(target)!;
+            var pArr = TryReadLiveFloatBacking(pred)!;
+            var tArr = TryReadLiveFloatBacking(target)!;
             var oArr = TryGetLiveFloatBacking(o)!;
             int len = pred.Length;
             return eng =>
@@ -15161,8 +15311,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         if (typeof(T) == typeof(float))
         {
             var dc = TryGetLiveFloatBacking(gradOut);
-            var a = TryGetLiveFloatBacking(inputA);
-            var b = TryGetLiveFloatBacking(inputB);
+            var a = TryReadLiveFloatBacking(inputA);
+            var b = TryReadLiveFloatBacking(inputB);
             var da = TryGetLiveFloatBacking(gradA);
             var db = TryGetLiveFloatBacking(gradB);
             if (dc is null || a is null || b is null || da is null || db is null) return null;
@@ -15186,8 +15336,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         }
 
         var dcD = TryGetLiveDoubleBacking(gradOut);
-        var aD = TryGetLiveDoubleBacking(inputA);
-        var bD = TryGetLiveDoubleBacking(inputB);
+        var aD = TryReadLiveDoubleBacking(inputA);
+        var bD = TryReadLiveDoubleBacking(inputB);
         var daD = TryGetLiveDoubleBacking(gradA);
         var dbD = TryGetLiveDoubleBacking(gradB);
         if (dcD is null || aD is null || bD is null || daD is null || dbD is null) return null;
@@ -15615,8 +15765,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && (right.Rank == 1 || (right.Rank == 2 && right._shape[0] == 1))
             && left._shape[1] == (right.Rank == 1 ? right._shape[0] : right._shape[1]))
         {
-            var leftArray = TryGetLiveFloatBacking(left);
-            var rightArray = TryGetLiveFloatBacking(right);
+            var leftArray = TryReadLiveFloatBacking(left);
+            var rightArray = TryReadLiveFloatBacking(right);
             var outputArray = TryGetLiveFloatBacking(output);
             if (leftArray is not null && rightArray is not null && outputArray is not null)
             {
@@ -15732,8 +15882,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         long work = (long)rows * cols;
         if (typeof(T) == typeof(float))
         {
-            var l = TryGetLiveFloatBacking(left);
-            var r = TryGetLiveFloatBacking(right);
+            var l = TryReadLiveFloatBacking(left);
+            var r = TryReadLiveFloatBacking(right);
             var o = TryGetLiveFloatBacking(output);
             if (l is null || r is null || o is null) return null;
             Action<int> chunkBody = chunk =>
@@ -15751,8 +15901,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             return _ => CpuParallelSettings.ParallelForOrSerial(0, chunks, work, chunkBody, deterministicSafe: true);
         }
 
-        var lD = TryGetLiveDoubleBacking(left);
-        var rD = TryGetLiveDoubleBacking(right);
+        var lD = TryReadLiveDoubleBacking(left);
+        var rD = TryReadLiveDoubleBacking(right);
         var oD = TryGetLiveDoubleBacking(output);
         if (lD is null || rD is null || oD is null) return null;
         Action<int> chunkBodyD = chunk =>
@@ -16212,8 +16362,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // fallback, but must never be rebound to detached GetDataArray copies.
         // A check, not a capture: a gradient placeholder (gradient pooling) passes as it is and is not materialized.
         bool HasSpecializedBacking(Tensor<T> tensor) => typeof(T) == typeof(float)
-            ? ((Tensor<float>)(object)tensor).GetLiveBackingArrayAllowingPaddingOrNull() is not null
-            : ((Tensor<double>)(object)tensor).GetLiveBackingArrayAllowingPaddingOrNull() is not null;
+            ? ((Tensor<float>)(object)tensor).GetReadOnlyLiveBackingArrayAllowingPaddingOrNull() is not null
+            : ((Tensor<double>)(object)tensor).GetReadOnlyLiveBackingArrayAllowingPaddingOrNull() is not null;
 
         if (!HasSpecializedBacking(step.OutputBuffer))
             return null;
@@ -16284,8 +16434,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             int Md = inputAd._shape[0], Kd = inputAd._shape[1], Nd = inputBd._shape[1];
 
             var cdDC = TryGetLiveDoubleBacking(gradOutD);
-            var cdA = TryGetLiveDoubleBacking(inputAd);
-            var cdB = TryGetLiveDoubleBacking(inputBd);
+            var cdA = TryReadLiveDoubleBacking(inputAd);
+            var cdB = TryReadLiveDoubleBacking(inputBd);
             var cdDestA = TryGetLiveDoubleBacking(gradAd);
             var cdDestB = TryGetLiveDoubleBacking(gradBd);
             if (cdDC is null || cdA is null || cdB is null || cdDestA is null || cdDestB is null)
@@ -16478,7 +16628,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 var dY = TryGetLiveFloatBacking(linGradOut) ?? throw new InvalidOperationException("FusedLinear backward: the output gradient has no live host buffer.");
                 if (reluScratch is not null)
                 {
-                    var y = TryGetLiveFloatBacking(linOut) ?? throw new InvalidOperationException("FusedLinear backward: the output has no live host buffer.");
+                    var y = TryReadLiveFloatBacking(linOut) ?? throw new InvalidOperationException("FusedLinear backward: the output has no live host buffer.");
                     fixed (float* pdy = dY, py = y, pdz = reluScratch)
                         ParallelReluBackward(pdy, py, pdz, reluScratch.Length);
                     dY = reluScratch;
@@ -16486,7 +16636,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 if (linGradW is not null)
                 {
                     // dW[K,N] = Xᵀ[K,rows] · dY[rows,N]
-                    var x = TryGetLiveFloatBacking(linIn) ?? throw new InvalidOperationException("FusedLinear backward: the input has no live host buffer.");
+                    var x = TryReadLiveFloatBacking(linIn) ?? throw new InvalidOperationException("FusedLinear backward: the input has no live host buffer.");
                     var dW = TryGetLiveFloatBacking(linGradW) ?? throw new InvalidOperationException("FusedLinear backward: the weight gradient has no live host buffer.");
                     LinearBackwardGemm(x, linK, true, dY, linN, false, dW, linK, linRows, linN);
                     linW.Grad = linGradW;
@@ -16494,7 +16644,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 if (linGradIn is not null)
                 {
                     // dX[rows,K] = dY[rows,N] · Wᵀ[N,K]
-                    var w = TryGetLiveFloatBacking(linW) ?? throw new InvalidOperationException("FusedLinear backward: the weight has no live host buffer.");
+                    var w = TryReadLiveFloatBacking(linW) ?? throw new InvalidOperationException("FusedLinear backward: the weight has no live host buffer.");
                     var dX = TryGetLiveFloatBacking(linGradIn) ?? throw new InvalidOperationException("FusedLinear backward: the input gradient has no live host buffer.");
                     LinearBackwardGemm(dY, linN, false, w, linN, true, dX, linRows, linN, linK);
                     linIn.Grad = linGradIn;
@@ -16604,7 +16754,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             return eng =>
             {
                 var gOutArr = TryGetLiveFloatBacking(gradOut)!;
-                var inArr = TryGetLiveFloatBacking(input)!;
+                var inArr = TryReadLiveFloatBacking(input)!;
                 var gInArr = TryGetLiveFloatBacking(gradIn)!;
                 int len = input.Length;
                 unsafe
@@ -18142,9 +18292,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             // tensors intentionally return a detached logical copy from GetDataArray(),
             // while views require offset/stride-aware addressing. In either case the
             // ordinary compiled steps are the correct fallback.
-            var inputArray = TryGetLiveFloatBacking(capturedInput);
-            var w1Array = TryGetLiveFloatBacking(capturedW1);
-            var w2Array = TryGetLiveFloatBacking(capturedW2);
+            var inputArray = TryReadLiveFloatBacking(capturedInput);
+            var w1Array = TryReadLiveFloatBacking(capturedW1);
+            var w2Array = TryReadLiveFloatBacking(capturedW2);
             var outputArray = TryGetLiveFloatBacking(capturedOutput);
             var activatedArray = TryGetLiveFloatBacking(capturedActivated);
             var preActivationArray = capturedPreAct is null ? null : TryGetLiveFloatBacking(capturedPreAct);
@@ -18349,8 +18499,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             var lossGradTensor = gradMap[reduce.OutputBuffer];
 
             bool enableAnalyticForward = CompiledTrainingOptions.AnalyticForward;
-            var inputAArray = TryGetLiveFloatBacking(inputA);
-            var inputWArray = TryGetLiveFloatBacking(inputW);
+            var inputAArray = TryReadLiveFloatBacking(inputA);
+            var inputWArray = TryReadLiveFloatBacking(inputW);
             var gradAArray = TryGetLiveFloatBacking(gradA);
             var gradWArray = TryGetLiveFloatBacking(gradW);
             var lossGradArray = TryGetLiveFloatBacking(lossGradTensor);
@@ -18813,8 +18963,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             var gradW = gradMap[inputW];
             var gradSliceOut = gradMap[sliceOut];
 
-            var inputAArray = TryGetLiveFloatBacking(inputA);
-            var inputWArray = TryGetLiveFloatBacking(inputW);
+            var inputAArray = TryReadLiveFloatBacking(inputA);
+            var inputWArray = TryReadLiveFloatBacking(inputW);
             var sliceOutputArray = TryGetLiveFloatBacking(sliceOut);
             var gradAArray = TryGetLiveFloatBacking(gradA);
             var gradWArray = TryGetLiveFloatBacking(gradW);
@@ -18947,9 +19097,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             gradMap.TryGetValue(W2, out var gradW2Tensor);
             gradMap.TryGetValue(inputA, out var gradInputTensor);
 
-            var inputArray = TryGetLiveFloatBacking(inputA);
-            var w1Data = TryGetLiveFloatBacking(W1);
-            var w2Data = TryGetLiveFloatBacking(W2);
+            var inputArray = TryReadLiveFloatBacking(inputA);
+            var w1Data = TryReadLiveFloatBacking(W1);
+            var w2Data = TryReadLiveFloatBacking(W2);
             var outputArray = TryGetLiveFloatBacking(output);
             var gradOutArray = gradOutTensor is null ? null : TryGetLiveFloatBacking(gradOutTensor);
             var gradW1Array = gradW1Tensor is null ? null : TryGetLiveFloatBacking(gradW1Tensor);

@@ -102,3 +102,66 @@ internal sealed class CompiledStep<T>
             Simd.SimdGemm.MarkRewrittenInPlace(array);
     }
 }
+
+/// <summary>
+/// The tensors a compiled step computed something from ahead of time: a packed matrix, a weight merged with its batch
+/// normalization, a sparse or factored form. The step asks <see cref="Changed"/> before each use and computes it again
+/// when a source was written or given other storage. That costs one version comparison per source.
+/// </summary>
+internal sealed class CompileTimeSources<T>
+{
+    private readonly Tensor<T>[] _tensors;
+    private readonly object[] _storages;
+    private readonly Simd.SimdGemm.WeightArrayVersion?[] _entries;
+    private readonly long[] _versions;
+
+    /// <summary>Records the sources as they are now. Construct it before reading their contents.</summary>
+    internal CompileTimeSources(params Tensor<T>[] tensors)
+    {
+        _tensors = tensors;
+        _storages = new object[tensors.Length];
+        _entries = new Simd.SimdGemm.WeightArrayVersion?[tensors.Length];
+        _versions = new long[tensors.Length];
+        Record();
+    }
+
+    /// <summary>
+    /// A source is written without notice (a training plan's captured array, an exported address), so nothing computed
+    /// from it can be kept: <see cref="Changed"/> stays true.
+    /// </summary>
+    internal bool RewrittenWithoutNotice
+    {
+        get
+        {
+            foreach (var entry in _entries)
+                if (entry is { RewrittenInPlace: true }) return true;
+            return false;
+        }
+    }
+
+    /// <summary>Whether a source was written or given other storage since the last <see cref="Record"/>.</summary>
+    internal bool Changed()
+    {
+        for (int i = 0; i < _tensors.Length; i++)
+        {
+            if (!ReferenceEquals(_tensors[i].StorageIdentity, _storages[i])) return true;
+            var entry = _entries[i];
+            // A tensor with no managed array (memory-mapped weights) has only its own version.
+            if (entry is null ? _tensors[i].Version != _versions[i]
+                : entry.RewrittenInPlace || Volatile.Read(ref entry.Version) != _versions[i]) return true;
+        }
+        return false;
+    }
+
+    /// <summary>Takes the sources' present state as the known one. Call it before reading their contents again.</summary>
+    internal void Record()
+    {
+        for (int i = 0; i < _tensors.Length; i++)
+        {
+            _storages[i] = _tensors[i].StorageIdentity;
+            _entries[i] = _tensors[i].GetBackingArrayForCacheLookupUnsafe() is { } array
+                ? Simd.SimdGemm.VersionEntryForCaching(array) : null;
+            _versions[i] = _entries[i] is { } entry ? Volatile.Read(ref entry.Version) : _tensors[i].Version;
+        }
+    }
+}

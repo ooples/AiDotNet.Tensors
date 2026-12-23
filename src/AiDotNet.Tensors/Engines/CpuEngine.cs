@@ -14832,8 +14832,8 @@ public partial class CpuEngine : ITensorLevelEngine
         if (b._shape[1] != k || destination._shape[0] != m || destination._shape[1] != n) return false;
         if (typeof(T) == typeof(float))
         {
-            var aData = ((Tensor<float>)(object)a).GetLiveBackingArrayAllowingPaddingOrNull();
-            var bData = ((Tensor<float>)(object)b).GetLiveBackingArrayAllowingPaddingOrNull();
+            var aData = ((Tensor<float>)(object)a).GetReadOnlyLiveBackingArrayAllowingPaddingOrNull();
+            var bData = ((Tensor<float>)(object)b).GetReadOnlyLiveBackingArrayAllowingPaddingOrNull();
             var cData = ((Tensor<float>)(object)destination).GetLiveBackingArrayAllowingPaddingOrNull();
             if (aData is null || bData is null || cData is null) return false;
             Helpers.BlasProvider.GemmEx(m, n, k, aData, 0, k, false, bData, 0, k, true, cData, 0, n);
@@ -14841,8 +14841,8 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         if (typeof(T) == typeof(double))
         {
-            var aData = ((Tensor<double>)(object)a).GetLiveBackingArrayAllowingPaddingOrNull();
-            var bData = ((Tensor<double>)(object)b).GetLiveBackingArrayAllowingPaddingOrNull();
+            var aData = ((Tensor<double>)(object)a).GetReadOnlyLiveBackingArrayAllowingPaddingOrNull();
+            var bData = ((Tensor<double>)(object)b).GetReadOnlyLiveBackingArrayAllowingPaddingOrNull();
             var cData = ((Tensor<double>)(object)destination).GetLiveBackingArrayAllowingPaddingOrNull();
             if (aData is null || bData is null || cData is null) return false;
             Helpers.BlasProvider.GemmEx(m, n, k, aData, 0, k, false, bData, 0, k, true, cData, 0, n);
