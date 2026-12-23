@@ -2014,14 +2014,8 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void NoteDerivedCacheWrite()
     {
-        if (Engines.Simd.SimdGemm.VersionEntriesCreated != 0) NoteDerivedCacheWriteSlow();
-    }
-
-    private void NoteDerivedCacheWriteSlow()
-    {
         // Any offset: a write through a view changes the whole array's contents as a cache key sees them.
-        if (_data.TryGetBackingArrayIdentity(out var backing, out _) && backing is not null)
-            Engines.Simd.SimdGemm.NoteArrayWritten(backing);
+        _data.NoteDerivedCacheWrite();
     }
 
     /// <summary>
@@ -2980,7 +2974,8 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
             EnsureOwnedForWrite();
             // Route through _storage so a read-only mmap alias throws rather than faulting on write
             // (transparent for normal tensors — _storage wraps the same Vector as _data).
-            _storage.AsWritableSpan()[GetFlatIndex(indices)] = value;
+            using var keepStorage = new KeepAliveScope(_storage);
+            _storage.WriteElementUnreported(GetFlatIndex(indices), value);
             // Element-level CPU mutation: bump the version counter so cached
             // GPU buffers (DirectGpuTensorEngine activation cache,
             // _gpuBufferVersion) detect the change and re-upload. Public
@@ -3119,11 +3114,8 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
         EnsureOwnedForWrite();
         // Route through _storage so a read-only mmap alias throws rather than faulting on write
         // (transparent for normal tensors — _storage wraps the same Vector as _data).
-        var writable = _storage.AsWritableSpan();
-        if (IsContiguous)
-            writable[flatIndex + _storageOffset] = value;
-        else
-            writable[FlatIndexToStorageIndex(flatIndex)] = value;
+        using var keepStorage = new KeepAliveScope(_storage);
+        _storage.WriteElementUnreported(IsContiguous ? flatIndex + _storageOffset : FlatIndexToStorageIndex(flatIndex), value);
         // Element-level CPU mutation: bump the version counter so cached GPU
         // buffers (DirectGpuTensorEngine activation cache, _gpuBufferVersion)
         // detect the change and re-upload. Without this, the GPU snapshot is

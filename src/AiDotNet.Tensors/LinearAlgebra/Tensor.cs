@@ -1180,7 +1180,7 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
     {
         EnsureOwnedForWrite();
         using var storageKeep1 = new KeepAliveScope(_storage);
-        _storage.AsWritableSpanUnmarked()[storageIndex] = value;
+        _storage.WriteElementUnreported(storageIndex, value);
         IncrementVersion();
     }
 

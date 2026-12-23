@@ -426,21 +426,46 @@ internal static partial class SimdGemm
         // Something writes the array without going through a tensor accessor (see MarkRewrittenInPlace), so no form
         // derived from it may be reused.
         internal volatile bool RewrittenInPlace;
+
+        // Set once the entry is in the table and counted, and every write from before that is visible to this process.
+        internal volatile bool Published;
     }
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<System.Array, WeightArrayVersion> _weightArrayVersions = new();
 
-    // Version entries ever created. An entry exists only for an array a derived cache was built from (or that was
-    // marked dirty), so 0 means no array can be stale and the recycle/write hooks skip their lookup. Monotonic, so a
-    // caller that remembers a lookup can tell when a new entry may have appeared since.
+    // Version entries ever published. An entry exists only for an array a derived cache was built from (or that was
+    // marked dirty), so 0 means no array can be stale and the recycle/write hooks skip their lookup. Monotonic, and
+    // raised only after an entry is in the table: a caller that reads the count first and then finds no entry knows
+    // there is none as long as the count stays the same.
     private static long s_versionEntriesCreated;
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<System.Array, WeightArrayVersion>.CreateValueCallback
-        s_createVersion = static _ =>
-        {
-            System.Threading.Interlocked.Increment(ref s_versionEntriesCreated);
-            return new WeightArrayVersion();
-        };
+        s_createVersion = static _ => new WeightArrayVersion();
+
+    /// <summary>Tests: runs between inserting an entry and counting it, on the inserting thread.</summary>
+    [System.ThreadStatic] internal static System.Action? BeforePublishForTests;
+
+    /// <summary>
+    /// The array's version entry, created on demand. Read the version, and then the array's contents, only after this
+    /// returns: a write is then either in those contents or finds the entry and bumps it.
+    /// </summary>
+    private static WeightArrayVersion PublishedEntryOf([ReadOnlyOperand] System.Array array)
+    {
+        var entry = _weightArrayVersions.GetValue(array, s_createVersion);
+        if (!entry.Published) Publish(entry);
+        return entry;
+    }
+
+    // A second thread that finds the entry unpublished publishes it too instead of going on: counting twice is harmless.
+    private static void Publish(WeightArrayVersion entry)
+    {
+        BeforePublishForTests?.Invoke();
+        System.Threading.Interlocked.Increment(ref s_versionEntriesCreated);
+        // Writers store the element and then read the count, without a fence of their own. A writer that read the old
+        // count may still have its store buffered; this makes it visible before the caller reads the contents.
+        Helpers.ProcessWideBarrier.Flush();
+        entry.Published = true;
+    }
 
     // Derived weight forms built (packed B, int8 packs, transposed conv kernels, row sums): a cache miss each. Tests and
     // benchmarks read it to check that a weight is re-derived once per update and not on every call.
@@ -461,8 +486,15 @@ internal static partial class SimdGemm
         t_derivedWeightBuilds++;
     }
 
-    /// <summary>How many version entries have been created; 0 while no derived cache has seen any array.</summary>
-    internal static long VersionEntriesCreated => System.Threading.Volatile.Read(ref s_versionEntriesCreated);
+    /// <summary>How many version entries have been published; 0 while no derived cache has seen any array.</summary>
+    internal static long VersionEntriesCreated
+    {
+        [MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        get => System.Threading.Volatile.Read(ref s_versionEntriesCreated);
+    }
+
+    /// <summary>Bumps the version of a just written array if it has an entry; false if it has none.</summary>
+    internal static bool TryNoteArrayWritten(System.Array array, long stamp) => NoteArrayWrittenSlow(array, stamp);
 
     /// <summary>Current mutation version of <paramref name="weights"/>;
     /// 0 until the first <see cref="MarkWeightDirty"/>.</summary>
@@ -479,7 +511,7 @@ internal static partial class SimdGemm
     /// </summary>
     internal static long WeightArrayVersionForCaching([ReadOnlyOperand] System.Array weights)
     {
-        var entry = _weightArrayVersions.GetValue(weights, s_createVersion);
+        var entry = PublishedEntryOf(weights);
         // A version nobody saw before: every lookup misses and derives from the live contents.
         return entry.RewrittenInPlace
             ? System.Threading.Interlocked.Increment(ref entry.Version)
@@ -493,7 +525,7 @@ internal static partial class SimdGemm
     /// (<see cref="NoteArrayReused"/>).
     /// </summary>
     internal static void MarkRewrittenInPlace(System.Array array)
-        => _weightArrayVersions.GetValue(array, s_createVersion).RewrittenInPlace = true;
+        => PublishedEntryOf(array).RewrittenInPlace = true;
 
     /// <summary>
     /// Invalidate the cached derived forms of ONE weight array (packed
@@ -503,7 +535,7 @@ internal static partial class SimdGemm
     /// </summary>
     internal static void MarkWeightDirty(System.Array weights)
     {
-        var box = _weightArrayVersions.GetValue(weights, s_createVersion);
+        var box = PublishedEntryOf(weights);
         System.Threading.Interlocked.Increment(ref box.Version);
     }
 
@@ -544,11 +576,14 @@ internal static partial class SimdGemm
     [MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     internal static void NoteArrayWritten(System.Array array)
     {
+#if !NET5_0_OR_GREATER && !NETFRAMEWORK
+        System.Threading.Interlocked.MemoryBarrier();   // as in VectorBase.NoteDerivedCacheWrite
+#endif
         long stamp = System.Threading.Volatile.Read(ref s_versionEntriesCreated);
         if (stamp != 0) NoteArrayWrittenSlow(array, stamp);
     }
 
-    private static void NoteArrayWrittenSlow(System.Array array, long stamp)
+    private static bool NoteArrayWrittenSlow(System.Array array, long stamp)
     {
         WeightArrayVersion? entry;
         var last = t_lastWritten;
@@ -565,7 +600,9 @@ internal static partial class SimdGemm
             t_lastWrittenEntry = entry;
             t_lastWrittenStamp = stamp;
         }
-        if (entry is not null) System.Threading.Interlocked.Increment(ref entry.Version);
+        if (entry is null) return false;
+        System.Threading.Interlocked.Increment(ref entry.Version);
+        return true;
     }
 
 #if NET5_0_OR_GREATER

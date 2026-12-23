@@ -255,6 +255,111 @@ public class RawWriteDerivedCacheTests
         Assert.NotEqual(reused, Version(array));
     }
 
+    // A vector remembers that its array had no cached form; each of these changes that after it was remembered.
+    [Fact]
+    public void AWriteAfterCaching_IsSeen_WhenTheVectorWasWrittenBefore()
+    {
+        var array = Pattern(64, 1);
+        var vector = Vector<float>.WrapMemory(array);
+        SimdGemm.MarkWeightDirty(new float[1]);   // some entry exists, so the write below looks the array up
+        vector[0] = 1;
+        long cached = SimdGemm.WeightArrayVersionForCaching(array);
+        vector[0] = 2;
+        long afterFirst = SimdGemm.WeightArrayVersionOf(array);
+        vector[0] = 3;
+        Assert.NotEqual(cached, afterFirst);
+        Assert.NotEqual(afterFirst, SimdGemm.WeightArrayVersionOf(array));
+    }
+
+    [Fact]
+    public void AWriteThroughAnotherVectorOverTheSameArray_IsSeen()
+    {
+        var array = Pattern(64, 2);
+        var one = Vector<float>.WrapMemory(array);
+        var other = new Tensor<float>(new[] { 8, 8 }, Vector<float>.WrapMemory(array));
+        SimdGemm.MarkWeightDirty(new float[1]);
+        one[0] = 1;
+        other[0] = 1;
+        other[1, 1] = 1;
+        long cached = SimdGemm.WeightArrayVersionForCaching(array);
+        other[0] = 2;
+        long afterFlat = SimdGemm.WeightArrayVersionOf(array);
+        Assert.NotEqual(cached, afterFlat);
+        other[1, 1] = 2;
+        long afterTwoIndices = SimdGemm.WeightArrayVersionOf(array);
+        Assert.NotEqual(afterFlat, afterTwoIndices);
+        one[0] = 2;
+        Assert.NotEqual(afterTwoIndices, SimdGemm.WeightArrayVersionOf(array));
+        Assert.Equal(2f, array[0]);
+        Assert.Equal(2f, array[9]);
+    }
+
+    [Fact]
+    public void AWriteAfterTheArrayWasSwappedForACachedOne_IsSeen()
+    {
+        var vector = new Vector<float>(64);
+        var next = Pattern(64, 3);
+        long cached = SimdGemm.WeightArrayVersionForCaching(next);
+        vector[0] = 1;   // remembers that the first array has no entry
+        vector.MaterializeBacking(next);
+        vector[0] = 2;
+        Assert.Equal(2f, next[0]);
+        Assert.NotEqual(cached, SimdGemm.WeightArrayVersionOf(next));
+    }
+
+    [Fact]
+    public void AWriteBetweenInsertingAndCountingAnEntry_DoesNotHideLaterWrites()
+    {
+        var array = Pattern(64, 4);
+        var vector = Vector<float>.WrapMemory(array);
+        SimdGemm.MarkWeightDirty(new float[1]);
+        long cached;
+        SimdGemm.BeforePublishForTests = () => vector[0] = 1;
+        try { cached = SimdGemm.WeightArrayVersionForCaching(array); }
+        finally { SimdGemm.BeforePublishForTests = null; }
+        vector[0] = 2;
+        Assert.NotEqual(cached, SimdGemm.WeightArrayVersionOf(array));
+    }
+
+    // A write racing with the caching of its array must be in the contents the cache reads, or move the version. The
+    // writer has no fence between its store and its check; without the process-wide barrier on the caching side both
+    // can miss each other. Two cores are needed for that, so this can only catch it, never prove its absence.
+    [Fact]
+    public void AWriteRacingWithTheFirstCaching_IsReadOrInvalidates()
+    {
+        const int rounds = 20000;
+        var arrays = new float[rounds][];
+        var vectors = new Vector<float>[rounds];
+        for (int i = 0; i < rounds; i++) vectors[i] = Vector<float>.WrapMemory(arrays[i] = new float[4]);
+        SimdGemm.MarkWeightDirty(new float[1]);
+        int writerAt = -1, cacherAt = -1, lost = 0;
+        var writer = new System.Threading.Thread(() =>
+        {
+            for (int i = 0; i < rounds; i++)
+            {
+                vectors[i][1] = 1;   // remembers that the array has no entry
+                System.Threading.Volatile.Write(ref writerAt, i);
+                while (System.Threading.Volatile.Read(ref cacherAt) < i) { }
+                vectors[i][0] = 1;
+            }
+            System.Threading.Volatile.Write(ref writerAt, rounds);
+        }) { IsBackground = true };
+        writer.Start();
+        var seen = new float[rounds];
+        var versions = new long[rounds];
+        for (int i = 0; i < rounds; i++)
+        {
+            while (System.Threading.Volatile.Read(ref writerAt) < i) { }
+            System.Threading.Volatile.Write(ref cacherAt, i);
+            versions[i] = SimdGemm.WeightArrayVersionForCaching(arrays[i]);
+            seen[i] = System.Threading.Volatile.Read(ref arrays[i][0]);
+        }
+        Assert.True(writer.Join(60000), "the writer did not finish");
+        for (int i = 0; i < rounds; i++)
+            if (seen[i] == 0f && SimdGemm.WeightArrayVersionOf(arrays[i]) == versions[i]) lost++;
+        Assert.True(lost == 0, $"{lost} of {rounds} writes were neither read nor invalidated the cached form");
+    }
+
     [Fact]
     public void AutoTensorCache_ReuseMovesTheVersionDeviceCopiesAreStampedWith()
     {
