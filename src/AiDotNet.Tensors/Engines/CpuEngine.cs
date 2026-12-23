@@ -19562,7 +19562,7 @@ public partial class CpuEngine : ITensorLevelEngine
         // Validate every index first, so a bad one surfaces as an ArgumentException rather than from inside the
         // parallel loop; then scatter per plane. Plane p writes only [p*planeSize, (p+1)*planeSize), so planes are
         // independent, and each plane is walked serially, so accumulation order is fixed.
-        for (int o = 0; o < flatIndices.Length; o++)
+        for (int o = 0; o < maxIndices.Length; o++)
             if ((uint)flatIndices[o] >= (uint)planeSize)
                 throw new ArgumentException(
                     $"Max index {flatIndices[o]} at output {o} is outside the {inputShape[2]}x{inputShape[3]} input plane.",
@@ -35633,8 +35633,9 @@ public partial class CpuEngine : ITensorLevelEngine
 
         // Determine output size along scatter dimension
         var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
+        int indexCount = indices.Length;
         int maxIndex = 0;
-        for (int i = 0; i < indicesData.Length; i++)
+        for (int i = 0; i < indexCount; i++)
         {
             if (indicesData[i] > maxIndex) maxIndex = indicesData[i];
         }
@@ -35672,7 +35673,7 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             for (int d = 0; d < srcDimSize; d++)
             {
-                int targetIdx = indicesData[d % indicesData.Length];
+                int targetIdx = indicesData[d % indexCount];
                 if (targetIdx < 0 || targetIdx >= outDimSize) continue;
 
                 if (innerSize >= 8)
@@ -35716,6 +35717,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         var gradOutData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
         var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
+        int indexCount = indices.Length;
         var gradInputData = new T[sourceShape.Aggregate(1, (a, b) => a * b)];
 
         int innerSize = 1;
@@ -35735,7 +35737,7 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             for (int d = 0; d < srcDimSize; d++)
             {
-                int targetIdx = indicesData[d % indicesData.Length];
+                int targetIdx = indicesData[d % indexCount];
                 if (targetIdx < 0 || targetIdx >= outDimSize) continue;
 
                 for (int inner = 0; inner < innerSize; inner++)
@@ -35797,8 +35799,9 @@ public partial class CpuEngine : ITensorLevelEngine
         int actualDim = dim < 0 ? source.Rank + dim : dim;
 
         var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
+        int indexCount = indices.Length;
         int maxIndex = 0;
-        for (int i = 0; i < indicesData.Length; i++)
+        for (int i = 0; i < indexCount; i++)
         {
             if (indicesData[i] > maxIndex) maxIndex = indicesData[i];
         }
@@ -35831,7 +35834,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 for (int d = 0; d < srcDimSize; d++)
                 {
-                    int targetIdx = indicesData[d % indicesData.Length];
+                    int targetIdx = indicesData[d % indexCount];
                     if (targetIdx < 0 || targetIdx >= outDimSize) continue;
                     if (outer == 0) countData[targetIdx]++;
                     int srcBase = outer * srcDimSize * innerSize + d * innerSize;
@@ -35865,7 +35868,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 for (int d = 0; d < srcDimSize; d++)
                 {
-                    int targetIdx = indicesData[d % indicesData.Length];
+                    int targetIdx = indicesData[d % indexCount];
                     if (targetIdx < 0 || targetIdx >= outDimSize) continue;
                     if (outer == 0) countData[targetIdx]++;
                     int srcBase = outer * srcDimSize * innerSize + d * innerSize;
@@ -35900,7 +35903,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 for (int d = 0; d < srcDimSize; d++)
                 {
-                    int targetIdx = indicesData[d % indicesData.Length];
+                    int targetIdx = indicesData[d % indexCount];
                     if (targetIdx < 0 || targetIdx >= outDimSize) continue;
 
                     if (outer == 0) countData[targetIdx]++;
@@ -35959,6 +35962,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         var gradOutData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
         var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
+        int indexCount = indices.Length;
         var countsData = ReadOnlyKernelArray.Of(counts.ReadFlattened());
         var gradInputData = new T[sourceShape.Aggregate(1, (a, b) => a * b)];
 
@@ -35978,7 +35982,7 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             for (int d = 0; d < srcDimSize; d++)
             {
-                int targetIdx = indicesData[d % indicesData.Length];
+                int targetIdx = indicesData[d % indexCount];
                 if (targetIdx < 0 || targetIdx >= outDimSize) continue;
 
                 int count = countsData[targetIdx];
@@ -36018,8 +36022,9 @@ public partial class CpuEngine : ITensorLevelEngine
         int actualDim = dim < 0 ? source.Rank + dim : dim;
 
         var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
+        int indexCount = indices.Length;
         int maxIndex = 0;
-        for (int i = 0; i < indicesData.Length; i++)
+        for (int i = 0; i < indexCount; i++)
         {
             if (indicesData[i] > maxIndex) maxIndex = indicesData[i];
         }
@@ -36056,7 +36061,7 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             for (int d = 0; d < srcDimSize; d++)
             {
-                int targetIdx = indicesData[d % indicesData.Length];
+                int targetIdx = indicesData[d % indexCount];
                 if (targetIdx < 0 || targetIdx >= outDimSize) continue;
 
                 for (int inner = 0; inner < innerSize; inner++)
@@ -36178,8 +36183,9 @@ public partial class CpuEngine : ITensorLevelEngine
         int actualDim = dim < 0 ? source.Rank + dim : dim;
 
         var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
+        int indexCount = indices.Length;
         int maxIndex = 0;
-        for (int i = 0; i < indicesData.Length; i++)
+        for (int i = 0; i < indexCount; i++)
         {
             if (indicesData[i] > maxIndex) maxIndex = indicesData[i];
         }
@@ -36211,7 +36217,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 for (int d = 0; d < srcDimSize; d++)
                 {
                     int idx = outer * srcDimSize * innerSize + d * innerSize + inner;
-                    int group = indicesData[d % indicesData.Length];
+                    int group = indicesData[d % indexCount];
                     if (group >= 0 && group < numGroups && numOps.GreaterThan(sourceData[idx], maxPerGroup[group]))
                     {
                         maxPerGroup[group] = sourceData[idx];
@@ -36225,7 +36231,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 for (int d = 0; d < srcDimSize; d++)
                 {
                     int idx = outer * srcDimSize * innerSize + d * innerSize + inner;
-                    int group = indicesData[d % indicesData.Length];
+                    int group = indicesData[d % indexCount];
                     if (group >= 0 && group < numGroups)
                     {
                         T expVal = numOps.Exp(numOps.Subtract(sourceData[idx], maxPerGroup[group]));
@@ -36238,7 +36244,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 for (int d = 0; d < srcDimSize; d++)
                 {
                     int idx = outer * srcDimSize * innerSize + d * innerSize + inner;
-                    int group = indicesData[d % indicesData.Length];
+                    int group = indicesData[d % indexCount];
                     if (group >= 0 && group < numGroups && !numOps.Equals(sumPerGroup[group], numOps.Zero))
                     {
                         outputData[idx] = numOps.Divide(outputData[idx], sumPerGroup[group]);
@@ -36271,8 +36277,9 @@ public partial class CpuEngine : ITensorLevelEngine
         int actualDim = dim < 0 ? output.Rank + dim : dim;
 
         var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
+        int indexCount = indices.Length;
         int maxIndex = 0;
-        for (int i = 0; i < indicesData.Length; i++)
+        for (int i = 0; i < indexCount; i++)
         {
             if (indicesData[i] > maxIndex) maxIndex = indicesData[i];
         }
@@ -36281,7 +36288,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var gradOutData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
         using var outDataLease = output.LeaseReadMemory();
         var outData = ReadOnlyKernelArray.Of(outDataLease.Memory);
-        var gradInputData = new T[gradOutData.Length];
+        var gradInputData = new T[gradOutput.Length];
 
         int innerSize = 1;
         for (int i = actualDim + 1; i < output.Rank; i++)
@@ -36305,7 +36312,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 for (int d = 0; d < srcDimSize; d++)
                 {
                     int idx = outer * srcDimSize * innerSize + d * innerSize + inner;
-                    int group = indicesData[d % indicesData.Length];
+                    int group = indicesData[d % indexCount];
                     if (group >= 0 && group < numGroups)
                     {
                         sumPerGroup[group] = numOps.Add(sumPerGroup[group], numOps.Multiply(outData[idx], gradOutData[idx]));
@@ -36316,7 +36323,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 for (int d = 0; d < srcDimSize; d++)
                 {
                     int idx = outer * srcDimSize * innerSize + d * innerSize + inner;
-                    int group = indicesData[d % indicesData.Length];
+                    int group = indicesData[d % indexCount];
                     if (group >= 0 && group < numGroups)
                     {
                         gradInputData[idx] = numOps.Multiply(outData[idx], numOps.Subtract(gradOutData[idx], sumPerGroup[group]));
@@ -40189,7 +40196,8 @@ public partial class CpuEngine : ITensorLevelEngine
         var gradData = grad.GetCpuBackingForContiguousWrite(out int gOff)!;
         var upstream = ReadOnlyKernelArray.Of((gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous()).ReadRealized());
         var classData = ReadOnlyKernelArray.Of((classIndices.IsContiguous ? classIndices : classIndices.Contiguous()).ReadRealized());
-        Helpers.CpuParallelSettings.ParallelForOrSerial(0, classData.Length, (long)classData.Length * numClasses, r =>
+        // The label array can be a larger pool bucket. Only the logical rows have gradients.
+        Helpers.CpuParallelSettings.ParallelForOrSerial(0, classIndices.Length, (long)classIndices.Length * numClasses, r =>
         {
             var row = new Span<T>(gradData, gOff + r * numClasses, numClasses);
             row.Clear();

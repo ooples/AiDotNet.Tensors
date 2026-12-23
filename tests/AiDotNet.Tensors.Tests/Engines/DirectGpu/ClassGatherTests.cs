@@ -64,6 +64,41 @@ public sealed class ClassGatherTests : IClassFixture<DirectGpuTensorEngineTestFi
     }
 
     [Fact]
+    public void Cpu_ScatterIgnoresTheTailOfPooledIndices()
+    {
+        var engine = new CpuEngine();
+        var source = new Tensor<float>(new float[] { 2, 3, 5, 7 }, new[] { 4 });
+        var storage = new[] { 0, 1, 9, 9 };
+        var labels = new Tensor<int>(new[] { 2 }, Vector<int>.WrapMemory(new System.Memory<int>(storage, 0, 2)));
+        var exact = new Tensor<int>(new[] { 0, 1 }, new[] { 2 });
+        var sum = engine.ScatterAdd(source, labels);
+        Assert.Equal(new float[] { 7, 10 }, sum.ToArray());
+        Assert.Equal(new float[] { 7, 10, 7, 10 }, engine.ScatterAddBackward(sum, labels, new[] { 4 }).ToArray());
+        var mean = engine.ScatterMean(source, labels, out var counts);
+        Assert.Equal(new float[] { 3.5f, 5 }, mean.ToArray());
+        Assert.Equal(new float[] { 3.5f, 5, 3.5f, 5 }, engine.ScatterMeanBackward(sum, labels, counts!, new[] { 4 }).ToArray());
+        Assert.Equal(new float[] { 5, 7 }, engine.ScatterMax(source, labels, out _).ToArray());
+        var probabilities = engine.ScatterSoftmax(source, labels);
+        Assert.Equal(engine.ScatterSoftmax(source, exact).ToArray(), probabilities.ToArray());
+        Assert.Equal(engine.ScatterSoftmaxBackward(source, probabilities, exact).ToArray(),
+            engine.ScatterSoftmaxBackward(source, probabilities, labels).ToArray());
+    }
+
+    [Fact]
+    public void Cpu_ClassGradientUsesOnlyLogicalRowsOfPooledLabels()
+    {
+        var storage = new float[64];
+        Classes.CopyTo(storage, 0);
+        var labels = new Tensor<float>(new[] { 2, 3 }, Vector<float>.WrapMemory(new System.Memory<float>(storage, 0, Classes.Length)));
+        Assert.Same(storage, AiDotNet.Tensors.Helpers.ReadOnlyKernelArray.Of(labels.ReadRealized()));
+        var engine = new CpuEngine();
+        var expected = Run(engine, Values(), ClassTensor(Classes), out _, out _);
+        var actual = Run(engine, Values(), labels, out _, out _);
+        Assert.Equal(expected.value, actual.value);
+        Assert.Equal(expected.grad, actual.grad);
+    }
+
+    [Fact]
     public void Cpu_GathersTheClass_AndIgnoredRowsGetZeroValueAndGradient()
     {
         var values = Values();
