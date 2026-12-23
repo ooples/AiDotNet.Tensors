@@ -218,6 +218,70 @@ public class LinalgMissingGradientTests
         }
     }
 
+    [Fact]
+    public void CompiledStep_AllowsAnInputOverwrittenWithTrainedValuesAfterwards()
+    {
+        var engine = AiDotNetEngine.Current;
+        var weight = Tensor<double>.CreateDefault(new[] { 4, 4 }, 1.5);
+        var trained = new[] { weight };
+
+        // The inverse is taken before the trained values are written, so it is a constant.
+        using (var scope = GraphMode.EnableTraining(trained))
+        {
+            var buffer = Spd();
+            var inverse = Linalg.Inv(buffer);
+            engine.TensorAddInPlace(buffer, weight);
+            Sum(engine.TensorAdd(engine.TensorMultiply(weight, inverse), buffer));
+            using var plan = scope.CompileTraining(trained);
+            Assert.NotNull(plan);
+        }
+
+        // Taken after the write, it depends on the weight.
+        using (var scope = GraphMode.EnableTraining(trained))
+        {
+            var buffer = Spd();
+            engine.TensorAddInPlace(buffer, weight);
+            Sum(engine.TensorMultiply(weight, Linalg.Inv(buffer)));
+            Assert.Throws<NotSupportedException>(() => scope.CompileTraining(trained));
+        }
+    }
+
+    [Fact]
+    public void CompiledStep_AbandonsTheTraceWhenItIsRefused()
+    {
+        var x = Spd();
+        var trained = new[] { x };
+        using var scope = GraphMode.EnableTraining(trained);
+        var doubled = AiDotNetEngine.Current.TensorMultiplyScalar(x, 2.0);
+        Sum(Linalg.Inv(doubled));
+        Assert.Throws<NotSupportedException>(() => scope.CompileTraining(trained));
+        Assert.False(GraphMode.IsActive);
+    }
+
+    [Fact]
+    public void RegisteredScale_CountsAsTrained()
+    {
+        var x = Spd();
+        AiDotNetEngine.Current.RegisterPersistentTensor(x, PersistentTensorRole.ScaleParameters);
+        using var tape = new GradientTape<double>();
+        var loss = Sum(Linalg.SvdVals(AiDotNetEngine.Current.TensorMultiplyScalar(x, 2.0)));
+        Assert.Throws<NotSupportedException>(() => tape.ComputeGradients(loss));
+    }
+
+    [Fact]
+    public void TwoNorm_TheCallerMayReuseItsDimensions()
+    {
+        var x = Constant(4, 2);
+        var dimensions = new[] { 0 };
+        using var tape = new GradientTape<double>();
+        var loss = Sum(Linalg.VectorNorm(x, 2.0, dimensions));
+        dimensions[0] = 1;
+        double[] actual = tape.ComputeGradients(loss, new[] { x })[x].ReadFlattened().ToArray();
+        using var again = new GradientTape<double>();
+        double[] expected = again.ComputeGradients(Sum(Linalg.VectorNorm(x, 2.0, new[] { 0 })), new[] { x })[x].ReadFlattened().ToArray();
+        Assert.Equal(expected, actual);
+    }
+
     private static readonly Func<Tensor<double>, Tensor<double>>[] Differentiable =
     {
         a => Linalg.Cholesky(a), a => Linalg.CholeskyInverse(a), a => Linalg.Solve(a, Constant(4, 2)), a => Linalg.Inv(a),

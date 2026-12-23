@@ -17,15 +17,20 @@ namespace AiDotNet.Tensors.LinearAlgebra.Decompositions;
 /// operations in the same order, so the result does not depend on the number of threads.
 /// </para>
 /// <para>
-/// Matrices are stored by column. The input is divided by its largest absolute value first, so the
-/// convergence test is relative and squares neither overflow nor underflow.
+/// Matrices are stored by column. As in LAPACK, the input is scaled only when its largest absolute value is
+/// outside the range in which squares neither overflow nor underflow, and then only into that range, so that
+/// small eigenvalues of a block that is separate from a large one keep as many of their digits as possible.
 /// </para>
 /// </remarks>
 internal static class HouseholderEigen
 {
     private const double Epsilon = 2.220446049250313e-16;
 
-    // Far below Epsilon times the scaled entries (at most 1): absorbs denormal leftovers only.
+    // The largest absolute value the algorithm works with: the square roots of LAPACK's safe minimum and its inverse.
+    private const double SmallestScale = 1e-146;
+    private const double LargestScale = 1e146;
+
+    // Far below Epsilon times SmallestScale: absorbs denormal leftovers only.
     private const double Negligible = 1e-290;
 
     // LAPACK allows 30 sweeps per value; two or three are typical.
@@ -51,18 +56,23 @@ internal static class HouseholderEigen
     /// <exception cref="ArithmeticException">Thrown when the sweeps do not converge.</exception>
     internal static (double[] Values, double[] Vectors) Eigh(double[] a, int n)
     {
-        double scale = LargestLower(a, n);
-        if (double.IsNaN(scale) || double.IsInfinity(scale))
+        double largest = LargestLower(a, n);
+        if (double.IsNaN(largest) || double.IsInfinity(largest))
         {
             return (Filled(n, double.NaN), Filled(n * n, double.NaN));
         }
 
-        if (scale == 0.0)
+        if (largest == 0.0)
         {
             return (new double[n], Identity(n));
         }
 
-        Divide(a, scale);
+        double scale = largest > LargestScale ? largest / LargestScale : largest < SmallestScale ? largest / SmallestScale : 1.0;
+        if (scale != 1.0)
+        {
+            Divide(a, scale);
+        }
+
         var d = new double[n];
         var e = new double[n];
         var tau = new double[n];

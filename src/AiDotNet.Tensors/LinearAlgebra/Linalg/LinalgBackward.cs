@@ -259,12 +259,15 @@ internal static class LinalgBackward
             var gradB = LinearSolvers.SolveTriangularInternal(factor, half, upper, transpose: !upper, unitDiagonal: false);
             if (DifferentiableOps.IsGradientRequired(factor))
             {
-                var outer = MatMul(Columns(gradB, factor), Transpose(Columns(output, factor)));
-                var sum = ElementwiseAdd(outer, Transpose(outer));
+                var g = Columns(gradB, factor);
+                var x = Columns(output, factor);
                 // The solve ignored whatever the other triangle holds, so the product must too.
                 var triangle = ElementwiseAdd(factor, new Tensor<T>((int[])factor._shape.Clone()));
                 KeepTriangle(triangle, upper, unitDiagonal: false);
-                var gradFactor = upper ? MatMul(triangle, sum) : MatMul(sum, triangle);
+                // The factor is applied first: gradB·Xᵀ alone would overflow for a tiny factor (both are ~ 1/L²).
+                var gradFactor = upper
+                    ? ElementwiseAdd(MatMul(MatMul(triangle, g), Transpose(x)), MatMul(MatMul(triangle, x), Transpose(g)))
+                    : ElementwiseAdd(MatMul(g, MatMul(Transpose(x), triangle)), MatMul(x, MatMul(Transpose(g), triangle)));
                 Negate(gradFactor);
                 KeepTriangle(gradFactor, upper, unitDiagonal: false);
                 Accumulate(grads, factor, gradFactor);
@@ -654,6 +657,7 @@ internal static class LinalgBackward
     /// <summary>Gradient of the root of the sum of squares over dimensions (null for all): x / norm, and 0 where the norm is 0.</summary>
     internal static BackwardFunction<T> RootOfSquaresBackward<T>(int[]? dim) where T : unmanaged, IEquatable<T>, IComparable<T>
     {
+        dim = (int[]?)dim?.Clone(); // the caller may reuse its array before the backward runs
         return (gradOutput, inputs, output, savedState, engine, grads) =>
         {
             var a = inputs[0];

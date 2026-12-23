@@ -978,9 +978,11 @@ internal sealed class LazyTensorScope : IDisposable
         EnsureTrainingParametersPrepared(parameters);
         // Signed before compilation, which may rewrite the node list (fusion, DCE).
         ClosureObjectiveGuard<T>.OnCompileTraining(this, parameters, explicitLoss: null);
-        ThrowIfLossNeedsUntracedOp(parameters, explicitLoss: null);
-        return CompilePlan(
-            () => CompiledTrainingPlan<T>.Compile(this, _engine, parameters, explicitLoss: null));
+        return CompilePlan(() =>
+        {
+            ThrowIfLossNeedsUntracedOp(parameters, explicitLoss: null);
+            return CompiledTrainingPlan<T>.Compile(this, _engine, parameters, explicitLoss: null);
+        });
     }
 
     /// <summary>
@@ -992,9 +994,11 @@ internal sealed class LazyTensorScope : IDisposable
         EnsureTrainingParametersPrepared(parameters);
         // Signed before compilation, which may rewrite the node list (fusion, DCE).
         ClosureObjectiveGuard<T>.OnCompileTraining(this, parameters, explicitLoss);
-        ThrowIfLossNeedsUntracedOp(parameters, explicitLoss);
-        return CompilePlan(
-            () => CompiledTrainingPlan<T>.Compile(this, _engine, parameters, explicitLoss));
+        return CompilePlan(() =>
+        {
+            ThrowIfLossNeedsUntracedOp(parameters, explicitLoss);
+            return CompiledTrainingPlan<T>.Compile(this, _engine, parameters, explicitLoss);
+        });
     }
 
     /// <summary>
@@ -1024,15 +1028,24 @@ internal sealed class LazyTensorScope : IDisposable
     /// optimizer retains their live backing arrays. Lazy/off-loss-path parameters are included:
     /// they are valid registered parameters even when this trace does not produce a gradient.
     /// </summary>
-    // Results computed while tracing without a node in the trace, by tensor and by storage (a view shares it).
-    private Dictionary<object, (string Method, object[] Inputs)>? _untracedResults;
+    // Results computed while tracing without a node in the trace, by tensor and by storage (a view shares it). After is
+    // the record order of the last node before the computation: later writes to its inputs did not reach it.
+    private Dictionary<object, List<(string Method, object[] Inputs, long After)>>? _untracedResults;
 
     /// <summary>Records that <paramref name="output"/> was computed from <paramref name="inputs"/> outside the trace.</summary>
     internal void NoteUntracedResult(string method, object output, object[] inputs)
     {
-        _untracedResults ??= new Dictionary<object, (string, object[])>(Autodiff.ReferenceEqualityComparer<object>.Instance);
-        _untracedResults[output] = (method, inputs);
-        if (output is ISignatureTensor signature) _untracedResults[signature.SignatureStorageIdentity] = (method, inputs);
+        var results = _untracedResults ??= new(Autodiff.ReferenceEqualityComparer<object>.Instance);
+        long after = System.Threading.Interlocked.Read(ref s_recordOrder);
+        Note(output);
+        if (output is ISignatureTensor signature && !ReferenceEquals(signature.SignatureStorageIdentity, output))
+            Note(signature.SignatureStorageIdentity);
+
+        void Note(object key)
+        {
+            if (!results.TryGetValue(key, out var notes)) results[key] = notes = new(1);
+            notes.Add((method, inputs, after));
+        }
     }
 
     // A plan would keep such a result as it was while tracing, and no gradient would pass through it. That is right for a
@@ -1059,15 +1072,19 @@ internal sealed class LazyTensorScope : IDisposable
             if (explicitLoss is null) loss = signable.OutputTensor;
         }
 
-        // Backwards from the loss; Method names the untraced result nearest to the loss on the way.
-        var visited = new HashSet<(IdentityKey Tensor, bool Untraced)>();
-        var pending = new Stack<(object Tensor, string? Method)>();
-        if (loss is not null) pending.Push((loss, null));
+        // Backwards from the loss; Method names the untraced result nearest to the loss on the way. A value read when only
+        // the nodes up to Before were recorded depends on no write recorded after them. A tensor is looked at again only
+        // when a later read of it is found.
+        var visited = new Dictionary<(IdentityKey Tensor, bool Untraced), long>();
+        var pending = new Stack<(object Tensor, string? Method, long Before)>();
+        if (loss is not null) pending.Push((loss, null, long.MaxValue));
         while (pending.Count > 0)
         {
-            var (tensor, method) = pending.Pop();
+            var (tensor, method, before) = pending.Pop();
             object storage = tensor is ISignatureTensor signature ? signature.SignatureStorageIdentity : tensor;
-            if (!visited.Add((new IdentityKey(tensor), method is not null))) continue;
+            var visit = (new IdentityKey(tensor), method is not null);
+            if (visited.TryGetValue(visit, out long seen) && seen >= before) continue;
+            visited[visit] = before;
             if (method is not null && (trained.Contains(tensor) || trained.Contains(storage)))
                 throw new NotSupportedException(
                     $"{method} cannot be part of a compiled training step when its input depends on a trained parameter: " +
@@ -1076,12 +1093,19 @@ internal sealed class LazyTensorScope : IDisposable
             if (producers.TryGetValue(tensor, out var writers))
             {
                 foreach (var producer in writers)
+                {
+                    if (producer.RecordOrder > before) continue;
                     for (int i = 0; i < producer.SignatureInputCount; i++)
-                        if (producer.GetSignatureInput(i) is { } input) pending.Push((input, method));
+                        if (producer.GetSignatureInput(i) is { } input) pending.Push((input, method, producer.RecordOrder - 1));
+                }
             }
 
-            if (_untracedResults.TryGetValue(tensor, out var untraced) || _untracedResults.TryGetValue(storage, out untraced))
-                foreach (object input in untraced.Inputs) pending.Push((input, method ?? untraced.Method));
+            if (_untracedResults.TryGetValue(tensor, out var notes) || _untracedResults.TryGetValue(storage, out notes))
+                foreach (var untraced in notes)
+                {
+                    if (untraced.After > before) continue;
+                    foreach (object input in untraced.Inputs) pending.Push((input, method ?? untraced.Method, untraced.After));
+                }
         }
     }
 
