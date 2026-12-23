@@ -214,10 +214,12 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
         // The count is read before the lookup: an entry published in between raises it past what is remembered.
         long count = Engines.Simd.SimdGemm.VersionEntriesCreated;
         // Entries belong to arrays, so native memory never has one. A vector without storage has none yet: the array it
-        // gets later may have one, so nothing is remembered.
+        // gets later may have one, so nothing is remembered. Read before the lookup, or storage installed in between
+        // would be taken for native memory.
+        bool lazy = IsLazyAllocated;
         bool mayHaveEntry = TryGetBackingArrayIdentity(out var array, out _) && array is not null
             ? Engines.Simd.SimdGemm.TryNoteArrayWritten(array, count)
-            : IsLazyAllocated;
+            : lazy;
         if (!mayHaveEntry) Volatile.Write(ref _noVersionEntryAsOf, count);
     }
 
