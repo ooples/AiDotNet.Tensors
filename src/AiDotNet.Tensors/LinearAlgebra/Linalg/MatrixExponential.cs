@@ -17,6 +17,9 @@ internal static class MatrixExponential
     private const double LargestNormOfDerivative = 4.74;
     private const int BlockSize = 32;
 
+    // A direction with larger entries is scaled down, which leaves room for the sums of its products.
+    private const double LargestEntry = 1e290;
+
     // Divided by the first one, so that a product with a large entry stays finite.
     private static readonly double[] Pade = Array.ConvertAll(
         new[]
@@ -43,6 +46,9 @@ internal static class MatrixExponential
         double norm = Norm(x, n), powers = norm + Norm(x2, n) + Norm(x4, n) + Norm(x6, n);
         if (double.IsNaN(powers) || double.IsInfinity(powers))
         {
+            // Large and small entries that face each other become alike by balancing; one scale for all would lose the small ones.
+            if (Balance(a, n) is { } exponents) return ComputeBalanced(a, n, direction, exponents);
+
             unit = Math.Max(0, (int)Math.Ceiling(Math.Log(largest, 2.0) + Math.Log(n, 2.0)));
             x = Shifted(a, -unit);
             x2 = Times(x, x, n);
@@ -84,10 +90,11 @@ internal static class MatrixExponential
         double length = 1.0;
         if (direction is not null)
         {
-            // The derivative of every line above, in a direction with entries of at most 1: it is linear in the direction.
+            // The derivative of every line above. It is linear in the direction, which is made smaller only when its largest entry
+            // could overflow, so that entries far below that one keep their digits.
             double biggest = 0.0;
             foreach (double d in direction) biggest = Math.Max(biggest, Math.Abs(d));
-            if (biggest > 0.0 && !double.IsInfinity(biggest)) length = biggest;
+            if (biggest > LargestEntry && !double.IsInfinity(biggest)) length = Math.Pow(2.0, Math.Ceiling(Math.Log(biggest / LargestEntry, 2.0)));
             double[] e = Shifted(Array.ConvertAll(direction, d => d / length), -squarings);
             double[] m2 = Sum(Times(x, e, n), 1.0, Times(e, x, n), 1.0), m4 = Sum(Times(x2, m2, n), 1.0, Times(m2, x2, n), 1.0);
             double[] m6 = Sum(Times(x4, m2, n), 1.0, Times(m4, x2, n), 1.0);
@@ -110,6 +117,58 @@ internal static class MatrixExponential
 
         for (int i = 0; i < derivative?.Length; i++) derivative[i] *= length;
         return (value, derivative);
+    }
+
+    // exp(A) = D exp(D^-1 A D) D^-1, and the derivative in the direction E is D L(D^-1 A D, D^-1 E D) D^-1.
+    private static (double[] Value, double[]? Derivative) ComputeBalanced(double[] a, int n, double[]? direction, int[] exponents)
+    {
+        var (value, derivative) = Compute(Similar(a, n, exponents, 1), n, direction is null ? null : Similar(direction, n, exponents, 1));
+        return (Similar(value, n, exponents, -1), derivative is null ? null : Similar(derivative, n, exponents, -1));
+    }
+
+    // The exponents of the powers of two D for which every row and column of D^-1 A D that are both nonzero have a largest entry
+    // of about the same size beside the diagonal, as LAPACK's gebal; null when A is like that already.
+    private static int[]? Balance(double[] a, int n)
+    {
+        var logs = Array.ConvertAll(a, v => v == 0.0 ? double.NegativeInfinity : Math.Log(Math.Abs(v), 2.0));
+        var exponents = new int[n];
+        bool changed = true, any = false;
+        for (int sweep = 0; changed && sweep < 100; sweep++)
+        {
+            changed = false;
+            for (int k = 0; k < n; k++)
+            {
+                double column = double.NegativeInfinity, row = double.NegativeInfinity;
+                for (int i = 0; i < n; i++)
+                {
+                    if (i == k) continue;
+                    column = Math.Max(column, logs[k * n + i] - exponents[i]);
+                    row = Math.Max(row, logs[i * n + k] + exponents[i]);
+                }
+
+                if (double.IsNegativeInfinity(column) || double.IsNegativeInfinity(row)) continue;
+                int best = (int)Math.Round((row - column) / 2.0);
+                if (Math.Abs(best - exponents[k]) <= 1) continue;
+                exponents[k] = best;
+                changed = any = true;
+            }
+        }
+
+        return any ? exponents : null;
+    }
+
+    // Entry (i, j) times 2^(sign (exponents[j] - exponents[i])).
+    private static double[] Similar(double[] a, int n, int[] exponents, int sign)
+    {
+        var result = new double[a.Length];
+        for (int j = 0; j < n; j++)
+            for (int i = 0; i < n; i++)
+            {
+                int exponent = sign * (exponents[j] - exponents[i]), half = exponent / 2;
+                result[j * n + i] = a[j * n + i] * Math.Pow(2.0, half) * Math.Pow(2.0, exponent - half);
+            }
+
+        return result;
     }
 
     // The number of halvings after which 2^unit size is at most the limit.

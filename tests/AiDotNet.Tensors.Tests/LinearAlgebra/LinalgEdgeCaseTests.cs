@@ -156,6 +156,29 @@ public class LinalgEdgeCaseTests
         AssertClose(new[] { Math.E, Math.Sinh(1), 0, 1 / Math.E }, new[] { actual[0], actual[1] / large, actual[2], actual[3] }, 1e-14);
     }
 
+    [Fact]
+    public void MatrixExp_KeepsSmallEntriesThatFaceHugeOnes()
+    {
+        // The third power is zero, so exp(A) = I + A + A^2 / 2, with products h t of 1.
+        double h = Math.Pow(2, 1023), t = 1 / h;
+        double[] actual = Linalg.MatrixExp(Values(new[] { 3, 3 }, 0, h, h, t, 0, 0, -t, 0, 0)).GetDataArray();
+        AssertClose(new[] { 1, 1, 1, 1, 1.5, 0.5, -1, -0.5, 0.5 },
+            new[] { actual[0], actual[1] / h, actual[2] / h, actual[3] * h, actual[4], actual[5], actual[6] * h, actual[7], actual[8] }, 1e-14);
+    }
+
+    [Theory]
+    [InlineData(1e100, 1e-250)]
+    [InlineData(1e300, 1e-290)]
+    public void MatrixExp_PassesAGradientOfVerySmallAndLargeEntries(double first, double second)
+    {
+        // At zero the gradient comes through unchanged.
+        var x = new Tensor<double>(new[] { 2, 2 });
+        using var tape = new GradientTape<double>();
+        var loss = Engine.ReduceSum(Engine.TensorMultiply(Values(new[] { 2, 2 }, first, 0, 0, second), Linalg.MatrixExp(x)));
+        double[] gradient = tape.ComputeGradients(loss, new[] { x })[x].ReadFlattened().ToArray();
+        AssertClose(new[] { 1.0, 0, 0, 1 }, new[] { gradient[0] / first, gradient[1], gradient[2], gradient[3] / second }, 1e-14);
+    }
+
     [Theory]
     [InlineData(1e300)]
     [InlineData(1e-300)]
