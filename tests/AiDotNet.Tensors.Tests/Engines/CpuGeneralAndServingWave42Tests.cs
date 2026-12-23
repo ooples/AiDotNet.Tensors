@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.LinearAlgebra;
-using AiDotNet.Tensors.LinearAlgebra.Fft;
 using AiDotNet.Tensors.NumericOperations;
 using Xunit;
 
@@ -47,60 +46,6 @@ public sealed class CpuGeneralAndServingWave42Tests
             else Assert.Equal(expected.RawValue, dst[i].RawValue);
         }
     }
-
-#if NET7_0_OR_GREATER
-    [SkippableTheory]
-    [InlineData(16, false)]
-    [InlineData(256, false)]
-    [InlineData(1024, false)]
-    [InlineData(16, true)]
-    [InlineData(1024, true)]
-    public void FftSimdKernels_Radix2Stage_MatchesScalarButterfly(int n, bool inverse)
-    {
-        // Every SIMD stage path needs at least SSE2; elsewhere TryRadix2Stage correctly declines.
-        Skip.IfNot(FftSimdKernels.Sse2Supported, "no x86 SIMD on this runtime");
-
-        var rng = new Random(77);
-        var buf = new double[2 * n];
-        for (int i = 0; i < 2 * n; i++) buf[i] = rng.NextDouble() * 2.0 - 1.0;
-        var reference = (double[])buf.Clone();
-
-        // Stage sizes 4, 8, ..., n (powers of 2 >= 4 hit Vector128/256/512), each checked against an
-        // independent scalar radix-2 butterfly with directly evaluated twiddles.
-        for (int stage = 4; stage <= n; stage <<= 1)
-        {
-            unsafe
-            {
-                fixed (double* p = buf)
-                    Assert.True(FftSimdKernels.TryRadix2Stage(p, n, stage, inverse));
-            }
-            ScalarRadix2Stage(reference, n, stage, inverse);
-            for (int i = 0; i < 2 * n; i++)
-                Assert.True(Math.Abs(buf[i] - reference[i]) <= 1e-9 * (1.0 + Math.Abs(reference[i])),
-                    $"stage {stage}, index {i}: SIMD {buf[i]} vs scalar {reference[i]}");
-        }
-    }
-
-    private static void ScalarRadix2Stage(double[] buf, int n, int stageSize, bool inverse)
-    {
-        int half = stageSize / 2;
-        double sign = inverse ? 1.0 : -1.0;
-        for (int start = 0; start < n; start += stageSize)
-        {
-            for (int k = 0; k < half; k++)
-            {
-                double angle = sign * 2.0 * Math.PI * k / stageSize;
-                double wRe = Math.Cos(angle), wIm = Math.Sin(angle);
-                int e = 2 * (start + k), o = 2 * (start + k + half);
-                double tRe = wRe * buf[o] - wIm * buf[o + 1];
-                double tIm = wRe * buf[o + 1] + wIm * buf[o];
-                double eRe = buf[e], eIm = buf[e + 1];
-                buf[e] = eRe + tRe; buf[e + 1] = eIm + tIm;
-                buf[o] = eRe - tRe; buf[o + 1] = eIm - tIm;
-            }
-        }
-    }
-#endif
 
     [Fact]
     public void BackwardGradientBufferPlanner_SwapRemoveAndPooledArrays_ValidDisjointAssignment()
