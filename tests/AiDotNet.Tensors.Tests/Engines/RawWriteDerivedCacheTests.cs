@@ -949,6 +949,39 @@ public class CompiledPlanFollowsWeightsTests
         FollowsEveryChange(how, weight, () => Engine.TensorMatMul(input, weight), round => Random<float>(10 + round, 128, 96).ToArray());
     }
 
+    /// <summary>The caller keeps the array the tensor uses, writes to it after the plan ran and reports the write.</summary>
+    [Theory]
+    [InlineData("constructor", false)]
+    [InlineData("constructor", true)]
+    [InlineData("memory", false)]
+    [InlineData("memory", true)]
+    [InlineData("wrap", false)]
+    [InlineData("wrap", true)]
+    public void AReportedWriteToTheCallersArray_ReachesEagerCallsAndPlans(string source, bool batched)
+    {
+        var input = batched ? Random<float>(1, 2, 24, 64) : Random<float>(1, 48, 64);
+        int[] shape = { 64, 56 };
+        var array = Random<float>(2, shape).ToArray();
+        var weight = source switch
+        {
+            "constructor" => new Tensor<float>(array, shape),
+            "memory" => Tensor<float>.FromMemory(array, shape),
+            _ => new Tensor<float>(shape, Vector<float>.Wrap(array)),
+        };
+        using var plan = Compile(() => Engine.TensorMatMul(input, weight));
+        for (int round = 0; round < 3; round++)
+        {
+            Random<float>(20 + round, shape).ToArray().CopyTo(array, 0);
+            weight.MarkModified();
+            var expected = Engine.TensorMatMul(input, new Tensor<float>((float[])array.Clone(), shape)).ToArray();
+            for (int run = 0; run < 2; run++)
+            {
+                AssertSame(expected, Engine.TensorMatMul(input, weight).ToArray());
+                AssertSame(expected, plan.Execute().ToArray());
+            }
+        }
+    }
+
     [Theory]
     [InlineData("optimizer")]
     [InlineData("span")]
