@@ -22795,7 +22795,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // No tape bail: every device path below records CpuEngine's node (ReduceSumBackward with the same
         // axes/keepDims saved state), so reductions stay on the GPU during training. Non-float goes to the exact
         // CPU path, tape or not — the kernels compute in float.
-        if (typeof(T) != typeof(float) || !TryGetBackend(out var backend))
+        // Empty reductions have no device work. The base path supplies the additive identity and records the tape node.
+        if (tensor is { Length: 0 } || typeof(T) != typeof(float) || !TryGetBackend(out var backend))
             return base.ReduceSum(tensor, axes, keepDims);
 
         // If axes is null, reduce all dimensions
@@ -23100,6 +23101,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // gradient is the incoming one, reshaped and scaled.
         int inputLength = 1;
         foreach (int d in inputShape) inputLength = checked(inputLength * d);
+        if (inputLength == 0) return TensorAllocator.RentUninitialized<T>((int[])inputShape.Clone());
         if (gradOutput.Length == inputLength)
         {
             using var same = GetOrAllocateBuffer(backend, gradOutput);
@@ -23190,7 +23192,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     {
         using var __gpuOp = EnterGpuOp();
         if (typeof(T) != typeof(float) || !ResidentStepActive || !gradOutput.IsContiguous
-            || inputShape is not { Length: > 0 } || axes.Length == 0)
+            || inputShape is not { Length: > 0 } || axes.Length == 0 || into.Length == 0)
             return false;
         if (!TryGetBackend(out var backend) || backend is not IBroadcastReducedBackend broadcast) return false;
         var sorted = new int[axes.Length];

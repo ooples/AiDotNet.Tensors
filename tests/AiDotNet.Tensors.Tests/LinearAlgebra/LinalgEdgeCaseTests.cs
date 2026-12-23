@@ -141,8 +141,46 @@ public class LinalgEdgeCaseTests
         // The square of the matrix is zero, so exp(A) = I + A.
         var x = Values(new[] { 3, 3 }, 0, 1e308, 1e308, 0, 0, 0, 0, 0, 0);
         double[] actual = Linalg.MatrixExp(x).GetDataArray();
-        AssertClose(new[] { 1, 1e308, 1e308, 0, 1, 0, 0, 0, 1 }.Select(v => v > 1.0 ? 1.0 : v).ToArray(),
-            actual.Select(v => v > 1e300 ? v / 1e308 : v).ToArray(), 1e-12);
+        actual[1] /= 1e308;
+        actual[2] /= 1e308;
+        AssertClose(new double[] { 1, 1, 1, 0, 1, 0, 0, 0, 1 }, actual, 1e-12);
+    }
+
+    [Theory]
+    [InlineData(2, 750, 2.0087984319852305e-18)]
+    [InlineData(4, 2000, 3.617049780369032e54)]
+    public void MatrixExp_RestoresBalanceBeforeRoundingTinyEntries(int n, int decay, double corner)
+    {
+        // For the path adjacency matrix P the top-right entry is
+        // exp(-decay) * 2^(1023*(n-1)) * sum_k (P^k)[0,n-1]/k!, evaluated at 80-digit precision.
+        double h = Math.Pow(2, 1023);
+        var a = new double[n * n];
+        for (int i = 0; i < n; i++)
+        {
+            a[i * n + i] = -decay;
+            if (i == 0) continue;
+            a[(i - 1) * n + i] = h;
+            a[i * n + i - 1] = 1 / h;
+        }
+        var actual = Linalg.MatrixExp(Values(new[] { n, n }, a)).GetDataArray();
+        Assert.All(actual, v => Assert.True(!double.IsNaN(v) && !double.IsInfinity(v)));
+        Assert.InRange(actual[n - 1] / corner, 1 - 1e-11, 1 + 1e-11);
+        if (n == 4) Assert.InRange(actual[2] / 1.3252758860713958e-253, 1 - 1e-11, 1 + 1e-11);
+        Assert.Equal(0.0, actual[n * (n - 1)]);
+    }
+
+    [Fact]
+    public void MatrixExp_BalancedDerivativePreservesASeparateDampedBlock()
+    {
+        // Column major. The third diagonal entry stays at one. L_exp(A, I) = exp(A).
+        double h = Math.Pow(2, 1023);
+        var a = new double[] { -750, 1 / h, 0, h, -750, 0, 0, 0, 0 };
+        var identity = new double[] { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+        var (value, derivative) = MatrixExponential.Compute(a, 3, identity);
+        Assert.InRange(value[3] / 2.0087984319852305e-18, 1 - 1e-11, 1 + 1e-11);
+        Assert.InRange(derivative![3] / value[3], 1 - 1e-11, 1 + 1e-11);
+        Assert.Equal(1.0, value[8]);
+        Assert.Equal(1.0, derivative[8], 12);
     }
 
     [Theory]

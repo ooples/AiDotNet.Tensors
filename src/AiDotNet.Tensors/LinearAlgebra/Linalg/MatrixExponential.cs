@@ -34,6 +34,9 @@ internal static class MatrixExponential
 
     /// <summary>exp(A), and the derivative of exp at A in the given direction; all n x n and stored by column.</summary>
     internal static (double[] Value, double[]? Derivative) Compute(double[] a, int n, double[]? direction = null)
+        => ComputeCore(a, n, direction, null);
+
+    private static (double[] Value, double[]? Derivative) ComputeCore(double[] a, int n, double[]? direction, int[]? balance)
     {
         double largest = 0.0;
         foreach (double entry in a) largest = Math.Abs(entry) <= largest ? largest : Math.Abs(entry); // Keeps NaN.
@@ -47,7 +50,8 @@ internal static class MatrixExponential
         if (double.IsNaN(powers) || double.IsInfinity(powers))
         {
             // Large and small entries that face each other become alike by balancing; one scale for all would lose the small ones.
-            if (Balance(a, n) is { } exponents) return ComputeBalanced(a, n, direction, exponents);
+            if (balance is null && Balance(a, n) is { } exponents)
+                return ComputeCore(Similar(a, n, exponents), n, direction is null ? null : Similar(direction, n, exponents), exponents);
 
             unit = Math.Max(0, (int)Math.Ceiling(Math.Log(largest, 2.0) + Math.Log(n, 2.0)));
             x = Shifted(a, -unit);
@@ -109,6 +113,9 @@ internal static class MatrixExponential
             Solve(lu, pivots, derivative, n);
         }
 
+        if (balance is not null)
+            return SquareBalanced(value, derivative, n, squarings, balance, length);
+
         for (int s = 0; s < squarings; s++)
         {
             if (derivative is not null) derivative = Sum(Times(value, derivative, n), 1.0, Times(derivative, value, n), 1.0);
@@ -119,11 +126,72 @@ internal static class MatrixExponential
         return (value, derivative);
     }
 
-    // exp(A) = D exp(D^-1 A D) D^-1, and the derivative in the direction E is D L(D^-1 A D, D^-1 E D) D^-1.
-    private static (double[] Value, double[]? Derivative) ComputeBalanced(double[] a, int n, double[]? direction, int[] exponents)
+    // Only the overflow path needs extra exponent range. Each entry keeps its own scale so a
+    // well-scaled block cannot cause a separate, strongly damped block to underflow.
+    private readonly struct ScaledEntry
     {
-        var (value, derivative) = Compute(Similar(a, n, exponents, 1), n, direction is null ? null : Similar(direction, n, exponents, 1));
-        return (Similar(value, n, exponents, -1), derivative is null ? null : Similar(derivative, n, exponents, -1));
+        private readonly double _value;
+        private readonly int _power;
+
+        internal ScaledEntry(double value, int power = 0)
+        {
+            if (value != 0 && (Math.Abs(value) < 1e-70 || Math.Abs(value) > 1e70) && !double.IsInfinity(value))
+            {
+                int shift = (int)Math.Floor(Math.Log(Math.Abs(value), 2.0));
+                value = Shift(value, -shift);
+                power += shift;
+            }
+            _value = value;
+            // Leave enough headroom to add two exponents even after hundreds of squarings.
+            _power = Math.Max(-1000000000, Math.Min(1000000000, power));
+        }
+
+        internal double Restore(int power) => Shift(_value, _power + power);
+
+        public static ScaledEntry operator *(ScaledEntry a, ScaledEntry b)
+            => new(a._value * b._value, a._power + b._power);
+
+        public static ScaledEntry operator +(ScaledEntry a, ScaledEntry b)
+        {
+            if (a._value == 0) return b;
+            if (b._value == 0) return a;
+            int power = Math.Max(a._power, b._power);
+            return new ScaledEntry(a.Restore(-power) + b.Restore(-power), power);
+        }
+    }
+
+    // exp(A) = D exp(D^-1 A D) D^-1. Combine the inverse similarity with the scale of
+    // each entry before rounding it to double. The derivative obeys the same similarity.
+    private static (double[] Value, double[]? Derivative) SquareBalanced(
+        double[] value, double[]? derivative, int n, int squarings, int[] balance, double length)
+    {
+        var x = Array.ConvertAll(value, v => new ScaledEntry(v));
+        var scale = new ScaledEntry(length);
+        var dx = derivative is null ? null : Array.ConvertAll(derivative, v => new ScaledEntry(v) * scale);
+        for (int s = 0; s < squarings; s++)
+        {
+            var next = new ScaledEntry[x.Length];
+            var nextDerivative = dx is null ? null : new ScaledEntry[x.Length];
+            for (int j = 0; j < n; j++)
+                for (int k = 0; k < n; k++)
+                    for (int i = 0; i < n; i++)
+                    {
+                        int left = k * n + i, right = j * n + k, at = j * n + i;
+                        next[at] += x[left] * x[right];
+                        if (dx is not null && nextDerivative is not null)
+                            nextDerivative[at] += x[left] * dx[right] + dx[left] * x[right];
+                    }
+            x = next;
+            dx = nextDerivative;
+        }
+        for (int j = 0; j < n; j++)
+            for (int i = 0; i < n; i++)
+            {
+                int at = j * n + i, power = balance[i] - balance[j];
+                value[at] = x[at].Restore(power);
+                if (dx is not null && derivative is not null) derivative[at] = dx[at].Restore(power);
+            }
+        return (value, derivative);
     }
 
     // The exponents of the powers of two D for which every row and column of D^-1 A D that are both nonzero have a largest entry
@@ -157,18 +225,26 @@ internal static class MatrixExponential
         return any ? exponents : null;
     }
 
-    // Entry (i, j) times 2^(sign (exponents[j] - exponents[i])).
-    private static double[] Similar(double[] a, int n, int[] exponents, int sign)
+    // Entry (i, j) times 2^(exponents[j] - exponents[i]).
+    private static double[] Similar(double[] a, int n, int[] exponents)
     {
         var result = new double[a.Length];
         for (int j = 0; j < n; j++)
             for (int i = 0; i < n; i++)
-            {
-                int exponent = sign * (exponents[j] - exponents[i]), half = exponent / 2;
-                result[j * n + i] = a[j * n + i] * Math.Pow(2.0, half) * Math.Pow(2.0, exponent - half);
-            }
+                result[j * n + i] = Shift(a[j * n + i], exponents[j] - exponents[i]);
 
         return result;
+    }
+
+    private static double Shift(double value, int exponent)
+    {
+        while (exponent != 0 && value != 0 && !double.IsInfinity(value) && !double.IsNaN(value))
+        {
+            int step = Math.Max(-1000, Math.Min(1000, exponent));
+            value *= Math.Pow(2.0, step);
+            exponent -= step;
+        }
+        return value;
     }
 
     // The number of halvings after which 2^unit size is at most the limit.

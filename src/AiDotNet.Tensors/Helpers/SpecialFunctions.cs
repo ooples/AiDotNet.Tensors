@@ -162,6 +162,8 @@ internal static class SpecialFunctions
     public static double ErfInv(double x)
     {
         if (double.IsNaN(x) || x < -1 || x > 1) return double.NaN;
+        // The cubic term is below rounding error here. Halving a subnormal first can lose its last bit.
+        if (Math.Abs(x) < 1e-9) return x * (SqrtPi / 2);
         return NormalQuantile(0.5 * x, 0.5 * (1.0 - Math.Abs(x))) / Sqrt2;
     }
 

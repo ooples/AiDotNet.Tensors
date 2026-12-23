@@ -51,6 +51,16 @@ public class SpecialFunctionsTests
     public void Ndtri(double p, double expected) => RelativelyClose(expected, SpecialFunctions.Ndtri(p));
 
     [Theory]
+    [InlineData(double.Epsilon)]
+    [InlineData(-double.Epsilon)]
+    public void ErfInv_PreservesSmallestSubnormal(double x)
+    {
+        Assert.Equal(x, SpecialFunctions.ErfInv(x));
+        var result = new CpuEngine().TensorErfinv(new Tensor<double>(new[] { x }, new[] { 1 }));
+        Assert.Equal(x, result.ToArray()[0]);
+    }
+
+    [Theory]
     [InlineData(0.0, 0.0)]
     [InlineData(1e-20, 8.86226925452758e-21)]
     [InlineData(1e-5, 8.862269254759594e-6)]
