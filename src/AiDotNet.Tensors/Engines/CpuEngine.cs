@@ -47541,6 +47541,35 @@ public partial class CpuEngine : ITensorLevelEngine
         return fresh;
     }
 
+    // The half spectrum of one double or float signal, padded with zeros to nFft (a power of two), by a transform of half that
+    // length. Floats are transformed in double precision.
+    private static void RealForwardRow<T>(ReadOnlySpan<T> signal, Span<T> spectrum, int nFft)
+    {
+        if (typeof(T) == typeof(double))
+        {
+            signal.CopyTo(spectrum);
+            spectrum.Slice(signal.Length).Clear();
+            ref double first = ref System.Runtime.CompilerServices.Unsafe.As<T, double>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(spectrum));
+            AiDotNet.Tensors.LinearAlgebra.Fft.FftStockham.RealForward(ref first, nFft);
+            return;
+        }
+
+        double[] wide = System.Buffers.ArrayPool<double>.Shared.Rent(nFft + 2);
+        try
+        {
+            ref float from = ref System.Runtime.CompilerServices.Unsafe.As<T, float>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(signal));
+            for (int i = 0; i < signal.Length; i++) wide[i] = System.Runtime.CompilerServices.Unsafe.Add(ref from, i);
+            Array.Clear(wide, signal.Length, nFft + 2 - signal.Length);
+            AiDotNet.Tensors.LinearAlgebra.Fft.FftStockham.RealForward(wide, nFft);
+            ref float to = ref System.Runtime.CompilerServices.Unsafe.As<T, float>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(spectrum));
+            for (int i = 0; i < spectrum.Length; i++) System.Runtime.CompilerServices.Unsafe.Add(ref to, i) = (float)wide[i];
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<double>.Shared.Return(wide);
+        }
+    }
+
     /// <inheritdoc/>
     public Tensor<T> RFFT<T>(Tensor<T> input)
     {
@@ -47599,6 +47628,12 @@ public partial class CpuEngine : ITensorLevelEngine
                     resultData[outputOffsetLegacy + k * 2] = lr[k];
                     resultData[outputOffsetLegacy + k * 2 + 1] = li[k];
                 }
+                return;
+            }
+
+            if (nFft >= 2 && (typeof(T) == typeof(double) || typeof(T) == typeof(float)))
+            {
+                RealForwardRow(inputData.AsSpan(inputOffset, n), resultData.AsSpan(outputOffsetLegacy, numFreqs * 2), nFft);
                 return;
             }
 
@@ -48813,6 +48848,67 @@ public partial class CpuEngine : ITensorLevelEngine
         return FFTCore(realInput, imagInput, inverse);
     }
 
+    // An unnormalized transform of double or float parts of any length above one, in double precision.
+    private static void TransformWide<T>(
+        ReadOnlySpan<T> real, ReadOnlySpan<T> imaginary, Span<T> outReal, Span<T> outImaginary, bool inverse)
+    {
+        int n = real.Length;
+        double[] wide = System.Buffers.ArrayPool<double>.Shared.Rent(2 * n);
+        try
+        {
+            if (typeof(T) == typeof(double))
+            {
+                ref double re = ref System.Runtime.CompilerServices.Unsafe.As<T, double>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(real));
+                ref double im = ref System.Runtime.CompilerServices.Unsafe.As<T, double>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(imaginary));
+                for (int i = 0; i < n; i++)
+                {
+                    wide[2 * i] = System.Runtime.CompilerServices.Unsafe.Add(ref re, i);
+                    wide[(2 * i) + 1] = System.Runtime.CompilerServices.Unsafe.Add(ref im, i);
+                }
+            }
+            else
+            {
+                ref float re = ref System.Runtime.CompilerServices.Unsafe.As<T, float>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(real));
+                ref float im = ref System.Runtime.CompilerServices.Unsafe.As<T, float>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(imaginary));
+                for (int i = 0; i < n; i++)
+                {
+                    wide[2 * i] = System.Runtime.CompilerServices.Unsafe.Add(ref re, i);
+                    wide[(2 * i) + 1] = System.Runtime.CompilerServices.Unsafe.Add(ref im, i);
+                }
+            }
+
+            if (AiDotNet.Tensors.LinearAlgebra.Fft.FftKernels.IsPowerOfTwo(n))
+                AiDotNet.Tensors.LinearAlgebra.Fft.FftKernels.PowerOfTwoNoScale(wide, n, inverse);
+            else
+                AiDotNet.Tensors.LinearAlgebra.Fft.FftKernels.BluesteinNoScale(wide, n, inverse);
+
+            if (typeof(T) == typeof(double))
+            {
+                ref double re = ref System.Runtime.CompilerServices.Unsafe.As<T, double>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(outReal));
+                ref double im = ref System.Runtime.CompilerServices.Unsafe.As<T, double>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(outImaginary));
+                for (int i = 0; i < n; i++)
+                {
+                    System.Runtime.CompilerServices.Unsafe.Add(ref re, i) = wide[2 * i];
+                    System.Runtime.CompilerServices.Unsafe.Add(ref im, i) = wide[(2 * i) + 1];
+                }
+            }
+            else
+            {
+                ref float re = ref System.Runtime.CompilerServices.Unsafe.As<T, float>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(outReal));
+                ref float im = ref System.Runtime.CompilerServices.Unsafe.As<T, float>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(outImaginary));
+                for (int i = 0; i < n; i++)
+                {
+                    System.Runtime.CompilerServices.Unsafe.Add(ref re, i) = (float)wide[2 * i];
+                    System.Runtime.CompilerServices.Unsafe.Add(ref im, i) = (float)wide[(2 * i) + 1];
+                }
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<double>.Shared.Return(wide);
+        }
+    }
+
     /// <summary>
     /// Real-input form of <see cref="UnnormalizedTransform{T}(Vector{T}, Vector{T}, bool)"/>.
     /// </summary>
@@ -48846,6 +48942,14 @@ public partial class CpuEngine : ITensorLevelEngine
         Vector<T> realInput, Vector<T> imagInput, bool inverse)
     {
         int n = realInput.Length;
+        if (n > 1 && (typeof(T) == typeof(double) || typeof(T) == typeof(float)))
+        {
+            var wideReal = new Vector<T>(n);
+            var wideImag = new Vector<T>(n);
+            TransformWide<T>(realInput.AsSpan(), imagInput.AsSpan(), wideReal.AsWritableSpan(), wideImag.AsWritableSpan(), inverse);
+            return (wideReal, wideImag);
+        }
+
         if (n <= 1 || AiDotNet.Tensors.LinearAlgebra.Fft.FftKernels.IsPowerOfTwo(n))
             return FFTCore<T>(realInput, imagInput, inverse);
 
@@ -55246,7 +55350,7 @@ public partial class CpuEngine : ITensorLevelEngine
                         : (double)System.Runtime.CompilerServices.Unsafe.As<T, float>(ref v);
                     scratch[2 * i + 1] = 0.0;
                 }
-                AiDotNet.Tensors.LinearAlgebra.Fft.FftKernels.IterativeRadix2NoCache(
+                AiDotNet.Tensors.LinearAlgebra.Fft.FftKernels.PowerOfTwoNoScale(
                     scratch.AsSpan(0, 2 * fftSize), fftSize, inverse: false);
                 for (int i = 0; i < fftSize; i++)
                 {
@@ -56647,7 +56751,7 @@ public partial class CpuEngine : ITensorLevelEngine
                         scratch[2 * i + 1] = cf.Imaginary;
                     }
                 }
-                AiDotNet.Tensors.LinearAlgebra.Fft.FftKernels.IterativeRadix2NoCache(
+                AiDotNet.Tensors.LinearAlgebra.Fft.FftKernels.PowerOfTwoNoScale(
                     scratch.AsSpan(0, 2 * fftSize), fftSize, inverse: true);
                 for (int i = 0; i < fftSize; i++)
                 {
@@ -58261,8 +58365,8 @@ public partial class CpuEngine : ITensorLevelEngine
     // FFN path showed this Complex<T>
     // overhead — not the O(n log n) arithmetic — dominated wall time (~10x vs
     // the blittable Fft.RFft kernel on identical shapes). For the common
-    // float/double element types we instead run the SAME tested SIMD radix-2
-    // kernel (FftKernels.IterativeRadix2NoCache — raw/unnormalized, the exact
+    // float/double element types we instead run the SAME tested SIMD
+    // kernel (FftKernels.PowerOfTwoNoScale — raw/unnormalized, the exact
     // contract of the old scalar butterfly: callers still apply any 1/n scaling)
     // over a [ThreadStatic] interleaved double[] scratch ([re,im,re,im,...]).
     // Result: no per-call FFT working allocation, native double arithmetic over
@@ -58450,27 +58554,12 @@ public partial class CpuEngine : ITensorLevelEngine
     {
         int n = data.Length;
 #if NET7_0_OR_GREATER
-        // Delegate the power-of-2 transform to the SIMD radix-2 kernel used by the
-        // tested Fft.* module. IterativeRadix2NoCache is raw/unnormalized — exactly
-        // the contract of this scalar butterfly (callers apply any 1/n scaling
-        // themselves), so output layout and normalization are identical.
+        // FftKernels' power-of-two transform is raw, like the scalar butterflies below: callers apply any 1/n scaling.
+        // Complex<double> is its real and imaginary part in that order, the layout the kernel works on.
         if (n >= 2 && AiDotNet.Tensors.LinearAlgebra.Fft.FftKernels.IsPowerOfTwo(n))
         {
-            var scratch = _fftSimdScratch;
-            if (scratch is null || scratch.Length < 2 * n)
-            {
-                scratch = new double[2 * n];
-                _fftSimdScratch = scratch;
-            }
-            var buf = scratch.AsSpan(0, 2 * n);
-            for (int i = 0; i < n; i++)
-            {
-                buf[2 * i] = data[i].Real;
-                buf[2 * i + 1] = data[i].Imaginary;
-            }
-            AiDotNet.Tensors.LinearAlgebra.Fft.FftKernels.IterativeRadix2NoCache(buf, n, inverse);
-            for (int i = 0; i < n; i++)
-                data[i] = new Complex<double>(buf[2 * i], buf[2 * i + 1]);
+            AiDotNet.Tensors.LinearAlgebra.Fft.FftKernels.PowerOfTwoNoScale(
+                System.Runtime.InteropServices.MemoryMarshal.Cast<Complex<double>, double>(data), n, inverse);
             return;
         }
 #endif
@@ -58543,7 +58632,7 @@ public partial class CpuEngine : ITensorLevelEngine
     {
         int n = data.Length;
 #if NET7_0_OR_GREATER
-        // Delegate power-of-2 transforms to the SIMD radix-2 kernel. The kernel
+        // Delegate power-of-2 transforms to the SIMD kernel. The kernel
         // is double-internal; float lanes are widened for the butterflies and
         // rounded back on store (strictly no worse than the all-float scalar path,
         // same raw/unnormalized contract).
@@ -58561,7 +58650,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 buf[2 * i] = data[i].Real;
                 buf[2 * i + 1] = data[i].Imaginary;
             }
-            AiDotNet.Tensors.LinearAlgebra.Fft.FftKernels.IterativeRadix2NoCache(buf, n, inverse);
+            AiDotNet.Tensors.LinearAlgebra.Fft.FftKernels.PowerOfTwoNoScale(buf, n, inverse);
             for (int i = 0; i < n; i++)
                 data[i] = new Complex<float>((float)buf[2 * i], (float)buf[2 * i + 1]);
             return;

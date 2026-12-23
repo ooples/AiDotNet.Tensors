@@ -950,8 +950,18 @@ public static class Fft
                 {
                     Array.Clear(buf, 0, 2 * n);
                     int inOff = b * inStride;
-                    for (int i = 0; i < copyR; i++) buf[2 * i] = inSpan[inOff + i];
-                    FftKernels.Transform1D(buf, n, inverse: false, norm);
+                    if (n >= 2 && FftKernels.IsPowerOfTwo(n))
+                    {
+                        for (int i = 0; i < copyR; i++) buf[i] = inSpan[inOff + i];
+                        FftStockham.RealForward(buf, n);
+                        FftKernels.ApplyScale(buf, n, numFreqs, inverse: false, norm);
+                    }
+                    else
+                    {
+                        for (int i = 0; i < copyR; i++) buf[2 * i] = inSpan[inOff + i];
+                        FftKernels.Transform1D(buf, n, inverse: false, norm);
+                    }
+
                     int outOff = b * outStride;
                     for (int k = 0; k < numFreqs; k++)
                     {
@@ -1007,8 +1017,18 @@ public static class Fft
                 int copyR = Math.Min(last, n);
                 for (int b = 0; b < batch; b++)
                 {
-                    Array.Clear(buf, 0, 2 * n);
                     int inOff = b * inStride;
+                    if (n >= 2 && FftKernels.IsPowerOfTwo(n))
+                    {
+                        Span<double> half = rSpan.Slice(b * outStride, n + 2);
+                        inSpan.Slice(inOff, copyR).CopyTo(half);
+                        half.Slice(copyR).Clear();
+                        FftStockham.RealForward(half, n);
+                        FftKernels.ApplyScale(half, n, numFreqs, inverse: false, norm);
+                        continue;
+                    }
+
+                    Array.Clear(buf, 0, 2 * n);
                     for (int i = 0; i < copyR; i++) buf[2 * i] = inSpan[inOff + i];
                     FftKernels.Transform1D(buf, n, inverse: false, norm);
                     buf.AsSpan(0, 2 * numFreqs).CopyTo(rSpan.Slice(b * outStride, 2 * numFreqs));

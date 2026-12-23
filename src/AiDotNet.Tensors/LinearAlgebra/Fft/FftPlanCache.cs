@@ -1,6 +1,6 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
-// Per-size plan cache: twiddle-step factors for radix-2 and chirp sequences for
-// Bluestein. Materialized once per (n, inverse) key, then reused on every
+// Per-size plan cache: chirp sequences for Bluestein (FftStockham keeps the
+// power-of-two twiddle tables). Materialized once per (n, inverse) key, then reused on every
 // subsequent Transform1D call. Thread-safe via ConcurrentDictionary.
 //
 // Why bother? For batched workloads (e.g., STFT with hundreds of frames all
@@ -15,8 +15,7 @@ namespace AiDotNet.Tensors.LinearAlgebra.Fft;
 
 /// <summary>
 /// Cached per-length FFT plan. Currently stores the chirp factors used by
-/// Bluestein — the radix-2 path uses iterative twiddle advancement so it
-/// does not need a table. Bluestein computes <c>cos(-sign·π·i²/N)</c> and
+/// Bluestein; the power-of-two transform keeps its own tables. Bluestein computes <c>cos(-sign·π·i²/N)</c> and
 /// <c>sin(...)</c> for <c>i = 0..N−1</c>; we cache both arrays keyed on
 /// <c>(N, inverse)</c>.
 /// </summary>
@@ -65,7 +64,7 @@ internal sealed class BluesteinPlan
             b[2 * (m - i)] = bRe;
             b[2 * (m - i) + 1] = bIm;
         }
-        FftKernels.IterativeRadix2NoCache(b, m, inverse: false);
+        FftKernels.PowerOfTwoNoScale(b, m, inverse: false);
         BSpectrumRe = new double[m];
         BSpectrumIm = new double[m];
         for (int i = 0; i < m; i++)
