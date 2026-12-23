@@ -1086,8 +1086,14 @@ internal sealed class LazyTensorScope : IDisposable
                     "are not trained, or use a method that has a gradient.");
             bool produced = producers.TryGetValue(tensor, out var writers);
             foreach (var producer in writers ?? Enumerable.Empty<ISignableLazyNode>())
+            {
+                // Null means that every input has a gradient; the condition of a TensorWhere, for one, has none.
+                bool passes = trains && producer.BackwardDelegate is not null;
+                int[]? differentiable = passes ? producer.DifferentiableInputIndices : null;
                 for (int i = 0; i < producer.SignatureInputCount; i++)
-                    if (producer.GetSignatureInput(i) is { } input) pending.Push((input, method, trains && producer.BackwardDelegate is not null));
+                    if (producer.GetSignatureInput(i) is { } input)
+                        pending.Push((input, method, passes && (differentiable is null || Array.IndexOf(differentiable, i) >= 0)));
+            }
 
             // The storage finds a view that no node made; one that a node made is followed to its input above.
             if ((_untracedResults.TryGetValue(tensor, out var untraced) || !produced && _untracedResults.TryGetValue(storage, out untraced))

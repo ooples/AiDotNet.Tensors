@@ -248,6 +248,30 @@ public class LinalgMissingGradientTests
     }
 
     [Fact]
+    public void CompiledStep_AcceptsAResultThatOnlySelects()
+    {
+        // The condition of TensorWhere has no gradient; the other two inputs do.
+        var engine = AiDotNetEngine.Current;
+        var x = Spd();
+        var trained = new[] { x };
+        var zeros = new Tensor<double>(new[] { 4, 4 });
+        using (var scope = GraphMode.EnableTraining(trained))
+        {
+            Sum(engine.TensorWhere(Linalg.LdlFactor(x).LD, x, zeros));
+            using var plan = scope.CompileTraining(trained);
+            plan.Step();
+            double[] condition = Linalg.LdlFactor(x).LD.ReadFlattened().ToArray();
+            Assert.Equal(condition.Select(v => v != 0.0 ? 1.0 : 0.0).ToArray(), plan.Gradients[0].AsSpan().ToArray());
+        }
+
+        using (var scope = GraphMode.EnableTraining(trained))
+        {
+            Sum(engine.TensorWhere(x, Linalg.LdlFactor(x).LD, zeros));
+            Assert.Throws<NotSupportedException>(() => scope.CompileTraining(trained));
+        }
+    }
+
+    [Fact]
     public void RefusedCompilation_AbandonsACompatibilityTrace()
     {
         var x = Spd();
