@@ -1105,6 +1105,7 @@ internal sealed class LazyTensorScope : IDisposable
         }
 
         var producers = new Dictionary<object, List<ISignableLazyNode>>(comparer);
+        var storageWrites = new Dictionary<object, List<ISignableLazyNode>>(comparer);
         object? loss = explicitLoss;
         foreach (var node in _nodes)
         {
@@ -1112,6 +1113,15 @@ internal sealed class LazyTensorScope : IDisposable
             if (!producers.TryGetValue(signable.OutputTensor, out var writers))
                 producers[signable.OutputTensor] = writers = new List<ISignableLazyNode>(1);
             writers.Add(signable);
+            // A view can predate a write through another alias. The write reaches every later
+            // read of the storage, even when the view itself has no producer in this trace.
+            if (node is LazyNode<T> { WritesInPlace: true } && signable.OutputTensor is ISignatureTensor target)
+            {
+                object storage = target.SignatureStorageIdentity;
+                if (!storageWrites.TryGetValue(storage, out var aliases))
+                    storageWrites[storage] = aliases = new List<ISignableLazyNode>(1);
+                aliases.Add(signable);
+            }
             if (explicitLoss is null) loss = signable.OutputTensor;
         }
 
@@ -1133,9 +1143,12 @@ internal sealed class LazyTensorScope : IDisposable
                     $"{method} cannot be part of a compiled training step when its input depends on a trained parameter: " +
                     "the step would keep the result from the time it was compiled, and no gradient would pass through it. " +
                     "Train without compilation, on a GradientTape.");
-            if (producers.TryGetValue(tensor, out var writers))
+            if (producers.TryGetValue(tensor, out var writers)) Follow(writers);
+            if (storageWrites.TryGetValue(storage, out var writes)) Follow(writes);
+
+            void Follow(List<ISignableLazyNode> sources)
             {
-                foreach (var producer in writers)
+                foreach (var producer in sources)
                 {
                     if (producer.RecordOrder > before) continue;
                     for (int i = 0; i < producer.SignatureInputCount; i++)

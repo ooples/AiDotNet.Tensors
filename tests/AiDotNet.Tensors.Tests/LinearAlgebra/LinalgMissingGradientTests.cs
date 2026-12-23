@@ -218,6 +218,30 @@ public class LinalgMissingGradientTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CompiledStep_FollowsWritesThroughAViewOnlyBeforeTheRead(bool writeFirst)
+    {
+        var engine = AiDotNetEngine.Current;
+        var weight = Tensor<double>.CreateDefault(new[] { 4, 4 }, 1.5);
+        var trained = new[] { weight };
+        using var scope = GraphMode.EnableTraining(trained);
+        var buffer = Spd();
+        var view = buffer.Reshape(4, 4);
+        if (writeFirst) engine.TensorAddInPlace(buffer, weight);
+        var inverse = Linalg.Inv(view);
+        if (!writeFirst) engine.TensorAddInPlace(buffer, weight);
+        Sum(engine.TensorMultiply(weight, inverse));
+        if (writeFirst)
+            Assert.Throws<NotSupportedException>(() => scope.CompileTraining(trained));
+        else
+        {
+            using var plan = scope.CompileTraining(trained);
+            Assert.NotNull(plan);
+        }
+    }
+
     [Fact]
     public void CompiledStep_AllowsAnInputOverwrittenWithTrainedValuesAfterwards()
     {
