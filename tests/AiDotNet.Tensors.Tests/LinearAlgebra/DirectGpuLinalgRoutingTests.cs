@@ -49,11 +49,11 @@ public sealed class DirectGpuLinalgRoutingTests
             Assert.Equal(new[] { 4, 4 }, vh.Shape.ToArray());
             Assert.Equal(singularValues.GetDataArray(), Linalg.SvdVals(matrix).GetDataArray());
 
-            var (lowRankU, lowRankS, lowRankVh) = Linalg.SvdLowRank(matrix, rank: 2);
+            var (lowRankU, lowRankS, lowRankVh) = Linalg.SvdLowRankRandomized(matrix, q: 2);
             Assert.Equal(new[] { 4, 2 }, lowRankU.Shape.ToArray());
             Assert.Equal(new[] { 2 }, lowRankS.Shape.ToArray());
             Assert.Equal(new[] { 2, 4 }, lowRankVh.Shape.ToArray());
-            Assert.Throws<ArgumentException>(() => Linalg.SvdLowRank(matrix, rank: 0));
+            Assert.Throws<ArgumentOutOfRangeException>(() => Linalg.SvdLowRankRandomized(matrix, q: 0));
 
             Tensor<float> solution = Linalg.Solve(matrix, rhs);
             AssertSolves(matrix, solution, rhs);
@@ -68,7 +68,7 @@ public sealed class DirectGpuLinalgRoutingTests
                 0, 0, 0, 5);
             AssertSolves(upper, Linalg.SolveTriangular(upper, rhs, upper: true), rhs);
 
-            var leastSquares = Linalg.Lstsq(matrix, rhs, driver: "gelsd");
+            var leastSquares = Linalg.Lstsq(matrix, rhs, driver: "gels");
             AssertSolves(matrix, leastSquares.Solution, rhs);
             Assert.Equal(4, leastSquares.Rank.GetDataArray()[0]);
             Assert.Throws<ArgumentException>(() => Linalg.Lstsq(matrix, rhs, driver: "invalid"));
@@ -77,28 +77,6 @@ public sealed class DirectGpuLinalgRoutingTests
         {
             AiDotNetEngine.Current = previous;
         }
-    }
-
-    [Fact]
-    public void TruncateSvd4x4_CopiesTopComponentsForEveryBatch()
-    {
-        var fullU = new Tensor<float>(Enumerable.Range(0, 32).Select(i => (float)i).ToArray(),
-            new[] { 2, 4, 4 });
-        var fullS = new Tensor<float>(Enumerable.Range(100, 8).Select(i => (float)i).ToArray(),
-            new[] { 2, 4 });
-        var fullVh = new Tensor<float>(Enumerable.Range(200, 32).Select(i => (float)i).ToArray(),
-            new[] { 2, 4, 4 });
-
-        var (u, s, vh) = Linalg.TruncateSvd4x4(fullU, fullS, fullVh, 2);
-
-        Assert.Equal(new[] { 2, 4, 2 }, u.Shape.ToArray());
-        Assert.Equal(new[] { 2, 2 }, s.Shape.ToArray());
-        Assert.Equal(new[] { 2, 2, 4 }, vh.Shape.ToArray());
-        Assert.Equal(new float[] { 0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29 },
-            u.GetDataArray());
-        Assert.Equal(new float[] { 100, 101, 104, 105 }, s.GetDataArray());
-        Assert.Equal(Enumerable.Range(200, 8).Concat(Enumerable.Range(216, 8)).Select(i => (float)i),
-            vh.GetDataArray());
     }
 
     [Fact]

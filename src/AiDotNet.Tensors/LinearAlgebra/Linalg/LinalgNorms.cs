@@ -12,9 +12,15 @@ namespace AiDotNet.Tensors.LinearAlgebra;
 /// </summary>
 internal static class LinalgNorms
 {
-    internal static Tensor<T> Norm<T>(Tensor<T> input, object? ord, int[]? dim, bool keepDim)
+    internal static Tensor<T> Norm<T>(
+        Tensor<T> input, object? ord, int[]? dim, bool keepDim, SvdMethod method = SvdMethod.Auto, KeptFactors<T>? kept = null)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
+        if (input is null) throw new ArgumentNullException(nameof(input));
+
+        // Without an order and dimensions every entry counts, as in numpy.linalg.norm and torch.linalg.norm.
+        if (ord is null && dim is null) return VectorNorm(input, 2.0, dim, keepDim);
+
         // Dispatch: 1D or dim[0] is a single axis → vector norm; 2D+ with two dims → matrix norm.
         if (input.Rank == 1 || (dim != null && dim.Length == 1))
         {
@@ -22,7 +28,7 @@ internal static class LinalgNorms
             return VectorNorm(input, p, dim!, keepDim);
         }
 
-        return MatrixNorm(input, ord, dim!, keepDim);
+        return MatrixNorm(input, ord, dim, keepDim, method, kept);
     }
 
     internal static Tensor<T> VectorNorm<T>(Tensor<T> input, double ord, int[]? dim, bool keepDim)
@@ -94,7 +100,8 @@ internal static class LinalgNorms
         return result;
     }
 
-    internal static Tensor<T> MatrixNorm<T>(Tensor<T> input, object? ord, int[]? dim, bool keepDim)
+    internal static Tensor<T> MatrixNorm<T>(
+        Tensor<T> input, object? ord, int[]? dim, bool keepDim, SvdMethod method = SvdMethod.Auto, KeptFactors<T>? kept = null)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         if (input is null) throw new ArgumentNullException(nameof(input));
@@ -158,7 +165,7 @@ internal static class LinalgNorms
                 else if (s == "nuc")
                 {
                     var slice = SliceBatch(input, b, m, n);
-                    var sv = SvdWrapper.ValuesOnly(slice);
+                    var sv = KeptFactors<T>.Values(slice, method, kept);
                     double sum = 0;
                     using var svDLease = sv.LeaseReadMemory();
                     var svD = ReadOnlyKernelArray.Of(svDLease.Memory);
@@ -167,15 +174,24 @@ internal static class LinalgNorms
                 }
                 else throw new ArgumentException($"Unknown matrix norm '{s}'.");
             }
-            else if (ordVal is double dp)
+            else
             {
-                val = MatrixPNorm(inData, off, m, n, dp);
+                double p = ToDoubleOrd(ordVal, defaultValue: 2.0);
+                if (Math.Abs(p) == 2.0)
+                {
+                    // The largest or the smallest singular value.
+                    var sv = KeptFactors<T>.Values(SliceBatch(input, b, m, n), method, kept);
+                    using var svLease = sv.LeaseReadMemory();
+                    var svD = ReadOnlyKernelArray.Of(svLease.Memory);
+                    if (sv.Length == 0 && p < 0.0)
+                        throw new ArgumentException("The norm of order -2 is the smallest singular value, and an empty matrix has none.", nameof(input));
+                    val = sv.Length == 0 ? 0.0 : ToDouble(svD[p > 0.0 ? 0 : sv.Length - 1]);
+                }
+                else
+                {
+                    val = MatrixPNorm(inData, off, m, n, p);
+                }
             }
-            else if (ordVal is int ip)
-            {
-                val = MatrixPNorm(inData, off, m, n, ip);
-            }
-            else throw new ArgumentException($"Unsupported ord type {ordVal.GetType().Name}.");
 
             rData[b] = FromDouble<T>(val);
         }
@@ -189,8 +205,6 @@ internal static class LinalgNorms
         // -1-norm: min column sum
         // inf-norm: max row sum
         // -inf-norm: min row sum
-        // 2-norm: largest singular value (fall through to SVD — callers route through SVD branch)
-        // -2-norm: smallest singular value
         if (p == 1.0)
         {
             double max = 0;
@@ -235,7 +249,7 @@ internal static class LinalgNorms
             }
             return min;
         }
-        throw new ArgumentException($"Unsupported matrix-norm p = {p}. Use 1, -1, inf, -inf, 'fro', 'nuc', or use SVD-based path for 2 / -2.");
+        throw new ArgumentException($"Unsupported matrix-norm p = {p}. Use 1, -1, 2, -2, inf, -inf, 'fro' or 'nuc'.");
     }
 
     // ── Helpers ─────────────────────────────────────────────────────────────
@@ -295,7 +309,9 @@ internal static class LinalgNorms
         var inData = ReadOnlyKernelArray.Of(inDataLease.Memory);
         var outShape = result._shape;
         var inShape = input._shape;
-        var inStrides = input._strides;
+        // The data is in logical order, also for a view.
+        Span<int> inStrides = rank <= 16 ? stackalloc int[rank] : new int[rank];
+        for (int i = rank - 1, step = 1; i >= 0; step *= inShape[i--]) inStrides[i] = step;
 
         int totalOut = result.Length;
         Span<int> outCoord = outShape.Length <= 16 ? stackalloc int[outShape.Length] : new int[outShape.Length];
@@ -379,7 +395,7 @@ internal static class LinalgNorms
         }
     }
 
-    private static double ToDoubleOrd(object? ord, double defaultValue)
+    internal static double ToDoubleOrd(object? ord, double defaultValue)
     {
         if (ord is null) return defaultValue;
         if (ord is double d) return d;

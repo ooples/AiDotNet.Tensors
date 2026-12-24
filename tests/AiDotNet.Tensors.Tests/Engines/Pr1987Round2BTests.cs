@@ -5,6 +5,7 @@ using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.DirectGpu;
 using AiDotNet.Tensors.LinearAlgebra;
+using AiDotNet.Tensors.Tests.TestHelpers;
 using Xunit;
 
 namespace AiDotNet.Tensors.Tests.Engines;
@@ -167,16 +168,6 @@ public class Pr1987Round2BTests
 
     // ---- RoIAlign ----------------------------------------------------------------------------------------------------
 
-    private static long AllocatedBytes()
-    {
-#if NETCOREAPP
-        return GC.GetAllocatedBytesForCurrentThread();
-#else
-        AppDomain.MonitoringIsEnabled = true;
-        return AppDomain.CurrentDomain.MonitoringTotalAllocatedMemorySize;
-#endif
-    }
-
     [Fact]
     public void RoIAlign_UnlimitedBudget_LargeBoundOffImage_DoesNotRentTheWholeBound()
     {
@@ -186,9 +177,9 @@ public class Pr1987Round2BTests
         var input = new double[16];
         for (int i = 0; i < input.Length; i++) input[i] = i;
 
-        long before = AllocatedBytes();
+        long before = ManagedAllocationCounter.SynchronousBytes();
         var output = RoIAlignPlan.Forward(boxes, 1, 4, 4, 1, 1, 1.0f, 4096, false, input, 1, long.MaxValue);
-        long allocated = AllocatedBytes() - before;
+        long allocated = ManagedAllocationCounter.SynchronousBytes() - before;
 
         Assert.Equal(0.0, output[0]);
         Assert.True(allocated < 256L * 1024 * 1024, $"Forward allocated {allocated} bytes for a run that stores no taps.");

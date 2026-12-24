@@ -4766,29 +4766,9 @@ public partial class CpuEngine
         var lazy = TryRecordLazyUnary("TensorErfinv", tensor,
             eng => eng.TensorErfinv(tensor), BackwardFunctions<T>.ErfinvBackward);
         if (lazy != null) return lazy;
-        var result = ElementwiseUnary(tensor, x => {
-            var ops = MathHelper.GetNumericOperations<T>();
-            double y = System.Convert.ToDouble(x, System.Globalization.CultureInfo.InvariantCulture);
-            // torch.erfinv: +-inf at +-1, NaN outside [-1, 1] (and for NaN input).
-            if (double.IsNaN(y) || y > 1.0 || y < -1.0) return ops.FromDouble(double.NaN);
-            if (y == 1.0) return ops.FromDouble(double.PositiveInfinity);
-            if (y == -1.0) return ops.FromDouble(double.NegativeInfinity);
-            // Seed: Winitzki's approximation, good to ~5 digits.
-            double ln = System.Math.Log(1.0 - y * y);
-            double a = 0.147;
-            double t = 2.0 / (System.Math.PI * a) + ln / 2.0;
-            double xs = System.Math.Sign(y) * System.Math.Sqrt(System.Math.Sqrt(t * t - ln / a) - t);
-            // Refine with 2 Newton steps: f(x) = erf(x) - y, f'(x) = 2/√π · e^(-x²).
-            // MathHelper.Erf is accurate to double precision (Cody 1969), so the
-            // refinement converges on the true inverse.
-            for (int it = 0; it < 2; it++)
-            {
-                double e = MathHelper.Erf(xs);
-                double df = 2.0 / System.Math.Sqrt(System.Math.PI) * System.Math.Exp(-xs * xs);
-                xs -= (e - y) / df;
-            }
-            return ops.FromDouble(xs);
-        }, "TensorErfinv");
+        var ops = MathHelper.GetNumericOperations<T>();
+        // torch.erfinv: +-inf at +-1, NaN outside [-1, 1] (and for NaN input).
+        var result = ElementwiseUnary(tensor, x => ops.FromDouble(SpecialFunctions.ErfInv(ops.ToDouble(x))), "TensorErfinv");
         DifferentiableOps.RecordUnary("TensorErfinv", result, tensor, BackwardFunctions<T>.ErfinvBackward);
         return result;
     }

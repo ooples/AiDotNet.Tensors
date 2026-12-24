@@ -63,6 +63,7 @@ public sealed class CudaGraphScope : IDisposable
     private bool _disposed;
     // Held from BeginCapture to EndCapture (see CudaBackend.ExternalCaptureGate).
     private object? _captureGate;
+    private int _captureThread;
 
     /// <summary>
     /// Gets whether the backend supports graph capture (requires CUDA backend).
@@ -144,16 +145,20 @@ public sealed class CudaGraphScope : IDisposable
         }
 
         _isCapturing = true;
+        _captureThread = Environment.CurrentManagedThreadId;
         _capturedTf32 = LivePolicyIsTf32();
     }
 
     /// <summary>
     /// Ends the graph capture. The recorded operations can be replayed via <see cref="Replay"/>.
     /// </summary>
+    /// <exception cref="InvalidOperationException">No capture is in progress, another thread began it (it stays in
+    /// progress then), or CUDA refused the graph.</exception>
     public void EndCapture()
     {
         if (!_isCapturing)
             throw new InvalidOperationException("No graph capture in progress.");
+        ThrowIfOtherThreadCaptures();
 
         var result = CudaNativeBindings.cuStreamEndCapture(_stream, out _graph);
         _isCapturing = false;
@@ -200,13 +205,21 @@ public sealed class CudaGraphScope : IDisposable
         CudaNativeBindings.cuStreamSynchronize(_stream);
     }
 
-    // The gate belongs to the thread that began the capture, which is also the only one that can end a thread-local
-    // capture; a dispose from another thread cannot release it.
+    // Only the thread that began a thread-local capture can end it and release the gate. Another one must leave the state
+    // as it is, or the gate would stay locked for good.
+    private void ThrowIfOtherThreadCaptures()
+    {
+        if (_isCapturing && _captureThread != Environment.CurrentManagedThreadId)
+            throw new InvalidOperationException(
+                $"Thread {_captureThread} began this graph capture and has to end it; this is thread {Environment.CurrentManagedThreadId}. " +
+                "Call EndCapture or Dispose on the thread that called BeginCapture.");
+    }
+
     private void ReleaseCaptureGate()
     {
         object? gate = _captureGate;
         _captureGate = null;
-        if (gate is not null && System.Threading.Monitor.IsEntered(gate)) System.Threading.Monitor.Exit(gate);
+        if (gate is not null) System.Threading.Monitor.Exit(gate);
     }
 
     private void CleanupGraph()
@@ -224,9 +237,12 @@ public sealed class CudaGraphScope : IDisposable
         _hasGraph = false;
     }
 
+    /// <summary>Destroys the graph, and cancels a capture in progress.</summary>
+    /// <exception cref="InvalidOperationException">Another thread began the capture that is in progress. Nothing changes then.</exception>
     public void Dispose()
     {
         if (_disposed) return;
+        ThrowIfOtherThreadCaptures();
         _disposed = true;
 
         if (_isCapturing)

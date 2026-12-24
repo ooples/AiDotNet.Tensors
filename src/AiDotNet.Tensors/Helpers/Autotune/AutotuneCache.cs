@@ -119,9 +119,10 @@ public static class AutotuneCache
         // Stat-validated memo (see _memo): one FileInfo stat replaces the per-call read+parse on a
         // cache hit, while re-reading whenever the on-disk file changes (or disappears).
         string key = CacheKey(kernelId, shape);
-        string path = ResolvePath(key);
+        string? path = null;
         try
         {
+            path = ResolvePath(key);
             var fi = new FileInfo(path);
             if (!fi.Exists)
             {
@@ -141,7 +142,7 @@ public static class AutotuneCache
         catch
         {
             // Stat failure (permissions, race) — fall back to a direct disk read, don't memoize.
-            return LookupFromDisk(path, key);
+            return path is null ? null : LookupFromDisk(path, key);
         }
     }
 
@@ -644,23 +645,15 @@ public static class AutotuneCache
     /// </summary>
     internal static string CacheSubPath(string root, params string[] segments)
     {
-        var path = new StringBuilder(root);
+        string path = root;
         foreach (string segment in segments)
         {
             if (segment.Length == 0 || Path.IsPathRooted(segment))
                 throw new ArgumentException("A cache path segment must be a non-empty relative name.", nameof(segments));
-            // Same separator rule as Path.Combine: none after a trailing separator or a bare drive ("C:"), so a
-            // drive-relative root keeps resolving beneath that drive's current directory.
-            if (path.Length > 0)
-            {
-                char last = path[path.Length - 1];
-                if (last != Path.DirectorySeparatorChar && last != Path.AltDirectorySeparatorChar
-                    && last != Path.VolumeSeparatorChar)
-                    path.Append(Path.DirectorySeparatorChar);
-            }
-            path.Append(segment);
+            // Bare drive roots have different separator rules on .NET Framework and modern .NET.
+            path = Path.Combine(path, segment);
         }
-        return path.ToString();
+        return path;
     }
 
     internal static string ExtendedLengthIfNeeded(string path) => ExtendedLengthIfNeeded(path, _legacyPathLimits);

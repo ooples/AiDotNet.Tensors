@@ -56,6 +56,13 @@ public sealed class AutotuneCacheLongPathTests : IDisposable
     private void UseRoot(string root) => Environment.SetEnvironmentVariable(EnvVar, root);
 
     [Fact]
+    public void Lookup_InvalidCacheRoot_IsACacheMiss()
+    {
+        UseRoot(Path.Combine(_tempRoot, "cache") + "|invalid");
+        Assert.Null(AutotuneCache.Lookup(LongKernel, LongShape));
+    }
+
+    [Fact]
     public void LongKey_UnderTempRoot_RoundTrips()
     {
         // _tempRoot + fingerprint + the full-stem name is ~262 characters: the exact net471 failure.
@@ -109,7 +116,7 @@ public sealed class AutotuneCacheLongPathTests : IDisposable
     [InlineData("/var/cache")]
     public void CacheSubPath_KeepsPathCombineSemanticsForTheRoot(string root)
     {
-        // A drive-relative root ("C:") must stay beneath that drive's current directory, as Path.Combine had it.
+        // Follow this runtime's Path.Combine rules, including for a bare drive ("C:").
         Assert.Equal(Path.Combine(root, "fp", "entry.json"), AutotuneCache.CacheSubPath(root, "fp", "entry.json"));
     }
 

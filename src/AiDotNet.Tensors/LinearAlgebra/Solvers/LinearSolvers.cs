@@ -7,11 +7,11 @@ namespace AiDotNet.Tensors.LinearAlgebra.Solvers;
 
 /// <summary>
 /// Dense linear-system solvers — <see cref="Linalg.Solve"/>,
-/// <see cref="Linalg.SolveTriangular"/>, and <see cref="Linalg.Lstsq"/>.
+/// <see cref="Linalg.SolveTriangular"/>; <see cref="LeastSquares"/> has <see cref="Linalg.Lstsq"/>.
 /// </summary>
 internal static class LinearSolvers
 {
-    internal static Tensor<T> Solve<T>(Tensor<T> a, Tensor<T> b)
+    internal static Tensor<T> Solve<T>(Tensor<T> a, Tensor<T> b, string method = "Linalg.Solve")
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
         // Structured-matrix auto-detect: recognise triangular and SPD inputs at
@@ -24,8 +24,10 @@ internal static class LinearSolvers
         switch (structure)
         {
             case MatrixStructure.LowerTriangular:
+                ThrowIfSingular(a, method);
                 return SolveTriangularInternal(a, b, upper: false, transpose: false, unitDiagonal: false);
             case MatrixStructure.UpperTriangular:
+                ThrowIfSingular(a, method);
                 return SolveTriangularInternal(a, b, upper: true, transpose: false, unitDiagonal: false);
             case MatrixStructure.SymmetricPositiveDefinite:
                 var (factor, info) = Decompositions.CholeskyDecomposition.Compute(a, upper: false);
@@ -38,8 +40,7 @@ internal static class LinearSolvers
                 goto default;
             default:
                 var (lu, pivots) = LuDecomposition.Factor(a);
-                if (!GenericLinalg<T>.HasNaN && typeof(T) != typeof(float) && typeof(T) != typeof(double))
-                    ThrowIfSingular(lu);
+                ThrowIfSingular(lu, method);
                 return LuDecomposition.Solve(lu, pivots, b);
         }
     }
@@ -47,25 +48,42 @@ internal static class LinearSolvers
     private enum MatrixStructure { General, LowerTriangular, UpperTriangular, SymmetricPositiveDefinite }
 
     /// <summary>
-    /// Element types without NaN (decimal) cannot signal a singular system through the solution the
-    /// way float/double do, so <see cref="Solve{T}"/> raises instead — the torch.linalg.solve contract.
-    /// <see cref="SolveEx{T}"/> reports the same condition through its info tensor without throwing.
+    /// Throws where a factor has a zero on its diagonal, as numpy.linalg.solve and torch.linalg.solve do.
+    /// <see cref="SolveEx{T}"/> reports the same through its info tensor.
     /// </summary>
-    private static void ThrowIfSingular<T>(Tensor<T> lu)
+    private static void ThrowIfSingular<T>(Tensor<T> factor, string method)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
-        int rank = lu.Rank;
-        int n = lu.Shape[rank - 1];
-        int batch = 1;
-        for (int i = 0; i < rank - 2; i++) batch *= lu.Shape[i];
-        using var lease = lu.LeaseArray();
-        for (int bi = 0; bi < batch; bi++)
-        {
-            int status = GenericLinalg<T>.FirstZeroDiagonal(lease.Array, bi * n * n, n);
-            if (status != 0)
-                throw new ArgumentException(
-                    $"Solve: the input matrix is singular (U[{status - 1},{status - 1}] is zero).", nameof(lu));
-        }
+        int rank = factor.Rank, n = factor.Shape[rank - 1];
+        if (n == 0) return;
+        using var lease = factor.LeaseReadMemory();
+        var data = ReadOnlyKernelArray.Of(lease.Memory);
+        int batch = factor.Length / (n * n);
+        for (int b = 0; b < batch; b++) ThrowIfSingular(FirstZeroPivot(data, b * n * n, n), b, rank > 2, method);
+    }
+
+    internal static void ThrowIfSingular(Tensor<int> info, bool batched, string method)
+    {
+        ReadOnlySpan<int> pivots = info.ReadFlattened().Span;
+        for (int b = 0; b < pivots.Length; b++) ThrowIfSingular(pivots[b], b, batched, method);
+    }
+
+    private static void ThrowIfSingular(int pivot, int index, bool batched, string method)
+    {
+        if (pivot == 0) return;
+        string which = batched ? $"matrix {index} of the batch" : "the matrix";
+        throw new ArgumentException(
+            $"{method}: {which} is singular (pivot {pivot} is zero). Linalg.SolveEx and Linalg.InvEx report this without throwing.");
+    }
+
+    // One more than the index of the first zero on the diagonal, or 0.
+    private static int FirstZeroPivot<T>([ReadOnlyOperand] T[] factor, int offset, int n)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        if (typeof(T) != typeof(float) && typeof(T) != typeof(double)) return GenericLinalg<T>.FirstZeroDiagonal(factor, offset, n);
+        for (int k = 0; k < n; k++)
+            if (ToDouble(factor[offset + k * n + k]) == 0.0) return k + 1;
+        return 0;
     }
 
     private static MatrixStructure DetectStructure<T>(Tensor<T> a)
@@ -157,26 +175,13 @@ internal static class LinearSolvers
             ? CopyPrefix(a._shape, rank - 2)
             : new[] { 1 };
         var info = new Tensor<int>(infoShape);
-        using var luDataLease = lu.LeaseArray();
-        var luData = luDataLease.Array;
+        using var luDataLease = lu.LeaseReadMemory();
+        var luData = ReadOnlyKernelArray.Of(luDataLease.Memory);
         using var iDataLease = info.LeaseArray();
         var iData = iDataLease.Array;
         for (int bi = 0; bi < batch; bi++)
         {
-            int status = 0;
-            if (typeof(T) != typeof(float) && typeof(T) != typeof(double))
-            {
-                status = GenericLinalg<T>.FirstZeroDiagonal(luData, bi * n * n, n);
-            }
-            else
-            {
-                for (int k = 0; k < n; k++)
-                {
-                    double diag = ToDouble(luData[bi * n * n + k * n + k]);
-                    if (diag == 0.0) { status = k + 1; break; }
-                }
-            }
-            iData[bi] = status;
+            iData[bi] = FirstZeroPivot(luData, bi * n * n, n);
         }
         return (x, info);
     }
@@ -248,188 +253,6 @@ internal static class LinearSolvers
         }
 
         return x;
-    }
-
-    internal static (Tensor<T> Solution, Tensor<T> Residuals, Tensor<int> Rank, Tensor<T> SingularValues)
-        Lstsq<T>(Tensor<T> a, Tensor<T> b, double? rcond, string driver)
-        where T : unmanaged, IEquatable<T>, IComparable<T>
-    {
-        // Driver selection (Issue #211 moat #3 — "Algorithm-aware autotune"):
-        //
-        // The four LAPACK driver names (gels / gelsy / gelsd / gelss) are
-        // accepted at the API level. A managed QR-based path handles all four
-        // today with identical numerics; the driver-string is routed through
-        // <see cref="AutoLstsqDriver"/> which picks a recommended variant
-        // based on (m, n, rank-hint, dtype). When we later ship specialized
-        // kernels for each driver, the routing hook is already in place —
-        // no call-site changes required.
-        if (a is null) throw new ArgumentNullException(nameof(a));
-        if (b is null) throw new ArgumentNullException(nameof(b));
-        if (driver != "gels" && driver != "gelsy" && driver != "gelsd" && driver != "gelss")
-            throw new ArgumentException($"Unknown Lstsq driver '{driver}'.", nameof(driver));
-        driver = AutoLstsqDriver(a, b, driver);
-
-        int rank = a.Rank;
-        int m = a.Shape[rank - 2];
-        int n = a.Shape[rank - 1];
-        bool bIsVector = b.Rank == a.Rank - 1;
-        int nrhs = bIsVector ? 1 : b.Shape[b.Rank - 1];
-
-        Tensor<T> sol;
-        Tensor<T> R;
-        if (m >= n)
-        {
-            // Overdetermined / square: min ||A·x - b||² via thin QR.
-            var (Q, Rqr) = QrDecomposition.Compute(a, "reduced");
-            var qtb = TransposeMatMul(Q, b, m, Math.Min(m, n), nrhs, bIsVector);
-            sol = SolveTriangularInternal(Rqr, qtb, upper: true, transpose: false, unitDiagonal: false);
-            R = Rqr;
-        }
-        else
-        {
-            // Underdetermined: minimum-norm solution via QR of Aᵀ.
-            //   Aᵀ = Q·R, where Q is n×m and R is m×m upper triangular.
-            //   Solve Rᵀ·y = b for y (forward substitution on a lower triangle).
-            //   x = Q·y    (shape n, the minimum-norm solution).
-            var at = TransposeLastTwo(a);
-            var (Qt, Rt) = QrDecomposition.Compute(at, "reduced");
-            var y = SolveTriangularInternal(Rt, b, upper: true, transpose: true, unitDiagonal: false);
-            sol = MatMulLastTwo(Qt, y, bIsVector);
-            R = Rt;
-        }
-
-        // Residuals (||b - A·x||²) — only meaningful when m > n (strictly
-        // overdetermined). For m ≤ n the residual is zero by construction.
-        var resShape = bIsVector ? new[] { 1 } : new[] { nrhs };
-        var residuals = new Tensor<T>(resShape);
-        if (m > n)
-        {
-            var axMinusB = MatMulMinusB(a, sol, b, bIsVector);
-            using var resDLease = residuals.LeaseArray();
-            var resD = resDLease.Array;
-            using var rbDLease = axMinusB.LeaseReadMemory();
-            var rbD = ReadOnlyKernelArray.Of(rbDLease.Memory);
-            for (int c = 0; c < nrhs; c++)
-            {
-                double s = 0.0;
-                for (int i = 0; i < m; i++)
-                {
-                    double v = ToDouble(bIsVector ? rbD[i] : rbD[i * nrhs + c]);
-                    s += v * v;
-                }
-                resD[c] = FromDouble<T>(s);
-            }
-        }
-
-        var rankOut = new Tensor<int>(new[] { 1 });
-        rankOut.GetDataArray()[0] = Math.Min(m, n);
-        var sv = new Tensor<T>(new[] { Math.Min(m, n) });
-        // Approximate SVs via R's diagonal magnitudes — not exact singular
-        // values but adequate for callers that use SV magnitudes as a
-        // conditioning sanity-check. A full SVD-backed driver lands separately.
-        using var rDataLease = R.LeaseReadMemory();
-        var rData = ReadOnlyKernelArray.Of(rDataLease.Memory);
-        using var svDataLease = sv.LeaseArray();
-        var svData = svDataLease.Array;
-        int rCols = R.Shape[R.Rank - 1];
-        for (int i = 0; i < Math.Min(m, n); i++)
-            svData[i] = FromDouble<T>(Math.Abs(ToDouble(rData[i * rCols + i])));
-
-        return (sol, residuals, rankOut, sv);
-    }
-
-    // Helper: transpose the last two axes of a tensor (for Aᵀ in Lstsq m<n).
-    private static Tensor<T> TransposeLastTwo<T>(Tensor<T> t)
-        where T : unmanaged, IEquatable<T>, IComparable<T>
-    {
-        int rank = t.Rank;
-        var outShape = (int[])t._shape.Clone();
-        outShape[rank - 1] = t._shape[rank - 2];
-        outShape[rank - 2] = t._shape[rank - 1];
-        var res = new Tensor<T>(outShape);
-        int m = t._shape[rank - 2];
-        int n = t._shape[rank - 1];
-        int batch = 1;
-        for (int i = 0; i < rank - 2; i++) batch *= t._shape[i];
-        using var sDLease = t.LeaseReadMemory();
-        var sD = ReadOnlyKernelArray.Of(sDLease.Memory);
-        using var rDLease = res.LeaseArray();
-        var rD = rDLease.Array;
-        for (int b = 0; b < batch; b++)
-            for (int i = 0; i < m; i++)
-                for (int j = 0; j < n; j++)
-                    rD[b * m * n + j * m + i] = sD[b * m * n + i * n + j];
-        return res;
-    }
-
-    // Helper: compute Q·y for the underdetermined Lstsq path (Q is n×m, y is
-    // m or m×nrhs). Result has shape n or n×nrhs.
-    private static Tensor<T> MatMulLastTwo<T>(Tensor<T> Q, Tensor<T> y, bool bIsVector)
-        where T : unmanaged, IEquatable<T>, IComparable<T>
-    {
-        int n = Q.Shape[Q.Rank - 2];
-        int m = Q.Shape[Q.Rank - 1];
-        int nrhs = bIsVector ? 1 : y.Shape[y.Rank - 1];
-        var outShape = bIsVector ? new[] { n } : new[] { n, nrhs };
-        var res = new Tensor<T>(outShape);
-        using var qDLease = Q.LeaseReadMemory();
-        var qD = ReadOnlyKernelArray.Of(qDLease.Memory);
-        using var yDLease = y.LeaseReadMemory();
-        var yD = ReadOnlyKernelArray.Of(yDLease.Memory);
-        using var rDLease = res.LeaseArray();
-        var rD = rDLease.Array;
-        for (int i = 0; i < n; i++)
-        {
-            for (int c = 0; c < nrhs; c++)
-            {
-                double s = 0.0;
-                for (int k = 0; k < m; k++)
-                {
-                    double qik = ToDouble(qD[i * m + k]);
-                    double yk = bIsVector ? ToDouble(yD[k]) : ToDouble(yD[k * nrhs + c]);
-                    s += qik * yk;
-                }
-                if (bIsVector) rD[i] = FromDouble<T>(s);
-                else rD[i * nrhs + c] = FromDouble<T>(s);
-            }
-        }
-        return res;
-    }
-
-    // Helper: compute r = A·x - b (used for residual norm in overdetermined Lstsq).
-    private static Tensor<T> MatMulMinusB<T>(Tensor<T> A, Tensor<T> x, Tensor<T> b, bool bIsVector)
-        where T : unmanaged, IEquatable<T>, IComparable<T>
-    {
-        int m = A.Shape[A.Rank - 2];
-        int n = A.Shape[A.Rank - 1];
-        int nrhs = bIsVector ? 1 : x.Shape[x.Rank - 1];
-        var outShape = bIsVector ? new[] { m } : new[] { m, nrhs };
-        var res = new Tensor<T>(outShape);
-        using var aDLease = A.LeaseReadMemory();
-        var aD = ReadOnlyKernelArray.Of(aDLease.Memory);
-        using var xDLease = x.LeaseReadMemory();
-        var xD = ReadOnlyKernelArray.Of(xDLease.Memory);
-        using var bDLease = b.LeaseReadMemory();
-        var bD = ReadOnlyKernelArray.Of(bDLease.Memory);
-        using var rDLease = res.LeaseArray();
-        var rD = rDLease.Array;
-        for (int i = 0; i < m; i++)
-        {
-            for (int c = 0; c < nrhs; c++)
-            {
-                double s = 0.0;
-                for (int k = 0; k < n; k++)
-                {
-                    double aik = ToDouble(aD[i * n + k]);
-                    double xk = bIsVector ? ToDouble(xD[k]) : ToDouble(xD[k * nrhs + c]);
-                    s += aik * xk;
-                }
-                double bi = ToDouble(bIsVector ? bD[i] : bD[i * nrhs + c]);
-                if (bIsVector) rD[i] = FromDouble<T>(s - bi);
-                else rD[i * nrhs + c] = FromDouble<T>(s - bi);
-            }
-        }
-        return res;
     }
 
     // ── Kernels ─────────────────────────────────────────────────────────────
@@ -524,93 +347,6 @@ internal static class LinearSolvers
                     x[xi + c] /= div;
             }
         }
-    }
-
-    private static Tensor<T> TransposeMatMul<T>(
-        Tensor<T> q, Tensor<T> b, int m, int k, int nrhs, bool bIsVector)
-        where T : unmanaged, IEquatable<T>, IComparable<T>
-    {
-        // Result shape: reduce (m) dim, produce (..., k) if vector or (..., k, nrhs) if matrix.
-        int[] outShape;
-        if (bIsVector)
-        {
-            outShape = (int[])b._shape.Clone();
-            outShape[b.Rank - 1] = k;
-        }
-        else
-        {
-            outShape = (int[])b._shape.Clone();
-            outShape[b.Rank - 2] = k;
-        }
-        var result = new Tensor<T>(outShape);
-
-        int batch = 1;
-        int rank = b.Rank;
-        int prefRank = bIsVector ? rank - 1 : rank - 2;
-        for (int i = 0; i < prefRank; i++) batch *= b._shape[i];
-
-        using var qDataLease = q.LeaseReadMemory();
-        var qData = ReadOnlyKernelArray.Of(qDataLease.Memory);
-        using var bDataLease = b.LeaseReadMemory();
-        var bData = ReadOnlyKernelArray.Of(bDataLease.Memory);
-        using var rDataLease = result.LeaseArray();
-        var rData = rDataLease.Array;
-        int qStride = m * k;
-        int bStride = bIsVector ? m : m * nrhs;
-        int rStride = bIsVector ? k : k * nrhs;
-
-        for (int bi = 0; bi < batch; bi++)
-        {
-            for (int c = 0; c < nrhs; c++)
-            {
-                for (int row = 0; row < k; row++)
-                {
-                    double s = 0;
-                    for (int i = 0; i < m; i++)
-                    {
-                        double qv = ToDouble(qData[bi * qStride + i * k + row]);
-                        double bv = bIsVector
-                            ? ToDouble(bData[bi * bStride + i])
-                            : ToDouble(bData[bi * bStride + i * nrhs + c]);
-                        s += qv * bv;
-                    }
-                    if (bIsVector)
-                        rData[bi * rStride + row] = FromDouble<T>(s);
-                    else
-                        rData[bi * rStride + row * nrhs + c] = FromDouble<T>(s);
-                }
-            }
-        }
-
-        return result;
-    }
-
-    /// <summary>
-    /// Picks a Lstsq driver based on problem shape. If the caller passed an
-    /// explicit driver, we keep it (contractually they get what they asked for);
-    /// only the <c>"gelsd"</c> default (the torch default) is auto-adjusted
-    /// based on the (m, n) aspect ratio so callers who don't care get a
-    /// sensible choice.
-    /// </summary>
-    private static string AutoLstsqDriver<T>(Tensor<T> a, Tensor<T> b, string requested)
-        where T : unmanaged, IEquatable<T>, IComparable<T>
-    {
-        if (requested != "gelsd") return requested;
-
-        int rank = a.Rank;
-        int m = a.Shape[rank - 2];
-        int n = a.Shape[rank - 1];
-
-        // Heuristic:
-        //   Square or nearly-square full-rank systems → "gels" (QR, fastest)
-        //   Tall well-conditioned → "gels"
-        //   Wide / rank-deficient → keep "gelsd" (SVD-based, most robust)
-        //   Small problems (n ≤ 32) → "gelss" (dense SVD; simpler, slightly
-        //     faster than gelsd's divide-and-conquer at tiny sizes).
-        if (m == n) return "gels";
-        if (n <= 32) return "gelss";
-        if (m > n && m <= 4 * n) return "gels";
-        return "gelsd";
     }
 
     // ── Helpers ─────────────────────────────────────────────────────────────

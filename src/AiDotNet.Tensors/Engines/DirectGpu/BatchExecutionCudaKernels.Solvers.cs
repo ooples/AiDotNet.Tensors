@@ -247,7 +247,8 @@ extern ""C"" __global__ __launch_bounds__(256) void la_solve_backward_vector(con
 }
 
 // QrDecomposition (reduced): Householder with alpha = -sign(x0) |x|, as LAPACK geqrf, so R's diagonal carries the
-// same signs as the CPU and PyTorch. work holds, per matrix, the m x n working copy (reflector j in column j from
+// same signs as the CPU and PyTorch. A column that is already zero below the diagonal stays as it is (LAPACK ?larfg),
+// and each reflector is formed from the column divided by its largest entry, whose squares cannot underflow. work holds, per matrix, the m x n working copy (reflector j in column j from
 // row j down) followed by k betas and k diagonal entries of R.
 extern ""C"" __global__ __launch_bounds__(256) void la_qr_reduced(const float* a, float* q, float* r, float* work,
     int batch, int m, int n) {
@@ -257,18 +258,29 @@ extern ""C"" __global__ __launch_bounds__(256) void la_qr_reduced(const float* a
     int qo = b * m * k; int ro = b * k * n;
     for (int i = 0; i < m * n; i++) work[wo + i] = a[ao + i];
     for (int j = 0; j < k; j++) {
-        float norm2 = 0.0f;
-        for (int i = j; i < m; i++) norm2 += work[wo + i * n + j] * work[wo + i * n + j];
-        float norm = sqrtf(norm2);
         float x0 = work[wo + j * n + j];
-        float alpha = x0 > 0.0f ? -norm : (x0 < 0.0f ? norm : 0.0f);
-        if (x0 == 0.0f && alpha == 0.0f) alpha = norm;
+        float big = fabsf(x0);
+        int below = 0;
+        for (int i = j + 1; i < m; i++) {
+            float t = fabsf(work[wo + i * n + j]);
+            if (t != 0.0f) below = 1;
+            if (t > big) big = t;
+        }
+        if (below == 0) { work[bo + j] = 0.0f; work[dg + j] = x0; continue; }
+        float norm2 = 0.0f;
+        for (int i = j; i < m; i++) {
+            work[wo + i * n + j] = work[wo + i * n + j] / big;
+            norm2 += work[wo + i * n + j] * work[wo + i * n + j];
+        }
+        float norm = sqrtf(norm2);
+        x0 = work[wo + j * n + j];
+        float alpha = x0 >= 0.0f ? -norm : norm;
         work[wo + j * n + j] = x0 - alpha;
         float vnorm2 = 0.0f;
         for (int i = j; i < m; i++) vnorm2 += work[wo + i * n + j] * work[wo + i * n + j];
         float beta = vnorm2 == 0.0f ? 0.0f : 2.0f / vnorm2;
         work[bo + j] = beta;
-        work[dg + j] = alpha;
+        work[dg + j] = alpha * big;
         for (int c = j + 1; c < n; c++) {
             float dot = 0.0f;
             for (int i = j; i < m; i++) dot += work[wo + i * n + j] * work[wo + i * n + c];

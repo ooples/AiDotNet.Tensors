@@ -283,8 +283,21 @@ public sealed class ExtendedLinalgBackendParityTests
         using var vhBuf = backend.AllocateBuffer(Batch * k * n);
         lin.LinalgSvdReduced(aBuf, uBuf, sBuf, vhBuf, Batch, m, n);
         AssertClose(s.GetDataArray(), backend.DownloadBuffer(sBuf), $"Svd S {m}x{n}");
-        AssertClose(u.GetDataArray(), backend.DownloadBuffer(uBuf), $"Svd U {m}x{n}");
-        AssertClose(vh.GetDataArray(), backend.DownloadBuffer(vhBuf), $"Svd Vh {m}x{n}");
+
+        // A pair of singular vectors is unique up to one common sign: where U has the other one, Vh must have it as well.
+        float[] cpuU = u.GetDataArray(), gpuU = backend.DownloadBuffer(uBuf), gpuVh = backend.DownloadBuffer(vhBuf);
+        for (int b = 0; b < Batch; b++)
+            for (int c = 0; c < k; c++)
+            {
+                double dot = 0;
+                for (int r = 0; r < m; r++) dot += (double)cpuU[(b * m + r) * k + c] * gpuU[(b * m + r) * k + c];
+                if (dot >= 0) continue;
+                for (int r = 0; r < m; r++) gpuU[(b * m + r) * k + c] *= -1;
+                for (int j = 0; j < n; j++) gpuVh[(b * k + c) * n + j] *= -1;
+            }
+
+        AssertClose(cpuU, gpuU, $"Svd U {m}x{n}");
+        AssertClose(vh.GetDataArray(), gpuVh, $"Svd Vh {m}x{n}");
     }
 
     private static void CheckQr(IDirectGpuBackend backend, IExtendedLinalgBackend lin)
@@ -293,7 +306,15 @@ public sealed class ExtendedLinalgBackendParityTests
         foreach (var (m, n) in new[] { (4, 4), (6, 3), (3, 6), (16, 16) })
         {
             int k = Math.Min(m, n);
-            var a = new Tensor<float>(Random(Batch * m * n, 71 + m * 10 + n), new[] { Batch, m, n });
+            float[] values = Random(Batch * m * n, 71 + m * 10 + n);
+
+            // The second matrix is already upper triangular, which leaves it as it is. The third starts with a zero,
+            // and the squares of its entries underflow.
+            for (int i = 0; i < m; i++)
+                for (int j = 0; j < Math.Min(i, n); j++) values[m * n + i * n + j] = 0f;
+            values[2 * m * n] = 0f;
+            for (int i = 0; i < m * n; i++) values[2 * m * n + i] *= 1e-25f;
+            var a = new Tensor<float>(values, new[] { Batch, m, n });
             var (q, r) = QrDecomposition.Compute(a, "reduced");
             using var aBuf = backend.AllocateBuffer(a.GetDataArray());
             using var qBuf = backend.AllocateBuffer(Batch * m * k);

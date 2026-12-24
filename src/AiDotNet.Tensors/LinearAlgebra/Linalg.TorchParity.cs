@@ -4,7 +4,9 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
+using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Helpers;
+using AiDotNet.Tensors.LinearAlgebra.Decompositions;
 
 namespace AiDotNet.Tensors.LinearAlgebra;
 
@@ -26,6 +28,12 @@ public static partial class Linalg
     public static Tensor<T> CholeskySolve<T>(Tensor<T> b, Tensor<T> factor, bool upper = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
+        if (GraphMode.IsActive)
+        {
+            var (b0, factor0, upper0) = (b, factor, upper);
+            if (Traced("Linalg.CholeskySolve", _ => CholeskySolve(b0, factor0, upper0), out var traced, b0, factor0)) return traced;
+        }
+
         var solution = CholeskySolveCore(Computed(b), Computed(factor), upper);
         NoteOutsideTrace("Linalg.CholeskySolve", solution, b, factor);
         if (DifferentiableOps.IsRecording<T>())
@@ -49,6 +57,12 @@ public static partial class Linalg
     public static Tensor<T> CholeskyInverse<T>(Tensor<T> factor, bool upper = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {
+        if (GraphMode.IsActive)
+        {
+            var (factor0, upper0) = (factor, upper);
+            if (Traced("Linalg.CholeskyInverse", _ => CholeskyInverse(factor0, upper0), out var traced, factor0)) return traced;
+        }
+
         if (factor == null) throw new ArgumentNullException(nameof(factor));
         Tensor<T> inverse;
         // One tape entry for the whole op, whichever path computes it: the device and BLAS paths produce a fresh tensor
@@ -230,7 +244,28 @@ public static partial class Linalg
     /// </summary>
     public static (Tensor<T> P, Tensor<T> L, Tensor<T> U) LuUnpack<T>(Tensor<T> lu, Tensor<int> pivots)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.LuUnpack", LuUnpackCore(Computed(lu), Computed(pivots)), lu);
+    {
+        if (GraphMode.IsActive)
+        {
+            var (input0, pivots0) = (lu, pivots);
+            if (Traced("Linalg.LuUnpack", engine =>
+                {
+                    var (p0, l0, u0) = LuUnpack(input0, pivots0);
+                    return Packed(engine, p0, l0, u0);
+                }, out var traced, input0))
+            {
+                int offset = 0;
+                int m = input0.Shape[input0.Rank - 2], n = input0.Shape[input0.Rank - 1], k = Math.Min(m, n);
+                return (Next(traced, ref offset, Like(input0, m, m)), Next(traced, ref offset, Like(input0, m, k)), Next(traced, ref offset, Like(input0, k, n)));
+            }
+        }
+
+        var (p, l, u) = LuUnpackCore(Computed(lu), Computed(pivots));
+        // The order of the rows stays the same for small changes.
+        RecordWhereItExists("Linalg.LuUnpack", l, lu, LinalgBackward.LuPartBackward<T>(lower: true));
+        RecordWhereItExists("Linalg.LuUnpack", u, lu, LinalgBackward.LuPartBackward<T>(lower: false));
+        return (p, l, u);
+    }
 
     private static (Tensor<T> P, Tensor<T> L, Tensor<T> U) LuUnpackCore<T>(Tensor<T> lu, Tensor<int> pivots)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -311,7 +346,24 @@ public static partial class Linalg
     /// </summary>
     public static (Tensor<T> A, Tensor<T> Tau) Geqrf<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.Geqrf", GeqrfCore(Computed(input)), input);
+    {
+        if (GraphMode.IsActive)
+        {
+            var input0 = input;
+            if (TracedWithoutGradient("Linalg.Geqrf", engine =>
+                {
+                    var (a, tau) = Geqrf(input0);
+                    return Packed(engine, a, tau);
+                }, out var traced, input0))
+            {
+                int offset = 0;
+                int m = input0.Shape[input0.Rank - 2], n = input0.Shape[input0.Rank - 1], k = Math.Min(m, n);
+                return (Next(traced, ref offset, Like(input0, m, n)), Next(traced, ref offset, Like(input0, k)));
+            }
+        }
+
+        return WithoutGradient("Linalg.Geqrf", GeqrfCore(Computed(input)), input);
+    }
 
     private static (Tensor<T> A, Tensor<T> Tau) GeqrfCore<T>(Tensor<T> input)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -372,7 +424,17 @@ public static partial class Linalg
     /// </summary>
     public static Tensor<T> Ormqr<T>(Tensor<T> a, Tensor<T> tau, Tensor<T> other, bool left = true, bool transpose = false)
         where T : unmanaged, IEquatable<T>, IComparable<T>
-        => WithoutGradient("Linalg.Ormqr", OrmqrCore(Computed(a), Computed(tau), Computed(other), left, transpose), a, tau, other);
+    {
+        if (GraphMode.IsActive)
+        {
+            var (a0, tau0, other0, left0, transpose0) = (a, tau, other, left, transpose);
+            if (Traced("Linalg.Ormqr", _ => Ormqr(a0, tau0, other0, left0, transpose0), out var traced, a0, tau0, other0)) return traced;
+        }
+
+        return WithGradient(
+            "Linalg.Ormqr", OrmqrCore(Computed(a), Computed(tau), Computed(other), left, transpose),
+            LinalgBackward.OrmqrBackward<T>(left, transpose), a, tau, other);
+    }
 
     private static Tensor<T> OrmqrCore<T>(Tensor<T> a, Tensor<T> tau, Tensor<T> other, bool left, bool transpose)
         where T : unmanaged, IEquatable<T>, IComparable<T>
@@ -401,39 +463,14 @@ public static partial class Linalg
             ToDoublesInto(a, av);
             ToDoublesInto(tau, tv);
             ToDoublesInto(other, c);
-            bool forward = left == transpose;
             for (int b = 0; b < batch; b++)
             {
-                int ao = b * m * n, co = b * rows * cols;
-                for (int step = 0; step < k; step++)
-                {
-                    int j = forward ? step : k - 1 - step;
-                    double t = tv[b * k + j];
-                    if (t == 0) continue;
-                    if (left)
-                    {
-                        for (int col = 0; col < cols; col++)
-                        {
-                            double dot = c[co + j * cols + col];
-                            for (int i = j + 1; i < rows; i++) dot += av[ao + i * n + j] * c[co + i * cols + col];
-                            dot *= t;
-                            c[co + j * cols + col] -= dot;
-                            for (int i = j + 1; i < rows; i++) c[co + i * cols + col] -= dot * av[ao + i * n + j];
-                        }
-                    }
-                    else
-                    {
-                        for (int row = 0; row < rows; row++)
-                        {
-                            int rOff = co + row * cols;
-                            double dot = c[rOff + j];
-                            for (int i = j + 1; i < cols; i++) dot += c[rOff + i] * av[ao + i * n + j];
-                            dot *= t;
-                            c[rOff + j] -= dot;
-                            for (int i = j + 1; i < cols; i++) c[rOff + i] -= dot * av[ao + i * n + j];
-                        }
-                    }
-                }
+                // C Q is the transposed Qᵀ Cᵀ.
+                var reflectors = new Reflectors(av.AsSpan(b * m * n, m * n), m, n, tv.AsSpan(b * k, k));
+                var block = c.AsSpan(b * rows * cols, rows * cols);
+                double[] work = left ? block.ToArray() : Reflectors.Transpose(block, rows, cols);
+                reflectors.Apply(work, left ? cols : rows, transpose == left);
+                (left ? work : Reflectors.Transpose(work, cols, rows)).AsSpan().CopyTo(block);
             }
             return FromDoublesCount<T>(c, other.Length, (int[])other._shape.Clone());
         }

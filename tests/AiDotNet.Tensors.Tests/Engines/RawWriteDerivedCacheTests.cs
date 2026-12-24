@@ -1099,7 +1099,10 @@ public class CompiledPlanFollowsWeightsTests
         });
         try
         {
-            using var plan = Compile(Forward);
+            // The first traced operand in attention is the key being transposed. Without an
+            // explicit input the compiler treats that weight as the writable SetInputs slot.
+            using var scope = GraphMode.Enable();
+            using var plan = scope.CompileInference(Forward(), input);
             if (pass != "MixedPrecision") Assert.Contains(pass, StepNames(plan)); // that pass keeps the step names
             for (int run = 0; run < 2; run++) AssertSame(Forward().ToArray(), plan.Execute().ToArray(), 2e-2);
         }

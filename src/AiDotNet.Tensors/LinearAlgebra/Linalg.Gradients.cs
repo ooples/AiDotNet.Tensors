@@ -42,7 +42,30 @@ public static partial class Linalg
         => (WithoutGradient(method, results.First, inputs), WithoutGradient(method, results.Second, inputs), results.Third,
             WithoutGradient(method, results.Fourth, inputs));
 
-    // These methods run at once, also while a training step is traced for compilation, which then has no node for them.
+    // For a method whose gradient does not exist for every input, and which has no second derivative.
+    private static void RecordWhereItExists<T>(
+        string method, Tensor<T> result, Tensor<T> input, BackwardFunction<T> backward, params object[] saved)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+        => RecordWhereItExists(method, result, new[] { input }, backward, saved);
+
+    private static void RecordWhereItExists<T>(
+        string method, Tensor<T> result, Tensor<T>[] inputs, BackwardFunction<T> backward, params object[] saved)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        NoteOutsideTrace(method, result, inputs);
+        if (DifferentiableOps.IsRecording<T>())
+            DifferentiableOps.RecordIfActive(
+                method, result, inputs, LinalgBackward.WhereItExists(method, GradientTape<T>.Current, backward), saved);
+    }
+
+    private static Tensor<T> WithGradient<T>(string method, Tensor<T> result, BackwardFunction<T> backward, params Tensor<T>[] inputs)
+        where T : unmanaged, IEquatable<T>, IComparable<T>
+    {
+        RecordWhereItExists(method, result, inputs, backward);
+        return result;
+    }
+
+    // Compiling a step that trains through this result throws: the method has no gradient, or the engine recorded no node.
     private static void NoteOutsideTrace<T>(string method, Tensor<T> result, params Tensor<T>[] inputs)
         where T : unmanaged, IEquatable<T>, IComparable<T>
     {

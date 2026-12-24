@@ -25,6 +25,36 @@ public class EighAccuracyTests
     }
 
     [Theory]
+    [InlineData(1e-318)]
+    [InlineData(1e-312)]
+    public void SubnormalBlock_RetainsOrthonormalEigenvectors(double tiny)
+    {
+        var a = FromValues(3, new[] { 1.0, 0, 0, 0, 2 * tiny, tiny, 0, tiny, 2 * tiny });
+        var (values, vectors) = Linalg.Eigh(a);
+        Assert.True(values[0] < values[1]);
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j <= i; j++)
+                Assert.Equal(i == j ? 1.0 : 0.0, Enumerable.Range(0, 3).Sum(k => vectors[k, i] * vectors[k, j]), 13);
+    }
+
+    [Theory]
+    [InlineData(48)]
+    [InlineData(96)]
+    public void TinyIndependentBlock_StraddlesTheDivideAndConquerSplit(int n)
+    {
+        var entries = new double[n * n];
+        for (int i = 0; i < n; i++) entries[i * n + i] = 1e-140;
+        int left = n / 2 - 1;
+        int right = left + 1;
+        entries[left * n + left] = entries[right * n + right] = 2e-300;
+        entries[left * n + right] = entries[right * n + left] = 1e-300;
+        var values = Linalg.Eigh(FromValues(n, entries)).Eigenvalues.GetDataArray();
+        Assert.Equal(1.0, values[0] / 1e-300, 13);
+        Assert.Equal(3.0, values[1] / 1e-300, 13);
+        Assert.Equal(1e-140, values[2]);
+    }
+
+    [Theory]
     [InlineData(1e-20)]
     [InlineData(1e-13)]
     [InlineData(1e-7)]
@@ -120,6 +150,19 @@ public class EighAccuracyTests
         Check(n, a, expected, a, upper: false, 1.0, value => value, value => value, 1e-13);
     }
 
+    /// <summary>
+    /// The orders at which the matrix is divided once, twice and three times, all with distinct values,
+    /// so that every part of the secular equation is used.
+    /// </summary>
+    [Theory]
+    [InlineData(47)]
+    [InlineData(48)]
+    [InlineData(65)]
+    [InlineData(130)]
+    [InlineData(200)]
+    public void Double_DividedMatrix_MatchesClosedForm(int n)
+        => CheckPath<double>(n, 1.0, upper: false, value => value, value => value, 1e-13);
+
     [Fact]
     public void Double_OnlyTheSelectedTriangleIsRead()
     {
@@ -143,6 +186,24 @@ public class EighAccuracyTests
         double[] values = Linalg.Eigh(FromValues(2, new[] { large, 0, 0, small })).Eigenvalues.GetDataArray();
         Assert.Equal(1.0, values[0] / small, 14);
         Assert.Equal(1.0, values[1] / large, 14);
+    }
+
+    [Theory]
+    [InlineData(1e100)]
+    [InlineData(1e300)]
+    public void Double_NonzeroCouplings_DoNotEraseSmallEigenvaluesDuringNormalization(double large)
+    {
+        const int n = 48;
+        var a = new double[n * n];
+        for (int i = 0; i < n - 1; i++)
+        {
+            a[i * n + i] = 2e-250;
+            a[i * n + i + 1] = a[(i + 1) * n + i] = 1e-270;
+        }
+        a[n * n - 1] = large;
+        double[] values = Linalg.Eigh(FromValues(n, a)).Eigenvalues.GetDataArray();
+        for (int i = 0; i < n - 1; i++) Assert.Equal(1.0, values[i] / 2e-250, 13);
+        Assert.Equal(1.0, values[n - 1] / large, 13);
     }
 
     [Fact]
