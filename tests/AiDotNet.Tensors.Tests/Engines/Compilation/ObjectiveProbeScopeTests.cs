@@ -2,6 +2,7 @@ using System;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.LinearAlgebra;
+using AiDotNet.Tensors.Tests.TestHelpers;
 using Xunit;
 
 namespace AiDotNet.Tensors.Tests.Engines.Compilation;
@@ -11,8 +12,7 @@ namespace AiDotNet.Tensors.Tests.Engines.Compilation;
 /// renting any output storage or executing a node, and aborts the moment the objective asks for a value.
 /// </summary>
 /// <remarks>
-/// Not run in parallel: on .NET Framework the allocation counter is the AppDomain's, which counts every thread, so a
-/// test running beside this one would be charged to the probe.
+/// Runs serially so older runtimes that only expose an AppDomain allocation counter exclude other tests.
 /// </remarks>
 [Collection(ObjectiveProbeScopeTests.Serial)]
 public class ObjectiveProbeScopeTests
@@ -44,22 +44,17 @@ public class ObjectiveProbeScopeTests
         }
 
         Probe(); // warm up JIT and field caches
-#if NET6_0_OR_GREATER
-        // This thread's allocations only: the process-wide counter also counts tests running in parallel.
-        long before = GC.GetAllocatedBytesForCurrentThread();
+        // A net471 target can run on Framework 4.8, where the thread-local counter excludes
+        // background allocations from the runner and finalizers even in a serial collection.
+        if (!ManagedAllocationCounter.SupportsCurrentThread)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+
+        long before = ManagedAllocationCounter.SynchronousBytes();
         int count = Probe();
-        long delta = GC.GetAllocatedBytesForCurrentThread() - before;
-#else
-        // .NET Framework has no per-thread counter. The AppDomain's counts every byte allocated, including storage that
-        // was rented and dropped (a live-heap delta would miss it); the serial collection keeps other tests out of it.
-        AppDomain.MonitoringIsEnabled = true;
-        long Allocated() => AppDomain.CurrentDomain.MonitoringTotalAllocatedMemorySize;
-        GC.Collect();
-        GC.WaitForPendingFinalizers();
-        long before = Allocated();
-        int count = Probe();
-        long delta = Allocated() - before;
-#endif
+        long delta = ManagedAllocationCounter.SynchronousBytes() - before;
 
         Assert.Equal(3, count);
         // Two [N,N] activations would cost 2*N*N*4 bytes if the probe rented storage; it must stay under a quarter of one.

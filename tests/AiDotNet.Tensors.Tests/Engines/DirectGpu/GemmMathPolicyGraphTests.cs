@@ -19,6 +19,14 @@ public sealed class GemmMathPolicyGraphTests
 {
     private const int M = 128, N = 128, K = 128;
 
+    [Theory]
+    [InlineData(130500, false)]
+    [InlineData(130501, true)]
+    [InlineData(130600, true)]
+    [InlineData(130601, false)]
+    public void BlockingCaptureWorkaround_CoversAffectedCuBlasLtVersions(int version, bool affected)
+        => Assert.Equal(affected, CuBlasLtMatmul.HasBlockingCaptureBug((ulong)version));
+
     private static CudaBackend RequireAmpereBackend()
     {
         var backend = new CudaBackend();
@@ -125,14 +133,67 @@ public sealed class GemmMathPolicyGraphTests
                 using var scope = new CudaGraphScope(backend, backend.DefaultStream.Handle);
                 Skip.IfNot(scope.IsSupported, "CUDA graph capture is unavailable on this driver.");
                 scope.BeginCapture();
-                try { backend.Gemm(a, b, c, M, N, K); }
-                finally { scope.EndCapture(); }
+                // Dispose aborts an unfinished capture. Ending it in a finally would mask
+                // the original GEMM error with CUDA_ERROR_STREAM_CAPTURE_INVALIDATED.
+                backend.Gemm(a, b, c, M, N, K);
+                scope.EndCapture();
                 scope.Replay();
                 float[] replayed = backend.DownloadBuffer(c);
+                // A cold capture and the next eager call must agree even when Lt cannot
+                // query its first algorithm during capture (cuBLASLt 13.5.1 to 13.6.0).
                 using var eager = backend.AllocateBuffer(M * N);
                 backend.Gemm(a, b, eager, M, N, K);
                 AssertClose(backend.DownloadBuffer(eager), replayed);
             }
+        }
+        finally
+        {
+            CudaDispatchPolicy.AllowTF32 = previousTf32;
+            BlasProvider.SetThreadLocalDeterministicMode(previousDeterminism);
+        }
+    }
+
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ColdBlockingCapture_AndFreshBackend_UseSameGemmRoute(bool tf32)
+    {
+        // Use a distinct shape so that the first encounter is on a blocking stream, even
+        // when the private nonblocking capture tests have already populated the device cache.
+        const int rows = 176, columns = 144, inner = 160;
+        bool previousTf32 = CudaDispatchPolicy.AllowTF32;
+        bool? previousDeterminism = BlasProvider.GetThreadLocalDeterministicMode();
+        try
+        {
+            BlasProvider.SetThreadLocalDeterministicMode(false);
+            CudaDispatchPolicy.AllowTF32 = tf32;
+            float[] hostA = Values(rows * inner, 1), hostB = Values(inner * columns, 2);
+            float[] replayed;
+            using (var first = RequireAmpereBackend())
+            {
+                using var a = first.AllocateBuffer(hostA);
+                using var b = first.AllocateBuffer(hostB);
+                using var c = first.AllocateBuffer(rows * columns);
+                using var scope = new CudaGraphScope(first, first.DefaultStream.Handle);
+                Skip.IfNot(scope.IsSupported, "CUDA graph capture is unavailable on this driver.");
+                scope.BeginCapture();
+                first.Gemm(a, b, c, rows, columns, inner);
+                scope.EndCapture();
+                scope.Replay();
+                replayed = first.DownloadBuffer(c);
+            }
+
+            // Disposing the first handle must not discard the choice, including a classic fallback.
+            using var second = RequireAmpereBackend();
+            using var left = second.AllocateBuffer(hostA);
+            using var right = second.AllocateBuffer(hostB);
+            using var output = second.AllocateBuffer(rows * columns);
+            second.Gemm(left, right, output, rows, columns, inner);
+            // Matching empty or unwritten buffers would not establish that either GEMM ran.
+            Assert.Equal(rows * columns, replayed.Length);
+            Assert.DoesNotContain(replayed, value => !float.IsFinite(value));
+            Assert.Contains(replayed, value => value != 0f);
+            Assert.Equal(replayed, second.DownloadBuffer(output));
         }
         finally
         {
@@ -227,8 +288,8 @@ public sealed class GemmMathPolicyGraphTests
             {
                 Skip.IfNot(scope.IsSupported, "CUDA graph capture is unavailable on this driver.");
                 scope.BeginCapture();
-                try { backend.Gemm(a, b, c, M, N, K); }
-                finally { scope.EndCapture(); }
+                backend.Gemm(a, b, c, M, N, K);
+                scope.EndCapture();
                 scope.Replay();
                 CudaDispatchPolicy.AllowTF32 = false;
                 Assert.True(scope.MathPolicyRetired);

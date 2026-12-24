@@ -118,31 +118,31 @@ jobs:
     # GA10x/SM86-only specializations skip by design, and leave the model families to SM86: they need its memory. The
     # SM89 job exists only while the repository variable CUDA_SM89_RUNNER_ENABLED is true: its runner is a laptop that is
     # not always on, and a job waiting for an absent runner would hold the nightly run for a day and then fail it.
-    # Pull requests: two jobs. "pr" runs the GPU suites on whichever runner labelled cuda-pr is free (check name "cuda"),
-    # so the RTX 3080s and the Ada share the queue; "pr-models" runs the model families on an SM86 runner (check name
-    # "cuda-models"). The "pr" job reads its architecture from the GPU it landed on (steps.gpu.outputs.sm) for the
-    # SM86-only skip exemption and the watchdog. The per-architecture settings are derived from matrix.arch: matrix
-    # `include` entries cannot be used for them, because an entry left with no combination to extend is added as a new
-    # job, which would bring the SM75 job back on pull requests.
+    # PRs run the two existing test filters independently. List the model job first because it needs SM86,
+    # while either suite can use any cuda-pr runner. Dispatch and nightly retain both parts on each architecture.
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(github.event_name == 'pull_request' && '["pr","pr-models"]' || inputs.ratchets_only && '["sm86"]' || (inputs.arch && inputs.arch != 'all') && format('["{0}"]', inputs.arch) || inputs.suite_filter && '["sm86"]' || (vars.CUDA_SM89_RUNNER_ENABLED == 'true' && '["sm86","sm75","sm89"]' || '["sm86","sm75"]')) }}
-    name: ${{ (matrix.arch == 'sm86' || matrix.arch == 'pr') && 'cuda' || matrix.arch == 'pr-models' && 'cuda-models' || format('cuda-{0}', matrix.arch) }}
+        include: >-
+          ${{ fromJSON(github.event_name == 'pull_request' && '[{"arch":"pr-models"},{"arch":"pr","shard":"directgpu"},{"arch":"pr","shard":"rest"}]'
+              || inputs.ratchets_only && '[{"arch":"sm86"}]'
+              || (inputs.arch && inputs.arch != 'all') && format('[{{"arch":"{0}"}}]', inputs.arch)
+              || inputs.suite_filter && '[{"arch":"sm86"}]'
+              || (vars.CUDA_SM89_RUNNER_ENABLED == 'true' && '[{"arch":"sm86"},{"arch":"sm75"},{"arch":"sm89"}]' || '[{"arch":"sm86"},{"arch":"sm75"}]')) }}
+    name: ${{ matrix.shard && format('cuda-{0}', matrix.shard) || matrix.arch == 'sm86' && 'cuda' || matrix.arch == 'pr-models' && 'cuda-models' || format('cuda-{0}', matrix.arch) }}
     # Each runner needs self-hosted, gpu, cuda AND its architecture label (sm86, sm75 or sm89), plus cuda-pr to take pull
     # requests' GPU suites; a runner registered before the split carries no architecture label and picks up no job until
     # relabelled (see the header for how).
     runs-on: ${{ fromJSON(matrix.arch == 'pr' && '["self-hosted","gpu","cuda","cuda-pr"]' || matrix.arch == 'pr-models' && '["self-hosted","gpu","cuda","sm86"]' || format('["self-hosted","gpu","cuda","{0}"]', matrix.arch)) }}
-    # pr and sm75/sm89: setup (up to 20 minutes), the quiet-GPU wait at its cap (15 on pr, 30 on sm75/sm89), both suite
-    # parts at their full watchdogs with the diagnostics between them (about 5 minutes), and the 30-minute reserve:
-    # 20 + 15 + 140 + 5 + 90 + 30 = 300 on the slowest cuda-pr runner, 20 + 30 + 130 + 5 + 85 + 30 = 300 on sm75/sm89.
-    # A DirectGpu overrun then still leaves the second part its whole watchdog, so it keeps its TRX.
+    # PR shards allow 40 minutes for setup/build, 15 for GPU availability, 140 or 90 for the selected suite,
+    # and 30 for diagnostics, interop and upload. Nightly sm75/sm89 still run both suites in one job.
     # pr-models: setup (20), the quiet-GPU wait (15), AiDotNet's build (60) and the model families (20): 115.
     # sm86: setup (20), the quiet-GPU wait before the suites (60), the suite parts (115 + 50) with diagnostics (5), torch
     # interop (5), AiDotNet's build (60), the model families (20), the quiet-GPU wait before the timings (60) and the
     # nightly ratchet (360): 755, so 780.
-    timeout-minutes: ${{ (matrix.arch == 'pr' || matrix.arch == 'sm75' || matrix.arch == 'sm89') && 305 || matrix.arch == 'pr-models' && 115 || 780 }}
+    timeout-minutes: ${{ matrix.shard == 'directgpu' && 225 || matrix.shard == 'rest' && 175 || (matrix.arch == 'sm75' || matrix.arch == 'sm89') && 305 || matrix.arch == 'pr-models' && 115 || 780 }}
     env:
+      CUDA_SHARD: ${{ matrix.shard || 'all' }}
       # The tests this lane runs. It selects by name, so a GPU test outside these terms never runs on CUDA; the
       # coverage check below fails the lane when a test class that drives the GPU engine is not selected. A term
       # ending in "." matches one class. Folding joins the lines with spaces; the steps strip them. The CUDA head-to-head
@@ -698,7 +698,7 @@ jobs:
         ./AiDotNet.Tensors/scripts/ci/wait-for-quiet-gpu.ps1 -Label 'the GPU suites'
         -MaxWaitMinutes ${{ matrix.arch == 'sm86' && 60 || (matrix.arch == 'pr' || matrix.arch == 'pr-models') && 15 || 30 }}
 
-    - name: GPU suites (DirectGpu, then Autodiff, Compilation, Parity and the rest)
+    - name: GPU suites (${{ matrix.shard || 'all' }})
       if: ${{ !inputs.ratchets_only && matrix.arch != 'pr-models' }}
       env:
         # cuDNN's own error log, uploaded with the TRX. A cuDNN failure such as CUDNN_STATUS_EXECUTION_FAILED_CUDART
@@ -729,7 +729,7 @@ jobs:
         SUITE_WATCHDOG_DIRECTGPU_MINUTES: ${{ (matrix.arch == 'sm86' || (matrix.arch == 'pr' && steps.gpu.outputs.sm == 'sm86')) && '115' || matrix.arch == 'pr' && '140' || '130' }}
         SUITE_WATCHDOG_REST_MINUTES: ${{ (matrix.arch == 'sm86' || (matrix.arch == 'pr' && steps.gpu.outputs.sm == 'sm86')) && '50' || matrix.arch == 'pr' && '90' || '85' }}
         # Must equal the job's timeout-minutes.
-        JOB_LIMIT_MINUTES: ${{ (matrix.arch == 'pr' || matrix.arch == 'sm75' || matrix.arch == 'sm89') && 305 || 780 }}
+        JOB_LIMIT_MINUTES: ${{ matrix.shard == 'directgpu' && 225 || matrix.shard == 'rest' && 175 || (matrix.arch == 'sm75' || matrix.arch == 'sm89') && 305 || 780 }}
         DIAGNOSTICS_RESERVE_MINUTES: '30'
         # Coverage on a pull request's suites and on the nightly SM86 lane; the slower SM75/SM89 lanes run near their
         # watchdogs without it, and their lines are the same.
@@ -745,6 +745,12 @@ jobs:
              Minutes = [int]$env:SUITE_WATCHDOG_DIRECTGPU_MINUTES },
           @{ Name = 'Autodiff, Compilation, Parity and the rest'; Filter = "$filter&FullyQualifiedName!~Engines.DirectGpu"
              Trx = 'cuda-rest.trx'; Minutes = [int]$env:SUITE_WATCHDOG_REST_MINUTES })
+        switch ($env:CUDA_SHARD) {
+          'directgpu' { $parts = @($parts[0]) }
+          'rest'      { $parts = @($parts[1]) }
+          'all'       { }
+          default     { throw "Unknown CUDA shard: $env:CUDA_SHARD" }
+        }
 
         # Targeting is dispatch-only and narrows the unchanged lane filter. Keep one host/result so
         # a filter selecting only Compilation/Parity does not create an empty DirectGpu shard.
@@ -997,7 +1003,7 @@ jobs:
     # ours first, torch's cudnn_cnn64_9.dll bound to our modules and failed with WinError 127, so every test of the
     # class failed. In a host of its own, torch is imported before the class creates an engine.
     - name: Embedded torch interop (own test host)
-      if: ${{ !cancelled() && !inputs.ratchets_only && !inputs.suite_filter && matrix.arch != 'pr-models' }}
+      if: ${{ !cancelled() && !inputs.ratchets_only && !inputs.suite_filter && matrix.arch != 'pr-models' && matrix.shard != 'directgpu' }}
       # Eight tests and one interpreter start: seconds. The bound leaves the model families' ~18 minutes and the upload
       # inside the job limit even when the suites end at the watchdog deadline (about 123 minutes into the job).
       timeout-minutes: 5
@@ -1066,6 +1072,12 @@ jobs:
         $parts = @(@{ Title = 'CUDA (${{ steps.gpu.outputs.sm }}) Engines.DirectGpu'; Trx = 'cuda.trx' },
                             @{ Title = 'CUDA (${{ steps.gpu.outputs.sm }}) rest'; Trx = 'cuda-rest.trx' },
                             @{ Title = 'CUDA (${{ steps.gpu.outputs.sm }}) torch interop'; Trx = 'cuda-torch-interop.trx' })
+        switch ($env:CUDA_SHARD) {
+          'directgpu' { $parts = @($parts[0]) }
+          'rest'      { $parts = @($parts[1], $parts[2]) }
+          'all'       { }
+          default     { throw "Unknown CUDA shard: $env:CUDA_SHARD" }
+        }
         if ($env:SUITE_FILTER) {
           $parts = @(@{ Title = 'CUDA (${{ steps.gpu.outputs.sm }}) targeted'; Trx = 'cuda-targeted.trx' })
         }
@@ -1328,7 +1340,7 @@ jobs:
       if: ${{ always() && !inputs.ratchets_only && (matrix.arch == 'pr' || matrix.arch == 'sm86') }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: gpu-cuda-coverage-${{ matrix.arch }}
+        name: gpu-cuda-coverage-${{ matrix.shard || matrix.arch }}
         path: ${{ runner.temp }}/trx/**/coverage.cobertura.xml
         # A leg whose suites never ran has no coverage; that failure is the suites' to report, not a second red step.
         if-no-files-found: warn
@@ -1354,7 +1366,7 @@ jobs:
       if: always()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: ${{ (matrix.arch == 'sm86' || matrix.arch == 'pr') && 'gpu-cuda-results' || matrix.arch == 'pr-models' && 'gpu-cuda-results-models' || format('gpu-cuda-results-{0}', matrix.arch) }}
+        name: ${{ matrix.shard && format('gpu-cuda-results-{0}', matrix.shard) || matrix.arch == 'sm86' && 'gpu-cuda-results' || matrix.arch == 'pr-models' && 'gpu-cuda-results-models' || format('gpu-cuda-results-{0}', matrix.arch) }}
         path: |
           ${{ runner.temp }}/trx/**
           ${{ runner.temp }}/ratchets/**
@@ -1362,6 +1374,18 @@ jobs:
         if-no-files-found: ignore
         # A crash dump is the full test host (gigabytes); keep it only long enough to analyse.
         retention-days: 5
+
+  # Preserve the original PR check name. All three matrix jobs must succeed.
+  cuda-pr-gate:
+    name: cuda
+    needs: cuda
+    if: ${{ always() && github.event_name == 'pull_request' && needs.cuda.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check CUDA shards
+        if: always()
+        run: test "${{ needs.cuda.result }}" = success
 
   # A pull request's coverage is uploaded by ci.yml's cuda-coverage job (on a hosted runner). A scheduled or dispatched
   # run is not called from ci.yml, so it uploads here: main's base coverage keeps its CUDA lines, as each pull request's

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
@@ -37,8 +38,17 @@ public sealed class CuBlasLtMatmul : IDisposable
         }
     }
 
-    public CuBlasLtMatmul()
+    public CuBlasLtMatmul() : this(new Dictionary<LtProblem, CublasLtMatmulHeuristicResult>()) { }
+
+    // A backend may be disposed while another backend on the same GPU still replays its own graphs.
+    // Share only algorithm descriptions and classic fallback decisions. Native handles, descriptors
+    // and device pointers stay with their owner. A device ordinal distinguishes identical GPU models.
+    internal CuBlasLtMatmul(int deviceOrdinal)
+        : this(DeviceAlgorithms.GetOrAdd(deviceOrdinal, static _ => new Dictionary<LtProblem, CublasLtMatmulHeuristicResult>())) { }
+
+    private CuBlasLtMatmul(Dictionary<LtProblem, CublasLtMatmulHeuristicResult> algorithms)
     {
+        _algoCache = algorithms;
         var status = CuBlasLtNative.cublasLtCreate(out _handle);
         if (status != CublasStatus.Success)
             throw new InvalidOperationException($"cublasLtCreate failed: {status}.");
@@ -139,7 +149,7 @@ public sealed class CuBlasLtMatmul : IDisposable
         IntPtr a, int lda, IntPtr b, int ldb, IntPtr d, int ldd,
         float alpha, float beta, CublasComputeType computeType,
         IntPtr workspace, ulong workspaceSizeInBytes, IntPtr stream,
-        CublasDataType inputType = CublasDataType.Float32)
+        CublasDataType inputType = CublasDataType.Float32, bool nonBlockingStream = false)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(CuBlasLtMatmul));
         IntPtr opDesc = IntPtr.Zero, aDesc = IntPtr.Zero, bDesc = IntPtr.Zero, dDesc = IntPtr.Zero;
@@ -170,10 +180,22 @@ public sealed class CuBlasLtMatmul : IDisposable
             lock (_algoCache) cached = _algoCache.TryGetValue(key, out chosen);
             if (!cached)
             {
-                var problem = new MeasuredProblem(a, b, ldd, n, alpha, beta, workspace, stream);
-                if ((status = ChooseAlgorithm(opDesc, aDesc, bDesc, dDesc, workspaceSizeInBytes, key, problem,
-                        out CublasLtMatmulHeuristicResult measured)) != CublasStatus.Success)
-                    return status;
+                // NVIDIA 6288786: on cuBLASLt 13.5.1 through 13.6.0, the heuristic query
+                // itself invalidates a blocking stream's capture. Cache the classic cuBLAS
+                // route for this exact problem, just like an Lt choice. Otherwise a later
+                // eager call can select a different TF32 reduction than the recorded graph.
+                CublasLtMatmulHeuristicResult measured;
+                if (!nonBlockingStream && HasBlockingCaptureBug(CuBlasLtNative.cublasLtGetVersion().ToUInt64())
+                    && IsCapturing(stream))
+                {
+                    measured = new CublasLtMatmulHeuristicResult { State = CublasStatus.NotSupported };
+                }
+                else
+                {
+                    var problem = new MeasuredProblem(a, b, ldd, n, alpha, beta, workspace, stream);
+                    status = ChooseAlgorithm(opDesc, aDesc, bDesc, dDesc, workspaceSizeInBytes, key, problem, out measured);
+                    if (status != CublasStatus.Success) return status;
+                }
                 lock (_algoCache)
                 {
                     if (!_algoCache.TryGetValue(key, out chosen))
@@ -183,6 +205,7 @@ public sealed class CuBlasLtMatmul : IDisposable
                     }
                 }
             }
+            if (chosen.State == CublasStatus.NotSupported) return chosen.State;
             return CuBlasLtNative.cublasLtMatmul(_handle, opDesc, ref alpha, a, aDesc, b, bDesc, ref beta,
                 d, dDesc, d, dDesc, (IntPtr)chosen.Algo, workspace, workspaceSizeInBytes, stream);
         }
@@ -206,9 +229,10 @@ public sealed class CuBlasLtMatmul : IDisposable
         CublasComputeType ComputeType, ulong WorkspaceBytes, bool Deterministic,
         CublasDataType InputType = CublasDataType.Float32);
 
-    // The algorithm chosen for each problem: choosing is host (and, when measured, device) work, and one fixed choice
-    // per problem is what keeps a process's results reproducible.
-    private readonly Dictionary<LtProblem, CublasLtMatmulHeuristicResult> _algoCache = new();
+    // Each device keeps one choice per exact problem for the process lifetime. Standalone wrappers
+    // use MatmulFused (no explicit choice) and the tuning tests can still simulate a fresh process.
+    private static readonly ConcurrentDictionary<int, Dictionary<LtProblem, CublasLtMatmulHeuristicResult>> DeviceAlgorithms = new();
+    private readonly Dictionary<LtProblem, CublasLtMatmulHeuristicResult> _algoCache;
 
     // The recorded rank of each tuning class (TuningClass), so a new problem in a class already chosen costs only the
     // heuristic call: no disk lookup, no timing. Guarded by _algoCache's lock.
@@ -275,6 +299,13 @@ public sealed class CuBlasLtMatmul : IDisposable
     internal string? DeviceIdentity { get; set; }
 
     private static bool s_autotune => AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CublasLtAutotune;
+
+    internal static bool HasBlockingCaptureBug(ulong cuBlasLtVersion)
+    {
+        const ulong FirstAffectedVersion = 130501; // cuBLASLt 13.5.1
+        const ulong FirstFixedVersion = 130601; // cuBLASLt 13.6.1
+        return cuBlasLtVersion is >= FirstAffectedVersion and < FirstFixedVersion;
+    }
 
     private static bool IsCapturing(IntPtr stream)
         => CudaNativeBindings.cuStreamIsCapturing(stream, out int capturing) != CudaResult.Success || capturing != 0;
