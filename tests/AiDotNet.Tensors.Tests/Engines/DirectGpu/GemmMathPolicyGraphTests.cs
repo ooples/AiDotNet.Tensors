@@ -189,6 +189,10 @@ public sealed class GemmMathPolicyGraphTests
             using var right = second.AllocateBuffer(hostB);
             using var output = second.AllocateBuffer(rows * columns);
             second.Gemm(left, right, output, rows, columns, inner);
+            // Matching empty or unwritten buffers would not establish that either GEMM ran.
+            Assert.Equal(rows * columns, replayed.Length);
+            Assert.DoesNotContain(replayed, value => !float.IsFinite(value));
+            Assert.Contains(replayed, value => value != 0f);
             Assert.Equal(replayed, second.DownloadBuffer(output));
         }
         finally
