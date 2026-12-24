@@ -290,7 +290,11 @@ public sealed class CuBlasLtMatmul : IDisposable
     private static bool s_autotune => AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CublasLtAutotune;
 
     internal static bool HasBlockingCaptureBug(ulong cuBlasLtVersion)
-        => cuBlasLtVersion is >= 130501 and < 130601;
+    {
+        const ulong FirstAffectedVersion = 130501; // cuBLASLt 13.5.1
+        const ulong FirstFixedVersion = 130601; // cuBLASLt 13.6.1
+        return cuBlasLtVersion is >= FirstAffectedVersion and < FirstFixedVersion;
+    }
 
     private static bool IsCapturing(IntPtr stream)
         => CudaNativeBindings.cuStreamIsCapturing(stream, out int capturing) != CudaResult.Success || capturing != 0;
