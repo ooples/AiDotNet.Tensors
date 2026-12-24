@@ -2274,8 +2274,10 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     public IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data)
     {
         if (ModelGpuMemory.For(this) is { } modelMemory)
-            return modelMemory.Allocate(BufferAllocationDiagnostics.Primitive32Bytes(data), (this, data),
-                static state => state.Item1.AllocateBuffer(state.Item2));
+        {
+            using var admission = modelMemory.Begin(BufferAllocationDiagnostics.Primitive32Bytes(data));
+            return admission.Complete(AllocateBuffer(data));
+        }
         CountHostTransferIfCapturing();
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
         {

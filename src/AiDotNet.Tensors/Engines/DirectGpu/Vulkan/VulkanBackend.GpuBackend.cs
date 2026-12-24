@@ -267,8 +267,10 @@ public sealed unsafe partial class VulkanBackend
     public IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data)
     {
         if (data is not null && ModelGpuMemory.For(this) is { } modelMemory)
-            return modelMemory.Allocate(BufferAllocationDiagnostics.Primitive32Bytes(data), (this, data),
-                static state => state.Item1.AllocateBuffer(state.Item2));
+        {
+            using var admission = modelMemory.Begin(BufferAllocationDiagnostics.Primitive32Bytes(data));
+            return admission.Complete(AllocateBuffer(data));
+        }
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest && data is not null)
         {
             using var request = BufferAllocationDiagnostics.Begin("Vulkan", (long)data.Length * sizeof(float));

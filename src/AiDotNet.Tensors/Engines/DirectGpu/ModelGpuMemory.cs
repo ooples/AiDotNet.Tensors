@@ -77,29 +77,47 @@ internal sealed class ModelGpuMemory
     internal TBuffer Allocate<TState, TBuffer>(long bytes, TState state, Func<TState, TBuffer> allocate)
         where TBuffer : class, IGpuBuffer
     {
-        var previous = t_issuing;
-        t_issuing = this;
-        try
+        using var request = Begin(bytes);
+        return request.Complete(allocate(state));
+    }
+
+    internal Request Begin(long bytes) => new(this, bytes);
+
+    // Keep read-only upload data in the backend's original call, outside closures and tuples.
+    internal readonly struct Request : IDisposable
+    {
+        private readonly ModelGpuMemory? _previous;
+        private readonly Charge? _charge;
+
+        internal Request(ModelGpuMemory owner, long bytes)
         {
-            if (bytes <= 0) return allocate(state);
-            var charge = new Charge(this, bytes);
-            TBuffer? buffer = null;
+            _previous = t_issuing;
+            _charge = bytes > 0 ? new Charge(owner, bytes) : null;
+            t_issuing = owner;
+        }
+
+        internal TBuffer Complete<TBuffer>(TBuffer buffer) where TBuffer : class, IGpuBuffer
+        {
+            if (_charge is null) return buffer;
             try
             {
-                buffer = allocate(state);
                 if (buffer is not IModelGpuBuffer tracked)
                     throw new InvalidOperationException("The GPU allocation has no owning lease for model memory accounting.");
-                tracked.AttachModelCharge(charge);
+                tracked.AttachModelCharge(_charge);
                 return buffer;
             }
             catch
             {
-                try { if (!charge.AlreadyOwned) buffer?.Dispose(); }
-                finally { charge.Dispose(); }
+                if (!_charge.AlreadyOwned) buffer?.Dispose();
                 throw;
             }
         }
-        finally { t_issuing = previous; }
+
+        public void Dispose()
+        {
+            t_issuing = _previous;
+            _charge?.CancelIfPending();
+        }
     }
 
     /// <summary>Moves one in-flight request to the owning physical lease or rolls it back on failure.</summary>
@@ -143,6 +161,11 @@ internal sealed class ModelGpuMemory
             Dispose();
             if (!ReferenceEquals(_owner, existing._owner))
                 throw new InvalidOperationException("A live GPU buffer cannot be assigned to another model.");
+        }
+
+        internal void CancelIfPending()
+        {
+            if (!_committed) Dispose();
         }
 
         public void Dispose()
