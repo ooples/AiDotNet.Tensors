@@ -303,7 +303,7 @@ public sealed class GpuExecutionOptions
             throw new ArgumentException("MaxComputeStreams must be at least 1.", nameof(MaxComputeStreams));
         }
 
-        if (MaxMemoryUsage < 0 || MaxMemoryUsage > 1)
+        if (double.IsNaN(MaxMemoryUsage) || MaxMemoryUsage < 0 || MaxMemoryUsage > 1)
         {
             throw new ArgumentException("MaxMemoryUsage must be between 0 and 1.", nameof(MaxMemoryUsage));
         }
@@ -316,6 +316,12 @@ public sealed class GpuExecutionOptions
         if (GraphBatchSize < 1)
         {
             throw new ArgumentException("GraphBatchSize must be at least 1.", nameof(GraphBatchSize));
+        }
+
+        if (ExecutionMode is not (GpuExecutionMode.Auto or GpuExecutionMode.Deferred
+            or GpuExecutionMode.ScopedDeferred or GpuExecutionMode.Eager))
+        {
+            throw new ArgumentOutOfRangeException(nameof(ExecutionMode), ExecutionMode, "Unknown GPU execution mode.");
         }
 
         if (ForceGpu && ForceCpu)

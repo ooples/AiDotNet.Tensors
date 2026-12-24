@@ -31,6 +31,7 @@ public sealed class GpuExecutionContext : IDisposable
     private readonly IAsyncGpuBackend? _asyncBackend;
     private readonly IDirectGpuBackend _backend;
     private readonly GpuExecutionContext? _parent;
+    private readonly DirectGpuTensorEngine? _owner;
     private bool _disposed;
 
     /// <summary>
@@ -83,8 +84,9 @@ public sealed class GpuExecutionContext : IDisposable
     /// </summary>
     /// <param name="backend">The GPU backend to use.</param>
     /// <param name="options">Execution options.</param>
-    private GpuExecutionContext(IDirectGpuBackend backend, GpuExecutionOptions? options)
+    private GpuExecutionContext(IDirectGpuBackend backend, GpuExecutionOptions? options, DirectGpuTensorEngine? owner = null)
     {
+        _owner = owner;
         _backend = backend ?? throw new ArgumentNullException(nameof(backend));
         Options = options ?? GpuExecutionOptions.FromEnvironment();
         _parent = _current;
@@ -117,6 +119,15 @@ public sealed class GpuExecutionContext : IDisposable
     {
         return new GpuExecutionContext(backend, options);
     }
+
+    internal static GpuExecutionContext BeginForEngine(DirectGpuTensorEngine owner, IDirectGpuBackend backend,
+        GpuExecutionOptions options) => new GpuExecutionContext(backend, options, owner);
+
+    // Even when two dispatchers borrow the same physical device, the owning dispatcher's context
+    // is private. Explicit backend-only contexts remain usable through their original backend.
+    internal bool IsFor(DirectGpuTensorEngine engine, IDirectGpuBackend backend)
+        => _owner is not null ? ReferenceEquals(_owner, engine)
+            : ReferenceEquals(CrossBackendTensors.Unwrap(_backend), CrossBackendTensors.Unwrap(backend));
 
     /// <summary>
     /// Determines whether GPU should be used for an operation of the given size.

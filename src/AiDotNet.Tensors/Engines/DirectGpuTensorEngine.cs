@@ -315,6 +315,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     private protected override DirectGpuTensorEngine? InPlaceSnapshotEngine => this;
 
     private readonly DirectGpuEngine? _directGpu;
+    private readonly GpuExecutionOptions? _modelOptions;
 
     // Leases every op takes while it uses the backend, so Dispose (and AiDotNetEngine.ReleaseGpu) frees native
     // resources only after ops on other threads are done with them. See GpuOpGate.
@@ -1003,7 +1004,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     /// <summary>True when this engine's backend can capture and replay device graphs (CUDA graphs today).</summary>
     public bool SupportsInferenceGraphCapture
-        => TryGetBackendForQuery(out var backend) && backend is IGpuGraphCapture capture && capture.SupportsGraphCapture;
+        => AllowsResidentGraphCapture && TryGetBackendForQuery(out var backend)
+            && backend is IGpuGraphCapture capture && capture.SupportsGraphCapture;
 
     // The resident in-place routes keep device addresses stable for graph replay; they run where graph capture does.
     private static bool HasResidentReplayRoutes(IDirectGpuBackend backend) => backend is IGpuGraphCapture { SupportsGraphCapture: true };
@@ -1016,7 +1018,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         using var __gpuOp = EnterGpuOp();
         // Reject API misuse here rather than letting a null delegate surface as a backend-side failure.
         if (forward is null) throw new System.ArgumentNullException(nameof(forward));
-        return GetBackend() is IGpuGraphCapture capture ? CaptureGraphWithIndexBindings(capture, forward) : System.IntPtr.Zero;
+        return AllowsResidentGraphCapture && GetBackend() is IGpuGraphCapture capture
+            ? CaptureGraphWithIndexBindings(capture, forward)
+            : System.IntPtr.Zero;
     }
 
     /// <summary>Replays a graph captured by <see cref="CaptureGpuGraph"/> as a single cuGraphLaunch. Refresh
@@ -1543,21 +1547,44 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     // the per-tensor download callback. The engine-local pending map was removed
     // in the #226 cleanup — see HostSync for the full contract.
 
-    public DirectGpuTensorEngine()
+    public DirectGpuTensorEngine() : this(null, true, null) { }
+
+    public DirectGpuTensorEngine(DirectGpuEngine directGpu) : this(directGpu, false, null) { }
+
+    // A facade result owns its dispatcher and may borrow a specific device. Copy the settings once,
+    // before opening any backend. The dispatcher follows the model through async work; neither its
+    // configuration nor the lifetime of its native streams can be tied to the initiating thread.
+    internal static DirectGpuTensorEngine CreateForModel(DirectGpuEngine? device, GpuExecutionOptions? options)
+        => new DirectGpuTensorEngine(device, device is null, options);
+
+    private DirectGpuTensorEngine(DirectGpuEngine? device, bool ownsDevice, GpuExecutionOptions? options)
     {
-        _directGpu = new DirectGpuEngine();
-        _ownsDirectGpu = true;
+        _modelOptions = options?.Clone();
+        _modelOptions?.Validate();
+        _directGpu = ownsDevice ? new DirectGpuEngine() : device;
+        _ownsDirectGpu = ownsDevice;
         RegisterAsBackendOwner();
         Helpers.PooledArrayRecycling.Register(this);
     }
 
-    public DirectGpuTensorEngine(DirectGpuEngine directGpu)
+    // A scope may change its options. Never expose the dispatcher's private copy to a scope or a caller.
+    internal GpuExecutionOptions ResolveExecutionOptions(GpuExecutionOptions? supplied = null)
+        => supplied ?? _modelOptions?.Clone() ?? GpuExecutionOptions.FromEnvironment();
+
+    private GpuExecutionContext? ActiveContext
     {
-        _directGpu = directGpu;
-        _ownsDirectGpu = false;
-        RegisterAsBackendOwner();
-        Helpers.PooledArrayRecycling.Register(this);
+        get
+        {
+            var context = GpuExecutionContext.Current;
+            if (context is null || _directGpu?.Backend is not { } backend) return null;
+            return context.IsFor(this, backend) ? context : null;
+        }
     }
+
+    // Resident graph replay requires stable device allocations and retained compiled state.
+    internal bool AllowsResidentGraphCapture => _modelOptions is null
+        || (_modelOptions.EnableGraphCompilation && _modelOptions.CacheCompiledGraphs
+            && _modelOptions.EnableGpuResidency && _modelOptions.ExecutionMode != GpuExecutionMode.Eager);
 
     /// <summary>
     /// A pooled array is being recycled: its tensor is gone, so a device copy cached under it would be served to
@@ -1857,7 +1884,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             return null;
         }
 
-        return GpuExecutionContext.Begin(backend, options);
+        return GpuExecutionContext.BeginForEngine(this, backend, ResolveExecutionOptions(options));
     }
 
     /// <summary>
@@ -1886,7 +1913,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             return null;
         }
 
-        var effectiveOptions = options ?? GpuExecutionOptions.FromEnvironment();
+        var effectiveOptions = ResolveExecutionOptions(options);
         // GraphCompiler creates the pool whose streams are embedded in optimized nodes and
         // transfers ownership of that pool to the compiled graph. Supplying a second pool here
         // made DeferredScope execute/synchronize a different set of streams from the ones the
@@ -1937,7 +1964,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         {
             var ownedPool = new GpuStreamPool(
                 asyncBackend,
-                GpuExecutionOptions.FromEnvironment());
+                ResolveExecutionOptions());
             return new GpuStreamScheduler(ownedPool, streamType, ownsPool: true);
         }
 
@@ -1974,7 +2001,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         var asyncBackend = GetAsyncBackend();
         if (asyncBackend is null) return null;
         if (!asyncBackend.SupportsMultiStream) return null;
-        return new GpuStreamPool(asyncBackend, options ?? GpuExecutionOptions.FromEnvironment());
+        return new GpuStreamPool(asyncBackend, ResolveExecutionOptions(options));
     }
 
     /// <summary>
@@ -2002,15 +2029,11 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             return false;
         }
 
-        // Use context options if available
-        var context = GpuExecutionContext.Current;
-        if (context != null)
-        {
-            return context.ShouldUseGpu(elementCount);
-        }
-
-        // Default threshold
-        return elementCount >= 4096;
+        // A nested model on the same thread can have a different device and threshold.
+        var context = ActiveContext;
+        if (context is not null) return context.ShouldUseGpu(elementCount);
+        if (_modelOptions is null) return elementCount >= 4096;
+        return !_modelOptions.ForceCpu && (_modelOptions.ForceGpu || elementCount >= _modelOptions.MinGpuElements);
     }
 
     /// <summary>
@@ -2022,7 +2045,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident tensor, or null if no context is active.</returns>
     public Tensor<T>? UploadToContext<T>(Tensor<T> tensor, GpuTensorRole role = GpuTensorRole.General)
     {
-        var context = GpuExecutionContext.Current;
+        var context = ActiveContext;
         return context?.Upload(tensor, role);
     }
 
@@ -2036,7 +2059,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident tensor, or null if no context is active.</returns>
     public Tensor<T>? UploadToContext<T>(T[] data, int[] shape, GpuTensorRole role = GpuTensorRole.General)
     {
-        var context = GpuExecutionContext.Current;
+        var context = ActiveContext;
         return context?.Upload(data, shape, role);
     }
 
@@ -2049,7 +2072,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident tensor with uninitialized data, or null if no context is active.</returns>
     public Tensor<T>? EmptyInContext<T>(int[] shape, GpuTensorRole role = GpuTensorRole.Intermediate)
     {
-        var context = GpuExecutionContext.Current;
+        var context = ActiveContext;
         return context?.Empty<T>(shape, role);
     }
 
@@ -2062,7 +2085,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident tensor filled with zeros, or null if no context is active.</returns>
     public Tensor<T>? ZerosInContext<T>(int[] shape, GpuTensorRole role = GpuTensorRole.Intermediate)
     {
-        var context = GpuExecutionContext.Current;
+        var context = ActiveContext;
         return context?.Zeros<T>(shape, role);
     }
 
