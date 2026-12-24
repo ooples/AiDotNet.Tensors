@@ -153,6 +153,51 @@ public sealed class GemmMathPolicyGraphTests
         }
     }
 
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ColdBlockingCapture_AndFreshBackend_UseSameGemmRoute(bool tf32)
+    {
+        // Use a distinct shape so that the first encounter is on a blocking stream, even
+        // when the private nonblocking capture tests have already populated the device cache.
+        const int rows = 176, columns = 144, inner = 160;
+        bool previousTf32 = CudaDispatchPolicy.AllowTF32;
+        bool? previousDeterminism = BlasProvider.GetThreadLocalDeterministicMode();
+        try
+        {
+            BlasProvider.SetThreadLocalDeterministicMode(false);
+            CudaDispatchPolicy.AllowTF32 = tf32;
+            float[] hostA = Values(rows * inner, 1), hostB = Values(inner * columns, 2);
+            float[] replayed;
+            using (var first = RequireAmpereBackend())
+            {
+                using var a = first.AllocateBuffer(hostA);
+                using var b = first.AllocateBuffer(hostB);
+                using var c = first.AllocateBuffer(rows * columns);
+                using var scope = new CudaGraphScope(first, first.DefaultStream.Handle);
+                Skip.IfNot(scope.IsSupported, "CUDA graph capture is unavailable on this driver.");
+                scope.BeginCapture();
+                first.Gemm(a, b, c, rows, columns, inner);
+                scope.EndCapture();
+                scope.Replay();
+                replayed = first.DownloadBuffer(c);
+            }
+
+            // Disposing the first handle must not discard the choice, including a classic fallback.
+            using var second = RequireAmpereBackend();
+            using var left = second.AllocateBuffer(hostA);
+            using var right = second.AllocateBuffer(hostB);
+            using var output = second.AllocateBuffer(rows * columns);
+            second.Gemm(left, right, output, rows, columns, inner);
+            Assert.Equal(replayed, second.DownloadBuffer(output));
+        }
+        finally
+        {
+            CudaDispatchPolicy.AllowTF32 = previousTf32;
+            BlasProvider.SetThreadLocalDeterministicMode(previousDeterminism);
+        }
+    }
+
     private static void AssertClose(float[] expected, float[] actual)
     {
         Assert.Equal(expected.Length, actual.Length);

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
@@ -37,8 +38,17 @@ public sealed class CuBlasLtMatmul : IDisposable
         }
     }
 
-    public CuBlasLtMatmul()
+    public CuBlasLtMatmul() : this(new Dictionary<LtProblem, CublasLtMatmulHeuristicResult>()) { }
+
+    // A backend may be disposed while another backend on the same GPU still replays its own graphs.
+    // Share only algorithm descriptions and classic fallback decisions. Native handles, descriptors
+    // and device pointers stay with their owner. A device ordinal distinguishes identical GPU models.
+    internal CuBlasLtMatmul(int deviceOrdinal)
+        : this(DeviceAlgorithms.GetOrAdd(deviceOrdinal, static _ => new Dictionary<LtProblem, CublasLtMatmulHeuristicResult>())) { }
+
+    private CuBlasLtMatmul(Dictionary<LtProblem, CublasLtMatmulHeuristicResult> algorithms)
     {
+        _algoCache = algorithms;
         var status = CuBlasLtNative.cublasLtCreate(out _handle);
         if (status != CublasStatus.Success)
             throw new InvalidOperationException($"cublasLtCreate failed: {status}.");
@@ -219,9 +229,10 @@ public sealed class CuBlasLtMatmul : IDisposable
         CublasComputeType ComputeType, ulong WorkspaceBytes, bool Deterministic,
         CublasDataType InputType = CublasDataType.Float32);
 
-    // The algorithm chosen for each problem: choosing is host (and, when measured, device) work, and one fixed choice
-    // per problem is what keeps a process's results reproducible.
-    private readonly Dictionary<LtProblem, CublasLtMatmulHeuristicResult> _algoCache = new();
+    // Each device keeps one choice per exact problem for the process lifetime. Standalone wrappers
+    // use MatmulFused (no explicit choice) and the tuning tests can still simulate a fresh process.
+    private static readonly ConcurrentDictionary<int, Dictionary<LtProblem, CublasLtMatmulHeuristicResult>> DeviceAlgorithms = new();
+    private readonly Dictionary<LtProblem, CublasLtMatmulHeuristicResult> _algoCache;
 
     // The recorded rank of each tuning class (TuningClass), so a new problem in a class already chosen costs only the
     // heuristic call: no disk lookup, no timing. Guarded by _algoCache's lock.

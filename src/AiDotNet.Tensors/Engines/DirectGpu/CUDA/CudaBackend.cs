@@ -4282,7 +4282,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             {
                 if (!CuBlasLtMatmul.IsAvailable) { _cublasLtUnavailable = true; return null; }
                 // The device identity turns on its measured, recorded algorithm choice (CuBlasLtMatmul.DeviceIdentity).
-                _cublasLt = new CuBlasLtMatmul { DeviceIdentity = $"{DeviceName}-sm{_ccMajor}{_ccMinor}" };
+                _cublasLt = new CuBlasLtMatmul(DeviceOrdinal) { DeviceIdentity = $"{DeviceName}-sm{_ccMajor}{_ccMinor}" };
                 return _cublasLt;
             }
             catch
