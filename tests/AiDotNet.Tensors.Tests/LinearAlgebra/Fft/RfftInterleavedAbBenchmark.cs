@@ -60,6 +60,22 @@ public class RfftInterleavedAbBenchmark
                 Assert.Fail($"RFFT produced a non-finite value at index {i}.");
     }
 
+    private static double AssertCoresAgree(Tensor<double> legacy, Tensor<double> modern, int batch, int n)
+    {
+        double maxRel = 0;
+        for (int i = 0; i < legacy.Length; i++)
+            maxRel = Math.Max(maxRel, Math.Abs(legacy[i] - modern[i]) / Math.Max(1.0, Math.Abs(legacy[i])));
+
+        Assert.True(maxRel <= 1e-12, $"cores diverged at batch={batch} n={n}: maxRel={maxRel:E3}");
+        return maxRel;
+    }
+
+    /// <summary>
+    /// The legacy core is timed up to this many values. Above it one call takes seconds on .NET Framework, so there it
+    /// runs once, to check the modern core's result.
+    /// </summary>
+    private const int LargestTimedLegacyInput = 32768;
+
     /// <summary>
     /// Correctness first: the two cores must agree before any timing of them means anything. Both compute
     /// the same transform, so they should match to near machine precision — the summation order is identical,
@@ -86,12 +102,8 @@ public class RfftInterleavedAbBenchmark
                 ValidateRfftResult(legacy, batch, n);
                 ValidateRfftResult(modern, batch, n);
 
-                double maxRel = 0;
-                for (int i = 0; i < legacy.Length; i++)
-                    maxRel = Math.Max(maxRel, Math.Abs(legacy[i] - modern[i]) / Math.Max(1.0, Math.Abs(legacy[i])));
-
+                double maxRel = AssertCoresAgree(legacy, modern, batch, n);
                 _out.WriteLine($"batch={batch,4} n={n,5}  maxRel={maxRel:E3}");
-                Assert.True(maxRel <= 1e-12, $"cores diverged at batch={batch} n={n}: maxRel={maxRel:E3}");
             }
         }
         finally { CpuEngine.UseLegacyFftCore = priorFftCore; AiDotNetEngine.Current = prior; }
@@ -116,14 +128,33 @@ public class RfftInterleavedAbBenchmark
             _out.WriteLine("  batch      n   legacy ms   modern ms   median ratio   ratio p25..p75   alloc legacy KB   alloc modern KB   alloc x");
             _out.WriteLine("  " + new string('-', 128));
 
-            foreach (var (batch, n) in new[] { (256, 128), (1024, 128), (4096, 192), (4096, 256), (8192, 256), (1024, 1024) })
+            foreach (var (batch, n) in new[]
+            {
+                (256, 128), (128, 256), (32, 1024), (1024, 128), (4096, 192), (4096, 256), (8192, 256), (1024, 1024)
+            })
             {
                 using var x = Signal(batch, n, seed: 7);
+                bool timeLegacy = batch * n <= LargestTimedLegacyInput;
+
+                CpuEngine.UseLegacyFftCore = true;
+                using (var reference = engine.RFFT(x))
+                {
+                    ValidateRfftResult(reference, batch, n);
+                    CpuEngine.UseLegacyFftCore = false;
+                    using var result = engine.RFFT(x);
+                    ValidateRfftResult(result, batch, n);
+                    AssertCoresAgree(reference, result, batch, n);
+                }
 
                 for (int i = 0; i < Warmup; i++)
                 {
-                    CpuEngine.UseLegacyFftCore = true;
-                    using (var legacyWarmup = engine.RFFT(x)) ValidateRfftResult(legacyWarmup, batch, n);
+                    if (timeLegacy)
+                    {
+                        CpuEngine.UseLegacyFftCore = true;
+                        using var legacyWarmup = engine.RFFT(x);
+                        ValidateRfftResult(legacyWarmup, batch, n);
+                    }
+
                     CpuEngine.UseLegacyFftCore = false;
                     using (var modernWarmup = engine.RFFT(x)) ValidateRfftResult(modernWarmup, batch, n);
                 }
@@ -136,13 +167,17 @@ public class RfftInterleavedAbBenchmark
                 for (int r = 0; r < Reps; r++)
                 {
                     // Legacy half.
-                    CpuEngine.UseLegacyFftCore = true;
-                    long b0 = AllocatedBytes();
-                    var swL = Stopwatch.StartNew();
-                    using var legacy = engine.RFFT(x);
-                    swL.Stop();
-                    long b1 = AllocatedBytes();
-                    ValidateRfftResult(legacy, batch, n);
+                    if (timeLegacy)
+                    {
+                        CpuEngine.UseLegacyFftCore = true;
+                        long legacyBefore = AllocatedBytes();
+                        var swL = Stopwatch.StartNew();
+                        using var legacy = engine.RFFT(x);
+                        swL.Stop();
+                        legacyBytes += AllocatedBytes() - legacyBefore;
+                        ValidateRfftResult(legacy, batch, n);
+                        legacyMs[r] = swL.Elapsed.TotalMilliseconds;
+                    }
 
                     // Modern half, immediately after — same thermal state.
                     CpuEngine.UseLegacyFftCore = false;
@@ -153,16 +188,22 @@ public class RfftInterleavedAbBenchmark
                     long b2 = AllocatedBytes();
                     ValidateRfftResult(modern, batch, n);
 
-                    legacyMs[r] = swL.Elapsed.TotalMilliseconds;
                     modernMs[r] = swM.Elapsed.TotalMilliseconds;
                     ratios[r] = legacyMs[r] / Math.Max(modernMs[r], 1e-9);
-                    legacyBytes += b1 - b0;
                     modernBytes += b2 - modernBefore;
                 }
 
                 Array.Sort(ratios);
                 var lSorted = (double[])legacyMs.Clone(); Array.Sort(lSorted);
                 var mSorted = (double[])modernMs.Clone(); Array.Sort(mSorted);
+
+                if (!timeLegacy)
+                {
+                    _out.WriteLine(
+                        $"  {batch,5}  {n,5}  {"not timed",9}  {mSorted[Reps / 2],9:F3}  results agree; alloc modern " +
+                        $"{modernBytes / (double)Reps / 1024.0:F1} KB");
+                    continue;
+                }
 
                 double aL = legacyBytes / (double)Reps / 1024.0;
                 double aM = modernBytes / (double)Reps / 1024.0;
