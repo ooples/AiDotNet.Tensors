@@ -8,6 +8,10 @@ namespace AiDotNet.Tensors.Engines.Gpu;
 /// Provides a facade for GPU-resident tensor management with auto-detection.
 /// </summary>
 /// <remarks>
+/// <para>Uploads, empty tensors and zero-filled tensors reserve their device storage before
+/// allocation. Exceeding the context's configured memory allowance throws
+/// <see cref="OutOfMemoryException"/> without dropping live data. A backend that does not
+/// report capacity uses best-effort accounting unless the configured fraction is zero.</para>
 /// <para><b>Usage Pattern:</b></para>
 /// <code>
 /// // Create context for GPU-resident execution
@@ -221,20 +225,27 @@ public sealed class GpuExecutionContext : IDisposable
 
         IGpuBuffer? buffer = null;
         Tensor<T>? tensor = null;
+        // All four context allocation methods request float storage, independent of the host type.
+        long requested = (long)size * sizeof(float);
+        Registry.Reserve(requested);
         try
         {
             if (zero) data = new float[size];
             buffer = data is null ? _backend.AllocateBuffer(size) : _backend.AllocateBuffer(data);
             tensor = Tensor<T>.FromGpuBuffer(_backend, buffer, shape, role);
             ThrowIfDisposed();
-            Registry.TrackAllocation(tensor, buffer, role);
+            Registry.TrackAllocation(tensor, buffer, role, requested);
             return tensor;
         }
         catch
         {
             // Once wrapped, the tensor storage is the only owner, including for scoped buffers.
-            if (tensor is null) buffer?.Dispose();
-            else tensor.Dispose();
+            try
+            {
+                if (tensor is null) buffer?.Dispose();
+                else tensor.Dispose();
+            }
+            finally { Registry.CancelReservation(requested); }
             throw;
         }
     }

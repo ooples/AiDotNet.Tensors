@@ -18,7 +18,9 @@ public sealed class GpuTensorRegistry : IDisposable
     private readonly Dictionary<int, TensorEntry> _tensors = new();
     private readonly bool _hasLimit;
     private int _nextId;
+    private int _nextPrune = 64;
     private long _totalAllocatedBytes;
+    private long _reservedBytes;
     private bool _disposed;
 
     /// <summary>Number of current registrations.</summary>
@@ -88,22 +90,62 @@ public sealed class GpuTensorRegistry : IDisposable
         }
     }
 
-    internal void TrackAllocation<T>(Tensor<T> tensor, IGpuBuffer buffer, GpuTensorRole role)
+    // Reserve before calling the backend. Avoid holding the registry lock while device work
+    // is queued, and account for concurrent callers until their allocations are committed.
+    internal void Reserve(long bytes)
     {
         lock (_gate)
         {
             ThrowIfDisposed();
-            RegisterCore(buffer, role, tensor);
+            CheckAvailable(bytes, _reservedBytes);
+            _reservedBytes = checked(_reservedBytes + bytes);
         }
     }
 
-    private TensorRegistration RegisterCore<T>(IGpuBuffer buffer, GpuTensorRole role, Tensor<T>? tensor)
+    internal void CancelReservation(long bytes)
     {
-        long size = buffer.SizeInBytes;
+        lock (_gate) _reservedBytes -= bytes;
+    }
+
+    private void CheckAvailable(long requested, long otherReservations)
+    {
+        if (!_hasLimit) return;
+        if (requested <= MaxMemoryBytes - _totalAllocatedBytes - otherReservations) return;
+        // Release only stale registrations. Even temporary tensors can still be needed by
+        // a view or a queued kernel. A context allocation cannot replay that work on CPU.
+        PruneReleased();
+        long available = Math.Max(0, MaxMemoryBytes - _totalAllocatedBytes - otherReservations);
+        if (requested > available)
+            throw new OutOfMemoryException(
+                $"GPU context memory budget exceeded: allocated={_totalAllocatedBytes} bytes, " +
+                $"requested={requested} bytes, available={available} bytes, budget={MaxMemoryBytes} bytes, " +
+                $"reserved={otherReservations} bytes.");
+    }
+
+    internal void TrackAllocation<T>(Tensor<T> tensor, IGpuBuffer buffer, GpuTensorRole role, long reservedBytes)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            // A backend may round allocations up. Validate the real allocation before publishing it.
+            long actualBytes = buffer.SizeInBytes;
+            CheckAvailable(actualBytes, _reservedBytes - reservedBytes);
+            RegisterCore(buffer, role, tensor, actualBytes);
+            _reservedBytes -= reservedBytes;
+        }
+    }
+
+    private TensorRegistration RegisterCore<T>(IGpuBuffer buffer, GpuTensorRole role, Tensor<T>? tensor,
+        long? contextAllocationBytes = null)
+    {
+        long size = contextAllocationBytes ?? buffer.SizeInBytes;
         if (size < 0) throw new ArgumentOutOfRangeException(nameof(buffer), "Buffer size cannot be negative.");
+        // Bound stale registrations even on devices with unknown capacity, without scanning
+        // every live allocation on every insertion.
+        if (_tensors.Count >= _nextPrune) PruneReleased();
         long total = checked(_totalAllocatedBytes + size);
         int id = checked(++_nextId);
-        var entry = new TensorEntry(buffer, role, size);
+        var entry = new TensorEntry(buffer, role, size, contextAllocationBytes.HasValue);
         if (tensor is not null) entry.Observe(tensor);
         _tensors.Add(id, entry);
         _totalAllocatedBytes = total;
@@ -143,7 +185,8 @@ public sealed class GpuTensorRegistry : IDisposable
     {
         lock (_gate)
         {
-            if (_tensors.TryGetValue(registrationId, out var entry)) Remove(registrationId, entry);
+            if (_tensors.TryGetValue(registrationId, out var entry) && !entry.ContextOwned)
+                Remove(registrationId, entry);
         }
     }
 
@@ -175,6 +218,7 @@ public sealed class GpuTensorRegistry : IDisposable
                 (released ??= new List<int>()).Add(pair.Key);
         if (released is not null)
             foreach (int id in released) Remove(id, _tensors[id]);
+        _nextPrune = Math.Max(64, _tensors.Count * 2);
     }
 
     /// <summary>Returns the current counts and bytes by tensor role.</summary>
@@ -189,7 +233,7 @@ public sealed class GpuTensorRegistry : IDisposable
             foreach (GpuTensorRole role in Enum.GetValues(typeof(GpuTensorRole))) stats[role] = (0, 0);
             foreach (var entry in _tensors.Values)
             {
-                var current = stats[entry.Role];
+                stats.TryGetValue(entry.Role, out var current);
                 stats[entry.Role] = (current.Count + 1, current.Bytes + entry.SizeInBytes);
             }
             return new GpuMemoryStats
@@ -204,13 +248,14 @@ public sealed class GpuTensorRegistry : IDisposable
         }
     }
 
-    /// <summary>Forgets registrations without disposing their buffers.</summary>
+    /// <summary>Forgets manual registrations. Live context allocations remain charged to their storage.</summary>
     public void Clear()
     {
         lock (_gate)
         {
-            _tensors.Clear();
-            _totalAllocatedBytes = 0;
+            foreach (int id in _tensors.Where(pair => !pair.Value.ContextOwned || pair.Value.Released)
+                         .Select(pair => pair.Key).ToArray())
+                Remove(id, _tensors[id]);
         }
     }
 
@@ -225,7 +270,8 @@ public sealed class GpuTensorRegistry : IDisposable
         lock (_gate)
         {
             _disposed = true;
-            Clear();
+            _tensors.Clear();
+            _totalAllocatedBytes = 0;
         }
     }
 
@@ -235,15 +281,17 @@ public sealed class GpuTensorRegistry : IDisposable
         internal readonly IntPtr Handle;
         internal readonly GpuTensorRole Role;
         internal readonly long SizeInBytes;
+        internal readonly bool ContextOwned;
         private Func<bool>? _released;
         internal bool Released => _released?.Invoke() == true;
 
-        internal TensorEntry(IGpuBuffer buffer, GpuTensorRole role, long size)
+        internal TensorEntry(IGpuBuffer buffer, GpuTensorRole role, long size, bool contextOwned)
         {
             Buffer = buffer;
             Handle = buffer.Handle;
             Role = role;
             SizeInBytes = size;
+            ContextOwned = contextOwned;
         }
 
         internal void Observe<T>(Tensor<T> tensor)

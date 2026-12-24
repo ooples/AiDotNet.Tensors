@@ -1,7 +1,9 @@
 using System;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
+using AiDotNet.Tensors.Engines.DirectGpu;
 using AiDotNet.Tensors.Engines.Gpu;
 using AiDotNet.Tensors.LinearAlgebra;
 using AiDotNet.Tensors.Tests.Engines.DirectGpu;
@@ -11,6 +13,153 @@ namespace AiDotNet.Tensors.Tests.Engines.Gpu;
 
 public class GpuTensorRegistryTests
 {
+    [Fact]
+    public void CapacityIsReservedBeforeAllocationAndReusedOnlyAfterTheLastView()
+    {
+        var state = new MockBackendState { GlobalMemoryBytes = 32 };
+        using var context = GpuExecutionContext.Begin(MockDirectGpuBackend.Create(state),
+            new GpuExecutionOptions { MaxMemoryUsage = 0.5 });
+        using var source = new Tensor<float>(new float[] { 3 }, new[] { 1 });
+        using var initial = context.Upload(new float[] { 1, 2, 3, 4 }, new[] { 4 });
+        using var view = initial.Reshape(2, 2);
+        initial.Dispose();
+        context.Registry.Clear();
+        var error = Assert.Throws<OutOfMemoryException>(() => context.Empty<float>(new[] { 1 }));
+        Assert.Contains("allocated=16 bytes", error.Message);
+        Assert.Contains("requested=4 bytes", error.Message);
+        Assert.Contains("available=0 bytes", error.Message);
+        Assert.Contains("budget=16 bytes", error.Message);
+        Assert.Throws<OutOfMemoryException>(() => context.Zeros<float>(new[] { 1 }));
+        Assert.Throws<OutOfMemoryException>(() => context.Upload(source));
+        Assert.Throws<OutOfMemoryException>(() => context.Upload(new float[] { 4 }, new[] { 1 }));
+        Assert.Single(state.AllocatedBuffers);
+        Assert.Equal(new float[] { 1, 2, 3, 4 }, view.ToArray());
+        view.Dispose();
+        // Do not read statistics first: the reservation itself must observe the released owner.
+        using var replacement = context.Zeros<float>(new[] { 4 });
+        Assert.Equal(16L, context.GetMemoryStats().TotalAllocatedBytes);
+        Assert.Equal(new float[4], replacement.ToArray());
+    }
+
+    [Theory]
+    [InlineData(1000)]
+    [InlineData(0)]
+    public void ExplicitZeroIsEnforcedEvenWhenCapacityIsUnknown(long capacity)
+    {
+        var state = new MockBackendState { GlobalMemoryBytes = capacity };
+        using var context = GpuExecutionContext.Begin(MockDirectGpuBackend.Create(state),
+            new GpuExecutionOptions { MaxMemoryUsage = 0 });
+        var error = Assert.Throws<OutOfMemoryException>(() => context.Empty<float>(new[] { 1 }));
+        Assert.Contains("budget=0 bytes", error.Message);
+        Assert.Empty(state.AllocatedBuffers);
+    }
+
+    [Fact]
+    public void UnknownCapacityAllowsBestEffortAccounting()
+    {
+        var state = new MockBackendState { GlobalMemoryBytes = 0 };
+        using var context = GpuExecutionContext.Begin(MockDirectGpuBackend.Create(state),
+            new GpuExecutionOptions { MaxMemoryUsage = 0.5 });
+        using var tensor = context.Empty<float>(new[] { 4 });
+        Assert.Equal(16L, context.Registry.TotalAllocatedBytes);
+        Assert.False(context.Registry.IsUnderMemoryPressure);
+    }
+
+    [Fact]
+    public void FailedAllocationsReleaseReservationsAndOnlyDisposeTheirOwnBuffer()
+    {
+        var backend = DispatchProxy.Create<IDirectGpuBackend, AllocationDevice>();
+        var device = (AllocationDevice)backend;
+        using var context = GpuExecutionContext.Begin(backend, new GpuExecutionOptions { MaxMemoryUsage = 1 });
+        Assert.Throws<ArgumentException>(() => context.Upload(new float[3], new[] { 4 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => context.Empty<float>(new[] { int.MaxValue, 2 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => context.Zeros<float>(new[] { -1 }));
+        Assert.Equal(0, device.Attempts);
+
+        device.Allocate = () => throw new InvalidOperationException("allocation failure");
+        Assert.Throws<InvalidOperationException>(() => context.Empty<float>(new[] { 4 }));
+        var padded = new MockGpuBuffer(new float[5]);
+        device.Allocate = () => padded;
+        var error = Assert.Throws<OutOfMemoryException>(() => context.Empty<float>(new[] { 4 }));
+        Assert.Contains("requested=20 bytes", error.Message);
+        Assert.Equal(1, padded.DisposeCount);
+        Assert.Equal(0L, context.Registry.TotalAllocatedBytes);
+        var exact = new MockGpuBuffer(new float[4]);
+        device.Allocate = () => exact;
+        using var tensor = context.Empty<float>(new[] { 4 });
+        Assert.Equal(16L, context.Registry.TotalAllocatedBytes);
+        Assert.Equal(0, exact.DisposeCount);
+        context.Dispose();
+        Assert.Equal(1, device.Synchronizations);
+        Assert.Equal(0, exact.DisposeCount);
+        tensor.Dispose();
+        Assert.Equal(1, exact.DisposeCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InFlightAllocationCannotBeOverbookedOrPublishedAfterDisposal(bool disposeDuringAllocation)
+    {
+        var backend = DispatchProxy.Create<IDirectGpuBackend, AllocationDevice>();
+        var device = (AllocationDevice)backend;
+        using var context = GpuExecutionContext.Begin(backend, new GpuExecutionOptions { MaxMemoryUsage = 1 });
+        using var entered = new ManualResetEventSlim();
+        using var finish = new ManualResetEventSlim();
+        var buffer = new MockGpuBuffer(new float[4]);
+        device.Allocate = () =>
+        {
+            entered.Set();
+            if (!finish.Wait(TimeSpan.FromSeconds(20))) throw new TimeoutException();
+            return buffer;
+        };
+        var pending = Task.Factory.StartNew(() => context.Empty<float>(new[] { 4 }),
+            CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+            var error = Assert.Throws<OutOfMemoryException>(() => context.Empty<float>(new[] { 1 }));
+            Assert.Contains("reserved=16 bytes", error.Message);
+            Assert.Equal(1, device.Attempts);
+            if (disposeDuringAllocation) context.Dispose();
+        }
+        finally { finish.Set(); }
+        if (disposeDuringAllocation)
+        {
+            await Assert.ThrowsAsync<ObjectDisposedException>(async () => { using var unexpected = await pending; });
+        }
+        else
+        {
+            using var owner = await pending;
+            Assert.Equal(16L, context.Registry.TotalAllocatedBytes);
+        }
+        Assert.Equal(1, buffer.DisposeCount);
+    }
+
+    public class AllocationDevice : DispatchProxy
+    {
+        internal Func<MockGpuBuffer> Allocate = () => throw new InvalidOperationException();
+        internal int Attempts;
+        internal int Synchronizations;
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            switch (targetMethod?.Name)
+            {
+                case "get_GlobalMemoryBytes": return 16L;
+                case "get_DeviceType": return TensorDevice.OpenCL;
+                case "get_IsAvailable": return true;
+                case "AllocateBuffer":
+                    Interlocked.Increment(ref Attempts);
+                    return Allocate();
+                case "Synchronize":
+                    Interlocked.Increment(ref Synchronizations);
+                    return null;
+                default: throw new NotSupportedException(targetMethod?.Name);
+            }
+        }
+    }
+
     [Theory]
     [InlineData(0.5, 100, 500, 0.8, false)]
     [InlineData(0.5, 125, 500, 1.0, false)]
