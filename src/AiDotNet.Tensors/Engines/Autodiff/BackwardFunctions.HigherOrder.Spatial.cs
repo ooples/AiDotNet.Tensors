@@ -167,11 +167,10 @@ internal static partial class BackwardFunctions<T>
         }
         if (!normalize) return accum!;
         // Where nothing landed the forward divides by 1: add 1 there (a constant) so the division is a recorded op.
-        var sums = RoIAlignPlan.ToDoubles(weightSum!);
-        var empty = new double[sums.Length];
-        for (int i = 0; i < sums.Length; i++) empty[i] = sums[i] == 0.0 ? 1.0 : 0.0;
-        var denominator = e.TensorAdd(weightSum!, RoIAlignPlan.FromDoubles<T>(empty, planeShape));
-        return e.TensorDivide(accum!, e.TensorBroadcastTo(e.Reshape(denominator, weightShape), inputShape));
+        if (weightSum is null || accum is null) throw new InvalidOperationException("ForwardSplatRecorded produced no corners.");
+        var emptyMask = HostMask(weightSum, static v => v == 0.0);
+        var denominator = e.TensorAdd(weightSum, emptyMask);
+        return e.TensorDivide(accum, e.TensorBroadcastTo(e.Reshape(denominator, weightShape), inputShape));
     }
 
     // PyTorch's grid_sampler_compute_source_index with its derivative (GridSampler3D's rule, per axis).
@@ -247,9 +246,35 @@ internal static partial class BackwardFunctions<T>
     [ScalarKernel("An index scatter-add with arbitrary, possibly repeated targets; runs only under create-graph.")]
     private static Tensor<T> ScatterAddFlat(Tensor<T> source, int[] flatIndex, int[] shape)
     {
-        var ops = MathHelper.GetNumericOperations<T>();
         var src = source.IsContiguous ? source : source.Contiguous();
         var result = new Tensor<T>(shape);
+        if (typeof(T) == typeof(float))
+        {
+            using var srcLeaseF = ((Tensor<float>)(object)src).Lease();
+            var sf = srcLeaseF.Span;
+            using var dstLeaseF = ((Tensor<float>)(object)result).LeaseWritable();
+            var df = dstLeaseF.Span;
+            for (int k = 0; k < flatIndex.Length; k++)
+            {
+                int idx = flatIndex[k];
+                if (idx >= 0) df[idx] += sf[k];
+            }
+            return result;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            using var srcLeaseD = ((Tensor<double>)(object)src).Lease();
+            var sd = srcLeaseD.Span;
+            using var dstLeaseD = ((Tensor<double>)(object)result).LeaseWritable();
+            var dd = dstLeaseD.Span;
+            for (int k = 0; k < flatIndex.Length; k++)
+            {
+                int idx = flatIndex[k];
+                if (idx >= 0) dd[idx] += sd[k];
+            }
+            return result;
+        }
+        var ops = MathHelper.GetNumericOperations<T>();
         using var srcLease = src.Lease();
         var s = srcLease.Span;
         using var dstLease = result.LeaseWritable();
@@ -338,11 +363,47 @@ internal static partial class BackwardFunctions<T>
     [ScalarKernel("Mirrors RoIPoolBackward's per-bin argmax search; runs only under create-graph.")]
     internal static int[] RoIPoolGlobalIndices(Tensor<T> input, Tensor<T> boxes, int outH, int outW, float spatialScale)
     {
-        var numOps = MathHelper.GetNumericOperations<T>();
         int N = input._shape[0], C = input._shape[1], H = input._shape[2], W = input._shape[3];
         int K = boxes._shape[0];
         var result = new int[K * C * outH * outW];
-        for (int i = 0; i < result.Length; i++) result[i] = -1;
+        result.AsSpan().Fill(-1);
+        if (typeof(T) == typeof(float))
+        {
+            using var srcLeaseF = ((Tensor<float>)(object)input).Lease();
+            var srcF = srcLeaseF.Span;
+            using var bLeaseF = ((Tensor<float>)(object)boxes).Lease();
+            var bF = bLeaseF.Span;
+            for (int k = 0; k < K; k++)
+            {
+                int n = (int)bF[k * 5];
+                if (n < 0 || n >= N) continue;
+                for (int c = 0; c < C; c++)
+                {
+                    int planeBase = (n * C + c) * H * W;
+                    int outBase = (k * C + c) * outH;
+                    for (int ph = 0; ph < outH; ph++)
+                        for (int pw = 0; pw < outW; pw++)
+                        {
+                            var (hs, he, ws, we) = CpuEngine.RoIPoolWindow(bF, k, spatialScale, outH, outW, ph, pw, H, W);
+                            if (hs >= he || ws >= we) continue;
+                            float best = float.NegativeInfinity;
+                            int bestY = hs, bestX = ws;
+                            for (int yy = hs; yy < he; yy++)
+                            {
+                                int rowBase = planeBase + yy * W;
+                                for (int xx = ws; xx < we; xx++)
+                                {
+                                    float v = srcF[rowBase + xx];
+                                    if (v > best) { best = v; bestY = yy; bestX = xx; }
+                                }
+                            }
+                            result[(outBase + ph) * outW + pw] = planeBase + bestY * W + bestX;
+                        }
+                }
+            }
+            return result;
+        }
+        var numOps = MathHelper.GetNumericOperations<T>();
         using var srcLease = input.Lease();
         var src = srcLease.Span;
         using var bLease = boxes.Lease();

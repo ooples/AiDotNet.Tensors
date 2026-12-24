@@ -173,19 +173,20 @@ internal static partial class ResidentHostMirror
     {
         buffer = null; bufferOffset = 0;
         if (!_groups.TryGetValue(array, out var g) || g is not Group<T> group) return false;
-        WeakReference<Tensor<T>>[] members;
-        lock (group.Members) members = group.Members.ToArray();
-        foreach (var weak in members)
+        lock (group.Members)
         {
-            if (!weak.TryGetTarget(out var t) || !HasContiguousResidentBuffer(t)) continue;
-            if (!ReferenceEquals(t._gpuBackend, backend) || !ReferenceEquals(t.GetBackingArrayForCacheLookupUnsafe(), array)) continue;
-            if (!t.SharesStorageWith(view)) continue;
-            var b = t._gpuBuffer!;
-            if (!DirectGpuTensorEngine.IsLiveDeviceBuffer(b)) continue;
-            int start = offset - t._storageOffset;
-            if (start < 0 || start + length > t.Length || b.Size < (long)start + length) continue;
-            buffer = b; bufferOffset = start;
-            return true;
+            for (int i = 0; i < group.Members.Count; i++)
+            {
+                if (!group.Members[i].TryGetTarget(out var t) || !HasContiguousResidentBuffer(t)) continue;
+                if (!ReferenceEquals(t._gpuBackend, backend) || !ReferenceEquals(t.GetBackingArrayForCacheLookupUnsafe(), array)) continue;
+                if (!t.SharesStorageWith(view)) continue;
+                var b = t._gpuBuffer;
+                if (b is null || !DirectGpuTensorEngine.IsLiveDeviceBuffer(b)) continue;
+                int start = offset - t._storageOffset;
+                if (start < 0 || start + length > t.Length || b.Size < (long)start + length) continue;
+                buffer = b; bufferOffset = start;
+                return true;
+            }
         }
         return false;
     }
@@ -200,7 +201,13 @@ internal static partial class ResidentHostMirror
         object key = (object?)tensor.GetBackingArrayForCacheLookupUnsafe() ?? tensor.DataVector;
         if (!_groups.TryGetValue(key, out var g) || g is not Group<T> group) return;
         lock (group.Members)
-            group.Members.RemoveAll(w => !w.TryGetTarget(out var m) || ReferenceEquals(m, tensor));
+        {
+            for (int i = group.Members.Count - 1; i >= 0; i--)
+            {
+                if (!group.Members[i].TryGetTarget(out var m) || ReferenceEquals(m, tensor))
+                    group.Members.RemoveAt(i);
+            }
+        }
     }
 
     /// <summary>

@@ -133,8 +133,13 @@ internal sealed class ObjectiveSignature : IEquatable<ObjectiveSignature>
         {
             builder.Tokens.Add("named-retained-outputs");
             builder.Tokens.Add(retainedOutputs.Count);
-            foreach (var output in retainedOutputs.OrderBy(item => item.Key, StringComparer.Ordinal))
+            var sortedRetained = new List<KeyValuePair<string, object>>(retainedOutputs.Count);
+            foreach (var item in retainedOutputs)
+                sortedRetained.Add(item);
+            sortedRetained.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Key, b.Key));
+            for (int ri = 0; ri < sortedRetained.Count; ri++)
             {
+                var output = sortedRetained[ri];
                 builder.Tokens.Add(output.Key);
                 if (output.Value is not ISignatureTensor tensor)
                 {
@@ -268,8 +273,43 @@ internal sealed class ObjectiveSignature : IEquatable<ObjectiveSignature>
 
     private sealed class ArrayToken : IEquatable<ArrayToken>
     {
+        private readonly int[]? _intValues;
+
+        internal ArrayToken(int[] source)
+        {
+            var copy = new int[source.Length];
+            if (source.Length > 0)
+                Array.Copy(source, copy, source.Length);
+            _intValues = copy;
+            Values = copy;
+            unchecked
+            {
+                int h = 17;
+                for (int i = 0; i < copy.Length; i++)
+                    h = h * 31 + copy[i];
+                Hash = h ^ typeof(int[]).GetHashCode();
+            }
+        }
+
         internal ArrayToken(Array source)
         {
+            if (source is int[] ints)
+            {
+                var copy = new int[ints.Length];
+                if (ints.Length > 0)
+                    Array.Copy(ints, copy, ints.Length);
+                _intValues = copy;
+                Values = copy;
+                unchecked
+                {
+                    int h = 17;
+                    for (int i = 0; i < copy.Length; i++)
+                        h = h * 31 + copy[i];
+                    Hash = h ^ typeof(int[]).GetHashCode();
+                }
+                return;
+            }
+
             Values = (Array)source.Clone();
             Hash = StructuralComparisons.StructuralEqualityComparer.GetHashCode(Values) ^ Values.GetType().GetHashCode();
         }
@@ -278,8 +318,13 @@ internal sealed class ObjectiveSignature : IEquatable<ObjectiveSignature>
         internal int Hash { get; }
 
         public bool Equals(ArrayToken? other)
-            => other is not null && other.Hash == Hash && other.Values.GetType() == Values.GetType()
-               && StructuralComparisons.StructuralEqualityComparer.Equals(Values, other.Values);
+        {
+            if (other is null || other.Hash != Hash) return false;
+            if (_intValues is not null && other._intValues is not null)
+                return _intValues.AsSpan().SequenceEqual(other._intValues);
+            return other.Values.GetType() == Values.GetType()
+                && StructuralComparisons.StructuralEqualityComparer.Equals(Values, other.Values);
+        }
 
         public override bool Equals(object? obj) => obj is ArrayToken a && Equals(a);
         public override int GetHashCode() => Hash;
@@ -291,6 +336,7 @@ internal sealed class ObjectiveSignature : IEquatable<ObjectiveSignature>
     {
         private readonly Dictionary<object, TensorRef> _classes = new(ReferenceComparer.Instance);
         private readonly Dictionary<object, int> _parameterStorage = new(ReferenceComparer.Instance);
+        private readonly HashSet<object> _leafStorage = new(ReferenceComparer.Instance);
         private readonly HashSet<object> _visiting = new(ReferenceComparer.Instance);
         private int _parameterViewCount;
 
@@ -388,9 +434,8 @@ internal sealed class ObjectiveSignature : IEquatable<ObjectiveSignature>
                 return $"op '{opName}' {where} is a non-contiguous external tensor, which cannot be rebound";
 
             var leaf = new TensorRef(RefClass.Leaf, Leaves.Count);
-            foreach (var existing in Leaves)
-                if (existing is ISignatureTensor other && ReferenceEquals(st.SignatureStorageIdentity, other.SignatureStorageIdentity))
-                    return $"op '{opName}' {where} aliases another external leaf; independent rebinding is unsafe";
+            if (!_leafStorage.Add(st.SignatureStorageIdentity))
+                return $"op '{opName}' {where} aliases another external leaf; independent rebinding is unsafe";
 
             Leaves.Add(tensor);
             _classes[tensor] = leaf;
@@ -544,9 +589,13 @@ internal sealed class ObjectiveSignature : IEquatable<ObjectiveSignature>
         }
     }
 
+    private static readonly ConcurrentDictionary<Type, bool> CompilerGeneratedCache = new();
+    private static readonly ConcurrentDictionary<Type, bool> NumericOperationsCache = new();
+
     private static bool IsCompilerGenerated(Type type)
-        => type.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false)
-           || type.Name.IndexOf('<') >= 0;
+        => CompilerGeneratedCache.GetOrAdd(type, static t =>
+            t.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false)
+            || t.Name.IndexOf('<') >= 0);
 
     private static readonly ConcurrentDictionary<Type, bool> PlainRecordCache = new();
 
@@ -573,12 +622,13 @@ internal sealed class ObjectiveSignature : IEquatable<ObjectiveSignature>
         });
 
     private static bool IsNumericOperations(Type type)
-    {
-        foreach (var i in type.GetInterfaces())
-            if (i.IsGenericType && i.GetGenericTypeDefinition() == typeof(INumericOperations<>))
-                return true;
-        return false;
-    }
+        => NumericOperationsCache.GetOrAdd(type, static t =>
+        {
+            foreach (var i in t.GetInterfaces())
+                if (i.IsGenericType && i.GetGenericTypeDefinition() == typeof(INumericOperations<>))
+                    return true;
+            return false;
+        });
 
     private static FieldInfo[] Fields(Type type)
         => FieldCache.GetOrAdd(type, t =>

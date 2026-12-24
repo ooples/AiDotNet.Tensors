@@ -131,10 +131,12 @@ public static class MemoryProfiler
         if (allocationId < 0) return;
         if (!_live.TryRemove(allocationId, out var live)) return;
 
-        long now = Stopwatch.GetTimestamp();
         System.Threading.Interlocked.Add(ref _currentBytes, -live.Bytes);
         if (_mode != RecordMode.Off)
+        {
+            long now = Stopwatch.GetTimestamp();
             _events.Enqueue(MemoryEvent.Free(allocationId, live.Allocator, live.Bytes, ToMicrosFromStart(now)));
+        }
     }
 
     /// <summary>
@@ -143,7 +145,51 @@ public static class MemoryProfiler
     /// </summary>
     public static IReadOnlyList<LiveAllocation> GetLargestLiveAllocations(int top = 10)
     {
-        var arr = new LiveAllocation[_live.Count];
+        if (top <= 0) return Array.Empty<LiveAllocation>();
+
+        int liveCount = _live.Count;
+        if (liveCount == 0) return Array.Empty<LiveAllocation>();
+
+        // When top is small relative to liveCount, maintain a fixed-size sorted top-K buffer
+        // in O(N * K) / O(K) memory instead of copying and sorting all N live allocations.
+        if (top <= 64 && top < liveCount)
+        {
+            var topArr = new LiveAllocation[top];
+            int count = 0;
+            long minBytes = long.MaxValue;
+            foreach (var kv in _live)
+            {
+                var item = kv.Value;
+                if (count < top)
+                {
+                    int pos = count++;
+                    while (pos > 0 && item.Bytes > topArr[pos - 1].Bytes)
+                    {
+                        topArr[pos] = topArr[pos - 1];
+                        pos--;
+                    }
+                    topArr[pos] = item;
+                    if (count == top) minBytes = topArr[top - 1].Bytes;
+                }
+                else if (item.Bytes > minBytes)
+                {
+                    int pos = top - 1;
+                    while (pos > 0 && item.Bytes > topArr[pos - 1].Bytes)
+                    {
+                        topArr[pos] = topArr[pos - 1];
+                        pos--;
+                    }
+                    topArr[pos] = item;
+                    minBytes = topArr[top - 1].Bytes;
+                }
+            }
+            if (count == top) return topArr;
+            var trimmed = new LiveAllocation[count];
+            Array.Copy(topArr, trimmed, count);
+            return trimmed;
+        }
+
+        var arr = new LiveAllocation[liveCount];
         int i = 0;
         foreach (var kv in _live)
         {
@@ -152,6 +198,7 @@ public static class MemoryProfiler
         }
         Array.Sort(arr, 0, i, LiveAllocationByBytesDescending.Instance);
         if (top < i) i = top;
+        if (i == arr.Length) return arr;
         var result = new LiveAllocation[i];
         Array.Copy(arr, result, i);
         return result;

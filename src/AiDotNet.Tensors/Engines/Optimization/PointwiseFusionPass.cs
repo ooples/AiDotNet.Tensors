@@ -36,25 +36,36 @@ internal sealed class PointwiseFusionPass : ICpuOptimizationPass
         // Readers per tensor: a chain may only swallow an intermediate the next link is the sole reader of. Fusing
         // through one that another step also reads left that step reading a tensor nothing writes any more (measured:
         // Sigmoid -> Tanh fused while a reshape of the Sigmoid output fed the next layer, which then read zeros).
-        var readers = new Dictionary<Tensor<T>, int>(ReaderKeyComparer<Tensor<T>>.Instance);
+        var readers = new Dictionary<Tensor<T>, int>(
+            steps.Length + (protectedOutputs is not null ? protectedOutputs.Count : 0),
+            ReaderKeyComparer<Tensor<T>>.Instance);
         if (protectedOutputs is not null)
-            foreach (var output in protectedOutputs) readers[output] = 1;
-        foreach (var step in steps)
-            foreach (var input in step.Inputs)
+        {
+            for (int p = 0; p < protectedOutputs.Count; p++)
+                readers[protectedOutputs[p]] = 1;
+        }
+        for (int s = 0; s < steps.Length; s++)
+        {
+            var inputs = steps[s].Inputs;
+            for (int k = 0; k < inputs.Length; k++)
+            {
+                var input = inputs[k];
                 readers[input] = readers.TryGetValue(input, out var r) ? r + 1 : 1;
+            }
+        }
 
         int i = 0;
         while (i < steps.Length)
         {
             // Try to find a chain of consecutive pointwise unary ops
-            if (IsPointwiseUnary(steps[i].OpName) && steps[i].Inputs.Length == 1)
+            if (IsPointwiseUnary(steps[i]) && steps[i].Inputs.Length == 1)
             {
                 int chainStart = i;
                 int chainEnd = i;
 
                 // Extend chain while next step consumes current output and is also pointwise
                 while (chainEnd + 1 < steps.Length
-                    && IsPointwiseUnary(steps[chainEnd + 1].OpName)
+                    && IsPointwiseUnary(steps[chainEnd + 1])
                     && steps[chainEnd + 1].Inputs.Length == 1
                     && ReferenceEquals(steps[chainEnd].OutputBuffer, steps[chainEnd + 1].Inputs[0])
                     && readers.TryGetValue(steps[chainEnd].OutputBuffer, out var intermediateReaders)
@@ -87,9 +98,10 @@ internal sealed class PointwiseFusionPass : ICpuOptimizationPass
     private static CompiledStep<T>? FuseChain<T>(CompiledStep<T>[] steps, int start, int end)
     {
         // Collect the chain of ops
-        var chainOps = new List<string>();
-        for (int i = start; i <= end; i++)
-            chainOps.Add(steps[i].OpName);
+        int chainLen = end - start + 1;
+        var chainOps = new string[chainLen];
+        for (int i = 0; i < chainLen; i++)
+            chainOps[i] = steps[start + i].OpName;
 
         var firstInput = steps[start].Inputs[0];
         var lastOutput = steps[end].OutputBuffer;
@@ -97,7 +109,7 @@ internal sealed class PointwiseFusionPass : ICpuOptimizationPass
 
         // Try hardcoded SIMD kernel first (zero delegate overhead)
         if (typeof(T) == typeof(float) && firstInput.IsContiguous
-            && Simd.FusedKernels.TryGetFusedKernel(chainOps.ToArray(), out var kernelName))
+            && Simd.FusedKernels.TryGetFusedKernel(chainOps, out var kernelName))
         {
             var capturedInput = firstInput;
             var capturedKernel = kernelName;
@@ -133,7 +145,7 @@ internal sealed class PointwiseFusionPass : ICpuOptimizationPass
         // Fallback: delegate composition (still single-pass but with delegate overhead)
         if (typeof(T) == typeof(float) && firstInput.IsContiguous)
         {
-            var fusedDelegate = Simd.FusedPointwise.BuildFusedDelegate(chainOps.ToArray());
+            var fusedDelegate = Simd.FusedPointwise.BuildFusedDelegate(chainOps);
             if (fusedDelegate is not null)
             {
                 var capturedInput = firstInput;
@@ -178,10 +190,9 @@ internal sealed class PointwiseFusionPass : ICpuOptimizationPass
             steps[end].SavedState);
     }
 
-    private static bool IsPointwiseUnary(string opName)
+    private static bool IsPointwiseUnary<T>(CompiledStep<T> step)
     {
-        // Use OpType enum for reliable matching (handles "Exp" vs "TensorExp" differences)
-        var opType = OpTypeParser.Parse(opName);
+        var opType = step.OpType != OpType.Unknown ? step.OpType : OpTypeParser.Parse(step.OpName);
         return IsPointwiseUnaryOpType(opType);
     }
 

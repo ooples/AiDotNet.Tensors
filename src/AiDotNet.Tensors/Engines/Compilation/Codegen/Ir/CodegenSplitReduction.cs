@@ -117,9 +117,13 @@ public static class CodegenSplitReduction
     public static int[] PartialOperandSources(CodegenKernelSpec spec)
     {
         if (spec is null) throw new ArgumentNullException(nameof(spec));
-        var sources = new List<int>(spec.ProductInputs);
-        if (spec.PreBiasInput is { } preBias) sources.Add(preBias);
-        return sources.ToArray();
+        var prod = spec.ProductInputs;
+        int n = prod.Count;
+        bool hasPreBias = spec.PreBiasInput.HasValue;
+        var sources = new int[hasPreBias ? n + 1 : n];
+        for (int i = 0; i < n; i++) sources[i] = prod[i];
+        if (hasPreBias) sources[n] = spec.PreBiasInput.GetValueOrDefault();
+        return sources;
     }
 
     /// <summary>
@@ -130,12 +134,18 @@ public static class CodegenSplitReduction
     public static int[] CombineOperandSources(CodegenKernelSpec spec)
     {
         if (spec is null) throw new ArgumentNullException(nameof(spec));
-        var sources = new List<int>(4);
-        if (spec.BiasInput is { } bias) sources.Add(bias);
-        if (spec.ScaleInput is { } scale) sources.Add(scale);
-        if (spec.PostScaleInput is { } postScale) sources.Add(postScale);
-        if (spec.PostBiasInput is { } postBias) sources.Add(postBias);
-        return sources.ToArray();
+        int count = (spec.BiasInput.HasValue ? 1 : 0)
+            + (spec.ScaleInput.HasValue ? 1 : 0)
+            + (spec.PostScaleInput.HasValue ? 1 : 0)
+            + (spec.PostBiasInput.HasValue ? 1 : 0);
+        if (count == 0) return Array.Empty<int>();
+        var sources = new int[count];
+        int idx = 0;
+        if (spec.BiasInput is { } bias) sources[idx++] = bias;
+        if (spec.ScaleInput is { } scale) sources[idx++] = scale;
+        if (spec.PostScaleInput is { } postScale) sources[idx++] = postScale;
+        if (spec.PostBiasInput is { } postBias) sources[idx++] = postBias;
+        return sources;
     }
 
     /// <summary>Throws with the reason when a spec's reduction cannot be split.</summary>
@@ -328,8 +338,7 @@ public static class CodegenSplitReduction
     {
         if (spec is null) throw new ArgumentNullException(nameof(spec));
 
-        var chosen = new List<int>();
-        if (!IsSplittable(spec)) return chosen;
+        if (!IsSplittable(spec)) return Array.Empty<int>();
 
         // Four blocks per SM is the point past which latency is hidden; a kernel already
         // there does not need the extra launch or the temporary.
@@ -342,24 +351,34 @@ public static class CodegenSplitReduction
         long target = (long)multiprocessors * 4L;
         long unsplitThreads = spec.Output.ElementCount *
             (CodegenWarpReduction.IsEligible(spec) ? CodegenWarpReduction.Lanes : 1);
-        if ((unsplitThreads + blockThreads - 1) / blockThreads >= target) return chosen;
+        if ((unsplitThreads + blockThreads - 1) / blockThreads >= target) return Array.Empty<int>();
         long threads = spec.Output.ElementCount;
+
+        var specAxes = spec.Space.Axes;
+        var candidates = new List<int>(specAxes.Count);
+        foreach (int a in spec.Space.ReductionAxes) candidates.Add(a);
+        int redCount = candidates.Count;
+        if (redCount == 0) return Array.Empty<int>();
 
         // Largest extent first, ties broken by axis index. List.Sort is UNSTABLE, so
         // without the tie-break two axes of equal extent could order differently between
         // runs and emit different PTX for the same spec -- and emission determinism is
         // what makes the content-addressed cubin cache sound.
-        var candidates = new List<int>(spec.Space.ReductionAxes);
-        candidates.Sort((a, b) =>
+        if (redCount > 1)
         {
-            int byExtent = spec.Space.Axes[b].Extent.CompareTo(spec.Space.Axes[a].Extent);
-            return byExtent != 0 ? byExtent : a.CompareTo(b);
-        });
+            candidates.Sort((a, b) =>
+            {
+                int byExtent = specAxes[b].Extent.CompareTo(specAxes[a].Extent);
+                return byExtent != 0 ? byExtent : a.CompareTo(b);
+            });
+        }
 
-        foreach (int axis in candidates)
+        List<int>? chosen = null;
+        for (int i = 0; i < redCount; i++)
         {
             if ((threads + blockThreads - 1) / blockThreads >= target) break;
-            int extent = spec.Space.Axes[axis].Extent;
+            int axis = candidates[i];
+            int extent = specAxes[axis].Extent;
             if (extent <= 1) continue;
 
             // The combine pass reads the whole temporary, so promoting an axis adds
@@ -370,13 +389,13 @@ public static class CodegenSplitReduction
             // two axes already achieved.
             if (threads * extent > MaxPartialElements) continue;
 
-            chosen.Add(axis);
+            (chosen ??= new List<int>(redCount)).Add(axis);
             threads *= extent;
         }
 
         // Left in priority order, largest extent first, so a caller can measure prefixes.
         // Split sorts whatever it is given into ascending axis order for layout.
-        return chosen;
+        return chosen is not null ? (IReadOnlyList<int>)chosen : Array.Empty<int>();
     }
 
     /// <summary>
@@ -495,7 +514,8 @@ public static class CodegenSplitReduction
         // against PyTorch's 0.98 ms for the entire backward. Renumbering the chunk axis to
         // the front makes consecutive threads consecutive columns, in the partial's loads,
         // its stores and the combine's reads.
-        if (ChunkGoesOuter(spec))
+        bool splitFirst = ChunkGoesOuter(spec);
+        if (splitFirst)
         {
             int Outer(int a) => a == chunkAxis ? 0 : a + 1;
             var outerAxes = new CodegenAxis[partialAxes.Length];
@@ -521,7 +541,6 @@ public static class CodegenSplitReduction
             partialShape = outerShape;
             partialMap = outerMap;
         }
-        bool splitFirst = ChunkGoesOuter(spec);
 
         var partial = new CodegenKernelSpec(
             spec.Name + "_partial", partialSpace, partialInputs,
@@ -726,59 +745,69 @@ public static class CodegenSplitReduction
             combineInMap[d] = CodegenAffineExpr.Axis(
                 !splitFirst ? d : d < splitExtents.Length ? rank + d : d - splitExtents.Length);
 
-        var combineInputs = new List<CodegenTensorBinding>
-        {
-            new(0, "partial", (int[])partialShape.Clone(), combineInMap),
-        };
-
-        // The epilogue moves here. Its operands were indexed against the ORIGINAL axes,
-        // and the combine has its own, so their maps have to be rewritten rather than
-        // reused -- a bias that kept the original numbering would read a different axis
-        // and still emit.
-        var originalToCombine = new Dictionary<int, int>();
-        for (int d = 0; d < rank; d++)
-        {
-            var expr = spec.Output.Map[d];
-            if (expr.Terms.Count == 1 && expr.Terms[0].Coefficient == 1 &&
-                expr.Constant == 0 && expr.Divisor == 1)
-                originalToCombine[expr.Terms[0].Axis] = d;
-        }
+        int epilogueCount = (spec.BiasInput.HasValue ? 1 : 0)
+            + (spec.ScaleInput.HasValue ? 1 : 0)
+            + (spec.PostScaleInput.HasValue ? 1 : 0)
+            + (spec.PostBiasInput.HasValue ? 1 : 0);
+        var combineInputs = new CodegenTensorBinding[1 + epilogueCount];
+        combineInputs[0] = new CodegenTensorBinding(0, "partial", (int[])partialShape.Clone(), combineInMap);
 
         int? combineBias = null, combineScale = null;
-        if (spec.BiasInput.HasValue)
-        {
-            combineBias = combineInputs.Count;
-            combineInputs.Add(Rebind(spec.Inputs[spec.BiasInput.Value],
-                combineInputs.Count, originalToCombine, "bias"));
-        }
-        if (spec.ScaleInput.HasValue)
-        {
-            combineScale = combineInputs.Count;
-            combineInputs.Add(Rebind(spec.Inputs[spec.ScaleInput.Value],
-                combineInputs.Count, originalToCombine, "scale"));
-        }
         int? combinePostScale = null, combinePostBias = null;
-        if (spec.PostScaleInput.HasValue)
+
+        if (epilogueCount > 0)
         {
-            combinePostScale = combineInputs.Count;
-            combineInputs.Add(Rebind(spec.Inputs[spec.PostScaleInput.Value],
-                combineInputs.Count, originalToCombine, "post-scale"));
-        }
-        if (spec.PostBiasInput.HasValue)
-        {
-            combinePostBias = combineInputs.Count;
-            combineInputs.Add(Rebind(spec.Inputs[spec.PostBiasInput.Value],
-                combineInputs.Count, originalToCombine, "post-bias"));
+            // The epilogue moves here. Its operands were indexed against the ORIGINAL axes,
+            // and the combine has its own, so their maps have to be rewritten rather than
+            // reused -- a bias that kept the original numbering would read a different axis
+            // and still emit.
+            var originalToCombine = new Dictionary<int, int>(rank);
+            for (int d = 0; d < rank; d++)
+            {
+                var expr = spec.Output.Map[d];
+                if (expr.Terms.Count == 1 && expr.Terms[0].Coefficient == 1 &&
+                    expr.Constant == 0 && expr.Divisor == 1)
+                    originalToCombine[expr.Terms[0].Axis] = d;
+            }
+
+            int nextIdx = 1;
+            if (spec.BiasInput.HasValue)
+            {
+                combineBias = nextIdx;
+                combineInputs[nextIdx] = Rebind(spec.Inputs[spec.BiasInput.Value],
+                    nextIdx, originalToCombine, "bias");
+                nextIdx++;
+            }
+            if (spec.ScaleInput.HasValue)
+            {
+                combineScale = nextIdx;
+                combineInputs[nextIdx] = Rebind(spec.Inputs[spec.ScaleInput.Value],
+                    nextIdx, originalToCombine, "scale");
+                nextIdx++;
+            }
+            if (spec.PostScaleInput.HasValue)
+            {
+                combinePostScale = nextIdx;
+                combineInputs[nextIdx] = Rebind(spec.Inputs[spec.PostScaleInput.Value],
+                    nextIdx, originalToCombine, "post-scale");
+                nextIdx++;
+            }
+            if (spec.PostBiasInput.HasValue)
+            {
+                combinePostBias = nextIdx;
+                combineInputs[nextIdx] = Rebind(spec.Inputs[spec.PostBiasInput.Value],
+                    nextIdx, originalToCombine, "post-bias");
+            }
         }
 
         var combineOutMap = new CodegenAffineExpr[rank];
         for (int d = 0; d < rank; d++) combineOutMap[d] = CodegenAffineExpr.Axis(d);
         var combineOutput = new CodegenTensorBinding(
-            combineInputs.Count, spec.Output.Name, ToArray(spec.Output.Shape),
+            combineInputs.Length, spec.Output.Name, ToArray(spec.Output.Shape),
             combineOutMap, isOutput: true);
 
         return new CodegenKernelSpec(
-            spec.Name + "_combine", combineSpace, combineInputs.ToArray(), combineOutput,
+            spec.Name + "_combine", combineSpace, combineInputs, combineOutput,
             // THE COMBINE APPLIES THE SAME OPERATION AS THE PARTIAL. Summing the partials of a
             // maximum would return their total instead of the largest -- a number of roughly
             // the right magnitude, which is exactly the kind of wrong that survives review.

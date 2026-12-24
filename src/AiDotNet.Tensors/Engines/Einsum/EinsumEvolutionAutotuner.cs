@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Linq;
+using System.Text;
 using AiDotNet.Evolution;
 using AiDotNet.Tensors.Helpers.Autotune;
 
@@ -260,35 +260,72 @@ public static class EinsumEvolutionAutotuner
         public string Serialize(EinsumContractionOrder genome)
         {
             Validate(genome);
-            return string.Join(";", genome.Pairs.Select(pair =>
-                pair.LeftIndex.ToString(CultureInfo.InvariantCulture) + ":" +
-                pair.RightIndex.ToString(CultureInfo.InvariantCulture)));
+            var pairs = genome.Pairs;
+            int count = pairs.Count;
+            if (count == 0) return string.Empty;
+            var sb = new StringBuilder(count * 6);
+            for (int i = 0; i < count; i++)
+            {
+                if (i > 0) sb.Append(';');
+                sb.Append(pairs[i].LeftIndex);
+                sb.Append(':');
+                sb.Append(pairs[i].RightIndex);
+            }
+            return sb.ToString();
         }
 
         public EinsumContractionOrder Deserialize(string payload)
         {
             if (payload is null) throw new ArgumentNullException(nameof(payload));
-            if (payload.Length == 0)
+            int len = payload.Length;
+            if (len == 0)
             {
                 var empty = new EinsumContractionOrder(Array.Empty<EinsumContractionPair>());
                 Validate(empty);
                 return empty;
             }
 
-            string[] values = payload.Split(';');
-            var pairs = new EinsumContractionPair[values.Length];
-            for (int i = 0; i < values.Length; i++)
+            // Count ';' delimiters once so we allocate only the final EinsumContractionPair[].
+            int pairCount = 1;
+            for (int i = 0; i < len; i++)
             {
-                string[] indices = values[i].Split(':');
-                if (indices.Length != 2 ||
-                    !int.TryParse(indices[0], NumberStyles.None, CultureInfo.InvariantCulture, out int left) ||
-                    !int.TryParse(indices[1], NumberStyles.None, CultureInfo.InvariantCulture, out int right))
+                if (payload[i] == ';') pairCount++;
+            }
+
+            var pairs = new EinsumContractionPair[pairCount];
+            int pos = 0;
+            for (int p = 0; p < pairCount; p++)
+            {
+                int semi = payload.IndexOf(';', pos);
+                int end = semi < 0 ? len : semi;
+                int colon = payload.IndexOf(':', pos, end - pos);
+                if (colon <= pos || colon + 1 >= end || payload.IndexOf(':', colon + 1, end - (colon + 1)) >= 0)
                     throw new InvalidDataException("The einsum contraction genome is malformed.");
-                pairs[i] = new EinsumContractionPair(left, right);
+                if (!TryParseNonNegativeInt(payload, pos, colon, out int left) ||
+                    !TryParseNonNegativeInt(payload, colon + 1, end, out int right))
+                    throw new InvalidDataException("The einsum contraction genome is malformed.");
+                pairs[p] = new EinsumContractionPair(left, right);
+                pos = end + 1;
             }
             var order = new EinsumContractionOrder(pairs);
             Validate(order);
             return order;
+        }
+
+        private static bool TryParseNonNegativeInt(string s, int start, int end, out int value)
+        {
+            value = 0;
+            if (start >= end) return false;
+            long acc = 0;
+            for (int i = start; i < end; i++)
+            {
+                int d = s[i] - '0';
+                if ((uint)d > 9u) return false;
+                acc = acc * 10 + d;
+                if (acc > int.MaxValue) return false;
+            }
+            value = (int)acc;
+            return true;
         }
 
         private void Validate(EinsumContractionOrder order)
@@ -327,8 +364,9 @@ public static class EinsumEvolutionAutotuner
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            EinsumContractionPair[] pairs =
-                context.Parent.Candidate.CanonicalGenome.Genome.Pairs.ToArray();
+            var parentPairs = context.Parent.Candidate.CanonicalGenome.Genome.Pairs;
+            var pairs = new EinsumContractionPair[parentPairs.Count];
+            for (int i = 0; i < pairs.Length; i++) pairs[i] = parentPairs[i];
 
             if (context.Inspirations.Count != 0 && context.Random.NextInt(2) == 0)
             {

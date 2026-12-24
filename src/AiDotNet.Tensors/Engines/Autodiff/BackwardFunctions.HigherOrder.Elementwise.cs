@@ -27,6 +27,23 @@ internal static partial class BackwardFunctions<T>
     /// <summary>A constant 1/0 mask of where <paramref name="predicate"/> holds for each element of <paramref name="x"/>.</summary>
     internal static Tensor<T> HostMask(Tensor<T> x, Func<double, bool> predicate)
     {
+        if (x.IsContiguous)
+        {
+            if (typeof(T) == typeof(float))
+            {
+                var src = ((Tensor<float>)(object)x).AsSpan();
+                var dstArr = new float[src.Length];
+                for (int i = 0; i < src.Length; i++) dstArr[i] = predicate(src[i]) ? 1f : 0f;
+                return (Tensor<T>)(object)new Tensor<float>(dstArr, (int[])x._shape.Clone());
+            }
+            if (typeof(T) == typeof(double))
+            {
+                var src = ((Tensor<double>)(object)x).AsSpan();
+                var dstArr = new double[src.Length];
+                for (int i = 0; i < src.Length; i++) dstArr[i] = predicate(src[i]) ? 1.0 : 0.0;
+                return (Tensor<T>)(object)new Tensor<double>(dstArr, (int[])x._shape.Clone());
+            }
+        }
         var values = RoIAlignPlan.ToDoubles(x);
         var mask = new double[values.Length];
         for (int i = 0; i < values.Length; i++) mask[i] = predicate(values[i]) ? 1.0 : 0.0;
@@ -36,6 +53,25 @@ internal static partial class BackwardFunctions<T>
     /// <summary>A constant 1/0 mask of where <paramref name="predicate"/> holds for each pair of equal-shaped elements.</summary>
     internal static Tensor<T> HostMask(Tensor<T> a, Tensor<T> b, Func<double, double, bool> predicate)
     {
+        if (a.IsContiguous && b.IsContiguous)
+        {
+            if (typeof(T) == typeof(float))
+            {
+                var sa = ((Tensor<float>)(object)a).AsSpan();
+                var sb = ((Tensor<float>)(object)b).AsSpan();
+                var dstArr = new float[sa.Length];
+                for (int i = 0; i < sa.Length; i++) dstArr[i] = predicate(sa[i], sb[i]) ? 1f : 0f;
+                return (Tensor<T>)(object)new Tensor<float>(dstArr, (int[])a._shape.Clone());
+            }
+            if (typeof(T) == typeof(double))
+            {
+                var sa = ((Tensor<double>)(object)a).AsSpan();
+                var sb = ((Tensor<double>)(object)b).AsSpan();
+                var dstArr = new double[sa.Length];
+                for (int i = 0; i < sa.Length; i++) dstArr[i] = predicate(sa[i], sb[i]) ? 1.0 : 0.0;
+                return (Tensor<T>)(object)new Tensor<double>(dstArr, (int[])a._shape.Clone());
+            }
+        }
         var av = RoIAlignPlan.ToDoubles(a);
         var bv = RoIAlignPlan.ToDoubles(b);
         var mask = new double[av.Length];
@@ -46,6 +82,23 @@ internal static partial class BackwardFunctions<T>
     /// <summary>A constant tensor of <paramref name="map"/> applied to each element of <paramref name="x"/>.</summary>
     internal static Tensor<T> HostMap(Tensor<T> x, Func<double, double> map)
     {
+        if (x.IsContiguous)
+        {
+            if (typeof(T) == typeof(float))
+            {
+                var src = ((Tensor<float>)(object)x).AsSpan();
+                var dstArr = new float[src.Length];
+                for (int i = 0; i < src.Length; i++) dstArr[i] = (float)map(src[i]);
+                return (Tensor<T>)(object)new Tensor<float>(dstArr, (int[])x._shape.Clone());
+            }
+            if (typeof(T) == typeof(double))
+            {
+                var src = ((Tensor<double>)(object)x).AsSpan();
+                var dstArr = new double[src.Length];
+                for (int i = 0; i < src.Length; i++) dstArr[i] = map(src[i]);
+                return (Tensor<T>)(object)new Tensor<double>(dstArr, (int[])x._shape.Clone());
+            }
+        }
         var values = RoIAlignPlan.ToDoubles(x);
         var result = new double[values.Length];
         for (int i = 0; i < values.Length; i++) result[i] = map(values[i]);
@@ -55,6 +108,25 @@ internal static partial class BackwardFunctions<T>
     /// <summary>A constant tensor of <paramref name="map"/> applied to each pair of equal-shaped elements.</summary>
     internal static Tensor<T> HostMap(Tensor<T> a, Tensor<T> b, Func<double, double, double> map)
     {
+        if (a.IsContiguous && b.IsContiguous)
+        {
+            if (typeof(T) == typeof(float))
+            {
+                var sa = ((Tensor<float>)(object)a).AsSpan();
+                var sb = ((Tensor<float>)(object)b).AsSpan();
+                var dstArr = new float[sa.Length];
+                for (int i = 0; i < sa.Length; i++) dstArr[i] = (float)map(sa[i], sb[i]);
+                return (Tensor<T>)(object)new Tensor<float>(dstArr, (int[])a._shape.Clone());
+            }
+            if (typeof(T) == typeof(double))
+            {
+                var sa = ((Tensor<double>)(object)a).AsSpan();
+                var sb = ((Tensor<double>)(object)b).AsSpan();
+                var dstArr = new double[sa.Length];
+                for (int i = 0; i < sa.Length; i++) dstArr[i] = map(sa[i], sb[i]);
+                return (Tensor<T>)(object)new Tensor<double>(dstArr, (int[])a._shape.Clone());
+            }
+        }
         var av = RoIAlignPlan.ToDoubles(a);
         var bv = RoIAlignPlan.ToDoubles(b);
         var result = new double[av.Length];
@@ -95,6 +167,18 @@ internal static partial class BackwardFunctions<T>
         var lows = min is null ? null : RoIAlignPlan.ToDoubles(min);
         var highs = max is null ? null : RoIAlignPlan.ToDoubles(max);
         var selection = new[] { new double[values.Length], new double[values.Length], new double[values.Length] };
+        if (minStrides is null && maxStrides is null)
+        {
+            for (int i = 0; i < values.Length; i++)
+            {
+                double v = values[i];
+                int target = 0;
+                if (lows is not null && v < lows[i]) { v = lows[i]; target = 1; }
+                if (highs is not null && v > highs[i]) target = 2;
+                selection[target][i] = 1;
+            }
+            return selection;
+        }
         var at = new int[shape.Length];
         for (int i = 0; i < values.Length; i++)
         {

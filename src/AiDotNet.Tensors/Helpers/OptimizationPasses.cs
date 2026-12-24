@@ -134,37 +134,31 @@ public static class OptimizationPasses
 
         // Build dependency graph: which nodes must come before which
         var dependsOn = new HashSet<int>[count];
-        var dependedBy = new List<int>[count];
+        var dependedBy = new List<int>?[count];
+        var inDegree = new int[count];
+        var ready = new List<int>(count);
         for (int i = 0; i < count; i++)
         {
-            dependsOn[i] = new HashSet<int>(nodes[i].InputIds);
-            dependedBy[i] = new List<int>();
-        }
+            var depSet = new HashSet<int>(nodes[i].InputIds);
+            dependsOn[i] = depSet;
+            int deg = depSet.Count;
+            inDegree[i] = deg;
+            if (deg == 0)
+                ready.Add(i);
 
-        for (int i = 0; i < count; i++)
-        {
-            // Deduplicate to prevent double-counting when InputIds has repeats
-            foreach (int dep in new HashSet<int>(nodes[i].InputIds))
+            foreach (int dep in depSet)
             {
                 if (dep >= 0 && dep < count)
-                    dependedBy[dep].Add(i);
+                    (dependedBy[dep] ??= new List<int>()).Add(i);
             }
         }
 
         // Topological sort with locality heuristic:
         // When multiple nodes are ready (all deps satisfied), pick the one
         // that shares the most inputs with the most recently scheduled node
-        var order = new List<int>(count);
-        var ready = new List<int>();
+        var order = new int[count];
+        int orderPos = 0;
         var scheduled = new bool[count];
-        var inDegree = new int[count];
-
-        for (int i = 0; i < count; i++)
-        {
-            inDegree[i] = dependsOn[i].Count;
-            if (inDegree[i] == 0)
-                ready.Add(i);
-        }
 
         int lastScheduled = -1;
 
@@ -176,18 +170,19 @@ public static class OptimizationPasses
 
             if (lastScheduled >= 0)
             {
-                var lastInputs = new HashSet<int>(nodes[lastScheduled].InputIds);
+                var lastInputs = dependsOn[lastScheduled];
                 for (int r = 0; r < ready.Count; r++)
                 {
                     int nodeId = ready[r];
+                    var nodeInputs = nodes[nodeId].InputIds;
                     // Score: number of shared inputs with last scheduled node
                     int score = 0;
-                    foreach (int inp in nodes[nodeId].InputIds)
+                    for (int k = 0; k < nodeInputs.Length; k++)
                     {
-                        if (lastInputs.Contains(inp)) score++;
+                        if (lastInputs.Contains(nodeInputs[k])) score++;
                     }
                     // Also boost nodes that consume the output of lastScheduled
-                    if (nodes[nodeId].InputIds.Contains(lastScheduled)) score += 2;
+                    if (dependsOn[nodeId].Contains(lastScheduled)) score += 2;
 
                     if (score > bestScore)
                     {
@@ -199,19 +194,28 @@ public static class OptimizationPasses
 
             int chosen = ready[bestIdx];
             ready.RemoveAt(bestIdx);
-            order.Add(chosen);
+            order[orderPos++] = chosen;
             scheduled[chosen] = true;
             lastScheduled = chosen;
 
             // Update in-degree for dependents
-            foreach (int dependent in dependedBy[chosen])
+            var dependents = dependedBy[chosen];
+            if (dependents is not null)
             {
-                inDegree[dependent]--;
-                if (inDegree[dependent] == 0 && !scheduled[dependent])
-                    ready.Add(dependent);
+                for (int d = 0; d < dependents.Count; d++)
+                {
+                    int dependent = dependents[d];
+                    inDegree[dependent]--;
+                    if (inDegree[dependent] == 0 && !scheduled[dependent])
+                        ready.Add(dependent);
+                }
             }
         }
 
-        return order.ToArray();
+        if (orderPos == count)
+            return order;
+        var trimmed = new int[orderPos];
+        Array.Copy(order, trimmed, orderPos);
+        return trimmed;
     }
 }

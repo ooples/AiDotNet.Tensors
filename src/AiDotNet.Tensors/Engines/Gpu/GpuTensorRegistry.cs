@@ -260,23 +260,30 @@ public sealed class GpuTensorRegistry : IDisposable
         // 4. Gradient tensors (only during training)
         // Never evict: Weights, Biases, Input, Output, AttentionCache
 
-        var neverEvict = new HashSet<GpuTensorRole>
+        var candidates = new List<TensorEntry>(_tensors.Count);
+        foreach (var e in _tensors.Values)
         {
-            GpuTensorRole.Weight,
-            GpuTensorRole.Bias,
-            GpuTensorRole.Input,
-            GpuTensorRole.Output,
-            GpuTensorRole.AttentionCache
-        };
-
-        var candidates = _tensors.Values
-            .Where(e => !neverEvict.Contains(e.Role))
-            .OrderBy(GetEvictionPriority)
-            .ThenBy(e => e.LastAccessTime)
-            .ToList();
+            if (IsEvictableRole(e.Role))
+                candidates.Add(e);
+        }
+        candidates.Sort(static (a, b) =>
+        {
+            int cmp = GetEvictionPriority(a).CompareTo(GetEvictionPriority(b));
+            return cmp != 0 ? cmp : a.LastAccessTime.CompareTo(b.LastAccessTime);
+        });
 
         return candidates;
     }
+
+    private static bool IsEvictableRole(GpuTensorRole role) => role switch
+    {
+        GpuTensorRole.Weight => false,
+        GpuTensorRole.Bias => false,
+        GpuTensorRole.Input => false,
+        GpuTensorRole.Output => false,
+        GpuTensorRole.AttentionCache => false,
+        _ => true
+    };
 
     private static int GetEvictionPriority(TensorEntry entry)
     {

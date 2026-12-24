@@ -214,17 +214,17 @@ internal static class BlockSizeSweep
                 m, n, k);
 
             Span<double> samples = stackalloc double[Runs];
-            var sw = new Stopwatch();
+            double ticksToMs = 1000.0 / Stopwatch.Frequency;
             for (int r = 0; r < Runs; r++)
             {
-                sw.Restart();
+                long start = Stopwatch.GetTimestamp();
                 BlasManagedLib.Gemm<T>(
                     new ReadOnlySpan<T>(a, 0, aLen), lda, transA,
                     new ReadOnlySpan<T>(b, 0, bLen), ldb, transB,
                     new Span<T>(c, 0, cLen), ldc,
                     m, n, k);
-                sw.Stop();
-                samples[r] = sw.Elapsed.TotalMilliseconds;
+                long elapsed = Stopwatch.GetTimestamp() - start;
+                samples[r] = elapsed * ticksToMs;
             }
             return Median(samples);
         }
@@ -258,27 +258,38 @@ internal static class BlockSizeSweep
     /// </summary>
     private static List<(int Mc, int Nc, int Kc)> GenerateCandidates(int m, int n, int k, int mr, int nr)
     {
-        int[] ncCandidates = { 256, 512, 1024, Math.Min(n, 2048) };
+        Span<int> ncCandidates = stackalloc int[] { 256, 512, 1024, Math.Min(n, 2048) };
 
         var seen = new HashSet<(int, int, int)>();
-        var list = new List<(int Mc, int Nc, int Kc)>();
+        var list = new List<(int Mc, int Nc, int Kc)>(16);
 
-        void Add(int mc, int nc, int kc)
+        for (int mi = 0; mi < McCandidates.Length; mi++)
         {
-            var clamped = AutotuneDispatcher.ClampBlocking(mc, nc, kc, m, n, k, mr, nr);
-            if (clamped.Mc > 0 && clamped.Nc > 0 && clamped.Kc > 0 && seen.Add(clamped))
-                list.Add(clamped);
+            int mc = McCandidates[mi];
+            for (int ni = 0; ni < ncCandidates.Length; ni++)
+            {
+                int nc = ncCandidates[ni];
+                for (int ki = 0; ki < KcCandidates.Length; ki++)
+                {
+                    AddCandidate(seen, list, mc, nc, KcCandidates[ki], m, n, k, mr, nr);
+                }
+            }
         }
 
-        foreach (int mc in McCandidates)
-            foreach (int nc in ncCandidates)
-                foreach (int kc in KcCandidates)
-                    Add(mc, nc, kc);
-
         // Safety net: the BLIS-style heuristic default must always be in the set.
-        Add(128, 512, 256);
+        AddCandidate(seen, list, 128, 512, 256, m, n, k, mr, nr);
 
         return list;
+    }
+
+    private static void AddCandidate(
+        HashSet<(int, int, int)> seen,
+        List<(int Mc, int Nc, int Kc)> list,
+        int mc, int nc, int kc, int m, int n, int k, int mr, int nr)
+    {
+        var clamped = AutotuneDispatcher.ClampBlocking(mc, nc, kc, m, n, k, mr, nr);
+        if (clamped.Mc > 0 && clamped.Nc > 0 && clamped.Kc > 0 && seen.Add(clamped))
+            list.Add(clamped);
     }
 
     /// <summary>
@@ -289,16 +300,34 @@ internal static class BlockSizeSweep
     [MethodImpl(Hot)]
     private static void FillRandom<T>(Span<T> span) where T : unmanaged
     {
-        var rng = new Random(42);
+        uint state = 0x2A5E3B1Du;
         if (typeof(T) == typeof(float))
         {
+            const float Scale = 2f / 16777216f;
             var f = MemoryMarshal.Cast<T, float>(span);
-            for (int i = 0; i < f.Length; i++) f[i] = (float)(rng.NextDouble() * 2 - 1);
+            for (int i = 0; i < f.Length; i++)
+            {
+                uint x = state;
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                state = x;
+                f[i] = (x >> 8) * Scale - 1f;
+            }
         }
         else if (typeof(T) == typeof(double))
         {
+            const double Scale = 2.0 / 16777216.0;
             var d = MemoryMarshal.Cast<T, double>(span);
-            for (int i = 0; i < d.Length; i++) d[i] = rng.NextDouble() * 2 - 1;
+            for (int i = 0; i < d.Length; i++)
+            {
+                uint x = state;
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                state = x;
+                d[i] = (x >> 8) * Scale - 1.0;
+            }
         }
         else
         {

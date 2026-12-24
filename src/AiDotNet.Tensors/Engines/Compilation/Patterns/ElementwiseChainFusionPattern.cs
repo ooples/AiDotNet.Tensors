@@ -147,6 +147,24 @@ internal sealed class ElementwiseChainFusionPattern : IFusionPattern
         return true;
     }
 
+    [ThreadStatic] private static float[][]? s_outScratch;
+    [ThreadStatic] private static float[][]? s_inScratch1;
+    [ThreadStatic] private static float[][]? s_inScratch2;
+    [ThreadStatic] private static float[][]? s_inScratch3;
+    [ThreadStatic] private static float[][]? s_inScratch4;
+
+    private static float[][] GetInScratch(int length)
+    {
+        switch (length)
+        {
+            case 1: return s_inScratch1 ??= new float[1][];
+            case 2: return s_inScratch2 ??= new float[2][];
+            case 3: return s_inScratch3 ??= new float[3][];
+            case 4: return s_inScratch4 ??= new float[4][];
+            default: return new float[length][];
+        }
+    }
+
     internal static bool TryExecuteCpuCodegenKernel(
         CodegenKernel kernel,
         Tensor<float>[] inputs,
@@ -156,16 +174,29 @@ internal sealed class ElementwiseChainFusionPattern : IFusionPattern
         if (outArr is null || outOffset != 0)
             return false;
 
-        var inArrays = new float[inputs.Length][];
+        var inArrays = GetInScratch(inputs.Length);
         for (int i = 0; i < inputs.Length; i++)
         {
             var arr = inputs[i].GetCpuBackingForStridedRead(out int inOffset);
             if (arr is null || inOffset != 0 || !inputs[i].IsContiguous)
+            {
+                Array.Clear(inArrays, 0, i);
                 return false;
+            }
             inArrays[i] = arr;
         }
 
-        kernel.Execute(inArrays, new[] { outArr });
+        var outArrays = s_outScratch ??= new float[1][];
+        outArrays[0] = outArr;
+        try
+        {
+            kernel.Execute(inArrays, outArrays);
+        }
+        finally
+        {
+            Array.Clear(inArrays, 0, inputs.Length);
+            outArrays[0] = Array.Empty<float>();
+        }
         output.IncrementVersion();
         return true;
     }

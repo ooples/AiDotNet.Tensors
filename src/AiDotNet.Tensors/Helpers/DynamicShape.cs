@@ -29,6 +29,7 @@ namespace AiDotNet.Tensors.Helpers;
 public sealed class DynamicShape
 {
     private readonly DynamicDim[] _dims;
+    private readonly bool _hasSymbolicDims;
 
     /// <summary>Number of dimensions.</summary>
     public int Rank => _dims.Length;
@@ -37,19 +38,24 @@ public sealed class DynamicShape
     public DynamicDim this[int index] => _dims[index];
 
     /// <summary>Whether this shape contains any symbolic dimensions.</summary>
-    public bool HasSymbolicDims
-    {
-        get
-        {
-            for (int i = 0; i < _dims.Length; i++)
-                if (_dims[i].IsSymbolic) return true;
-            return false;
-        }
-    }
+    public bool HasSymbolicDims => _hasSymbolicDims;
 
     public DynamicShape(params DynamicDim[] dims)
+        : this((DynamicDim[])dims.Clone(), hasSymbolicDims: ComputeHasSymbolic(dims))
     {
-        _dims = (DynamicDim[])dims.Clone();
+    }
+
+    private DynamicShape(DynamicDim[] dims, bool hasSymbolicDims)
+    {
+        _dims = dims;
+        _hasSymbolicDims = hasSymbolicDims;
+    }
+
+    private static bool ComputeHasSymbolic(DynamicDim[] dims)
+    {
+        for (int i = 0; i < dims.Length; i++)
+            if (dims[i].IsSymbolic) return true;
+        return false;
     }
 
     /// <summary>
@@ -60,7 +66,7 @@ public sealed class DynamicShape
         var dims = new DynamicDim[shape.Length];
         for (int i = 0; i < shape.Length; i++)
             dims[i] = DynamicDim.Fixed(shape[i]);
-        return new DynamicShape(dims);
+        return new DynamicShape(dims, hasSymbolicDims: false);
     }
 
     /// <summary>
@@ -115,10 +121,23 @@ public sealed class DynamicShape
     /// </summary>
     public int ComputeSize(IReadOnlyDictionary<string, int> bindings)
     {
-        var resolved = Resolve(bindings);
         int size = 1;
-        foreach (int dim in resolved)
+        var dims = _dims;
+        for (int i = 0; i < dims.Length; i++)
+        {
+            int dim;
+            if (dims[i].IsSymbolic)
+            {
+                if (bindings == null || !bindings.TryGetValue(dims[i].Name, out dim))
+                    throw new InvalidOperationException(
+                        $"Symbolic dimension '{dims[i].Name}' at index {i} has no binding.");
+            }
+            else
+            {
+                dim = dims[i].Value;
+            }
             size = checked(size * dim);
+        }
         return size;
     }
 
@@ -136,7 +155,21 @@ public sealed class DynamicShape
 
     public override string ToString()
     {
-        return "[" + string.Join(", ", _dims.Select(d => d.ToString())) + "]";
+        var dims = _dims;
+        if (dims.Length == 0)
+            return "[]";
+        var sb = new System.Text.StringBuilder(dims.Length * 6 + 2);
+        sb.Append('[');
+        for (int i = 0; i < dims.Length; i++)
+        {
+            if (i > 0) sb.Append(", ");
+            if (dims[i].IsSymbolic)
+                sb.Append(dims[i].Name);
+            else
+                sb.Append(dims[i].Value);
+        }
+        sb.Append(']');
+        return sb.ToString();
     }
 }
 

@@ -48,7 +48,7 @@ internal static class BackwardTiming
         long totalTicks = 0;
         int totalCalls = 0;
         foreach (var kv in _aggregator) { totalTicks += kv.Value.ticks; totalCalls += kv.Value.calls; }
-        var sorted = new List<(string op, long ticks, int calls)>();
+        var sorted = new List<(string op, long ticks, int calls)>(_aggregator.Count);
         foreach (var kv in _aggregator) sorted.Add((kv.Key, kv.Value.ticks, kv.Value.calls));
         sorted.Sort((a, b) => b.ticks.CompareTo(a.ticks));
         foreach (var (op, ticks, calls) in sorted)
@@ -73,7 +73,7 @@ internal static class BackwardTiming
         long totalTicks = 0;
         foreach (var kv in _aggregator) totalTicks += kv.Value.ticks;
         writer("function,calls,total_ticks,total_ms,pct_of_total");
-        var sorted = new List<(string op, long ticks, int calls)>();
+        var sorted = new List<(string op, long ticks, int calls)>(_aggregator.Count);
         foreach (var kv in _aggregator) sorted.Add((kv.Key, kv.Value.ticks, kv.Value.calls));
         sorted.Sort((a, b) => b.ticks.CompareTo(a.ticks));
         double freqMs = 1000.0 / Stopwatch.Frequency;
@@ -146,12 +146,8 @@ internal sealed class CompiledDelegateChain<T>
     /// </summary>
     internal void Clear()
     {
-        for (int i = 0; i < _count; i++)
-        {
-            // `default(BackwardStep<T>)` zeroes all four fields:
-            // Output, Inputs, Backward, SavedState.
-            _steps[i] = default;
-        }
+        if (_count > 0)
+            Array.Clear(_steps, 0, _count);
         _storageReleasePlan = null;
     }
 
@@ -202,8 +198,7 @@ internal sealed class CompiledDelegateChain<T>
         {
             var numOps = Helpers.MathHelper.GetNumericOperations<T>();
             var onesData = new T[loss.Length];
-            var one = numOps.One;
-            for (int j = 0; j < onesData.Length; j++) onesData[j] = one;
+            onesData.AsSpan().Fill(numOps.One);
             seedGrad = new Tensor<T>(onesData, loss._shape);
         }
         grads[loss] = seedGrad;
@@ -223,8 +218,8 @@ internal sealed class CompiledDelegateChain<T>
             engine, _storageReleasePlan, _steps, _count, loss, sources, retainedTensors);
         // Every gradient key a step writes, so its step scope keeps each one: an opaque backward (a checkpoint segment)
         // writes the gradients of leaves that are not among the step's inputs, and releasing those left freed device
-        // buffers in grads.
-        var stepWrites = new List<Tensor<T>>();
+        // buffers in grads. Only allocate on GPU release paths; CPU backward never opens a stepScope.
+        List<Tensor<T>>? stepWrites = gpuRelease is not null ? new List<Tensor<T>>() : null;
         try
         {
             // Inside the try, so End runs (and the thread's recycler guard and arena issue log close) if this throws.
@@ -259,7 +254,7 @@ internal sealed class CompiledDelegateChain<T>
                 // ordered, as PyTorch's refcount frees them, instead of leaving them to the GC.
                 var stepScope = gpuRelease?.BeginStepScope();
                 List<Tensor<T>>? outerWrites = null;
-                if (stepScope is not null)
+                if (stepScope is not null && stepWrites is not null)
                 {
                     stepWrites.Clear();
                     outerWrites = DifferentiableOps.BackwardStepGradientWrites<T>.Swap(stepWrites);
@@ -277,15 +272,21 @@ internal sealed class CompiledDelegateChain<T>
                         if (step.Backward.Method.DeclaringType != typeof(BackwardFunctions<T>))
                             foreach (var published in grads.Values)
                                 if (published is not null) stepScope.Keep(published);
-                        foreach (var input in step.Inputs)
+                        for (int k = 0; k < step.Inputs.Length; k++)
+                        {
+                            var input = step.Inputs[k];
                             if (input is not null && grads.TryGetValue(input, out var inputGrad) && inputGrad is not null)
                                 stepScope.Keep(inputGrad);
+                        }
                         // This step's list comes back from the swap: a nested walk restores the one it found before returning.
-                        var written = DifferentiableOps.BackwardStepGradientWrites<T>.Swap(outerWrites) ?? stepWrites;
-                        foreach (var key in written)
-                            if (grads.TryGetValue(key, out var writtenGrad) && writtenGrad is not null)
-                                stepScope.Keep(writtenGrad);
-                        stepWrites.Clear();
+                        if (stepWrites is not null)
+                        {
+                            var written = DifferentiableOps.BackwardStepGradientWrites<T>.Swap(outerWrites) ?? stepWrites;
+                            for (int k = 0; k < written.Count; k++)
+                                if (grads.TryGetValue(written[k], out var writtenGrad) && writtenGrad is not null)
+                                    stepScope.Keep(writtenGrad);
+                            stepWrites.Clear();
+                        }
                         stepScope.Dispose();
                     }
                 }
@@ -307,11 +308,15 @@ internal sealed class CompiledDelegateChain<T>
 
         if (sources is not null)
         {
+            int sourceCount = sources.Count;
             var filtered = new Dictionary<Tensor<T>, Tensor<T>>(
-                sources.Count, ReferenceEqualityComparer<Tensor<T>>.Instance);
-            foreach (var source in sources)
+                sourceCount, ReferenceEqualityComparer<Tensor<T>>.Instance);
+            for (int i = 0; i < sourceCount; i++)
+            {
+                var source = sources[i];
                 if (grads.TryGetValue(source, out var grad))
                     filtered[source] = grad;
+            }
             DroppedGradients<T>.Stash(grads, filtered);
             return filtered;
         }
@@ -348,7 +353,8 @@ internal sealed class DeviceGradientReleaser<T>
     {
         _kept = new HashSet<object>(protectedStorages, ReferenceEqualityComparer<object>.Instance);
         _keepKeys.Add(loss);
-        foreach (var source in sources) if (source is not null) _keepKeys.Add(source);
+        for (int i = 0; i < sources.Count; i++)
+            if (sources[i] is { } source) _keepKeys.Add(source);
         if (retained is not null) foreach (var tensor in retained) _keepKeys.Add(tensor);
         var seen = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
         for (int i = 0; i < count; i++)
@@ -377,7 +383,8 @@ internal sealed class DeviceGradientReleaser<T>
     {
         _kept = new HashSet<object>(protectedStorages, ReferenceEqualityComparer<object>.Instance);
         _keepKeys.Add(loss);
-        foreach (var source in sources) if (source is not null) _keepKeys.Add(source);
+        for (int i = 0; i < sources.Count; i++)
+            if (sources[i] is { } source) _keepKeys.Add(source);
         if (retained is not null) foreach (var tensor in retained) _keepKeys.Add(tensor);
         var seen = new HashSet<Tensor<T>>(ReferenceEqualityComparer<object>.Instance is { } ? ReferenceEqualityComparer<Tensor<T>>.Instance : null);
         for (int i = 0; i < executionOrder.Length; i++)

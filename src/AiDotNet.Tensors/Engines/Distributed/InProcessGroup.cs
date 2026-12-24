@@ -3,6 +3,8 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -312,39 +314,240 @@ public sealed class InProcessGroup : IProcessGroup
     /// <summary>Reduces an array of tensors element-wise according to <paramref name="op"/>.</summary>
     internal static Tensor<T> ReduceAcross<T>(IReadOnlyList<Tensor<T>> tensors, ReduceOp op)
     {
-        if (tensors.Count == 0) throw new ArgumentException("Cannot reduce zero tensors.");
-        var ops = MathHelper.GetNumericOperations<T>();
+        int count = tensors.Count;
+        if (count == 0) throw new ArgumentException("Cannot reduce zero tensors.");
         var first = tensors[0];
         var result = new Tensor<T>((int[])first._shape.Clone());
         using var firstKeep1 = new KeepAliveScope(first);
         using var resultKeep2 = new KeepAliveScope(result);
         first.AsSpanUnmarked().CopyTo(result.AsWritableSpanUnmarked());
-        for (int i = 1; i < tensors.Count; i++)
+
+        if (typeof(T) == typeof(float))
+        {
+            ReduceAcrossFloat(tensors, (Tensor<float>)(object)result, op);
+            return result;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            ReduceAcrossDouble(tensors, (Tensor<double>)(object)result, op);
+            return result;
+        }
+
+        var ops = MathHelper.GetNumericOperations<T>();
+        using var dstLease = result.LeaseWritable();
+        var dst = dstLease.Span;
+        int len = dst.Length;
+        for (int i = 1; i < count; i++)
         {
             var src = tensors[i].AsSpan();
-            using var dstLease = result.LeaseWritable();
-            var dst = dstLease.Span;
-            for (int k = 0; k < dst.Length; k++)
+            switch (op)
             {
-                dst[k] = op switch
-                {
-                    ReduceOp.Sum or ReduceOp.Avg => ops.Add(dst[k], src[k]),
-                    ReduceOp.Min => ops.LessThan(src[k], dst[k]) ? src[k] : dst[k],
-                    ReduceOp.Max => ops.GreaterThan(src[k], dst[k]) ? src[k] : dst[k],
-                    ReduceOp.Product => ops.Multiply(dst[k], src[k]),
-                    _ => throw new NotSupportedException(
-                        $"Reduce op {op} requires a bitwise-int type; in-process backend doesn't yet implement it for generic T."),
-                };
+                case ReduceOp.Sum:
+                case ReduceOp.Avg:
+                    for (int k = 0; k < len; k++) dst[k] = ops.Add(dst[k], src[k]);
+                    break;
+                case ReduceOp.Min:
+                    for (int k = 0; k < len; k++) if (ops.LessThan(src[k], dst[k])) dst[k] = src[k];
+                    break;
+                case ReduceOp.Max:
+                    for (int k = 0; k < len; k++) if (ops.GreaterThan(src[k], dst[k])) dst[k] = src[k];
+                    break;
+                case ReduceOp.Product:
+                    for (int k = 0; k < len; k++) dst[k] = ops.Multiply(dst[k], src[k]);
+                    break;
+                default:
+                    throw new NotSupportedException(
+                        $"Reduce op {op} requires a bitwise-int type; in-process backend doesn't yet implement it for generic T.");
             }
         }
         if (op == ReduceOp.Avg)
         {
-            var divisor = ops.FromDouble(tensors.Count);
-            using var dstLease = result.LeaseWritable();
-            var dst = dstLease.Span;
-            for (int k = 0; k < dst.Length; k++) dst[k] = ops.Divide(dst[k], divisor);
+            var divisor = ops.FromDouble(count);
+            for (int k = 0; k < len; k++) dst[k] = ops.Divide(dst[k], divisor);
         }
         return result;
+    }
+
+    private static void ReduceAcrossFloat<T>(IReadOnlyList<Tensor<T>> tensors, Tensor<float> result, ReduceOp op)
+    {
+        int count = tensors.Count;
+        using var dstLease = result.LeaseWritable();
+        var dst = dstLease.Span;
+        int len = dst.Length;
+        ref float dstRef = ref MemoryMarshal.GetReference(dst);
+#if NET5_0_OR_GREATER
+        int vWidth = System.Numerics.Vector<float>.Count;
+#endif
+        for (int i = 1; i < count; i++)
+        {
+            var src = ((Tensor<float>)(object)tensors[i]).AsSpan();
+            ref float srcRef = ref MemoryMarshal.GetReference(src);
+            int k = 0;
+            switch (op)
+            {
+                case ReduceOp.Sum:
+                case ReduceOp.Avg:
+#if NET5_0_OR_GREATER
+                    for (; k <= len - vWidth; k += vWidth)
+                    {
+                        var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, k)));
+                        var vs = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref srcRef, k)));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, k)), vd + vs);
+                    }
+#endif
+                    for (; k < len; k++) Unsafe.Add(ref dstRef, k) += Unsafe.Add(ref srcRef, k);
+                    break;
+                case ReduceOp.Min:
+#if NET5_0_OR_GREATER
+                    for (; k <= len - vWidth; k += vWidth)
+                    {
+                        var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, k)));
+                        var vs = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref srcRef, k)));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, k)), System.Numerics.Vector.Min(vd, vs));
+                    }
+#endif
+                    for (; k < len; k++)
+                    {
+                        float s = Unsafe.Add(ref srcRef, k);
+                        if (s < Unsafe.Add(ref dstRef, k)) Unsafe.Add(ref dstRef, k) = s;
+                    }
+                    break;
+                case ReduceOp.Max:
+#if NET5_0_OR_GREATER
+                    for (; k <= len - vWidth; k += vWidth)
+                    {
+                        var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, k)));
+                        var vs = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref srcRef, k)));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, k)), System.Numerics.Vector.Max(vd, vs));
+                    }
+#endif
+                    for (; k < len; k++)
+                    {
+                        float s = Unsafe.Add(ref srcRef, k);
+                        if (s > Unsafe.Add(ref dstRef, k)) Unsafe.Add(ref dstRef, k) = s;
+                    }
+                    break;
+                case ReduceOp.Product:
+#if NET5_0_OR_GREATER
+                    for (; k <= len - vWidth; k += vWidth)
+                    {
+                        var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, k)));
+                        var vs = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref srcRef, k)));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, k)), vd * vs);
+                    }
+#endif
+                    for (; k < len; k++) Unsafe.Add(ref dstRef, k) *= Unsafe.Add(ref srcRef, k);
+                    break;
+                default:
+                    throw new NotSupportedException(
+                        $"Reduce op {op} requires a bitwise-int type; in-process backend doesn't yet implement it for generic T.");
+            }
+        }
+        if (op == ReduceOp.Avg)
+        {
+            float inv = 1.0f / count;
+            int k = 0;
+#if NET5_0_OR_GREATER
+            var vInv = new System.Numerics.Vector<float>(inv);
+            for (; k <= len - vWidth; k += vWidth)
+            {
+                var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, k)));
+                Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, k)), vd * vInv);
+            }
+#endif
+            for (; k < len; k++) Unsafe.Add(ref dstRef, k) *= inv;
+        }
+    }
+
+    private static void ReduceAcrossDouble<T>(IReadOnlyList<Tensor<T>> tensors, Tensor<double> result, ReduceOp op)
+    {
+        int count = tensors.Count;
+        using var dstLease = result.LeaseWritable();
+        var dst = dstLease.Span;
+        int len = dst.Length;
+        ref double dstRef = ref MemoryMarshal.GetReference(dst);
+#if NET5_0_OR_GREATER
+        int vWidth = System.Numerics.Vector<double>.Count;
+#endif
+        for (int i = 1; i < count; i++)
+        {
+            var src = ((Tensor<double>)(object)tensors[i]).AsSpan();
+            ref double srcRef = ref MemoryMarshal.GetReference(src);
+            int k = 0;
+            switch (op)
+            {
+                case ReduceOp.Sum:
+                case ReduceOp.Avg:
+#if NET5_0_OR_GREATER
+                    for (; k <= len - vWidth; k += vWidth)
+                    {
+                        var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dstRef, k)));
+                        var vs = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref srcRef, k)));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dstRef, k)), vd + vs);
+                    }
+#endif
+                    for (; k < len; k++) Unsafe.Add(ref dstRef, k) += Unsafe.Add(ref srcRef, k);
+                    break;
+                case ReduceOp.Min:
+#if NET5_0_OR_GREATER
+                    for (; k <= len - vWidth; k += vWidth)
+                    {
+                        var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dstRef, k)));
+                        var vs = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref srcRef, k)));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dstRef, k)), System.Numerics.Vector.Min(vd, vs));
+                    }
+#endif
+                    for (; k < len; k++)
+                    {
+                        double s = Unsafe.Add(ref srcRef, k);
+                        if (s < Unsafe.Add(ref dstRef, k)) Unsafe.Add(ref dstRef, k) = s;
+                    }
+                    break;
+                case ReduceOp.Max:
+#if NET5_0_OR_GREATER
+                    for (; k <= len - vWidth; k += vWidth)
+                    {
+                        var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dstRef, k)));
+                        var vs = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref srcRef, k)));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dstRef, k)), System.Numerics.Vector.Max(vd, vs));
+                    }
+#endif
+                    for (; k < len; k++)
+                    {
+                        double s = Unsafe.Add(ref srcRef, k);
+                        if (s > Unsafe.Add(ref dstRef, k)) Unsafe.Add(ref dstRef, k) = s;
+                    }
+                    break;
+                case ReduceOp.Product:
+#if NET5_0_OR_GREATER
+                    for (; k <= len - vWidth; k += vWidth)
+                    {
+                        var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dstRef, k)));
+                        var vs = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref srcRef, k)));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dstRef, k)), vd * vs);
+                    }
+#endif
+                    for (; k < len; k++) Unsafe.Add(ref dstRef, k) *= Unsafe.Add(ref srcRef, k);
+                    break;
+                default:
+                    throw new NotSupportedException(
+                        $"Reduce op {op} requires a bitwise-int type; in-process backend doesn't yet implement it for generic T.");
+            }
+        }
+        if (op == ReduceOp.Avg)
+        {
+            double inv = 1.0 / count;
+            int k = 0;
+#if NET5_0_OR_GREATER
+            var vInv = new System.Numerics.Vector<double>(inv);
+            for (; k <= len - vWidth; k += vWidth)
+            {
+                var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dstRef, k)));
+                Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dstRef, k)), vd * vInv);
+            }
+#endif
+            for (; k < len; k++) Unsafe.Add(ref dstRef, k) *= inv;
+        }
     }
 }
 

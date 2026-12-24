@@ -69,24 +69,26 @@ internal static class MixedPrecisionGraphBackward
         Action<ILazyNode>? onBeforeNodeBackward = null, Action<ILazyNode>? onAfterNodeBackward = null,
         Action<ILazyNode, Dictionary<Tensor<float>, Tensor<float>>, Dictionary<Tensor<Half>, Tensor<Half>>>? onAfterNodeBackwardWithGrads = null)
     {
-        var fp32 = new Dictionary<Tensor<float>, Tensor<float>>(ReferenceEqualityComparer<Tensor<float>>.Instance);
-        var fp16 = new Dictionary<Tensor<Half>, Tensor<Half>>(ReferenceEqualityComparer<Tensor<Half>>.Instance);
+        int capacity = producersFirstOrder.Count + 1;
+        var fp32 = new Dictionary<Tensor<float>, Tensor<float>>(capacity, ReferenceEqualityComparer<Tensor<float>>.Instance);
+        var fp16 = new Dictionary<Tensor<Half>, Tensor<Half>>(capacity, ReferenceEqualityComparer<Tensor<Half>>.Instance);
 
         // Seed dL/dL = seedScale (ones, optionally pre-multiplied by the loss scale so small FP16
         // gradients stay representable — see GradScaler; default 1 = unscaled).
         var seed = new float[lossOutput.Length];
-        for (int i = 0; i < seed.Length; i++) seed[i] = seedScale;
+        seed.AsSpan().Fill(seedScale);
         fp32[lossOutput] = new Tensor<float>(seed, lossOutput._shape);
 
         for (int i = producersFirstOrder.Count - 1; i >= 0; i--)
         {
+            var currentNode = producersFirstOrder[i];
             // FP16 activation paging hook: restore (upcast) this node's paged activations before its
             // backward reads them (MixedPrecisionCompiledPlan.PageIn); free them again after (PageOut).
-            onBeforeNodeBackward?.Invoke(producersFirstOrder[i]);
-            switch (producersFirstOrder[i])
+            onBeforeNodeBackward?.Invoke(currentNode);
+            switch (currentNode)
             {
                 case LazyNode<float> lf:
-                    RunSingleType(lf.Output, lf.BackwardFn, lf.GetInputsArray, lf.SavedState, fp32, engine);
+                    RunSingleType(lf, fp32, engine);
                     break;
                 case LazyNode<Half> lh:
                     // Debug.WriteLineIf (not Console.WriteLine): compiles out in Release
@@ -111,7 +113,7 @@ internal static class MixedPrecisionGraphBackward
                             break;
                         }
                     }
-                    RunSingleType(lh.Output, lh.BackwardFn, lh.GetInputsArray, lh.SavedState, fp16, engine);
+                    RunSingleType(lh, fp16, engine);
                     break;
                 case CrossTypeLazyNode<float, Half> down: // FP32 input -> FP16 output (down-cast)
                     if (fp16.TryGetValue(down.Output, out var gDownOut))
@@ -129,27 +131,26 @@ internal static class MixedPrecisionGraphBackward
                     break;
                 // Other cross-type nodes (e.g. Complex FFT) are forward-only here — no grad edge.
             }
-            onAfterNodeBackward?.Invoke(producersFirstOrder[i]);
+            onAfterNodeBackward?.Invoke(currentNode);
             // Post-node hook WITH the live gradient maps: lets the caller release this node's backward sub-op
             // scratch from the activation cache while protecting the still-live gradient accumulators.
-            onAfterNodeBackwardWithGrads?.Invoke(producersFirstOrder[i], fp32, fp16);
+            onAfterNodeBackwardWithGrads?.Invoke(currentNode, fp32, fp16);
         }
 
         return new Result(fp32, fp16);
     }
 
     private static void RunSingleType<T>(
-        Tensor<T> output,
-        BackwardFunction<T>? backwardFn,
-        Func<Tensor<T>[]> getInputs,
-        object[]? savedState,
+        LazyNode<T> node,
         Dictionary<Tensor<T>, Tensor<T>> grads,
         IEngine engine)
     {
+        var backwardFn = node.BackwardFn;
         if (backwardFn is null) return;
+        var output = node.Output;
         if (!grads.TryGetValue(output, out var gradOut)) return; // output not downstream of loss
-        var inputs = getInputs();
-        backwardFn(gradOut, inputs, output, savedState ?? Array.Empty<object>(), engine, grads);
+        var inputs = node.GetInputsArray();
+        backwardFn(gradOut, inputs, output, node.SavedState ?? Array.Empty<object>(), engine, grads);
     }
 
     private static void Accumulate<T>(Dictionary<Tensor<T>, Tensor<T>> grads, Tensor<T> key, Tensor<T> contribution, IEngine engine)
@@ -162,9 +163,9 @@ internal static class MixedPrecisionGraphBackward
     /// <summary>Iterative post-order DFS — returns nodes producers-first (each node after its inputs).</summary>
     private static List<ILazyNode> TopoOrder(ILazyNode root)
     {
-        var order = new List<ILazyNode>();
-        var state = new Dictionary<ILazyNode, int>(); // 0 = entered, 1 = done
-        var stack = new Stack<ILazyNode>();
+        var order = new List<ILazyNode>(16);
+        var state = new Dictionary<ILazyNode, byte>(16); // 0 = entered, 1 = done
+        var stack = new Stack<ILazyNode>(16);
         stack.Push(root);
         while (stack.Count > 0)
         {

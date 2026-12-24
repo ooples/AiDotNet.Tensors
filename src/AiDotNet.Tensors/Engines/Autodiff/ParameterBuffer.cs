@@ -524,17 +524,21 @@ public sealed class ParameterBuffer<T>
                     // copy on every property access.
                     var layoutRows = sparseLayout.RowIndicesSpan;
                     var layoutCols = sparseLayout.ColumnIndicesSpan;
-                    for (int k = 0; k < sparseLayout.NonZeroCount; k++)
+                    if (!coo.RowIndices.AsSpan().SequenceEqual(layoutRows)
+                        || !coo.ColumnIndices.AsSpan().SequenceEqual(layoutCols))
                     {
-                        if (coo.RowIndices[k] != layoutRows[k]
-                            || coo.ColumnIndices[k] != layoutCols[k])
+                        for (int k = 0; k < sparseLayout.NonZeroCount; k++)
                         {
-                            throw new ArgumentException(
-                                $"Parameter {i} COO pattern at index {k} differs from layout " +
-                                $"(source [{coo.RowIndices[k]}, {coo.ColumnIndices[k]}] vs layout " +
-                                $"[{layoutRows[k]}, {layoutCols[k]}]). " +
-                                "Sparsity pattern is fixed.",
-                                nameof(parameters));
+                            if (coo.RowIndices[k] != layoutRows[k]
+                                || coo.ColumnIndices[k] != layoutCols[k])
+                            {
+                                throw new ArgumentException(
+                                    $"Parameter {i} COO pattern at index {k} differs from layout " +
+                                    $"(source [{coo.RowIndices[k]}, {coo.ColumnIndices[k]}] vs layout " +
+                                    $"[{layoutRows[k]}, {layoutCols[k]}]). " +
+                                    "Sparsity pattern is fixed.",
+                                    nameof(parameters));
+                            }
                         }
                     }
 
@@ -677,9 +681,22 @@ public sealed class ParameterBuffer<T>
                     // RowIndices.Span path would clone on every access.
                     var layoutRows = sparseLayout.RowIndicesSpan;
                     var layoutCols = sparseLayout.ColumnIndicesSpan;
-                    for (int k = 0; k < sparseLayout.NonZeroCount; k++)
+                    int nnz = sparseLayout.NonZeroCount;
+                    if (denseGrad.IsContiguous)
                     {
-                        dst[k] = denseGrad[layoutRows[k], layoutCols[k]];
+                        var srcSpan = denseGrad.AsSpan();
+                        int cols = sparseLayout.Columns;
+                        for (int k = 0; k < nnz; k++)
+                        {
+                            dst[k] = srcSpan[layoutRows[k] * cols + layoutCols[k]];
+                        }
+                    }
+                    else
+                    {
+                        for (int k = 0; k < nnz; k++)
+                        {
+                            dst[k] = denseGrad[layoutRows[k], layoutCols[k]];
+                        }
                     }
                 }
                 continue;
@@ -704,18 +721,8 @@ public sealed class ParameterBuffer<T>
     private static bool PatternsMatch(SparseTensor<T> coo, SparsityLayout layout)
     {
         if (coo.RowIndices.Length != layout.NonZeroCount) return false;
-        // Use the no-alloc internal spans; the public RowIndices.Span
-        // path would clone the underlying int[] on every property
-        // access.
-        var layoutRows = layout.RowIndicesSpan;
-        var layoutCols = layout.ColumnIndicesSpan;
-        for (int k = 0; k < layout.NonZeroCount; k++)
-        {
-            if (coo.RowIndices[k] != layoutRows[k]
-                || coo.ColumnIndices[k] != layoutCols[k])
-                return false;
-        }
-        return true;
+        return coo.RowIndices.AsSpan().SequenceEqual(layout.RowIndicesSpan)
+            && coo.ColumnIndices.AsSpan().SequenceEqual(layout.ColumnIndicesSpan);
     }
 
     private static int[] ComputeRowMajorStrides(int[] shape)

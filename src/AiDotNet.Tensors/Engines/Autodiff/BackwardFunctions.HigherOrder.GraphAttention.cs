@@ -1,5 +1,6 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 using System;
+using System.Buffers;
 using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines.Autodiff;
@@ -28,91 +29,159 @@ internal static partial class BackwardFunctions<T>
         var rowOf = graph.EdgeRows;
 
         // Attention halves [1, H, F] gathered from attention [H, 2F].
-        var selfFrom = new int[heads * features];
-        var neighFrom = new int[heads * features];
-        var identity = new int[heads * features];
+        int hfCount = heads * features;
+        int twoFeatures = 2 * features;
+        var selfFrom = new int[hfCount];
+        var neighFrom = new int[hfCount];
+        var identity = new int[hfCount];
         for (int h = 0; h < heads; h++)
+        {
+            int dstBase = h * features;
+            int srcBase = h * twoFeatures;
             for (int f = 0; f < features; f++)
             {
-                int k = h * features + f;
+                int k = dstBase + f;
                 identity[k] = k;
-                selfFrom[k] = h * 2 * features + f;
-                neighFrom[k] = h * 2 * features + features + f;
+                selfFrom[k] = srcBase + f;
+                neighFrom[k] = srcBase + features + f;
             }
+        }
         var hf = new[] { rows, heads, features };
+        var oneHf = new[] { 1, heads, features };
+        var axis2 = new[] { 2 };
         var wh = e.Reshape(transformed, hf);
-        var aSelf = e.TensorBroadcastTo(SparseMap(attention, new[] { 1, heads, features }, identity, selfFrom, null), hf);
-        var aNeigh = e.TensorBroadcastTo(SparseMap(attention, new[] { 1, heads, features }, identity, neighFrom, null), hf);
-        var sSelf = e.ReduceSum(e.TensorMultiply(wh, aSelf), new[] { 2 }, keepDims: false);   // [rows, H]
-        var sNeigh = e.ReduceSum(e.TensorMultiply(wh, aNeigh), new[] { 2 }, keepDims: false);
+        var aSelf = e.TensorBroadcastTo(SparseMap(attention, oneHf, identity, selfFrom, null), hf);
+        var aNeigh = e.TensorBroadcastTo(SparseMap(attention, oneHf, identity, neighFrom, null), hf);
+        var sSelf = e.ReduceSum(e.TensorMultiply(wh, aSelf), axis2, keepDims: false);   // [rows, H]
+        var sNeigh = e.ReduceSum(e.TensorMultiply(wh, aNeigh), axis2, keepDims: false);
 
         // Per edge (b, k) and head: the source row's and the neighbour's score.
-        var edgeTo = new int[be * heads];
-        var rowFrom = new int[be * heads];
-        var colFrom = new int[be * heads];
+        int beHeads = be * heads;
+        var edgeTo = new int[beHeads];
+        var rowFrom = new int[beHeads];
+        var colFrom = new int[beHeads];
         for (int b = 0; b < batch; b++)
+        {
+            int batchEdgeBase = b * edges;
+            int batchNodeBase = b * n;
             for (int k = 0; k < edges; k++)
+            {
+                int tBase = (batchEdgeBase + k) * heads;
+                int rowBase = (batchNodeBase + rowOf[k]) * heads;
+                int colBase = (batchNodeBase + col[k]) * heads;
                 for (int h = 0; h < heads; h++)
                 {
-                    int t = (b * edges + k) * heads + h;
+                    int t = tBase + h;
                     edgeTo[t] = t;
-                    rowFrom[t] = (b * n + rowOf[k]) * heads + h;
-                    colFrom[t] = (b * n + col[k]) * heads + h;
+                    rowFrom[t] = rowBase + h;
+                    colFrom[t] = colBase + h;
                 }
+            }
+        }
         var eh = new[] { be, heads };
         var z = e.TensorAdd(SparseMap(sSelf, eh, edgeTo, rowFrom, null), SparseMap(sNeigh, eh, edgeTo, colFrom, null));
 
         // LeakyReLU, the row max shift and the dropout scale as constants of this forward.
         var scores = CpuEngine.GraphAttentionScores(RoIAlignPlan.ToDoubles(transformed), RoIAlignPlan.ToDoubles(attention), rows, heads, features);
-        var leak = new double[rowFrom.Length];
-        var ev = new double[rowFrom.Length];
-        for (int t = 0; t < ev.Length; t++)
+        var leakPool = ArrayPool<double>.Shared.Rent(beHeads);
+        var evPool = ArrayPool<double>.Shared.Rent(beHeads);
+        var keepPool = ArrayPool<double>.Shared.Rent(beHeads);
+        Tensor<T> leaky, centered, ex, rowSum, alpha, coef;
+        try
         {
-            double logit = scores.Self[rowFrom[t]] + scores.Neigh[colFrom[t]];
-            leak[t] = logit > 0 ? 1.0 : slope;
-            ev[t] = logit * leak[t];
-        }
-        var keep = new double[ev.Length];
-        double scale = rate > 0 ? 1.0 / (1.0 - rate) : 1.0;
-        for (int b = 0; b < batch; b++)
-            for (int i = 0; i < n; i++)
-                for (int h = 0; h < heads; h++)
+            var scoresSelf = scores.Self;
+            var scoresNeigh = scores.Neigh;
+            for (int t = 0; t < beHeads; t++)
+            {
+                double logit = scoresSelf[rowFrom[t]] + scoresNeigh[colFrom[t]];
+                double l = logit > 0 ? 1.0 : slope;
+                leakPool[t] = l;
+                evPool[t] = logit * l;
+            }
+            double scale = rate > 0 ? 1.0 / (1.0 - rate) : 1.0;
+            for (int b = 0; b < batch; b++)
+            {
+                int batchEdgeBase = b * edges;
+                for (int i = 0; i < n; i++)
                 {
-                    double max = double.NegativeInfinity;
-                    for (int k = rowPtr[i]; k < rowPtr[i + 1]; k++) max = Math.Max(max, ev[(b * edges + k) * heads + h]);
-                    for (int k = rowPtr[i]; k < rowPtr[i + 1]; k++)
+                    int start = rowPtr[i], end = rowPtr[i + 1];
+                    for (int h = 0; h < heads; h++)
                     {
-                        int t = (b * edges + k) * heads + h;
-                        ev[t] -= max;
-                        keep[t] = rate > 0 && CpuEngine.GraphAttentionUniform(seed, (uint)(((long)b * edges + k) * heads + h)) < rate
-                            ? 0.0 : scale;
+                        double max = double.NegativeInfinity;
+                        for (int k = start; k < end; k++)
+                        {
+                            double v = evPool[(batchEdgeBase + k) * heads + h];
+                            if (v > max) max = v;
+                        }
+                        for (int k = start; k < end; k++)
+                        {
+                            int t = (batchEdgeBase + k) * heads + h;
+                            evPool[t] -= max;
+                            keepPool[t] = rate > 0 && CpuEngine.GraphAttentionUniform(seed, (uint)t) < rate
+                                ? 0.0 : scale;
+                        }
                     }
                 }
-        var leaky = e.TensorMultiply(z, RoIAlignPlan.FromDoubles<T>(leak, eh));
-        // Round after the max shift, as in the fused forward. The row shift cancels in softmax.
-        var centered = RoIAlignPlan.FromDoubles<T>(ev, eh);
-        DifferentiableOps.RecordUnary("GraphAttentionCenteredScores", centered, leaky, StraightThroughBackward);
-        var ex = e.TensorExp(centered);
-        var rowSum = SparseMap(ex, new[] { rows, heads }, rowFrom, edgeTo, null);
-        var alpha = e.TensorDivide(ex, SparseMap(rowSum, eh, edgeTo, rowFrom, null));
-        var coef = e.TensorMultiply(alpha, RoIAlignPlan.FromDoubles<T>(keep, eh));
+            }
+            leaky = e.TensorMultiply(z, FromDoubleSlice(leakPool, beHeads, eh));
+            // Round after the max shift, as in the fused forward. The row shift cancels in softmax.
+            centered = FromDoubleSlice(evPool, beHeads, eh);
+            DifferentiableOps.RecordUnary("GraphAttentionCenteredScores", centered, leaky, StraightThroughBackward);
+            ex = e.TensorExp(centered);
+            rowSum = SparseMap(ex, new[] { rows, heads }, rowFrom, edgeTo, null);
+            alpha = e.TensorDivide(ex, SparseMap(rowSum, eh, edgeTo, rowFrom, null));
+            coef = e.TensorMultiply(alpha, FromDoubleSlice(keepPool, beHeads, eh));
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(leakPool);
+            ArrayPool<double>.Shared.Return(evPool);
+            ArrayPool<double>.Shared.Return(keepPool);
+        }
 
         // Messages: coef[b, k, h] * wh[b, col[k], h, :], summed into row (b, rowOf[k]).
-        var msgTo = new int[be * heads * features];
-        var msgFrom = new int[msgTo.Length];
-        var outTo = new int[msgTo.Length];
-        for (int t = 0; t < be * heads; t++)
+        int msgLen = beHeads * features;
+        var msgTo = new int[msgLen];
+        var msgFrom = new int[msgLen];
+        var outTo = new int[msgLen];
+        for (int t = 0; t < beHeads; t++)
+        {
+            int mBase = t * features;
+            int fromBase = colFrom[t] * features;
+            int outBase = rowFrom[t] * features;
             for (int f = 0; f < features; f++)
             {
-                int m = t * features + f;
+                int m = mBase + f;
                 msgTo[m] = m;
-                msgFrom[m] = colFrom[t] * features + f;
-                outTo[m] = rowFrom[t] * features + f;
+                msgFrom[m] = fromBase + f;
+                outTo[m] = outBase + f;
             }
+        }
         var ehf = new[] { be, heads, features };
         var neighbours = SparseMap(wh, ehf, msgTo, msgFrom, null);
         var weighted = e.TensorMultiply(neighbours, e.TensorBroadcastTo(e.Reshape(coef, new[] { be, heads, 1 }), ehf));
         var output = SparseMap(weighted, hf, outTo, msgTo, null);
         return e.Reshape(output, (int[])transformed._shape.Clone());
+    }
+
+    [Helpers.ScalarKernel("Generic fallback for non-float/double T after specialized fast paths.")]
+    private static Tensor<T> FromDoubleSlice(double[] values, int count, int[] shape)
+    {
+        var data = new T[count];
+        if (typeof(T) == typeof(float))
+        {
+            var dst = (float[])(object)data;
+            for (int i = 0; i < count; i++) dst[i] = (float)values[i];
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            Buffer.BlockCopy(values, 0, (double[])(object)data, 0, count * sizeof(double));
+        }
+        else
+        {
+            var ops = Helpers.MathHelper.GetNumericOperations<T>();
+            for (int i = 0; i < count; i++) data[i] = ops.FromDouble(values[i]);
+        }
+        return new Tensor<T>(data, (int[])shape.Clone());
     }
 }

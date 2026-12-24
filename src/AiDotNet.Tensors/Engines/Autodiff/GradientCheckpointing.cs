@@ -288,8 +288,11 @@ public static class GradientCheckpointing<T>
                         {
                             DifferentiableOps._indexedGrads = savedIndexedGrads;
                             DifferentiableOps._indexedSparseGrads = savedSparseGrads;
-                            foreach (var (tensor, index) in savedGradIndices)
-                                tensor._gradIndex = index;
+                            if (savedGradIndices is not null)
+                            {
+                                for (int s = 0; s < savedGradIndices.Count; s++)
+                                    savedGradIndices[s].Tensor._gradIndex = savedGradIndices[s].Index;
+                            }
                         }
 
                         // Segment-recompute arrays and GPU intermediates must not escape their bounded scope.
@@ -375,28 +378,29 @@ public static class GradientCheckpointing<T>
     /// Sets every gradient index assigned on a tensor the tape recorded to -1 and returns the previous values, so a
     /// nested backward over that tape starts from unindexed tensors and the caller can restore the outer pass's indices.
     /// </summary>
-    private static List<(Tensor<T> Tensor, int Index)> SuspendGradIndices(GradientTape<T> tape)
+    private static List<(Tensor<T> Tensor, int Index)>? SuspendGradIndices(GradientTape<T> tape)
     {
-        var saved = new List<(Tensor<T>, int)>();
+        List<(Tensor<T>, int)>? saved = null;
         var entries = tape.Entries;
         for (int i = 0; i < entries.Count; i++)
         {
             ref var entry = ref entries[i];
-            Suspend(entry.Output, saved);
-            Suspend(entry.Input0, saved);
-            if (entry.InputCount >= 2) Suspend(entry.Input1, saved);
-            if (entry.InputCount >= 3) Suspend(entry.Input2, saved);
+            Suspend(entry.Output, ref saved);
+            Suspend(entry.Input0, ref saved);
+            if (entry.InputCount >= 2) Suspend(entry.Input1, ref saved);
+            if (entry.InputCount >= 3) Suspend(entry.Input2, ref saved);
             if (entry.InputsOverflow is not null)
             {
-                foreach (var extra in entry.InputsOverflow)
-                    Suspend(extra, saved);
+                for (int o = 0; o < entry.InputsOverflow.Length; o++)
+                    Suspend(entry.InputsOverflow[o], ref saved);
             }
         }
         return saved;
 
-        static void Suspend(Tensor<T>? tensor, List<(Tensor<T>, int)> into)
+        static void Suspend(Tensor<T>? tensor, ref List<(Tensor<T>, int)>? into)
         {
             if (tensor is null || tensor._gradIndex < 0) return;
+            into ??= new List<(Tensor<T>, int)>();
             into.Add((tensor, tensor._gradIndex));
             tensor._gradIndex = -1;
         }
@@ -417,7 +421,7 @@ public static class GradientCheckpointing<T>
             }
         }
         var contiguous = source.IsContiguous ? source : source.Contiguous();
-        return new Tensor<T>(contiguous.AsSpan().ToArray(), source.Shape.ToArray());
+        return new Tensor<T>(contiguous.AsSpan().ToArray(), (int[])source._shape.Clone());
     }
 
     private static bool ShapesEqual(int[] a, int[] b)

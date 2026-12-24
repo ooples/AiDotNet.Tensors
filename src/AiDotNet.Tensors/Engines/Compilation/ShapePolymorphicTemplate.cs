@@ -59,8 +59,11 @@ internal sealed class ShapePolymorphicTemplate<T>
     /// </summary>
     internal static bool IsGeneric(int[] shape, int[] symbolDims)
     {
-        foreach (var d in symbolDims)
+        for (int i = 0; i < symbolDims.Length; i++)
+        {
+            int d = symbolDims[i];
             if (d >= shape.Length || shape[d] < 2) return false;
+        }
         return true;
     }
 
@@ -112,7 +115,7 @@ internal sealed class ShapePolymorphicTemplate<T>
         var recipe = _base;
         var scale = new Scale(this, inputShape);
 
-        var tensorMap = new Dictionary<object, object>(ReferenceEqualityComparer<object>.Instance);
+        var tensorMap = new Dictionary<object, object>(recipe.Slots.Count + recipe.BackingSlotOf.Count, ReferenceEqualityComparer<object>.Instance);
         for (int s = 0; s < recipe.Slots.Count; s++)
         {
             var original = recipe.Slots[s];
@@ -145,7 +148,7 @@ internal sealed class ShapePolymorphicTemplate<T>
         var cloner = new CaptureCloner(tensorMap, scale);
         using var scope = GraphMode.EnableInference();
         scope.BindEngineIfUnset(recipe.Engine);
-        var nodeMap = new Dictionary<ILazyNode, ILazyNode>(ReferenceEqualityComparer<ILazyNode>.Instance);
+        var nodeMap = new Dictionary<ILazyNode, ILazyNode>(recipe.Nodes.Count, ReferenceEqualityComparer<ILazyNode>.Instance);
         foreach (var node in recipe.Nodes)
         {
             var inputs = node.GetInputsArray();
@@ -178,6 +181,10 @@ internal sealed class ShapePolymorphicTemplate<T>
     private static bool SameContents(Tensor<T> a, Tensor<T> b)
     {
         if (!InferenceTraceRecipe<T>.ShapesEqual(a._shape, b._shape)) return false;
+        if (typeof(T) == typeof(float))
+            return ((Tensor<float>)(object)a).AsSpan().SequenceEqual(((Tensor<float>)(object)b).AsSpan());
+        if (typeof(T) == typeof(double))
+            return ((Tensor<double>)(object)a).AsSpan().SequenceEqual(((Tensor<double>)(object)b).AsSpan());
         var sa = a.AsSpan(); var sb = b.AsSpan();
         var cmp = EqualityComparer<T>.Default;
         for (int i = 0; i < sa.Length; i++) if (!cmp.Equals(sa[i], sb[i])) return false;
@@ -189,6 +196,22 @@ internal sealed class ShapePolymorphicTemplate<T>
         var span = t.AsSpan();
         value = span.Length > 0 ? span[0] : default!;
         if (span.Length == 0) return false;
+        if (typeof(T) == typeof(float))
+        {
+            var spanF = ((Tensor<float>)(object)t).AsSpan();
+            float first = spanF[0];
+            for (int i = 1; i < spanF.Length; i++)
+                if (spanF[i] != first && !(float.IsNaN(spanF[i]) && float.IsNaN(first))) return false;
+            return true;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            var spanD = ((Tensor<double>)(object)t).AsSpan();
+            double first = spanD[0];
+            for (int i = 1; i < spanD.Length; i++)
+                if (spanD[i] != first && !(double.IsNaN(spanD[i]) && double.IsNaN(first))) return false;
+            return true;
+        }
         var cmp = EqualityComparer<T>.Default;
         for (int i = 1; i < span.Length; i++) if (!cmp.Equals(span[i], value)) return false;
         return true;

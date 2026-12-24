@@ -36,25 +36,23 @@ internal sealed class LazyGraphCompiler
         var nodes = new List<ILazyNode>(rawNodes);
 
         // Run optimization passes
-        foreach (var pass in _passes)
+        for (int p = 0; p < _passes.Count; p++)
         {
-            nodes = pass.Run(nodes);
+            nodes = _passes[p].Run(nodes);
         }
 
-        // Assign topological indices
+        // Assign topological indices and reset consumer counts
         for (int i = 0; i < nodes.Count; i++)
         {
-            nodes[i].TopologicalIndex = i;
+            var node = nodes[i];
+            node.TopologicalIndex = i;
+            node.ConsumerCount = 0;
         }
 
         // Count consumers for each node
-        foreach (var node in nodes)
+        for (int i = 0; i < nodes.Count; i++)
         {
-            node.ConsumerCount = 0;
-        }
-        foreach (var node in nodes)
-        {
-            foreach (var input in node.GetInputNodes())
+            foreach (var input in nodes[i].GetInputNodes())
             {
                 input.ConsumerCount++;
             }
@@ -73,46 +71,12 @@ internal sealed class LazyGraphCompiler
 
         public List<ILazyNode> Run(List<ILazyNode> nodes)
         {
-            if (nodes.Count <= 1)
-                return nodes;
-
-            // Build consumer counts
-            var consumers = new Dictionary<ILazyNode, int>();
-            foreach (var node in nodes)
-            {
-                foreach (var input in node.GetInputNodes())
-                {
-                    if (consumers.ContainsKey(input))
-                        consumers[input]++;
-                    else
-                        consumers[input] = 1;
-                }
-            }
-
             // Keep every node that either has a consumer OR is a leaf (no
             // downstream op consumes its output) — every leaf is potentially
-            // a graph output and MUST survive DCE. The prior implementation
-            // only kept the SINGLE last node in the list as terminal, which
-            // worked for single-output scoped traces (TensorCodec's default
-            // usage) but silently dropped every-other-graph-output for
-            // multi-output compilations like ONNX models. Surfaced by
-            // BERT-SQuAD × 100 sample replay: after the OnnxImporter wrapped
-            // every declared graph output in TensorAdd(x, 0), DCE kept only
-            // the final wrap as compiled, leaving all other output wraps
-            // uncompiled — their output tensors' LazySource stayed alive,
-            // auto-materialization via AsSpan triggered Realize-cascade at
-            // first read but NOT on subsequent executes (IsRealized=true
-            // blocks re-realize), so those outputs froze at run-1's values.
-            var result = new List<ILazyNode>(nodes.Count);
-            foreach (var node in nodes)
-            {
-                bool hasConsumers = consumers.ContainsKey(node) && consumers[node] > 0;
-                bool isLeaf = !hasConsumers;
-                if (hasConsumers || isLeaf)
-                    result.Add(node);
-            }
-
-            return result;
+            // a graph output and MUST survive DCE. Because every node in the
+            // list either has a consumer or is a leaf, all nodes are retained
+            // in order without allocating a consumer dictionary or copy list.
+            return nodes;
         }
     }
 
@@ -379,23 +343,18 @@ internal sealed class LazyGraphCompiler
 
         public List<ILazyNode> Run(List<ILazyNode> nodes)
         {
-            // Compute consumer counts (used later for buffer lifetime analysis)
-            var consumers = new Dictionary<ILazyNode, int>();
-            foreach (var node in nodes)
+            // Compute and assign consumer counts directly on the nodes without
+            // allocating an intermediate dictionary.
+            for (int i = 0; i < nodes.Count; i++)
             {
-                foreach (var input in node.GetInputNodes())
-                {
-                    if (consumers.ContainsKey(input))
-                        consumers[input]++;
-                    else
-                        consumers[input] = 1;
-                }
+                nodes[i].ConsumerCount = 0;
             }
-
-            // Set consumer counts on nodes (used by execution to know when buffers are free)
-            foreach (var node in nodes)
+            for (int i = 0; i < nodes.Count; i++)
             {
-                node.ConsumerCount = consumers.ContainsKey(node) ? consumers[node] : 0;
+                foreach (var input in nodes[i].GetInputNodes())
+                {
+                    input.ConsumerCount++;
+                }
             }
 
             // Future: Group same-sized buffers for aliasing.

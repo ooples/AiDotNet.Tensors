@@ -14,10 +14,31 @@ public partial class CpuEngine
     public virtual Tensor<T> TensorGatherRows<T>(Tensor<T> table, Tensor<long> rows)
     {
         var (vocab, rowSize, outShape) = GatherRowsShape(table, rows);
-        var ids = ReadAll(rows);
+        bool recording = GradientRecording.IsRecording<T>();
         var result = new Tensor<T>(outShape);
-        if (ids.Length > 0 && rowSize > 0)
+        if (recording)
         {
+            var ids = ReadAll(rows);
+            if (ids.Length > 0 && rowSize > 0)
+            {
+                using var source = table.Lease();
+                var src = source.Span;
+                var dst = result.GetDataArray().AsSpan();
+                for (int k = 0; k < ids.Length; k++)
+                {
+                    long row = ids[k];
+                    if (row < 0 || row >= vocab) continue;   // the result is zero-initialised
+                    src.Slice((int)row * rowSize, rowSize).CopyTo(dst.Slice(k * rowSize, rowSize));
+                }
+            }
+            RecordGatherRows(result, table, ids);
+            return result;
+        }
+
+        if (rows.Length > 0 && rowSize > 0)
+        {
+            using var rowLease = rows.Lease();
+            var ids = rowLease.Span;
             using var source = table.Lease();
             var src = source.Span;
             var dst = result.GetDataArray().AsSpan();
@@ -28,7 +49,6 @@ public partial class CpuEngine
                 src.Slice((int)row * rowSize, rowSize).CopyTo(dst.Slice(k * rowSize, rowSize));
             }
         }
-        RecordGatherRows(result, table, ids);
         return result;
     }
 
@@ -40,18 +60,48 @@ public partial class CpuEngine
     /// <see cref="TensorDataEngineExtensions.TensorScatterRowsInPlace{T}"/>.</summary>
     public virtual void TensorScatterRowsInPlace<T>(Tensor<T> table, Tensor<long> rows, Tensor<T> source)
     {
-        var (vocab, rowSize, expected) = GatherRowsShape(table, rows);
+        if (table is null) throw new ArgumentNullException(nameof(table));
+        if (rows is null) throw new ArgumentNullException(nameof(rows));
         if (source is null) throw new ArgumentNullException(nameof(source));
-        if (!SameShape(source._shape, expected))
+        if (table.Rank < 1) throw new ArgumentException("The table needs at least one dimension [vocab, ...].", nameof(table));
+        int vocab = table._shape[0];
+        int rowSize = vocab == 0 ? 1 : table.Length / vocab;
+        if (vocab == 0)
+            for (int d = 1; d < table.Rank; d++) rowSize *= table._shape[d];
+        if ((long)rows.Length * rowSize > int.MaxValue)
+            throw new ArgumentException("The gathered rows hold more than int.MaxValue elements.", nameof(rows));
+
+        int expectedRank = rows.Rank + table.Rank - 1;
+        bool shapeMatch = source._shape.Length == expectedRank;
+        if (shapeMatch)
+        {
+            for (int d = 0; d < rows.Rank; d++)
+            {
+                if (source._shape[d] != rows._shape[d]) { shapeMatch = false; break; }
+            }
+        }
+        if (shapeMatch)
+        {
+            for (int d = 1; d < table.Rank; d++)
+            {
+                if (source._shape[rows.Rank + d - 1] != table._shape[d]) { shapeMatch = false; break; }
+            }
+        }
+        if (!shapeMatch)
+        {
+            var (_, _, expected) = GatherRowsShape(table, rows);
             throw new ArgumentException($"source must have shape [{string.Join(", ", expected)}] (rows' shape, then the table's row shape); got [{string.Join(", ", source._shape)}].", nameof(source));
+        }
+
         if (table.IsSparse) throw new InvalidOperationException("Row scatter into a SparseTensor is not supported.");
         // A broadcast (zero-stride) or otherwise self-overlapping view would write unselected rows too.
         table.EnsureNonOverlappingWritableLayout();
-        var ids = ReadAll(rows);
-        if (ids.Length == 0 || rowSize == 0) return;
+        if (rows.Length == 0 || rowSize == 0) return;
         // A source sharing the table's storage (the table itself, or a view of it) would read rows this scatter has
         // already overwritten: copy it first, so every row written is the source's value before the call.
         source = SnapshotIfAliased(table, source);
+        using var rowLease = rows.Lease();
+        var ids = rowLease.Span;
         using var sourceLease = source.Lease();
         var src = sourceLease.Span;
         if (table.IsContiguous)

@@ -122,8 +122,8 @@ public static partial class CodegenBackendPrograms
         CodegenLibraryFunction notEqualZero)
     {
         if (notEqualZero is null) throw new ArgumentNullException(nameof(notEqualZero));
-        var passes = new List<CodegenKernelSpec>();
-        var temps = new List<long>();
+        var passes = new CodegenKernelSpec[4];
+        var temps = new long[3];
         int[] groupShape = { numGroups, innerSize }, rowShape = { sourceRows, innerSize };
 
         // s[g, j] = sum over g's rows of output * gradOutput.
@@ -131,15 +131,15 @@ public static partial class CodegenBackendPrograms
         var sumGrad = new CodegenTensorBinding(2, "gradOutput", new[] { 1, sourceRows, innerSize },
             new[] { CodegenAffineExpr.Const(0), A(2), A(1) }, indirect: sumOutput.Indirect is { } ind
                 ? new[] { ind[0], ind[1], ind[2] } : null);
-        passes.Add(new CodegenKernelSpec("scatter_softmax_backward_groupsum", sumSpace,
+        passes[0] = new CodegenKernelSpec("scatter_softmax_backward_groupsum", sumSpace,
             new[] { sumIndices, sumOutput, sumGrad },
             new CodegenTensorBinding(3, "groupsum", groupShape, new[] { A(0), A(1) }, isOutput: true),
-            new[] { 1, 2 }, CodegenReduceKind.Sum));
-        temps.Add((long)numGroups * innerSize);
+            new[] { 1, 2 }, CodegenReduceKind.Sum);
+        temps[0] = (long)numGroups * innerSize;
 
         // row_sum[i, j] = s[indices[i], j] (0 outside the groups; the final pass skips those rows anyway).
         var rowSpace = new CodegenIterationSpace(CodegenAxis.Parallel("i", sourceRows), CodegenAxis.Parallel("j", innerSize));
-        passes.Add(new CodegenKernelSpec("scatter_softmax_backward_gather", rowSpace,
+        passes[1] = new CodegenKernelSpec("scatter_softmax_backward_gather", rowSpace,
             new[]
             {
                 new CodegenTensorBinding(0, "indices", new[] { sourceRows }, new[] { A(0) },
@@ -147,22 +147,22 @@ public static partial class CodegenBackendPrograms
                 new CodegenTensorBinding(1, "groupsum", groupShape, new[] { CodegenAffineExpr.Const(0), A(1) },
                     indirect: new CodegenIndirectIndex?[] { new CodegenIndirectIndex(0, A(0), numGroups), null }),
             },
-            Bind(2, "row_sum", rowShape, isOutput: true), new[] { 1 }, CodegenReduceKind.None));
-        temps.Add((long)sourceRows * innerSize);
+            Bind(2, "row_sum", rowShape, isOutput: true), new[] { 1 }, CodegenReduceKind.None);
+        temps[1] = (long)sourceRows * innerSize;
 
         // group_ones[g] = a + (1 - a), a = notEqual(s[g, 0], 0): exactly 1 for every group, NaN included.
         var nonZero = CodegenExpr.Call(notEqualZero, Op(0), CodegenExpr.Constant(0.0));
         var oneBody = CodegenExpr.Add(nonZero, CodegenExpr.Subtract(CodegenExpr.Constant(1.0), nonZero));
-        passes.Add(new CodegenKernelSpec("scatter_softmax_backward_group_ones",
+        passes[2] = new CodegenKernelSpec("scatter_softmax_backward_group_ones",
             new CodegenIterationSpace(CodegenAxis.Parallel("g", numGroups)),
             new[] { new CodegenTensorBinding(0, "groupsum", groupShape, new[] { A(0), CodegenAffineExpr.Const(0) }) },
             Bind(1, "group_ones", new[] { numGroups }, isOutput: true), oneBody.Operands(), CodegenReduceKind.None,
-            body: oneBody));
-        temps.Add(numGroups);
+            body: oneBody);
+        temps[2] = numGroups;
 
         // gradSource[i, j] = output * (gradOutput - row_sum) * group_ones[indices[i]].
         var body = CodegenExpr.Multiply(CodegenExpr.Multiply(Op(0), CodegenExpr.Subtract(Op(1), Op(2))), Op(4));
-        passes.Add(new CodegenKernelSpec("scatter_softmax_backward_rows", rowSpace,
+        passes[3] = new CodegenKernelSpec("scatter_softmax_backward_rows", rowSpace,
             new[]
             {
                 Bind(0, "output", rowShape), Bind(1, "gradOutput", rowShape), Bind(2, "row_sum", rowShape),
@@ -171,7 +171,7 @@ public static partial class CodegenBackendPrograms
                 new CodegenTensorBinding(4, "group_ones", new[] { numGroups }, new[] { CodegenAffineExpr.Const(0) },
                     indirect: new CodegenIndirectIndex?[] { new CodegenIndirectIndex(3, A(0), numGroups) }),
             },
-            Bind(5, "gradSource", rowShape, isOutput: true), body.Operands(), CodegenReduceKind.None, body: body));
+            Bind(5, "gradSource", rowShape, isOutput: true), body.Operands(), CodegenReduceKind.None, body: body);
         return new CodegenProgram(passes, temps, "row-wise scatter softmax backward (backend contract)");
     }
 
@@ -220,18 +220,20 @@ public static partial class CodegenBackendPrograms
         var input = new CodegenTensorBinding(2, "input", new[] { 1, numNodes, features },
             new[] { CodegenAffineExpr.Const(0), CodegenAffineExpr.Const(0), A(1) },
             indirect: new CodegenIndirectIndex?[] { admit, new CodegenIndirectIndex(1, A(2), numNodes), null });
-        var inputs = new List<CodegenTensorBinding> { target, source, input };
-        var product = new List<int> { 2 };
+        var inputs = new CodegenTensorBinding[weighted ? 4 : 3];
+        inputs[0] = target;
+        inputs[1] = source;
+        inputs[2] = input;
         if (weighted)
         {
-            inputs.Add(new CodegenTensorBinding(3, "edgeValues", new[] { 1, numEdges },
-                new[] { CodegenAffineExpr.Const(0), A(2) }, indirect: new CodegenIndirectIndex?[] { admit, null }));
-            product.Add(3);
+            inputs[3] = new CodegenTensorBinding(3, "edgeValues", new[] { 1, numEdges },
+                new[] { CodegenAffineExpr.Const(0), A(2) }, indirect: new CodegenIndirectIndex?[] { admit, null });
         }
-        var output = new CodegenTensorBinding(inputs.Count, "output", new[] { numNodes, features }, new[] { A(0), A(1) },
+        var product = weighted ? new[] { 2, 3 } : new[] { 2 };
+        var output = new CodegenTensorBinding(inputs.Length, "output", new[] { numNodes, features }, new[] { A(0), A(1) },
             isOutput: true);
         var pass = new CodegenKernelSpec(weighted ? "scatter_add_edges_weighted" : "scatter_add_edges", space,
-            inputs.ToArray(), output, product.ToArray(), CodegenReduceKind.Sum);
+            inputs, output, product, CodegenReduceKind.Sum);
         return new CodegenProgram(new[] { pass }, Array.Empty<long>(), "edge scatter-add (backend contract)");
     }
 
@@ -270,38 +272,38 @@ public static partial class CodegenBackendPrograms
         if (divide is null) throw new ArgumentNullException(nameof(divide));
         if (sqrt is null) throw new ArgumentNullException(nameof(sqrt));
         if (select is null) throw new ArgumentNullException(nameof(select));
-        var passes = new List<CodegenKernelSpec>();
+        var passes = new CodegenKernelSpec[5];
         int[] cells = { rows, n };
 
         // count[r] = rowPointers[r + 1] - rowPointers[r] (exact: float-encoded integers).
         var countBody = CodegenExpr.Subtract(Op(1), Op(0));
-        passes.Add(new CodegenKernelSpec("csr_segmented_count", new CodegenIterationSpace(CodegenAxis.Parallel("r", rows)),
+        passes[0] = new CodegenKernelSpec("csr_segmented_count", new CodegenIterationSpace(CodegenAxis.Parallel("r", rows)),
             new[]
             {
                 new CodegenTensorBinding(0, "rowPointers", new[] { rows + 1 }, new[] { A(0) }),
                 new CodegenTensorBinding(1, "rowPointers", new[] { rows + 1 },
                     new[] { new CodegenAffineExpr(new[] { new CodegenAffineTerm(0, 1) }, 1) }),
             },
-            Bind(2, "row_count", new[] { rows }, isOutput: true), countBody.Operands(), CodegenReduceKind.None, body: countBody));
+            Bind(2, "row_count", new[] { rows }, isOutput: true), countBody.Operands(), CodegenReduceKind.None, body: countBody);
 
-        passes.Add(CsrSegmentPass("csr_segmented_sum", rows, k, n, entries, "row_sum", CodegenReduceKind.Sum));
+        passes[1] = CsrSegmentPass("csr_segmented_sum", rows, k, n, entries, "row_sum", CodegenReduceKind.Sum);
 
         var rowSpace = new CodegenIterationSpace(CodegenAxis.Parallel("r", rows), CodegenAxis.Parallel("j", n));
         var meanBody = CodegenExpr.Call(divide, Op(0), Op(1));
-        passes.Add(new CodegenKernelSpec("csr_segmented_mean", rowSpace,
+        passes[2] = new CodegenKernelSpec("csr_segmented_mean", rowSpace,
             new[] { Bind(0, "row_sum", cells), new CodegenTensorBinding(1, "row_count", new[] { rows }, new[] { A(0) }) },
-            Bind(2, "row_mean", cells, isOutput: true), meanBody.Operands(), CodegenReduceKind.None, body: meanBody));
+            Bind(2, "row_mean", cells, isOutput: true), meanBody.Operands(), CodegenReduceKind.None, body: meanBody);
 
-        passes.Add(CsrSegmentPass("csr_segmented_squares", rows, k, n, entries, "row_squares", CodegenReduceKind.Sum,
-            preBiasMean: true));
+        passes[3] = CsrSegmentPass("csr_segmented_squares", rows, k, n, entries, "row_squares", CodegenReduceKind.Sum,
+            preBiasMean: true);
 
         // out = select(count, sqrt(divide(squares, count) + epsilon), 0): an empty row is exactly 0.
         var stdBody = CodegenExpr.Call(select, Op(1),
             CodegenExpr.Call(sqrt, CodegenExpr.Add(CodegenExpr.Call(divide, Op(0), Op(1)), CodegenExpr.Constant(epsilon))),
             CodegenExpr.Constant(0.0));
-        passes.Add(new CodegenKernelSpec("csr_segmented_stddev", rowSpace,
+        passes[4] = new CodegenKernelSpec("csr_segmented_stddev", rowSpace,
             new[] { Bind(0, "row_squares", cells), new CodegenTensorBinding(1, "row_count", new[] { rows }, new[] { A(0) }) },
-            Bind(2, "out", cells, isOutput: true), stdBody.Operands(), CodegenReduceKind.None, body: stdBody));
+            Bind(2, "out", cells, isOutput: true), stdBody.Operands(), CodegenReduceKind.None, body: stdBody);
         return new CodegenProgram(passes, new long[] { rows, (long)rows * n, (long)rows * n, (long)rows * n },
             "csr segmented stddev (backend contract)");
     }
@@ -316,26 +318,24 @@ public static partial class CodegenBackendPrograms
             throw new ArgumentOutOfRangeException(nameof(rows), "CSR extents must be positive.");
         var space = new CodegenIterationSpace(
             CodegenAxis.Parallel("r", rows), CodegenAxis.Parallel("j", n), CodegenAxis.Reduce("p", entries));
-        var inputs = new List<CodegenTensorBinding>
-        {
-            new CodegenTensorBinding(0, "rowPointers", new[] { rows + 1 }, new[] { A(0) }),
-            new CodegenTensorBinding(1, "colIndices", new[] { entries }, new[] { A(2) }),
-            new CodegenTensorBinding(2, "input", new[] { k, n }, new[] { CodegenAffineExpr.Const(0), A(1) },
-                indirect: new CodegenIndirectIndex?[]
-                {
-                    new CodegenIndirectIndex(1, A(2), k, CodegenIndexOutOfRange.Skip, floatIndices: true), null,
-                }),
-        };
-        if (preBiasMean) inputs.Add(Bind(3, "row_mean", new[] { rows, n }));
-        var outBinding = Bind(inputs.Count, output, new[] { rows, n }, isOutput: true);
+        var inputs = new CodegenTensorBinding[preBiasMean ? 4 : 3];
+        inputs[0] = new CodegenTensorBinding(0, "rowPointers", new[] { rows + 1 }, new[] { A(0) });
+        inputs[1] = new CodegenTensorBinding(1, "colIndices", new[] { entries }, new[] { A(2) });
+        inputs[2] = new CodegenTensorBinding(2, "input", new[] { k, n }, new[] { CodegenAffineExpr.Const(0), A(1) },
+            indirect: new CodegenIndirectIndex?[]
+            {
+                new CodegenIndirectIndex(1, A(2), k, CodegenIndexOutOfRange.Skip, floatIndices: true), null,
+            });
+        if (preBiasMean) inputs[3] = Bind(3, "row_mean", new[] { rows, n });
+        var outBinding = Bind(inputs.Length, output, new[] { rows, n }, isOutput: true);
         var range = new CodegenReductionRange(2, 0, A(0), FloatIndices: true, Initial: initial, EmptyValue: emptyValue);
         if (negate)
         {
             var body = CodegenExpr.Negate(Op(2));
-            return new CodegenKernelSpec(name, space, inputs.ToArray(), outBinding, body.Operands(), reduce,
+            return new CodegenKernelSpec(name, space, inputs, outBinding, body.Operands(), reduce,
                 reduceScale: -1.0, body: body, reductionRange: range);
         }
-        return new CodegenKernelSpec(name, space, inputs.ToArray(), outBinding, new[] { 2 }, reduce,
+        return new CodegenKernelSpec(name, space, inputs, outBinding, new[] { 2 }, reduce,
             preReduce: preBiasMean ? CodegenPreReduceOp.Square : CodegenPreReduceOp.None,
             preBiasInput: preBiasMean ? 3 : null, preBiasScale: preBiasMean ? -1.0 : 1.0, reductionRange: range);
     }

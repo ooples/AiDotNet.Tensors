@@ -22,12 +22,18 @@ public sealed class PrefetchPass : IGraphOptimizationPass
             return nodes;
         }
 
-        // Find H2D transfers that can be moved earlier
-        var h2dNodes = nodes.OfType<TransferNode>()
-            .Where(n => n.TransferType == TransferDirection.HostToDevice)
-            .ToList();
+        // Find H2D transfers that can be moved earlier (zero allocations when none exist)
+        List<TransferNode>? h2dNodes = null;
+        for (int i = 0; i < nodes.Count; i++)
+        {
+            if (nodes[i] is TransferNode tn && tn.TransferType == TransferDirection.HostToDevice)
+            {
+                h2dNodes ??= new List<TransferNode>();
+                h2dNodes.Add(tn);
+            }
+        }
 
-        if (h2dNodes.Count == 0)
+        if (h2dNodes is null)
         {
             return nodes;
         }
@@ -37,8 +43,9 @@ public sealed class PrefetchPass : IGraphOptimizationPass
         var result = new List<ExecutionNode>(nodes);
         int prefetchCount = 0;
 
-        foreach (var h2d in h2dNodes)
+        for (int h = 0; h < h2dNodes.Count; h++)
         {
+            var h2d = h2dNodes[h];
             int currentIndex = result.IndexOf(h2d);
             if (currentIndex < 0)
             {

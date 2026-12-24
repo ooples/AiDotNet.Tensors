@@ -31,51 +31,35 @@ internal sealed class OperatorReorderingPass : ICpuOptimizationPass
 
     public CompiledStep<T>[]? TryOptimize<T>(CompiledStep<T>[] steps, IEngine engine)
     {
-        if (steps.Length < 4) return null; // Not worth reordering tiny plans
+        int count = steps.Length;
+        if (count < 4) return null; // Not worth reordering tiny plans
 
-        // Phase 1: Build dependency info
-        // For each step, record which other steps it depends on (transitively
-        // through tensor references). Must use reference identity — the earlier
-        // implementation keyed on RuntimeHelpers.GetHashCode(t) (an int), which
-        // loses tensor identity under hash collisions and can produce invalid
-        // schedules (two distinct tensors hashing equal would be treated as the
-        // same, dropping a real dependency or inventing a spurious one).
+        // Phase 1: Map each output tensor to its producer step index using reference identity.
         var refComparer = ReferenceEqualityComparer<Tensor<T>>.Instance;
-        var producerOf = new Dictionary<Tensor<T>, int>(refComparer);
-        for (int i = 0; i < steps.Length; i++)
+        var producerOf = new Dictionary<Tensor<T>, int>(count, refComparer);
+        for (int i = 0; i < count; i++)
             producerOf[steps[i].OutputBuffer] = i;
 
-        // dependsOn[i] = set of step indices that step i reads from
-        var dependsOn = new HashSet<int>[steps.Length];
-        for (int i = 0; i < steps.Length; i++)
-        {
-            dependsOn[i] = new HashSet<int>();
-            for (int j = 0; j < steps[i].Inputs.Length; j++)
-            {
-                if (producerOf.TryGetValue(steps[i].Inputs[j], out int prodIdx) && prodIdx != i)
-                    dependsOn[i].Add(prodIdx);
-            }
-        }
-
-        // Phase 2: Greedy pull-forward
-        // For each step, check if its producer is far away. If so, try to
-        // move this step closer to the producer.
-        var reordered = new List<CompiledStep<T>>(steps);
-        bool anyMoved = false;
+        // Phase 2: Greedy pull-forward on a lazily-cloned working array (zero HashSet<int> allocations).
+        CompiledStep<T>[]? reordered = null;
 
         for (int pass = 0; pass < 2; pass++) // Two passes to catch cascading opportunities
         {
-            for (int i = 1; i < reordered.Count; i++)
+            var cur = reordered ?? steps;
+            for (int i = 1; i < count; i++)
             {
-                var step = reordered[i];
-                if (dependsOn[i].Count == 0) continue; // Leaf input — no producer to pull toward
+                var step = cur[i];
+                var stepInputs = step.Inputs;
 
-                // Find the latest producer
+                // Find the latest producer directly from producerOf (O(Inputs.Length), 0 allocations).
                 int latestProducer = -1;
-                foreach (var dep in dependsOn[i])
-                    if (dep > latestProducer) latestProducer = dep;
+                for (int j = 0; j < stepInputs.Length; j++)
+                {
+                    if (producerOf.TryGetValue(stepInputs[j], out int prodIdx) && prodIdx != i && prodIdx > latestProducer)
+                        latestProducer = prodIdx;
+                }
 
-                if (latestProducer < 0 || latestProducer >= i - 1) continue; // Already adjacent
+                if (latestProducer < 0 || latestProducer >= i - 1) continue; // Leaf or already adjacent
 
                 // Can we move step i to position (latestProducer + 1)?
                 // Check that no step between latestProducer+1 and i depends on step i's output.
@@ -85,10 +69,10 @@ internal sealed class OperatorReorderingPass : ICpuOptimizationPass
 
                 for (int k = targetPos; k < i; k++)
                 {
-                    // Does step k depend on step i? (step i's output is step k's input)
-                    for (int j = 0; j < reordered[k].Inputs.Length; j++)
+                    var kInputs = cur[k].Inputs;
+                    for (int j = 0; j < kInputs.Length; j++)
                     {
-                        if (ReferenceEquals(reordered[k].Inputs[j], stepOutput))
+                        if (ReferenceEquals(kInputs[j], stepOutput))
                         {
                             canMove = false;
                             break;
@@ -99,38 +83,24 @@ internal sealed class OperatorReorderingPass : ICpuOptimizationPass
 
                 if (canMove && targetPos < i)
                 {
-                    // Move step i to targetPos
-                    reordered.RemoveAt(i);
-                    reordered.Insert(targetPos, step);
+                    if (reordered is null)
+                    {
+                        reordered = (CompiledStep<T>[])steps.Clone();
+                        cur = reordered;
+                    }
+                    // Shift [targetPos .. i-1] right by 1 and place step at targetPos.
+                    Array.Copy(cur, targetPos, cur, targetPos + 1, i - targetPos);
+                    cur[targetPos] = step;
 
-                    // Rebuild dependency indices for the affected range
-                    RebuildDependencies(reordered, producerOf, dependsOn);
-                    anyMoved = true;
+                    // Update producerOf only for the shifted range [targetPos .. i] (O(i - targetPos)).
+                    for (int k = targetPos; k <= i; k++)
+                        producerOf[cur[k].OutputBuffer] = k;
                 }
             }
+            if (reordered is null) break; // Pass 0 made no moves -> pass 1 cannot either
         }
 
-        return anyMoved ? reordered.ToArray() : null;
-    }
-
-    private static void RebuildDependencies<T>(
-        List<CompiledStep<T>> steps,
-        Dictionary<Tensor<T>, int> producerOf,
-        HashSet<int>[] dependsOn)
-    {
-        producerOf.Clear();
-        for (int i = 0; i < steps.Count; i++)
-            producerOf[steps[i].OutputBuffer] = i;
-
-        for (int i = 0; i < steps.Count; i++)
-        {
-            dependsOn[i].Clear();
-            for (int j = 0; j < steps[i].Inputs.Length; j++)
-            {
-                if (producerOf.TryGetValue(steps[i].Inputs[j], out int prodIdx) && prodIdx != i)
-                    dependsOn[i].Add(prodIdx);
-            }
-        }
+        return reordered;
     }
 
     /// <summary>Reference-equality comparer for tensor identity tracking.</summary>

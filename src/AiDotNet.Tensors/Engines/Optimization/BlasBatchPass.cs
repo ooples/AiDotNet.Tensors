@@ -28,7 +28,7 @@ internal sealed class BlasBatchPass : ICpuOptimizationPass
 
         // Build set of tensors available at each position (outputs of steps 0..i-1).
         // Tensors not produced by any step are graph-level inputs and always available.
-        var producedByStep = new Dictionary<object, int>(); // tensor → step index that produces it
+        var producedByStep = new Dictionary<object, int>(steps.Length); // tensor → step index that produces it
         for (int s = 0; s < steps.Length; s++)
             producedByStep[steps[s].OutputBuffer] = s;
 
@@ -37,11 +37,11 @@ internal sealed class BlasBatchPass : ICpuOptimizationPass
         bool anyBatched = false;
 
         // Track which steps have been consumed by batching
-        var consumed = new HashSet<int>();
+        var consumed = new bool[steps.Length];
 
         for (int i = 0; i < steps.Length; i++)
         {
-            if (consumed.Contains(i))
+            if (consumed[i])
                 continue;
 
             if (steps[i].OpType == OpType.TensorMatMul && steps[i].Inputs.Length == 2
@@ -70,7 +70,7 @@ internal sealed class BlasBatchPass : ICpuOptimizationPass
                     // contiguous run the members are independent matmuls with no consumer
                     // between them, so running them all at the first position reorders nothing
                     // observable.)
-                    if (consumed.Contains(j)) break;
+                    if (consumed[j]) break;
                     if (steps[j].OpType != OpType.TensorMatMul || steps[j].Inputs.Length != 2) break;
                     if (steps[j].Inputs[0].Rank != 2 || steps[j].Inputs[1].Rank != 2) break;
 
@@ -103,20 +103,24 @@ internal sealed class BlasBatchPass : ICpuOptimizationPass
                 if (group.Count >= 2)
                 {
                     // Worth batching — create batched step
-                    foreach (var idx in group)
-                        consumed.Add(idx);
-
-                    // For now, execute them sequentially but in a single compiled step
-                    // (reduces dispatch overhead). True batched BLAS requires cblas_sgemm_batch.
-                    var batchedSteps = group.Select(idx => steps[idx]).ToArray();
-                    var firstStep = steps[group[0]];
+                    var batchedSteps = new CompiledStep<T>[group.Count];
+                    for (int g = 0; g < group.Count; g++)
+                    {
+                        int idx = group[g];
+                        consumed[idx] = true;
+                        batchedSteps[g] = steps[idx];
+                    }
+                    var firstStep = batchedSteps[0];
 
                     result.Add(new CompiledStep<T>(
                         "BatchedMatMul",
                         (eng, output) =>
                         {
-                            foreach (var s in batchedSteps)
+                            for (int idx = 0; idx < batchedSteps.Length; idx++)
+                            {
+                                var s = batchedSteps[idx];
                                 s.Execute(eng, s.OutputBuffer);
+                            }
                         },
                         firstStep.OutputBuffer,
                         firstStep.Inputs,
