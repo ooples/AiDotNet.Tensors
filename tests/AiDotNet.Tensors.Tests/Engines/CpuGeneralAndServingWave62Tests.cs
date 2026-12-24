@@ -77,6 +77,58 @@ public sealed class CpuGeneralAndServingWave62Tests
     }
 
     [Fact]
+    public void GpuProfileCache_FlushRetriesAfterWriteFailure()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "aidotnet_retry_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            // A regular file at the directory path prevents every writer from creating the cache.
+            File.WriteAllText(directory, "temporary obstruction");
+            var cache = new GpuProfileCache(directory);
+            cache.SetProfile("Vendor", "Model", 128, 2048, "{\"tile\":32}", 4200.0, 82.5);
+            cache.Flush();
+            Assert.NotNull(cache.GetProfile("Vendor", "Model", 128, 2048));
+
+            File.Delete(directory);
+            cache.Flush(); // Retry the same snapshot without another SetProfile.
+            var saved = new GpuProfileCache(directory).GetProfile("Vendor", "Model", 128, 2048);
+            Assert.NotNull(saved);
+            Assert.Equal("{\"tile\":32}", saved.ConfigJson);
+        }
+        finally
+        {
+            if (File.Exists(directory)) File.Delete(directory);
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void GpuProfileCache_FlushPersistsLatestQueuedUpdateAndClear()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "aidotnet_order_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var cache = new GpuProfileCache(directory);
+            for (int i = 1; i <= 32; i++)
+                cache.SetProfile("Vendor", "Model", 128, 2048, "{}", i, 82.5);
+
+            cache.Flush();
+            var saved = new GpuProfileCache(directory).GetProfile("Vendor", "Model", 128, 2048);
+            Assert.NotNull(saved);
+            Assert.Equal(32.0, saved.MeasuredGflops);
+
+            cache.SetProfile("Vendor", "Model", 128, 2048, "{}", 33.0, 82.5);
+            cache.Clear();
+            cache.Flush();
+            Assert.Empty(new GpuProfileCache(directory).GetAllProfiles());
+        }
+        finally
+        {
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
     public void GraphCompiler_DefaultPasses_AreSortedAndToggleable()
     {
         var compiler = new GraphCompiler(new GpuExecutionOptions());
