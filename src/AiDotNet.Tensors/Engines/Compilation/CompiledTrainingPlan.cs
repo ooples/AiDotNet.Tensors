@@ -11433,8 +11433,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     pendingLossNodes.Push(prior);
                 continue;
             }
-            var gradientInputs = ancestor is LazyNode<T> typedAncestor
-                ? typedAncestor.GetGradientInputNodes() : ancestor.GetInputNodes();
+            var gradientInputs = ancestor is IInPlaceReadOrdering ordered
+                ? ordered.GetGradientInputNodes() : ancestor.GetInputNodes();
             foreach (var inputNode in gradientInputs) pendingLossNodes.Push(inputNode);
         }
 

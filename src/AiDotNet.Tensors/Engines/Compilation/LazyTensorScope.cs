@@ -18,6 +18,7 @@ internal sealed class LazyTensorScope : IDisposable
     private readonly LazyTensorScope? _parent;
     private readonly IDisposable? _arenaSuspension;
     private readonly List<ILazyNode> _nodes = new();
+    private Dictionary<object, ISignableLazyNode>? _storageWriters;
     private readonly TensorStorageLeaseSet _storageLeases = new();
     private IEngine _engine;
     private bool _engineExplicitlyBound;
@@ -553,11 +554,11 @@ internal sealed class LazyTensorScope : IDisposable
         // Enclosing scopes count too: a nested scope realizes its write when it closes, before the enclosing scope's
         // pending readers of the target run. Record order is process-wide and grows along each scope's list, so each
         // list is scanned from its end and stops at the prior producer instead of walking the whole trace.
-        long since = prevProducer?.RecordOrder ?? 0;
+        long since = LastStorageWriteOrder(target);
         var readers = new List<ILazyNode>();
         for (var scope = this; scope is not null; scope = scope._parent)
             CollectReadersSince(scope._nodes, target, since, readers);
-        node.SetEarlierReaders(readers.ToArray());
+        if (readers.Count != 0) node.OrderPrerequisites = readers.ToArray();
         target.LazySource = node;
         AddNode(node);
     }
@@ -620,11 +621,11 @@ internal sealed class LazyTensorScope : IDisposable
         var readers = new List<ILazyNode>();
         foreach (var target in inPlaceTargets)
         {
-            long since = target.LazySource?.RecordOrder ?? 0;
+            long since = LastStorageWriteOrder(target);
             for (var scope = this; scope is not null; scope = scope._parent)
                 CollectReadersSince(scope._nodes, target, since, readers);
         }
-        node.SetEarlierReaders(readers.ToArray());
+        if (readers.Count != 0) node.OrderPrerequisites = readers.ToArray();
         output.LazySource = node;
         AddNode(node);
         foreach (var target in inPlaceTargets)
@@ -912,6 +913,50 @@ internal sealed class LazyTensorScope : IDisposable
         return -1;
     }
 
+    private ISignableLazyNode? LastStorageWriter(object storage)
+    {
+        for (var scope = this; scope is not null; scope = scope._parent)
+            if (scope._storageWriters is { } writers && writers.TryGetValue(storage, out var writer))
+                return writer;
+        return null;
+    }
+
+    // A view may have been created after a read of its parent. Creating the view
+    // does not overwrite the storage and cannot be the cutoff for earlier readers.
+    private long LastStorageWriteOrder<T>(Tensor<T> target)
+        => LastStorageWriter(target.StorageIdentity)?.RecordOrder
+            ?? (target.IsView ? 0 : target.LazySource?.RecordOrder ?? 0);
+
+    private void OrderStorageAccess(ISignableLazyNode node, IInPlaceReadOrdering ordered)
+    {
+        // LazySource records writes on the target tensor only. A sibling view
+        // still points at its original producer, so its reader also needs the
+        // latest write to the shared storage as an execution-only prerequisite.
+        if (_storageWriters is not null || _parent is not null)
+        {
+            for (int i = 0; i < node.SignatureInputCount; i++)
+            {
+                if (node.GetSignatureInput(i) is not ISignatureTensor input
+                    || LastStorageWriter(input.SignatureStorageIdentity) is not { } writer
+                    || ReferenceEquals(writer.OutputTensor, input)) continue;
+
+                var prior = ordered.OrderPrerequisites;
+                if (prior is not null && Array.IndexOf(prior, writer) >= 0) continue;
+                int count = prior?.Length ?? 0;
+                var prerequisites = new ILazyNode[count + 1];
+                prior?.CopyTo(prerequisites, 0);
+                prerequisites[count] = writer;
+                ordered.OrderPrerequisites = prerequisites;
+            }
+        }
+
+        if (node.WritesInPlace && node.OutputTensor is ISignatureTensor target)
+        {
+            _storageWriters ??= new Dictionary<object, ISignableLazyNode>(ReferenceEqualityComparer<object>.Instance);
+            _storageWriters[target.SignatureStorageIdentity] = node;
+        }
+    }
+
     private void AddNode(ILazyNode node)
     {
         if (node is ISignableLazyNode signable) signable.RecordedInProbe = IsProbe;
@@ -921,6 +966,8 @@ internal sealed class LazyTensorScope : IDisposable
         node.AddStorageLeases(_storageLeases);
         node.RecordingEngine = _engine;
         node.RecordOrder = System.Threading.Interlocked.Increment(ref s_recordOrder);
+        if (node is ISignableLazyNode operation && node is IInPlaceReadOrdering ordered)
+            OrderStorageAccess(operation, ordered);
         _nodes.Add(node);
     }
 

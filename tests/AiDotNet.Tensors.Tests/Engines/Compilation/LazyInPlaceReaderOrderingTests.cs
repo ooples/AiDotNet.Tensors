@@ -1,7 +1,9 @@
 using System;
 using System.Linq;
 using AiDotNet.Tensors.Engines;
+using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
+using AiDotNet.Tensors.Engines.Optimization;
 using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
 
@@ -18,6 +20,144 @@ namespace AiDotNet.Tensors.Tests.Engines.Compilation;
 public class LazyInPlaceReaderOrderingTests
 {
     private static Tensor<float> Values(params float[] values) => new(values, new[] { values.Length });
+
+    // The read and the in-place write use different tensor objects for the
+    // same storage. The read must observe (x + 1) + 5x, not the initial x + 1.
+    private static Tensor<float> ReadAfterWrite(CpuEngine engine, Tensor<float> input, string kind,
+        out Tensor<float> observed)
+    {
+        var parent = engine.TensorAddScalar(input, 1f);
+        observed = kind switch
+        {
+            "reshape" => parent.Reshape(4),
+            "slice" => parent.Slice(0, 1, 2),
+            "transpose" => parent.Transpose(new[] { 1, 0 }),
+            "squeeze" => parent.Reshape(2, 1, 2).Squeeze(1),
+            "sibling" => parent.Reshape(1, 4),
+            "parent" => parent,
+            _ => throw new ArgumentOutOfRangeException(nameof(kind))
+        };
+        var target = kind is "parent" or "sibling" ? parent.Reshape(4) : parent;
+        Assert.True(target.SharesStorageWith(observed));
+        var delta = engine.TensorMultiplyScalar(input, 5f);
+        engine.TensorAddInPlace(target, target.Rank == 1 ? delta.Reshape(4) : delta);
+        return engine.TensorAddScalar(observed, 4f);
+    }
+
+    [Theory]
+    [InlineData("reshape")]
+    [InlineData("slice")]
+    [InlineData("transpose")]
+    [InlineData("squeeze")]
+    [InlineData("sibling")]
+    [InlineData("parent")]
+    public void Materializing_an_alias_reader_first_observes_the_write_exactly_once(string kind)
+    {
+        var engine = new CpuEngine();
+        var x = Tensor<float>.CreateDefault(new[] { 2, 2 }, 1f);
+        using (GraphMode.Enable())
+        {
+            var read = ReadAfterWrite(engine, x, kind, out var view);
+            int count = kind == "slice" ? 2 : 4;
+            Assert.Equal(Enumerable.Repeat(11f, count), read.ToArray());
+            Assert.Equal(Enumerable.Repeat(7f, count), view.ToArray());
+        }
+    }
+
+    [Fact]
+    public void Write_through_new_view_waits_for_reads_that_predate_the_view()
+    {
+        var engine = new CpuEngine();
+        var input = Values(1, 2, 3, 4);
+        using (GraphMode.Enable())
+        {
+            var before = engine.TensorMultiplyScalar(input, 3f);
+            var target = input.Reshape(2, 2);
+            engine.TensorMultiplyScalarInPlace(target, 5f);
+            Assert.Equal(new[] { 5f, 10f, 15f, 20f }, target.ToArray());
+            Assert.Equal(new[] { 3f, 6f, 9f, 12f }, before.ToArray());
+        }
+    }
+
+    [Fact]
+    public void Cross_type_reader_observes_the_prior_write_through_a_different_view()
+    {
+        var engine = new CpuEngine();
+        var input = Values(1, 1, 1, 1);
+        using (GraphMode.Enable())
+        {
+            var target = input.Reshape(2, 2);
+            engine.TensorMultiplyScalarInPlace(target, 3f);
+            var spectrum = engine.NativeComplexFFT(input);
+            var magnitude = engine.NativeComplexMagnitude(spectrum);
+            Assert.Equal(12f, magnitude[0], precision: 5);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, "reshape")]
+    [InlineData(true, "reshape")]
+    [InlineData(false, "parent")]
+    [InlineData(true, "sibling")]
+    [InlineData(false, "slice")]
+    [InlineData(true, "transpose")]
+    public void Retained_alias_and_loss_gradient_observe_each_replayed_write(bool pool, string kind)
+    {
+        var engine = new CpuEngine();
+        using var active = AiDotNetEngine.UseInCurrentContext(engine);
+        using var options = TensorCodecOptions.Push(new TensorCodecOptions { EnableBackwardGradientPooling = pool });
+        var input = Tensor<float>.CreateDefault(new[] { 2, 2 }, 1f);
+        int count = kind == "slice" ? 2 : 4;
+        var weight = Tensor<float>.CreateDefault(new[] { count }, 1f);
+        Tensor<float> observed, read;
+        ICompiledTrainingPlan<float> plan;
+        using (var scope = GraphMode.EnableTraining(new[] { weight }))
+        {
+            read = ReadAfterWrite(engine, input, kind, out observed);
+            GradientRecording.RetainOutput(observed);
+            GradientRecording.RetainOutput(read);
+            var weighted = engine.TensorMultiply(read.Reshape(count), weight);
+            var loss = engine.ReduceSum(weighted, null);
+            plan = scope.CompileTraining(new[] { weight }, loss);
+        }
+        using (plan)
+        {
+            foreach (float x in new[] { 1f, 2f, -0.5f })
+            {
+                input.Fill(x);
+                float expected = 6 * x + 5;
+                Assert.Equal(count * expected, plan.Step()[0]);
+                Assert.Equal(Enumerable.Repeat(expected - 4, count), observed.ToArray());
+                Assert.Equal(Enumerable.Repeat(expected, count), read.ToArray());
+                Assert.Equal(Enumerable.Repeat(expected, count), plan.Gradients[0].ToArray());
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("reshape")]
+    [InlineData("parent")]
+    [InlineData("sibling")]
+    [InlineData("slice")]
+    [InlineData("squeeze")]
+    [InlineData("transpose")]
+    public void Inference_linearization_preserves_writes_through_aliases(string kind)
+    {
+        var engine = new CpuEngine();
+        using var active = AiDotNetEngine.UseInCurrentContext(engine);
+        var input = Tensor<float>.CreateDefault(new[] { 2, 2 }, 1f);
+        using var cache = new CompiledModelCache<float>();
+        var plan = cache.GetOrCompileInference(new[] { input },
+            () => ReadAfterWrite(engine, input, kind, out _));
+
+        foreach (float x in new[] { 1f, 2f, -0.5f })
+        {
+            input.Fill(x);
+            plan.SetInputs(new[] { input });
+            Assert.Equal(Enumerable.Repeat(6 * x + 5, kind == "slice" ? 2 : 4), plan.Execute().ToArray());
+            Assert.All(input.ToArray(), v => Assert.Equal(x, v));
+        }
+    }
 
     [Theory]
     [InlineData(true)]
