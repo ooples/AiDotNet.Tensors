@@ -22,6 +22,10 @@
 
 using System;
 using System.Linq;
+using System.Runtime.InteropServices;
+using AiDotNet.Tensors.Engines.Diagnostics;
+using AiDotNet.Tensors.Engines.DirectGpu;
+using AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -137,6 +141,97 @@ AssertCloseFloat(e.AsSpan().ToArray(), eRef.AsSpan().ToArray(), absTol: 1e-2f, r
                 // CUDA SGEMM may use TF32 on Ampere+; tolerate the per-term drift.
 AssertCloseFloat(c.AsSpan().ToArray(), cRef.AsSpan().ToArray(), absTol: 5e-3f, relTol: 5e-2f);
             }
+        }
+    }
+
+    [SkippableFact]
+    [Trait("Category", "CudaRequired")]
+    public void MatrixMultiply_Half_UploadPreservesAllBitsAndChargesExactBytes()
+    {
+        Skip.IfNot(TryGetCudaEngine(out var engine), "CUDA backend is not available.");
+        using (engine)
+        {
+            var backend = Assert.IsType<CudaBackend>(engine.GetBackend());
+            // Include negative zero, a subnormal, a NaN payload and an unpaired last value.
+            ushort[] bits = { 0x8000, 0x0001, 0x7e33, 0xfc00, 0x3c00 };
+            var data = MemoryMarshal.Cast<ushort, Half>(bits.AsSpan()).ToArray();
+            int bytes = bits.Length * sizeof(ushort);
+            var memory = ModelGpuMemory.Create(backend, (bytes + 0.5) / backend.GlobalMemoryBytes)!;
+            var gate = new GpuOpGate { ModelMemory = memory };
+            using (gate.Enter(backend))
+            using (var uploaded = backend.UploadMatrixHalf(data, data.Length))
+            {
+                Assert.Equal(GpuElementType.Float16, uploaded.ElementType);
+                Assert.Equal((long)bytes, memory.AllocatedBytes);
+                Assert.Equal(MemoryMarshal.AsBytes(bits.AsSpan()).ToArray(), backend.DownloadByteBuffer(uploaded, bytes));
+            }
+            Assert.Equal(0L, memory.AllocatedBytes);
+            Assert.Throws<OutOfMemoryException>(() =>
+            {
+                using var operation = gate.Enter(backend);
+                using var tooLarge = backend.UploadMatrixHalf(new Half[data.Length + 1], data.Length + 1);
+            });
+            Assert.Equal(0L, memory.AllocatedBytes);
+            Assert.Equal(0L, memory.ReservedBytes);
+        }
+    }
+
+    [SkippableFact]
+    [Trait("Category", "CudaRequired")]
+    public void MatrixMultiply_Half_UploadUsesLogicalSizesAndResidentOperands()
+    {
+        Skip.IfNot(TryGetCudaEngine(out var engine), "CUDA backend is not available.");
+        using (engine)
+        {
+            var backend = Assert.IsType<CudaBackend>(engine.GetBackend());
+            Skip.IfNot(backend.SupportsHgemm, "The CUDA device does not support FP16 matrix multiplication.");
+            using var scope = engine.BeginGpuScope();
+            var gpu = (IEngine)engine;
+            // The backing array has an unused suffix. Only the logical 3 x 3 values may travel.
+            var data = Enumerable.Range(1, 10).Select(i => (Half)i).ToArray();
+            var left = Matrix<Half>.FromMemory(data.AsMemory(0, 9), 3, 3);
+            var identity = new Half[9];
+            identity[0] = identity[4] = identity[8] = (Half)1;
+            var right = Matrix<Half>.FromMemory(identity, 3, 3);
+            _ = gpu.MatrixMultiply(left, right); // exclude first-use warmup from transfer accounting
+
+            Matrix<Half> first;
+            using (var cold = GpuResidencyScope.Begin())
+            {
+                first = gpu.MatrixMultiply(left, right);
+                Assert.Equal(2, cold.Uploads);
+                Assert.Equal(2L * 9 * sizeof(ushort), cold.BytesUploaded);
+                Assert.Equal(0, cold.Downloads);
+            }
+            Assert.True(HostSync.IsPending(first.GetBackingArrayUnsafe()!));
+
+            Matrix<Half> second;
+            using (var mixed = GpuResidencyScope.Begin())
+            {
+                second = gpu.MatrixMultiply(first, right);
+                Assert.Equal(1, mixed.Uploads);
+                Assert.Equal(9L * sizeof(ushort), mixed.BytesUploaded);
+                Assert.Equal(0, mixed.Downloads);
+            }
+            Assert.True(HostSync.IsPending(first.GetBackingArrayUnsafe()!));
+
+            // Pending persistent weights must still promote to the normal cache, and the
+            // following product must find both its weight and its deferred activation.
+            var weights = Tensor<Half>.FromMemory(identity, new[] { 3, 3 });
+            engine.RegisterPersistentTensor(weights, PersistentTensorRole.Weights);
+            var third = gpu.MatrixMultiply(second, right);
+            var cached = engine.TryGetCachedBuffer(identity);
+            Assert.NotNull(cached);
+            Matrix<Half> last;
+            using (var resident = GpuResidencyScope.Begin())
+            {
+                last = gpu.MatrixMultiply(third, right);
+                Assert.Equal(0, resident.Uploads);
+                Assert.Equal(0, resident.Downloads);
+            }
+            Assert.Same(cached, engine.TryGetCachedBuffer(identity));
+            Assert.True(HostSync.IsPending(third.GetBackingArrayUnsafe()!));
+            Assert.Equal(data.Take(9).ToArray(), last.AsSpan().ToArray());
         }
     }
 

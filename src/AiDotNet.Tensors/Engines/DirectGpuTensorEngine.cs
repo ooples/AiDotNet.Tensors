@@ -3169,7 +3169,12 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     internal IDirectGpuBackend? TestBackend => _directGpu?.Backend;
 
     private OwnedBuffer GetOrAllocateBuffer<T>(IDirectGpuBackend backend, [ReadOnlyOperand] T[] data)
+        => GetOrAllocateBuffer(backend, data, 0, out _);
+
+    private OwnedBuffer GetOrAllocateBuffer<T>(IDirectGpuBackend backend, [ReadOnlyOperand] T[] data,
+        int halfMatrixElements, out bool packedHalf)
     {
+        packedHalf = false;
         ThrowIfNarrowingDouble<T>();
         // First check persistent tensor cache (for weights/biases)
         var cached = TryGetCachedBuffer(data);
@@ -3215,6 +3220,15 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (Helpers.HostSync.IsPending(data))
         {
             MaterializeIfDeferred(data);
+        }
+
+        if (halfMatrixElements > 0 && data is Half[] halves &&
+            backend is DirectGpu.CUDA.CudaBackend cuda && cuda.SupportsHgemm &&
+            !((IGpuGraphCapture)cuda).CaptureActiveOnThisThread)
+        {
+            var buffer = cuda.UploadMatrixHalf(halves, halfMatrixElements);
+            packedHalf = true;
+            return new OwnedBuffer(buffer, ownsBuffer: true);
         }
 
         float[] floatData = data is float[] f ? f : DirectGpuEngine.ConvertToFloat<T>(data);
@@ -9380,75 +9394,56 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             // GPU-input + host-resident-A pattern.
             var aBacking = a.GetBackingArrayUnsafe() ?? ReadOnlyKernelArray.Of(a.AsMemory());
             var bBacking = b.GetBackingArrayUnsafe() ?? ReadOnlyKernelArray.Of(b.AsMemory());
-            using var bufA = GetOrAllocateBuffer(backend, aBacking);
-            using var bufB = GetOrAllocateBuffer(backend, bBacking);
+            // The half upload is only an alternative to a cold host upload. Persistent
+            // weights, cached activations and deferred values still resolve first.
+            int halfK = typeof(T) == typeof(Half) ? K : 0;
+            using var bufA = GetOrAllocateBuffer(backend, aBacking, checked(M * halfK), out bool packedA);
+            using var bufB = GetOrAllocateBuffer(backend, bBacking, checked(halfK * N), out bool packedB);
 
             var bufOut = AllocateOutputBuffer(backend, outLen);
-            // The buffer is owned (ownsBuffer:true) and will be transferred to
-            // the activation cache by FinishGpuOp at the end of the try block.
-            // Any exception thrown by ConvertToFp16 / GemmFp16In32fOut /
-            // backend.Gemm BEFORE the FinishGpuOp call leaks the underlying
-            // device allocation — the outer catch only swallows the throw and
-            // falls back to CPU. Track ownership transfer explicitly so the
-            // finally can dispose the buffer if the GPU path bailed before
-            // FinishGpuOp consumed it.
             bool finishedOwnershipTransfer = false;
-            try {
-            bool fp16PathRan = false;
-            if (typeof(T) == typeof(Half)
-                && backend is Engines.Gpu.IGpuHalfFusedKernels halfBackend
-                && halfBackend.SupportsHgemm)
+            try
             {
-                // Issue #560: FP16 vendor-library fast path. cublasGemmEx with
-                // FP16 inputs and an FP32 accumulator is the standard
-                // mixed-precision matmul (matches the AMP forward pass): the
-                // vendor library chooses the available FP16 execution units, and the FP32
-                // accumulator preserves
-                // long-chain precision, and the FP32 output flows back into
-                // the activation cache so downstream FP32 ops can consume it
-                // directly. The two FP32→FP16 conversions are O(MK+KN) —
-                // negligible against the O(MKN) GEMM.
-                //
-                // A backend can support FP16 storage conversion without supporting this typed GEMM
-                // combination. Try the FP16 path first; on a clean capability/runtime failure fall
-                // through to SGEMM on the same
-                // (already-uploaded) FP32 inputs. This is the right behavior
-                // for "Half user on hardware that can't accelerate Half" —
-                // they get the FP32 speed of the GPU instead of dropping to
-                // a multi-second CPU scalar loop.
-                try
+                bool fp16PathRan = false;
+                if (typeof(T) == typeof(Half)
+                    && backend is Engines.Gpu.IGpuHalfFusedKernels halfBackend
+                    && halfBackend.SupportsHgemm)
                 {
-                    using var aFp16 = AllocateOutputBuffer(backend, M * K);
-                    using var bFp16 = AllocateOutputBuffer(backend, K * N);
-                    backend.ConvertToFp16(bufA.Buffer, aFp16.Buffer, M * K);
-                    backend.ConvertToFp16(bufB.Buffer, bFp16.Buffer, K * N);
-                    halfBackend.GemmFp16In32fOut(aFp16.Buffer, bFp16.Buffer, bufOut.Buffer, M, N, K);
-                    fp16PathRan = true;
+                    try
+                    {
+                        using var aFp16 = packedA ? default : AllocateOutputBuffer(backend, M * K);
+                        using var bFp16 = packedB ? default : AllocateOutputBuffer(backend, K * N);
+                        if (!packedA) backend.ConvertToFp16(bufA.Buffer, aFp16.Buffer, M * K);
+                        if (!packedB) backend.ConvertToFp16(bufB.Buffer, bFp16.Buffer, K * N);
+                        halfBackend.GemmFp16In32fOut(
+                            packedA ? bufA.Buffer : aFp16.Buffer,
+                            packedB ? bufB.Buffer : bFp16.Buffer,
+                            bufOut.Buffer, M, N, K);
+                        fp16PathRan = true;
+                    }
+                    catch (Exception ex) when ((ex is NotSupportedException or InvalidOperationException)
+                        && !GpuOpGate.IsPolicyRejection(ex))
+                    {
+                        // Typed GEMM unavailable at runtime. Retry on the GPU in FP32.
+                    }
                 }
-                catch (InvalidOperationException)
-                {
-                    // Typed FP16 GEMM unavailable at runtime — SGEMM fallback below.
-                }
-                catch (NotSupportedException)
-                {
-                    // Same as above; some backends surface a different exception type.
-                }
-            }
 
-            if (!fp16PathRan)
-            {
-                backend.Gemm(bufA.Buffer, bufB.Buffer, bufOut.Buffer, M, N, K);
-            }
+                if (!fp16PathRan)
+                {
+                    // Never pass packed bits to SGEMM. Release those temporary buffers
+                    // before requesting their widened replacements under a model budget.
+                    if (packedA) bufA.Dispose();
+                    if (packedB) bufB.Dispose();
+                    using var retryA = packedA ? GetOrAllocateBuffer(backend, aBacking) : default;
+                    using var retryB = packedB ? GetOrAllocateBuffer(backend, bBacking) : default;
+                    backend.Gemm(packedA ? retryA.Buffer : bufA.Buffer,
+                        packedB ? retryB.Buffer : bufB.Buffer, bufOut.Buffer, M, N, K);
+                }
 
-            // Defer the download: the result T[] is registered with
-            // HostSync so a chained next-MatMul that consumes
-            // this Matrix finds the buffer in the activation cache (no
-            // download, no re-upload), and host reads materialize lazily on
-            // first access. Matrix<T>.FromMemory wraps the deferred array
-            // zero-copy.
-            var resultData = FinishGpuOp<T>(backend, bufOut, outLen);
-            finishedOwnershipTransfer = true;
-            return Matrix<T>.FromMemory(resultData, M, N);
+                // Keep the FP32 result resident and defer its host conversion until read.
+                var resultData = FinishGpuOp<T>(backend, bufOut, outLen);
+                finishedOwnershipTransfer = true;
+                return Matrix<T>.FromMemory(resultData, M, N);
             }
             finally
             {

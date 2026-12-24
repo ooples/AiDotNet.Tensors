@@ -2272,6 +2272,46 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         catch { }
     }
 
+    // A host Half already has the exact bits the typed GEMM consumes. Use the
+    // normal typed allocator for admission and the same stream as its async
+    // allocation. A legacy null-stream copy need not wait for that allocation.
+    internal unsafe IGpuBuffer UploadMatrixHalf([ReadOnlyOperand] Half[] data, int count)
+    {
+        if (data is null) throw new ArgumentNullException(nameof(data));
+        if (count <= 0 || count > data.Length) throw new ArgumentOutOfRangeException(nameof(count));
+        if (_backendStreamCaptureActive || IsCapturingOnThisThread)
+            throw new InvalidOperationException("A host matrix cannot be uploaded during CUDA graph capture.");
+
+        int bytes = checked(count * sizeof(ushort));
+        var target = AllocateBuffer(count, GpuElementType.Float16);
+        try
+        {
+            using var context = PushContext();
+            GpuLaunchProbe.OnUpload(bytes, GpuBackendType.Cuda);
+            AuditSyncIO("HtoD-half", bytes);
+            fixed (Half* source = data)
+            {
+                if (!TryStageUploadBytes(target.Handle, source, (ulong)bytes))
+                {
+                    // Staging can decline a large upload or a full staging pool.
+                    // Keep the managed source pinned until the copy completes.
+                    CuBlasNative.CheckCudaResult(
+                        CudaNativeBindings.cuMemcpyHtoDAsync(target.Handle, (IntPtr)source, (ulong)bytes, _stream),
+                        "cuMemcpyHtoDAsync(half matrix)");
+                    CuBlasNative.CheckCudaResult(
+                        CudaNativeBindings.cuStreamSynchronize(_stream),
+                        "cuStreamSynchronize(half matrix)");
+                }
+            }
+            return target;
+        }
+        catch
+        {
+            target.Dispose();
+            throw;
+        }
+    }
+
     public IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data)
     {
         if (ModelGpuMemory.For(this) is { } modelMemory)
