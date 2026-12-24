@@ -60,8 +60,55 @@ function Start-Process {
             self.assertIn(f'--models {model} --device cuda', args)
             self.assertIn(f'aidotnet-cuda-{model}.json', args)
             self.assertIn('--batch-size 64', args)
-        self.assertNotIn('--no-build', calls[0])
-        self.assertTrue(all('--no-build' in args for args in calls[1:]))
+        build = next(step for step in STEPS if step.get('name') == 'Build AiDotNet against this checkout')
+        self.assertIn('dotnet build aidn/benchmarks/AiDotNet.PyTorchParity', build['run'])
+        self.assertLess(STEPS.index(build), next(i for i, step in enumerate(STEPS) if step.get('run') == MODEL_STEP))
+        self.assertTrue(all('--no-build' in args for args in calls))
+
+    def test_pr_shards_partition_the_nightly_lane(self):
+        job = WORKFLOW['jobs']['cuda']
+        expression = job['strategy']['matrix']['include']
+        matrix = json.loads(re.search(r"== 'pull_request' && '([^']+)'", expression)[1])
+        self.assertCountEqual(matrix, [{'arch': 'pr-models'}, {'arch': 'pr', 'shard': 'directgpu'},
+                                       {'arch': 'pr', 'shard': 'rest'}])
+        self.assertFalse(job['strategy']['fail-fast'])
+        self.assertEqual(WORKFLOW['jobs']['cuda-pr-gate']['needs'], 'cuda')
+        interop = next(s for s in STEPS if s.get('name', '').startswith('Embedded torch interop'))
+        self.assertIn("matrix.shard != 'directgpu'", interop['if'])
+        self.assertIn("matrix.arch != 'pr-models'", interop['if'])
+        for step in STEPS:
+            if step.get('uses', '').startswith('actions/upload-artifact@'):
+                self.assertIn('matrix.shard', step['with']['name'])
+
+        # Run the actual PowerShell selection for both test execution and TRX validation.
+        suite = next(s['run'] for s in STEPS if s.get('name', '').startswith('GPU suites ('))
+        gate = next(s['run'] for s in STEPS if s.get('name') == 'Fail on unexplained skips')
+        def select(script, start):
+            snippet = script[script.index(start):script.index('if ($env:SUITE_FILTER)')]
+            return re.sub(r'\$\{\{.*?\}\}', 'sm86', snippet)
+        program = """
+        $ErrorActionPreference = 'Stop'
+        $env:CUDA_LANE_FILTER = '(FullyQualifiedName~Example)'
+        foreach ($shard in 'all','directgpu','rest') {
+            $env:CUDA_SHARD = $shard
+        """ + select(suite, '$filter =') + """
+            $run = $parts
+        """ + select(gate, '$parts =') + """
+            @{shard=$shard; run=$run; checked=@($parts.Trx)} | ConvertTo-Json -Compress -Depth 4
+        }
+        """
+        result = subprocess.run(['pwsh', '-NoProfile', '-Command', program], check=True, text=True, capture_output=True)
+        all_parts, direct, rest = map(json.loads, result.stdout.splitlines())
+        self.assertEqual(direct['run'] + rest['run'], all_parts['run'])
+        self.assertEqual(direct['checked'] + rest['checked'], all_parts['checked'])
+        self.assertEqual(direct['checked'], ['cuda.trx'])
+        self.assertEqual(rest['checked'], ['cuda-rest.trx', 'cuda-torch-interop.trx'])
+        for part, operator in [(direct, '~'), (rest, '!~')]:
+            self.assertEqual(len(part['run']), 1)
+            self.assertEqual(part['run'][0]['Trx'], part['checked'][0])
+            self.assertEqual(part['run'][0]['Filter'], '(FullyQualifiedName~Example)'
+                             '&FullyQualifiedName!~.DLPackTorchInteropTests.'
+                             f'&FullyQualifiedName{operator}Engines.DirectGpu')
 
     def test_model_failure_fails_the_step(self):
         result, calls = self.run_loop('failure')
