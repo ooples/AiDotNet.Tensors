@@ -139,7 +139,7 @@ public sealed class CuBlasLtMatmul : IDisposable
         IntPtr a, int lda, IntPtr b, int ldb, IntPtr d, int ldd,
         float alpha, float beta, CublasComputeType computeType,
         IntPtr workspace, ulong workspaceSizeInBytes, IntPtr stream,
-        CublasDataType inputType = CublasDataType.Float32)
+        CublasDataType inputType = CublasDataType.Float32, bool nonBlockingStream = false)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(CuBlasLtMatmul));
         IntPtr opDesc = IntPtr.Zero, aDesc = IntPtr.Zero, bDesc = IntPtr.Zero, dDesc = IntPtr.Zero;
@@ -170,10 +170,22 @@ public sealed class CuBlasLtMatmul : IDisposable
             lock (_algoCache) cached = _algoCache.TryGetValue(key, out chosen);
             if (!cached)
             {
-                var problem = new MeasuredProblem(a, b, ldd, n, alpha, beta, workspace, stream);
-                if ((status = ChooseAlgorithm(opDesc, aDesc, bDesc, dDesc, workspaceSizeInBytes, key, problem,
-                        out CublasLtMatmulHeuristicResult measured)) != CublasStatus.Success)
-                    return status;
+                // NVIDIA 6288786: on cuBLASLt 13.5.1 through 13.6.0, the heuristic query
+                // itself invalidates a blocking stream's capture. Cache the classic cuBLAS
+                // route for this exact problem, just like an Lt choice. Otherwise a later
+                // eager call can select a different TF32 reduction than the recorded graph.
+                CublasLtMatmulHeuristicResult measured;
+                if (!nonBlockingStream && HasBlockingCaptureBug(CuBlasLtNative.cublasLtGetVersion().ToUInt64())
+                    && IsCapturing(stream))
+                {
+                    measured = new CublasLtMatmulHeuristicResult { State = CublasStatus.NotSupported };
+                }
+                else
+                {
+                    var problem = new MeasuredProblem(a, b, ldd, n, alpha, beta, workspace, stream);
+                    status = ChooseAlgorithm(opDesc, aDesc, bDesc, dDesc, workspaceSizeInBytes, key, problem, out measured);
+                    if (status != CublasStatus.Success) return status;
+                }
                 lock (_algoCache)
                 {
                     if (!_algoCache.TryGetValue(key, out chosen))
@@ -183,6 +195,7 @@ public sealed class CuBlasLtMatmul : IDisposable
                     }
                 }
             }
+            if (chosen.State == CublasStatus.NotSupported) return chosen.State;
             return CuBlasLtNative.cublasLtMatmul(_handle, opDesc, ref alpha, a, aDesc, b, bDesc, ref beta,
                 d, dDesc, d, dDesc, (IntPtr)chosen.Algo, workspace, workspaceSizeInBytes, stream);
         }
@@ -275,6 +288,9 @@ public sealed class CuBlasLtMatmul : IDisposable
     internal string? DeviceIdentity { get; set; }
 
     private static bool s_autotune => AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CublasLtAutotune;
+
+    internal static bool HasBlockingCaptureBug(ulong cuBlasLtVersion)
+        => cuBlasLtVersion is >= 130501 and < 130601;
 
     private static bool IsCapturing(IntPtr stream)
         => CudaNativeBindings.cuStreamIsCapturing(stream, out int capturing) != CudaResult.Success || capturing != 0;

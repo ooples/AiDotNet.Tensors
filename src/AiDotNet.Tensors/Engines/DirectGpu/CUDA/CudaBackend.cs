@@ -4247,8 +4247,12 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             CuBlasNative.CUDA_R_16F => CublasDataType.Float16,
             _ => CublasDataType.Float32,
         };
+        // The main stream is blocking. EnterCapture redirects this thread to the
+        // private nonblocking stream. Querying flags mid-capture can itself fail.
+        IntPtr stream = _stream;
         return lt.TryMatmulColumnMajor(transA, transB, m, n, k, a, lda, b, ldb, d, ldd, alpha, beta, compute,
-            workspace.Handle, (ulong)CublasWorkspaceFloats * sizeof(float), _stream, ltInputType) == CublasStatus.Success;
+            workspace.Handle, (ulong)CublasWorkspaceFloats * sizeof(float), stream, ltInputType,
+            nonBlockingStream: stream != _mainStream) == CublasStatus.Success;
     }
 
     /// <summary>One FP32 cuBLASLt GEMM (D = op(A) op(B), column-major) through <paramref name="lt"/>, for tests.</summary>

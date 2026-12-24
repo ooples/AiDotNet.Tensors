@@ -19,6 +19,14 @@ public sealed class GemmMathPolicyGraphTests
 {
     private const int M = 128, N = 128, K = 128;
 
+    [Theory]
+    [InlineData(130500, false)]
+    [InlineData(130501, true)]
+    [InlineData(130600, true)]
+    [InlineData(130601, false)]
+    public void BlockingCaptureWorkaround_CoversAffectedCuBlasLtVersions(int version, bool affected)
+        => Assert.Equal(affected, CuBlasLtMatmul.HasBlockingCaptureBug((ulong)version));
+
     private static CudaBackend RequireAmpereBackend()
     {
         var backend = new CudaBackend();
@@ -125,10 +133,14 @@ public sealed class GemmMathPolicyGraphTests
                 using var scope = new CudaGraphScope(backend, backend.DefaultStream.Handle);
                 Skip.IfNot(scope.IsSupported, "CUDA graph capture is unavailable on this driver.");
                 scope.BeginCapture();
-                try { backend.Gemm(a, b, c, M, N, K); }
-                finally { scope.EndCapture(); }
+                // Dispose aborts an unfinished capture. Ending it in a finally would mask
+                // the original GEMM error with CUDA_ERROR_STREAM_CAPTURE_INVALIDATED.
+                backend.Gemm(a, b, c, M, N, K);
+                scope.EndCapture();
                 scope.Replay();
                 float[] replayed = backend.DownloadBuffer(c);
+                // A cold capture and the next eager call must agree even when Lt cannot
+                // query its first algorithm during capture (cuBLASLt 13.5.1 to 13.6.0).
                 using var eager = backend.AllocateBuffer(M * N);
                 backend.Gemm(a, b, eager, M, N, K);
                 AssertClose(backend.DownloadBuffer(eager), replayed);
@@ -227,8 +239,8 @@ public sealed class GemmMathPolicyGraphTests
             {
                 Skip.IfNot(scope.IsSupported, "CUDA graph capture is unavailable on this driver.");
                 scope.BeginCapture();
-                try { backend.Gemm(a, b, c, M, N, K); }
-                finally { scope.EndCapture(); }
+                backend.Gemm(a, b, c, M, N, K);
+                scope.EndCapture();
                 scope.Replay();
                 CudaDispatchPolicy.AllowTF32 = false;
                 Assert.True(scope.MathPolicyRetired);
