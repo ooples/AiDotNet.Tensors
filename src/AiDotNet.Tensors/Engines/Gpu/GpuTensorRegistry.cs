@@ -1,383 +1,266 @@
-﻿using AiDotNet.Tensors.LinearAlgebra;
-using System.Collections.Concurrent;
 using AiDotNet.Tensors.Engines.DirectGpu;
+using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines.Gpu;
 
 /// <summary>
-/// Manages the lifecycle of GPU tensors with memory pressure handling.
-/// Tracks tensor usage and can evict least-recently-used tensors when memory is low.
+/// Accounts for GPU buffer registrations. The storage shared by a tensor and its views owns
+/// the buffer. A raw buffer registration is controlled by its returned handle.
 /// </summary>
 /// <remarks>
-/// <para><b>Purpose:</b></para>
-/// <para>
-/// The registry provides centralized management of GPU memory for tensors.
-/// It tracks which tensors are currently on GPU and can make eviction decisions
-/// when memory pressure is detected.
-/// </para>
-/// <para><b>Eviction Strategy:</b></para>
-/// <list type="bullet">
-/// <item>Weights/Biases are never evicted (permanent residents)</item>
-/// <item>Activations are evicted first (can be recomputed)</item>
-/// <item>Intermediates are evicted next (temporary by definition)</item>
-/// <item>LRU ordering within each priority tier</item>
-/// </list>
+/// The registry never frees another owner's buffer. Only the owner knows when the data is no
+/// longer required, including by a queued operation. Statistics describe registered allocations,
+/// not all device memory or memory held by an allocator's pool.
 /// </remarks>
 public sealed class GpuTensorRegistry : IDisposable
 {
-    private readonly IDirectGpuBackend _backend;
-    private readonly GpuExecutionOptions _options;
-    private readonly ConcurrentDictionary<int, TensorEntry> _tensors = new();
-    private readonly object _evictionLock = new();
+    private readonly object _gate = new();
+    private readonly Dictionary<int, TensorEntry> _tensors = new();
+    private readonly bool _hasLimit;
     private int _nextId;
     private long _totalAllocatedBytes;
-    private long _maxMemoryBytes;
     private bool _disposed;
 
-    /// <summary>
-    /// Gets the total number of registered tensors.
-    /// </summary>
-    public int TensorCount => _tensors.Count;
-
-    /// <summary>
-    /// Gets the total allocated memory in bytes.
-    /// </summary>
-    public long TotalAllocatedBytes => _totalAllocatedBytes;
-
-    /// <summary>
-    /// Gets the maximum memory usage limit in bytes.
-    /// </summary>
-    public long MaxMemoryBytes => _maxMemoryBytes;
-
-    /// <summary>
-    /// Gets the current memory usage as a fraction of the maximum.
-    /// </summary>
-    public double MemoryUsage => _maxMemoryBytes > 0 ? (double)_totalAllocatedBytes / _maxMemoryBytes : 0;
-
-    /// <summary>
-    /// Gets whether memory pressure is high (above threshold).
-    /// </summary>
-    public bool IsUnderMemoryPressure => MemoryUsage > _options.MaxMemoryUsage;
-
-    /// <summary>
-    /// Creates a new tensor registry for the given backend.
-    /// </summary>
-    /// <param name="backend">The GPU backend.</param>
-    /// <param name="options">Execution options controlling memory behavior.</param>
-    public GpuTensorRegistry(IDirectGpuBackend backend, GpuExecutionOptions? options = null)
+    /// <summary>Number of current registrations.</summary>
+    public int TensorCount
     {
-        _backend = backend ?? throw new ArgumentNullException(nameof(backend));
-        _options = options ?? new GpuExecutionOptions();
-        _maxMemoryBytes = (long)(backend.GlobalMemoryBytes * _options.MaxMemoryUsage);
+        get { lock (_gate) { PruneReleased(); return _tensors.Count; } }
     }
 
+    /// <summary>Bytes held by registered allocations.</summary>
+    public long TotalAllocatedBytes
+    {
+        get { lock (_gate) { PruneReleased(); return _totalAllocatedBytes; } }
+    }
+
+    /// <summary>Configured share of device capacity, in bytes. Zero also denotes an unknown capacity.</summary>
+    public long MaxMemoryBytes { get; }
+
     /// <summary>
-    /// Registers a tensor with the registry for lifecycle management.
+    /// Fraction of the allowance consumed. A positive allocation against a zero allowance has infinite
+    /// usage. An unreported capacity has no measurable usage fraction.
     /// </summary>
-    /// <typeparam name="T">The element type.</typeparam>
-    /// <param name="tensor">The tensor to register.</param>
-    /// <returns>A registration handle that should be kept while the tensor is in use.</returns>
+    public double MemoryUsage => Usage(TotalAllocatedBytes);
+
+    /// <summary>True when current registrations exceed the configured allowance.</summary>
+    public bool IsUnderMemoryPressure => _hasLimit && TotalAllocatedBytes > MaxMemoryBytes;
+
+    /// <summary>Creates a registry with a snapshot of the device's memory allowance.</summary>
+    public GpuTensorRegistry(IDirectGpuBackend backend, GpuExecutionOptions? options = null)
+    {
+        if (backend is null) throw new ArgumentNullException(nameof(backend));
+        double fraction = (options ?? new GpuExecutionOptions()).MaxMemoryUsage;
+        if (double.IsNaN(fraction) || fraction < 0 || fraction > 1)
+            throw new ArgumentOutOfRangeException(nameof(options), "MaxMemoryUsage must be between 0 and 1.");
+        long capacity = Math.Max(0, backend.GlobalMemoryBytes);
+        _hasLimit = capacity > 0 || fraction == 0;
+        // A long.MaxValue device capacity rounds to 2^63 when converted to double.
+        MaxMemoryBytes = fraction == 1 ? capacity : (long)(capacity * fraction);
+    }
+
+    private double Usage(long bytes) => MaxMemoryBytes > 0
+        ? (double)bytes / MaxMemoryBytes
+        : _hasLimit && bytes > 0 ? double.PositiveInfinity : 0;
+
+    /// <summary>Tracks a GPU tensor, up to the lifetime of its storage or the returned registration.</summary>
     public TensorRegistration Register(Tensor<float> tensor)
     {
         if (tensor is null) throw new ArgumentNullException(nameof(tensor));
-        return RegisterBuffer(tensor.Buffer, tensor.Role);
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            if (tensor.IsDisposed) throw new ObjectDisposedException(nameof(tensor));
+            return RegisterCore(tensor.Buffer, tensor.Role, tensor);
+        }
     }
 
     /// <summary>
-    /// Registers a GPU buffer allocation for memory tracking.
+    /// Registers a raw allocation for observation, even if it already exceeds the allowance.
+    /// Dispose the returned handle when the allocation is released. This does not dispose the buffer.
     /// </summary>
-    public TensorRegistration RegisterBuffer(DirectGpu.IGpuBuffer buffer, GpuTensorRole role)
+    public TensorRegistration RegisterBuffer(IGpuBuffer buffer, GpuTensorRole role)
     {
         if (buffer is null) throw new ArgumentNullException(nameof(buffer));
-        ThrowIfDisposed();
-
-        int id = Interlocked.Increment(ref _nextId);
-        var entry = new TensorEntry(id, buffer, role, buffer.SizeInBytes);
-        if (!_tensors.TryAdd(id, entry))
-            throw new InvalidOperationException($"GpuTensorRegistry: duplicate registration id {id} — this indicates a concurrency bug.");
-
-        Interlocked.Add(ref _totalAllocatedBytes, entry.SizeInBytes);
-
-        if (IsUnderMemoryPressure)
+        lock (_gate)
         {
-            TryEvictLeastUsed();
+            ThrowIfDisposed();
+            return RegisterCore<float>(buffer, role, null);
         }
+    }
 
+    internal void TrackAllocation<T>(Tensor<T> tensor, IGpuBuffer buffer, GpuTensorRole role)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            RegisterCore(buffer, role, tensor);
+        }
+    }
+
+    private TensorRegistration RegisterCore<T>(IGpuBuffer buffer, GpuTensorRole role, Tensor<T>? tensor)
+    {
+        long size = buffer.SizeInBytes;
+        if (size < 0) throw new ArgumentOutOfRangeException(nameof(buffer), "Buffer size cannot be negative.");
+        long total = checked(_totalAllocatedBytes + size);
+        int id = checked(++_nextId);
+        var entry = new TensorEntry(buffer, role, size);
+        if (tensor is not null) entry.Observe(tensor);
+        _tensors.Add(id, entry);
+        _totalAllocatedBytes = total;
         return new TensorRegistration(this, id);
     }
 
-    /// <summary>
-    /// Tries to register a GPU-resident tensor with the registry if it's not already registered.
-    /// </summary>
-    /// <typeparam name="T">The element type.</typeparam>
-    /// <param name="tensor">The tensor to register.</param>
-    /// <returns>True if the tensor was registered, false if already registered or disposed.</returns>
+    /// <summary>Tracks a resident tensor unless its buffer is already registered.</summary>
     public bool TryRegister(Tensor<float> tensor)
     {
-        if (_disposed || tensor.Buffer is null)
+        if (tensor is null) throw new ArgumentNullException(nameof(tensor));
+        lock (_gate)
         {
-            return false;
-        }
-
-        // Check if this buffer is already registered
-        var bufferHandle = tensor.Buffer.Handle;
-        foreach (var entry in _tensors.Values)
-        {
-            if (entry.Buffer.Handle == bufferHandle)
-            {
-                return false; // Already registered
-            }
-        }
-
-        // Register the tensor
-        Register(tensor);
-        return true;
-    }
-
-    /// <summary>
-    /// Marks a tensor as recently used to prevent eviction.
-    /// </summary>
-    /// <param name="registrationId">The registration ID.</param>
-    public void Touch(int registrationId)
-    {
-        if (_tensors.TryGetValue(registrationId, out var entry))
-        {
-            // Thread-safe updates to prevent race conditions
-            entry.UpdateAccessTime();
-            entry.IncrementAccessCount();
-        }
-    }
-
-    /// <summary>
-    /// Unregisters a tensor, releasing its registration.
-    /// Does not dispose the tensor itself.
-    /// </summary>
-    /// <param name="registrationId">The registration ID.</param>
-    public void Unregister(int registrationId)
-    {
-        if (_tensors.TryRemove(registrationId, out var entry))
-        {
-            Interlocked.Add(ref _totalAllocatedBytes, -entry.SizeInBytes);
-        }
-    }
-
-    /// <summary>
-    /// Tries to evict tensors to free memory.
-    /// </summary>
-    /// <param name="bytesNeeded">The number of bytes to try to free.</param>
-    /// <returns>The number of bytes actually freed.</returns>
-    public long TryEvict(long bytesNeeded)
-    {
-        ThrowIfDisposed();
-
-        lock (_evictionLock)
-        {
-            long freedBytes = 0;
-
-            // Get eviction candidates sorted by priority
-            var candidates = GetEvictionCandidates();
-
-            foreach (var candidate in candidates)
-            {
-                if (freedBytes >= bytesNeeded)
-                {
-                    break;
-                }
-
-                if (TryEvictEntry(candidate))
-                {
-                    freedBytes += candidate.SizeInBytes;
-                }
-            }
-
-            return freedBytes;
-        }
-    }
-
-    /// <summary>
-    /// Gets statistics about registered tensors.
-    /// </summary>
-    /// <returns>A dictionary of role to count and bytes.</returns>
-    public Dictionary<GpuTensorRole, (int Count, long Bytes)> GetStatistics()
-    {
-        var stats = new Dictionary<GpuTensorRole, (int Count, long Bytes)>();
-
-        foreach (GpuTensorRole role in Enum.GetValues(typeof(GpuTensorRole)))
-        {
-            stats[role] = (0, 0);
-        }
-
-        foreach (var entry in _tensors.Values)
-        {
-            var current = stats[entry.Role];
-            stats[entry.Role] = (current.Count + 1, current.Bytes + entry.SizeInBytes);
-        }
-
-        return stats;
-    }
-
-    /// <summary>
-    /// Clears all registered tensors.
-    /// </summary>
-    public void Clear()
-    {
-        lock (_evictionLock)
-        {
-            _tensors.Clear();
-            Interlocked.Exchange(ref _totalAllocatedBytes, 0);
-        }
-    }
-
-    private void TryEvictLeastUsed()
-    {
-        // Only evict if significantly over threshold
-        if (MemoryUsage < _options.MaxMemoryUsage + 0.1)
-        {
-            return;
-        }
-
-        lock (_evictionLock)
-        {
-            // Try to get back under the threshold
-            // Note: _maxMemoryBytes is already calculated as backend.GlobalMemoryBytes * _options.MaxMemoryUsage
-            // in the constructor, so we use it directly without multiplying again
-            long targetBytes = _maxMemoryBytes;
-            long bytesToFree = _totalAllocatedBytes - targetBytes;
-
-            if (bytesToFree > 0)
-            {
-                TryEvict(bytesToFree);
-            }
-        }
-    }
-
-    private IEnumerable<TensorEntry> GetEvictionCandidates()
-    {
-        // Eviction priority:
-        // 1. Intermediate tensors (temporary)
-        // 2. Activation tensors (can be recomputed)
-        // 3. Statistics (can be recomputed)
-        // 4. Gradient tensors (only during training)
-        // Never evict: Weights, Biases, Input, Output, AttentionCache
-
-        var neverEvict = new HashSet<GpuTensorRole>
-        {
-            GpuTensorRole.Weight,
-            GpuTensorRole.Bias,
-            GpuTensorRole.Input,
-            GpuTensorRole.Output,
-            GpuTensorRole.AttentionCache
-        };
-
-        var candidates = _tensors.Values
-            .Where(e => !neverEvict.Contains(e.Role))
-            .OrderBy(GetEvictionPriority)
-            .ThenBy(e => e.LastAccessTime)
-            .ToList();
-
-        return candidates;
-    }
-
-    private static int GetEvictionPriority(TensorEntry entry)
-    {
-        return entry.Role switch
-        {
-            GpuTensorRole.Intermediate => 0, // Evict first
-            GpuTensorRole.Activation => 1,
-            GpuTensorRole.Statistics => 2,
-            GpuTensorRole.Gradient => 3,
-            GpuTensorRole.General => 4,
-            _ => 10 // Never evict
-        };
-    }
-
-    private bool TryEvictEntry(TensorEntry entry)
-    {
-        // Try to remove from registry
-        if (_tensors.TryRemove(entry.Id, out _))
-        {
-            Interlocked.Add(ref _totalAllocatedBytes, -entry.SizeInBytes);
-
-            // Note: We don't dispose the buffer here because the GpuTensor owns it.
-            // The tensor will be disposed when it goes out of scope.
-            // For actual eviction (downloading to CPU and freeing GPU memory),
-            // the caller should handle that based on notifications.
-
+            if (_disposed || tensor.IsDisposed || !tensor.IsGpuResident || tensor._gpuBuffer is not { } buffer)
+                return false;
+            PruneReleased();
+            IntPtr handle = buffer.Handle;
+            foreach (var entry in _tensors.Values)
+                if (ReferenceEquals(entry.Buffer, buffer) || (handle != IntPtr.Zero && entry.Handle == handle))
+                    return false;
+            RegisterCore(buffer, tensor.Role, tensor);
             return true;
         }
+    }
 
-        return false;
+    /// <summary>Checks whether a registration still has an owner.</summary>
+    public void Touch(int registrationId)
+    {
+        lock (_gate)
+        {
+            if (_tensors.TryGetValue(registrationId, out var entry) && entry.Released)
+                Remove(registrationId, entry);
+        }
+    }
+
+    /// <summary>Stops tracking a registration without changing buffer ownership.</summary>
+    public void Unregister(int registrationId)
+    {
+        lock (_gate)
+        {
+            if (_tensors.TryGetValue(registrationId, out var entry)) Remove(registrationId, entry);
+        }
+    }
+
+    private void Remove(int id, TensorEntry entry)
+    {
+        _tensors.Remove(id);
+        _totalAllocatedBytes -= entry.SizeInBytes;
+    }
+
+    /// <summary>
+    /// Retires stale registrations. No live allocation has an eviction contract with the registry,
+    /// so this method cannot reclaim device bytes and returns zero.
+    /// </summary>
+    public long TryEvict(long bytesNeeded)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            PruneReleased();
+            return 0;
+        }
+    }
+
+    private void PruneReleased()
+    {
+        List<int>? released = null;
+        foreach (var pair in _tensors)
+            if (pair.Value.Released)
+                (released ??= new List<int>()).Add(pair.Key);
+        if (released is not null)
+            foreach (int id in released) Remove(id, _tensors[id]);
+    }
+
+    /// <summary>Returns the current counts and bytes by tensor role.</summary>
+    public Dictionary<GpuTensorRole, (int Count, long Bytes)> GetStatistics() => Snapshot().TensorsByRole;
+
+    internal GpuMemoryStats Snapshot()
+    {
+        lock (_gate)
+        {
+            PruneReleased();
+            var stats = new Dictionary<GpuTensorRole, (int Count, long Bytes)>();
+            foreach (GpuTensorRole role in Enum.GetValues(typeof(GpuTensorRole))) stats[role] = (0, 0);
+            foreach (var entry in _tensors.Values)
+            {
+                var current = stats[entry.Role];
+                stats[entry.Role] = (current.Count + 1, current.Bytes + entry.SizeInBytes);
+            }
+            return new GpuMemoryStats
+            {
+                TotalAllocatedBytes = _totalAllocatedBytes,
+                MaxMemoryBytes = MaxMemoryBytes,
+                TensorCount = _tensors.Count,
+                MemoryUsage = Usage(_totalAllocatedBytes),
+                IsUnderPressure = _hasLimit && _totalAllocatedBytes > MaxMemoryBytes,
+                TensorsByRole = stats
+            };
+        }
+    }
+
+    /// <summary>Forgets registrations without disposing their buffers.</summary>
+    public void Clear()
+    {
+        lock (_gate)
+        {
+            _tensors.Clear();
+            _totalAllocatedBytes = 0;
+        }
     }
 
     private void ThrowIfDisposed()
     {
-        if (_disposed)
-        {
-            throw new ObjectDisposedException(nameof(GpuTensorRegistry));
-        }
+        if (_disposed) throw new ObjectDisposedException(nameof(GpuTensorRegistry));
     }
 
     /// <inheritdoc/>
     public void Dispose()
     {
-        if (_disposed)
+        lock (_gate)
         {
-            return;
+            _disposed = true;
+            Clear();
         }
-
-        _disposed = true;
-        Clear();
     }
 
-    /// <summary>
-    /// Internal entry tracking a registered tensor.
-    /// </summary>
     private sealed class TensorEntry
     {
-        private long _lastAccessTimeTicks;
-        private int _accessCount;
+        internal readonly IGpuBuffer Buffer;
+        internal readonly IntPtr Handle;
+        internal readonly GpuTensorRole Role;
+        internal readonly long SizeInBytes;
+        private Func<bool>? _released;
+        internal bool Released => _released?.Invoke() == true;
 
-        public int Id { get; }
-        public IGpuBuffer Buffer { get; }
-        public GpuTensorRole Role { get; }
-        public long SizeInBytes { get; }
-        public DateTime CreationTime { get; }
-
-        /// <summary>
-        /// Gets the last access time. Thread-safe read.
-        /// </summary>
-        public DateTime LastAccessTime => new DateTime(Interlocked.Read(ref _lastAccessTimeTicks));
-
-        /// <summary>
-        /// Gets the access count. Thread-safe read.
-        /// </summary>
-        public int AccessCount => Interlocked.CompareExchange(ref _accessCount, 0, 0);
-
-        public TensorEntry(int id, IGpuBuffer buffer, GpuTensorRole role, long sizeInBytes)
+        internal TensorEntry(IGpuBuffer buffer, GpuTensorRole role, long size)
         {
-            Id = id;
             Buffer = buffer;
+            Handle = buffer.Handle;
             Role = role;
-            SizeInBytes = sizeInBytes;
-            CreationTime = DateTime.UtcNow;
-            _lastAccessTimeTicks = DateTime.UtcNow.Ticks;
-            _accessCount = 0;
+            SizeInBytes = size;
         }
 
-        /// <summary>
-        /// Updates the access time in a thread-safe manner.
-        /// </summary>
-        public void UpdateAccessTime()
+        internal void Observe<T>(Tensor<T> tensor)
         {
-            Interlocked.Exchange(ref _lastAccessTimeTicks, DateTime.UtcNow.Ticks);
-        }
-
-        /// <summary>
-        /// Increments the access count in a thread-safe manner.
-        /// </summary>
-        public void IncrementAccessCount()
-        {
-            Interlocked.Increment(ref _accessCount);
+            if (tensor._storage.OwnsGpuBuffer(Buffer))
+            {
+                // The tensor may die before a reshape or another view. Check the shared storage,
+                // without retaining it or calling a disposed native buffer.
+                var owner = new WeakReference<TensorStorage<T>>(tensor._storage);
+                _released = () => !owner.TryGetTarget(out var storage) || !storage.OwnsGpuBuffer(Buffer);
+            }
+            else
+            {
+                var view = new WeakReference<Tensor<T>>(tensor);
+                _released = () => !view.TryGetTarget(out var current) || current.IsDisposed
+                    || !ReferenceEquals(current._gpuBuffer, Buffer);
+            }
         }
     }
 }
