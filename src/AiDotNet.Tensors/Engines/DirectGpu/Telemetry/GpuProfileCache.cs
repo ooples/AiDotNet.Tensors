@@ -64,6 +64,7 @@ public sealed class GpuProfileCache
 
     private readonly string _cacheFilePath;
     private readonly object _lock = new();
+    private readonly object _writeLock = new();
     private Dictionary<ProfileCacheKey, CachedProfile> _profiles;
     private bool _isDirty;
 
@@ -214,12 +215,11 @@ public sealed class GpuProfileCache
     /// </summary>
     public void Flush()
     {
-        lock (_lock)
+        // A queued writer can already have cleared _isDirty while its snapshot is still being
+        // serialized. Wait for it before checking for more changes. Reads use only _lock.
+        lock (_writeLock)
         {
-            if (_isDirty)
-            {
-                SaveToDiskSync();
-            }
+            SaveToDiskSync();
         }
     }
 
@@ -262,7 +262,7 @@ public sealed class GpuProfileCache
     private void SaveToDiskAsync()
     {
         // Fire and forget save
-        System.Threading.ThreadPool.QueueUserWorkItem(_ => SaveToDiskSync());
+        System.Threading.ThreadPool.QueueUserWorkItem(_ => Flush());
     }
 
     private void SaveToDiskSync()
@@ -297,7 +297,11 @@ public sealed class GpuProfileCache
         }
         catch
         {
-            // Ignore save errors - the cache is in memory
+            // The cache is best effort. Keep the pending data for a later Flush if this write failed.
+            lock (_lock)
+            {
+                _isDirty = true;
+            }
         }
     }
 
