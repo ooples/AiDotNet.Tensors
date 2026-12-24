@@ -58574,11 +58574,24 @@ public partial class CpuEngine : ITensorLevelEngine
         int n = data.Length;
 #if NET7_0_OR_GREATER
         // FftKernels' power-of-two transform is raw, like the scalar butterflies below: callers apply any 1/n scaling.
-        // Complex<double> is its real and imaginary part in that order, the layout the kernel works on.
+        // Complex<double> also holds a reference to its operations, so its parts are copied out, not cast.
         if (n >= 2 && AiDotNet.Tensors.LinearAlgebra.Fft.FftKernels.IsPowerOfTwo(n))
         {
-            AiDotNet.Tensors.LinearAlgebra.Fft.FftKernels.PowerOfTwoNoScale(
-                System.Runtime.InteropServices.MemoryMarshal.Cast<Complex<double>, double>(data), n, inverse);
+            var scratch = _fftSimdScratch;
+            if (scratch is null || scratch.Length < 2 * n)
+            {
+                scratch = new double[2 * n];
+                _fftSimdScratch = scratch;
+            }
+            var buf = scratch.AsSpan(0, 2 * n);
+            for (int i = 0; i < n; i++)
+            {
+                buf[2 * i] = data[i].Real;
+                buf[2 * i + 1] = data[i].Imaginary;
+            }
+            AiDotNet.Tensors.LinearAlgebra.Fft.FftKernels.PowerOfTwoNoScale(buf, n, inverse);
+            for (int i = 0; i < n; i++)
+                data[i] = new Complex<double>(buf[2 * i], buf[2 * i + 1]);
             return;
         }
 #endif
