@@ -366,7 +366,7 @@ internal static partial class BackwardFunctions<T>
         int N = input._shape[0], C = input._shape[1], H = input._shape[2], W = input._shape[3];
         int K = boxes._shape[0];
         var result = new int[K * C * outH * outW];
-        result.AsSpan().Fill(-1);
+        new Span<int>(result).Fill(-1);
         if (typeof(T) == typeof(float))
         {
             using var srcLeaseF = ((Tensor<float>)(object)input).Lease();

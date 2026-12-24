@@ -99,12 +99,12 @@ public sealed class CompiledBackwardGraph<T>
         _entries = entries;
         _entryCount = entries.Count;
         _loss = loss;
-        _sources = sources;
-        if (sources is not null)
+        _sources = sources is not null ? (Tensor<T>[])sources.Clone() : null;
+        if (_sources is not null)
         {
             _sourceSet = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
-            for (int s = 0; s < sources.Length; s++)
-                _sourceSet.Add(sources[s]);
+            for (int s = 0; s < _sources.Length; s++)
+                _sourceSet.Add(_sources[s]);
         }
         _intermediatesScratch = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
         _engine = engine;

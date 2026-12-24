@@ -175,26 +175,26 @@ internal sealed class ElementwiseChainFusionPattern : IFusionPattern
             return false;
 
         var inArrays = GetInScratch(inputs.Length);
-        for (int i = 0; i < inputs.Length; i++)
-        {
-            var arr = inputs[i].GetCpuBackingForStridedRead(out int inOffset);
-            if (arr is null || inOffset != 0 || !inputs[i].IsContiguous)
-            {
-                Array.Clear(inArrays, 0, i);
-                return false;
-            }
-            inArrays[i] = arr;
-        }
-
         var outArrays = s_outScratch ??= new float[1][];
-        outArrays[0] = outArr;
+        int populated = 0;
         try
         {
+            for (int i = 0; i < inputs.Length; i++)
+            {
+                var arr = inputs[i].GetCpuBackingForStridedRead(out int inOffset);
+                if (arr is null || inOffset != 0 || !inputs[i].IsContiguous)
+                    return false;
+                inArrays[i] = arr;
+                populated = i + 1;
+            }
+
+            outArrays[0] = outArr;
             kernel.Execute(inArrays, outArrays);
         }
         finally
         {
-            Array.Clear(inArrays, 0, inputs.Length);
+            if (populated > 0)
+                Array.Clear(inArrays, 0, populated);
             outArrays[0] = Array.Empty<float>();
         }
         output.IncrementVersion();

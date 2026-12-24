@@ -66,7 +66,7 @@ internal static partial class BackwardFunctions<T>
                         int transRow = i * k;
                         for (int j = 0; j < k; j++)
                             terms[j] = transitions[transRow + j] + emissions[nextEmitRow + j] + beta[nextBetaRow + j];
-                        beta[curBetaRow + i] = LogSumExpSpan(terms.AsSpan(0, k));
+                        beta[curBetaRow + i] = LogSumExpSpan(new ReadOnlySpan<double>(terms, 0, k));
                     }
                 }
 
@@ -128,7 +128,7 @@ internal static partial class BackwardFunctions<T>
     }
 
     /// <summary>log Σ exp(values), shifted by the maximum so it neither overflows nor underflows.</summary>
-    internal static double LogSumExp(double[] values) => LogSumExpSpan(values.AsSpan());
+    internal static double LogSumExp(double[] values) => LogSumExpSpan(new ReadOnlySpan<double>(values));
 
     private static double LogSumExpSpan(ReadOnlySpan<double> values)
     {
@@ -178,8 +178,10 @@ internal static partial class BackwardFunctions<T>
         {
             if (typeof(T) == typeof(float))
             {
-                var tSpan = ((Tensor<float>)(object)inputs[0]).AsSpan();
-                var gSpan = ((Tensor<float>)(object)gradOutput).AsSpan();
+                using var tLease = ((Tensor<float>)(object)inputs[0]).Lease();
+                using var gLease = ((Tensor<float>)(object)gradOutput).Lease();
+                var tSpan = tLease.Span;
+                var gSpan = gLease.Span;
                 var dtArr = new float[tSpan.Length];
                 for (int b = 0; b < tSpan.Length; b++)
                 {
@@ -200,8 +202,10 @@ internal static partial class BackwardFunctions<T>
             }
             if (typeof(T) == typeof(double))
             {
-                var tSpan = ((Tensor<double>)(object)inputs[0]).AsSpan();
-                var gSpan = ((Tensor<double>)(object)gradOutput).AsSpan();
+                using var tLease = ((Tensor<double>)(object)inputs[0]).Lease();
+                using var gLease = ((Tensor<double>)(object)gradOutput).Lease();
+                var tSpan = tLease.Span;
+                var gSpan = gLease.Span;
                 var dtArr = new double[tSpan.Length];
                 for (int b = 0; b < tSpan.Length; b++)
                 {

@@ -154,9 +154,13 @@ public sealed class CpuGeneralAndServingWave74Tests
             },
             new[] { v, g });
 
+        var wRef = engine.TensorWeightNorm(v, g, epsilon: 1e-12);
+        var hRef = engine.TensorMatMul(x, wRef);
+        var refLoss = engine.ReduceSum(engine.TensorAdd(hRef, hRef), null, keepDims: false);
+
         var loss = plan.Step();
         Assert.True(!float.IsNaN(loss[0]) && !float.IsInfinity(loss[0]));
-        Assert.True(Math.Abs(loss[0]) > 0f);
+        Assert.Equal(refLoss[0], loss[0], precision: 4);
     }
 
     [Fact]

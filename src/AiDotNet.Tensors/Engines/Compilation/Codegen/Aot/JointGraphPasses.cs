@@ -346,7 +346,10 @@ public static class JointGraphPasses
                     consumerCount[nodeInputs[k]]++;
             }
 
-            var retainedSet = retainedActivations as HashSet<int> ?? new HashSet<int>(retainedActivations);
+            var retainedSet = retainedActivations is HashSet<int> existingSet
+                && ReferenceEquals(existingSet.Comparer, EqualityComparer<int>.Default)
+                ? existingSet
+                : new HashSet<int>(retainedActivations);
             var candidates = new HashSet<int>();
             for (int i = 0; i < graphCount; i++)
             {

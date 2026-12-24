@@ -512,10 +512,12 @@ internal sealed class LogSoftmaxCrossEntropyFusionPattern : IFusionPattern
             && ReducesAllAxes(axes, batchRank);
     }
 
+    private const int MaxStackAllocatedRank = 64;
+
     private static bool ReducesAllAxes(int[] axes, int rank)
     {
         if (axes.Length != rank) return false;
-        Span<bool> seen = rank <= 64 ? stackalloc bool[rank] : new bool[rank];
+        Span<bool> seen = rank <= MaxStackAllocatedRank ? stackalloc bool[rank] : new bool[rank];
         for (int i = 0; i < axes.Length; i++)
         {
             int a = axes[i];

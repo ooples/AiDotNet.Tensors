@@ -684,7 +684,8 @@ public sealed class ParameterBuffer<T>
                     int nnz = sparseLayout.NonZeroCount;
                     if (denseGrad.IsContiguous)
                     {
-                        var srcSpan = denseGrad.AsSpan();
+                        using var gradLease = denseGrad.Lease();
+                        var srcSpan = gradLease.Span;
                         int cols = sparseLayout.Columns;
                         for (int k = 0; k < nnz; k++)
                         {

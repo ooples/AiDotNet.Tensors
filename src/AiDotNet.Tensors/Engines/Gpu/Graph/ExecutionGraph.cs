@@ -62,7 +62,10 @@ public sealed class ExecutionGraph : IDisposable
         _levelNodes = ComputeLevels();
 
         int totalCost = 0;
-        for (int i = 0; i < _nodes.Count; i++) totalCost += _nodes[i].EstimatedCost;
+        checked
+        {
+            for (int i = 0; i < _nodes.Count; i++) totalCost += _nodes[i].EstimatedCost;
+        }
         TotalEstimatedCost = totalCost;
         CriticalPathLength = _levelNodes.Count;
 

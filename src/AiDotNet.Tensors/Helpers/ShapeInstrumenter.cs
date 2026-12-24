@@ -91,6 +91,9 @@ internal sealed class ShapeInstrumenter : IDisposable
         return list;
     }
 
+    private const int EstimatedCharsPerCatalogRow = 72;
+    private const int EstimatedCatalogHeaderChars = 180;
+
     /// <summary>
     /// Renders the catalog as a fixed-width markdown table suitable for
     /// pasting into PR descriptions or the Phase A investigation report.
@@ -101,7 +104,7 @@ internal sealed class ShapeInstrumenter : IDisposable
         long totalCalls = 0;
         for (int i = 0; i < entries.Count; i++)
             totalCalls += entries[i].Calls;
-        var sb = new StringBuilder(entries.Count * 72 + 180);
+        var sb = new StringBuilder(entries.Count * EstimatedCharsPerCatalogRow + EstimatedCatalogHeaderChars);
         sb.AppendLine($"Unique shapes: {entries.Count} | Total calls: {totalCalls}");
         sb.AppendLine();
         sb.AppendLine("| Calls |     M |     N |     K | tA | tB |       FLOPs |");

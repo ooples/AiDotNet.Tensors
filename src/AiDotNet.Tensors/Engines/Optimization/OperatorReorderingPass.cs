@@ -92,9 +92,13 @@ internal sealed class OperatorReorderingPass : ICpuOptimizationPass
                     Array.Copy(cur, targetPos, cur, targetPos + 1, i - targetPos);
                     cur[targetPos] = step;
 
-                    // Update producerOf only for the shifted range [targetPos .. i] (O(i - targetPos)).
+                    // Update producerOf only for the shifted range [targetPos .. i], preserving any later writer (> i).
                     for (int k = targetPos; k <= i; k++)
-                        producerOf[cur[k].OutputBuffer] = k;
+                    {
+                        var buf = cur[k].OutputBuffer;
+                        if (!producerOf.TryGetValue(buf, out int existing) || existing <= i)
+                            producerOf[buf] = k;
+                    }
                 }
             }
             if (reordered is null) break; // Pass 0 made no moves -> pass 1 cannot either

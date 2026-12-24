@@ -153,12 +153,14 @@ public sealed class DynamicShape
         return names;
     }
 
+    private const int EstimatedCharsPerDim = 6;
+
     public override string ToString()
     {
         var dims = _dims;
         if (dims.Length == 0)
             return "[]";
-        var sb = new System.Text.StringBuilder(dims.Length * 6 + 2);
+        var sb = new System.Text.StringBuilder(dims.Length * EstimatedCharsPerDim + 2);
         sb.Append('[');
         for (int i = 0; i < dims.Length; i++)
         {

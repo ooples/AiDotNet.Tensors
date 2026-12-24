@@ -103,12 +103,26 @@ public sealed class CpuGeneralAndServingWave71Tests
             t => eng.TensorAddScalar(t, 0.1f),
         };
 
+        using var refTape = new GradientTape<float>();
+        var cur = x;
+        for (int i = 0; i < fns.Length; i++) cur = fns[i](cur);
+        var refLoss = eng.ReduceSum(cur, new[] { 0, 1 }, keepDims: false);
+        var refGrads = refTape.ComputeGradients(refLoss, new[] { x, w });
+
         using var tape = new GradientTape<float>();
         var y = AiDotNet.Tensors.Engines.Autodiff.GradientCheckpointing<float>.Checkpoint(fns, x, segmentSize: 1);
         var loss = eng.ReduceSum(y, new[] { 0, 1 }, keepDims: false);
         var grads = tape.ComputeGradients(loss, new[] { x, w });
         Assert.Equal(4, grads[x].Length);
         Assert.Equal(4, grads[w].Length);
+        float normSq = 0f;
+        for (int i = 0; i < 4; i++)
+        {
+            Assert.Equal(refGrads[x][i], grads[x][i], precision: 5);
+            Assert.Equal(refGrads[w][i], grads[w][i], precision: 5);
+            normSq += grads[x][i] * grads[x][i] + grads[w][i] * grads[w][i];
+        }
+        Assert.True(normSq > 0f);
     }
 
     [Fact]

@@ -381,6 +381,8 @@ public sealed class InProcessGroup : IProcessGroup
         for (int i = 1; i < count; i++)
         {
             var src = ((Tensor<float>)(object)tensors[i]).AsSpan();
+            if (src.Length < len)
+                throw new ArgumentException($"Reduced tensor at index {i} has length {src.Length}, expected at least {len}.", nameof(tensors));
             ref float srcRef = ref MemoryMarshal.GetReference(src);
             int k = 0;
             switch (op)
@@ -403,7 +405,7 @@ public sealed class InProcessGroup : IProcessGroup
                     {
                         var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, k)));
                         var vs = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref srcRef, k)));
-                        Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, k)), System.Numerics.Vector.Min(vd, vs));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, k)), System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.LessThan(vs, vd), vs, vd));
                     }
 #endif
                     for (; k < len; k++)
@@ -418,7 +420,7 @@ public sealed class InProcessGroup : IProcessGroup
                     {
                         var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, k)));
                         var vs = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref srcRef, k)));
-                        Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, k)), System.Numerics.Vector.Max(vd, vs));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, k)), System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.GreaterThan(vs, vd), vs, vd));
                     }
 #endif
                     for (; k < len; k++)
@@ -472,6 +474,8 @@ public sealed class InProcessGroup : IProcessGroup
         for (int i = 1; i < count; i++)
         {
             var src = ((Tensor<double>)(object)tensors[i]).AsSpan();
+            if (src.Length < len)
+                throw new ArgumentException($"Reduced tensor at index {i} has length {src.Length}, expected at least {len}.", nameof(tensors));
             ref double srcRef = ref MemoryMarshal.GetReference(src);
             int k = 0;
             switch (op)
@@ -494,7 +498,7 @@ public sealed class InProcessGroup : IProcessGroup
                     {
                         var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dstRef, k)));
                         var vs = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref srcRef, k)));
-                        Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dstRef, k)), System.Numerics.Vector.Min(vd, vs));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dstRef, k)), System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.LessThan(vs, vd), vs, vd));
                     }
 #endif
                     for (; k < len; k++)
@@ -509,7 +513,7 @@ public sealed class InProcessGroup : IProcessGroup
                     {
                         var vd = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dstRef, k)));
                         var vs = Unsafe.ReadUnaligned<System.Numerics.Vector<double>>(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref srcRef, k)));
-                        Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dstRef, k)), System.Numerics.Vector.Max(vd, vs));
+                        Unsafe.WriteUnaligned(ref Unsafe.As<double, byte>(ref Unsafe.Add(ref dstRef, k)), System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.GreaterThan(vs, vd), vs, vd));
                     }
 #endif
                     for (; k < len; k++)

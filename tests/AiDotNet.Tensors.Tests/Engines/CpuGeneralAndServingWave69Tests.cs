@@ -100,39 +100,48 @@ public sealed class CpuGeneralAndServingWave69Tests
     [Fact]
     public void BlasBatchPass_And_PointwiseFusionPass_OptimizeExpectedPatterns()
     {
-        var eng = new CpuEngine();
-        var a = new Tensor<float>(new[] { 4, 4 });
-        var b = new Tensor<float>(new[] { 4, 4 });
-        var o1 = new Tensor<float>(new[] { 4, 4 });
-        var o2 = new Tensor<float>(new[] { 4, 4 });
+        var prevOptions = TensorCodecOptions.Current;
+        TensorCodecOptions.SetCurrent(new TensorCodecOptions
+        {
+            EnableBlasBatch = true,
+            EnablePointwiseFusion = true,
+        });
+        try
+        {
+            var eng = new CpuEngine();
+            var a = new Tensor<float>(new[] { 4, 4 });
+            var b = new Tensor<float>(new[] { 4, 4 });
+            var o1 = new Tensor<float>(new[] { 4, 4 });
+            var o2 = new Tensor<float>(new[] { 4, 4 });
 
-        var matmulSteps = new[]
-        {
-            new CompiledStep<float>("TensorMatMul", (_, _) => { }, o1, new[] { a, b }, null, null),
-            new CompiledStep<float>("TensorMatMul", (_, _) => { }, o2, new[] { a, b }, null, null),
-        };
-        var blasPass = new BlasBatchPass();
-        var batched = blasPass.TryOptimize(matmulSteps, eng);
-        if (blasPass.IsEnabled)
-        {
+            var matmulSteps = new[]
+            {
+                new CompiledStep<float>("TensorMatMul", (_, _) => { }, o1, new[] { a, b }, null, null),
+                new CompiledStep<float>("TensorMatMul", (_, _) => { }, o2, new[] { a, b }, null, null),
+            };
+            var blasPass = new BlasBatchPass();
+            Assert.True(blasPass.IsEnabled);
+            var batched = blasPass.TryOptimize(matmulSteps, eng);
             Assert.NotNull(batched);
             Assert.Equal("BatchedMatMul", batched[0].OpName);
-        }
 
-        var x = new Tensor<float>(new[] { 8 });
-        var m1 = new Tensor<float>(new[] { 8 });
-        var m2 = new Tensor<float>(new[] { 8 });
-        var pwSteps = new[]
-        {
-            new CompiledStep<float>("ReLU", (_, _) => { }, m1, new[] { x }, null, null),
-            new CompiledStep<float>("Sigmoid", (_, _) => { }, m2, new[] { m1 }, null, null),
-        };
-        var pwPass = new PointwiseFusionPass();
-        var fused = pwPass.TryOptimize(pwSteps, eng);
-        if (pwPass.IsEnabled)
-        {
+            var x = new Tensor<float>(new[] { 8 });
+            var m1 = new Tensor<float>(new[] { 8 });
+            var m2 = new Tensor<float>(new[] { 8 });
+            var pwSteps = new[]
+            {
+                new CompiledStep<float>("ReLU", (_, _) => { }, m1, new[] { x }, null, null),
+                new CompiledStep<float>("Sigmoid", (_, _) => { }, m2, new[] { m1 }, null, null),
+            };
+            var pwPass = new PointwiseFusionPass();
+            Assert.True(pwPass.IsEnabled);
+            var fused = pwPass.TryOptimize(pwSteps, eng);
             Assert.NotNull(fused);
             Assert.Single(fused);
+        }
+        finally
+        {
+            TensorCodecOptions.SetCurrent(prevOptions);
         }
     }
 }

@@ -139,6 +139,8 @@ public static class MemoryProfiler
         }
     }
 
+    private const int TopKLinearScanCutoff = 64;
+
     /// <summary>
     /// Snapshot of every live allocation, ordered largest-first. Useful for
     /// "what's holding 80% of the heap right before the OOM" debugging.
@@ -152,7 +154,7 @@ public static class MemoryProfiler
 
         // When top is small relative to liveCount, maintain a fixed-size sorted top-K buffer
         // in O(N * K) / O(K) memory instead of copying and sorting all N live allocations.
-        if (top <= 64 && top < liveCount)
+        if (top <= TopKLinearScanCutoff && top < liveCount)
         {
             var topArr = new LiveAllocation[top];
             int count = 0;

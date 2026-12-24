@@ -31,14 +31,16 @@ internal static partial class BackwardFunctions<T>
         {
             if (typeof(T) == typeof(float))
             {
-                var src = ((Tensor<float>)(object)x).AsSpan();
+                using var lease = ((Tensor<float>)(object)x).Lease();
+                var src = lease.Span;
                 var dstArr = new float[src.Length];
                 for (int i = 0; i < src.Length; i++) dstArr[i] = predicate(src[i]) ? 1f : 0f;
                 return (Tensor<T>)(object)new Tensor<float>(dstArr, (int[])x._shape.Clone());
             }
             if (typeof(T) == typeof(double))
             {
-                var src = ((Tensor<double>)(object)x).AsSpan();
+                using var lease = ((Tensor<double>)(object)x).Lease();
+                var src = lease.Span;
                 var dstArr = new double[src.Length];
                 for (int i = 0; i < src.Length; i++) dstArr[i] = predicate(src[i]) ? 1.0 : 0.0;
                 return (Tensor<T>)(object)new Tensor<double>(dstArr, (int[])x._shape.Clone());
@@ -57,16 +59,20 @@ internal static partial class BackwardFunctions<T>
         {
             if (typeof(T) == typeof(float))
             {
-                var sa = ((Tensor<float>)(object)a).AsSpan();
-                var sb = ((Tensor<float>)(object)b).AsSpan();
+                using var la = ((Tensor<float>)(object)a).Lease();
+                using var lb = ((Tensor<float>)(object)b).Lease();
+                var sa = la.Span;
+                var sb = lb.Span;
                 var dstArr = new float[sa.Length];
                 for (int i = 0; i < sa.Length; i++) dstArr[i] = predicate(sa[i], sb[i]) ? 1f : 0f;
                 return (Tensor<T>)(object)new Tensor<float>(dstArr, (int[])a._shape.Clone());
             }
             if (typeof(T) == typeof(double))
             {
-                var sa = ((Tensor<double>)(object)a).AsSpan();
-                var sb = ((Tensor<double>)(object)b).AsSpan();
+                using var la = ((Tensor<double>)(object)a).Lease();
+                using var lb = ((Tensor<double>)(object)b).Lease();
+                var sa = la.Span;
+                var sb = lb.Span;
                 var dstArr = new double[sa.Length];
                 for (int i = 0; i < sa.Length; i++) dstArr[i] = predicate(sa[i], sb[i]) ? 1.0 : 0.0;
                 return (Tensor<T>)(object)new Tensor<double>(dstArr, (int[])a._shape.Clone());
@@ -86,14 +92,16 @@ internal static partial class BackwardFunctions<T>
         {
             if (typeof(T) == typeof(float))
             {
-                var src = ((Tensor<float>)(object)x).AsSpan();
+                using var lease = ((Tensor<float>)(object)x).Lease();
+                var src = lease.Span;
                 var dstArr = new float[src.Length];
                 for (int i = 0; i < src.Length; i++) dstArr[i] = (float)map(src[i]);
                 return (Tensor<T>)(object)new Tensor<float>(dstArr, (int[])x._shape.Clone());
             }
             if (typeof(T) == typeof(double))
             {
-                var src = ((Tensor<double>)(object)x).AsSpan();
+                using var lease = ((Tensor<double>)(object)x).Lease();
+                var src = lease.Span;
                 var dstArr = new double[src.Length];
                 for (int i = 0; i < src.Length; i++) dstArr[i] = map(src[i]);
                 return (Tensor<T>)(object)new Tensor<double>(dstArr, (int[])x._shape.Clone());
@@ -112,16 +120,20 @@ internal static partial class BackwardFunctions<T>
         {
             if (typeof(T) == typeof(float))
             {
-                var sa = ((Tensor<float>)(object)a).AsSpan();
-                var sb = ((Tensor<float>)(object)b).AsSpan();
+                using var la = ((Tensor<float>)(object)a).Lease();
+                using var lb = ((Tensor<float>)(object)b).Lease();
+                var sa = la.Span;
+                var sb = lb.Span;
                 var dstArr = new float[sa.Length];
                 for (int i = 0; i < sa.Length; i++) dstArr[i] = (float)map(sa[i], sb[i]);
                 return (Tensor<T>)(object)new Tensor<float>(dstArr, (int[])a._shape.Clone());
             }
             if (typeof(T) == typeof(double))
             {
-                var sa = ((Tensor<double>)(object)a).AsSpan();
-                var sb = ((Tensor<double>)(object)b).AsSpan();
+                using var la = ((Tensor<double>)(object)a).Lease();
+                using var lb = ((Tensor<double>)(object)b).Lease();
+                var sa = la.Span;
+                var sb = lb.Span;
                 var dstArr = new double[sa.Length];
                 for (int i = 0; i < sa.Length; i++) dstArr[i] = map(sa[i], sb[i]);
                 return (Tensor<T>)(object)new Tensor<double>(dstArr, (int[])a._shape.Clone());

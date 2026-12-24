@@ -156,8 +156,11 @@ public class CpuGeneralAndServingWave79Tests
         gF.AddNode(new CodegenNode(CodegenOpKind.StoreOutput, new[] { relu }, CodegenElementType.Float32, new[] { 37 }, 0));
 
         var res = emitter.Emit(gF, CodegenElementType.Float32);
-        if (res.Kernel is not null)
+#if NET8_0_OR_GREATER
+        if (System.Runtime.Intrinsics.X86.Avx512F.IsSupported)
         {
+            Assert.False(res.Declined);
+            Assert.NotNull(res.Kernel);
             var inA = new float[37];
             var inB = new float[37];
             var outC = new float[37];
@@ -169,5 +172,16 @@ public class CpuGeneralAndServingWave79Tests
                 Assert.Equal(expected, outC[i], precision: 5);
             }
         }
+        else
+        {
+            Assert.True(res.Declined);
+            Assert.Null(res.Kernel);
+            Assert.False(string.IsNullOrWhiteSpace(res.DeclineReason));
+        }
+#else
+        Assert.True(res.Declined);
+        Assert.Null(res.Kernel);
+        Assert.False(string.IsNullOrWhiteSpace(res.DeclineReason));
+#endif
     }
 }

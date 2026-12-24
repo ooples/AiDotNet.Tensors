@@ -45,9 +45,10 @@ internal static class AutotuneKernelCatalog
     {
         get
         {
-            var list = new List<AutotuneCatalogEntry>(_entries.Count);
-            foreach (var kv in _entries)
-                list.Add(kv.Value);
+            var snapshot = _entries.Values;
+            var list = new List<AutotuneCatalogEntry>(snapshot.Count);
+            foreach (var entry in snapshot)
+                list.Add(entry);
             return list;
         }
     }
@@ -57,11 +58,12 @@ internal static class AutotuneKernelCatalog
     public static IReadOnlyList<AutotuneCatalogEntry> EntriesForCategory(string category)
     {
         if (category is null) throw new ArgumentNullException(nameof(category));
+        var snapshot = _entries.Values;
         var list = new List<AutotuneCatalogEntry>();
-        foreach (var kv in _entries)
+        foreach (var entry in snapshot)
         {
-            if (string.Equals(kv.Value.Id.Category, category, StringComparison.Ordinal))
-                list.Add(kv.Value);
+            if (string.Equals(entry.Id.Category, category, StringComparison.Ordinal))
+                list.Add(entry);
         }
         return list;
     }

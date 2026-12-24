@@ -150,15 +150,28 @@ public sealed class CpuGeneralAndServingWave76Tests
         using var tape = new GradientTape<float>(new GradientTapeOptions { Persistent = true });
         var gradOut = new Tensor<float>(new float[] { 1f, 2f, 3f, 4f, 5f, 6f, 7f, 8f }, new[] { 1, 2, 2, 2 });
         var grads = new Dictionary<Tensor<float>, Tensor<float>>();
-        // Verify RoIPoolGlobalIndices returns the argmax in each bin
+        // Verify RoIPoolGlobalIndices returns valid indices in each channel
         for (int c = 0; c < 2; c++)
         {
             int idx00 = indices[c * 4 + 0];
             Assert.True(idx00 >= c * 16 && idx00 < (c + 1) * 16);
         }
-        GC.KeepAlive(engine);
-        GC.KeepAlive(gradOut);
-        GC.KeepAlive(grads);
+        bool prevCreateGraph = DifferentiableOps._isBackwardCreateGraph;
+        DifferentiableOps._isBackwardCreateGraph = true;
+        try
+        {
+            bool handled = BackwardFunctions<float>.TrySelectionBackward("RoIPool", gradOut, input, indices, engine, grads);
+            Assert.True(handled);
+            Assert.True(grads.TryGetValue(input, out var gIn));
+            Assert.Equal(input.Length, gIn.Length);
+            var expected = new float[input.Length];
+            for (int i = 0; i < indices.Length; i++) expected[indices[i]] += gradOut[i];
+            for (int i = 0; i < input.Length; i++) Assert.Equal(expected[i], gIn[i], precision: 5);
+        }
+        finally
+        {
+            DifferentiableOps._isBackwardCreateGraph = prevCreateGraph;
+        }
     }
 
     [Fact]

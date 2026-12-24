@@ -293,8 +293,9 @@ internal sealed class ObjectiveSignature : IEquatable<ObjectiveSignature>
 
         internal ArrayToken(Array source)
         {
-            if (source is int[] ints)
+            if (source.GetType() == typeof(int[]))
             {
+                var ints = (int[])source;
                 var copy = new int[ints.Length];
                 if (ints.Length > 0)
                     Array.Copy(ints, copy, ints.Length);
