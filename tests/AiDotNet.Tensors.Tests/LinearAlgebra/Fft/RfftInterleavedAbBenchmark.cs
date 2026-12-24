@@ -200,7 +200,7 @@ public class RfftInterleavedAbBenchmark
                 if (!timeLegacy)
                 {
                     _out.WriteLine(
-                        $"  {batch,5}  {n,5}  {"not timed",9}  {mSorted[Reps / 2],9:F3}  results agree; alloc modern " +
+                        $"  {batch,5}  {n,5}  not timed  {mSorted[Reps / 2],9:F3}  results agree; alloc modern " +
                         $"{modernBytes / (double)Reps / 1024.0:F1} KB");
                     continue;
                 }
