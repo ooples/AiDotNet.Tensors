@@ -60,6 +60,10 @@ public static class AiDotNetEngine
     internal static IEngine PeekCurrent()
         => Volatile.Read(ref _threadOverrides) != 0 && _threadEngine.Value is { } local ? local : ReadCurrent();
 
+    internal static DirectGpu.ModelGpuMemory? ContextModelMemory =>
+        Volatile.Read(ref _threadOverrides) != 0 && _threadEngine.Value is DirectGpuTensorEngine engine
+            ? engine.ModelMemory : null;
+
     private static void PublishCurrent(IEngine engine, bool callerAssigned)
         => Volatile.Write(ref _slot, new EngineSlot(engine, callerAssigned));
 

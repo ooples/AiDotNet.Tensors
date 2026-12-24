@@ -266,6 +266,9 @@ public sealed unsafe partial class VulkanBackend
 
     public IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data)
     {
+        if (data is not null && ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate(BufferAllocationDiagnostics.Primitive32Bytes(data), (this, data),
+                static state => state.Item1.AllocateBuffer(state.Item2));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest && data is not null)
         {
             using var request = BufferAllocationDiagnostics.Begin("Vulkan", (long)data.Length * sizeof(float));
@@ -391,6 +394,9 @@ public sealed unsafe partial class VulkanBackend
 
     public IGpuBuffer AllocateBuffer(int size)
     {
+        if (ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)size * sizeof(float), (this, size),
+                static state => state.Item1.AllocateBuffer(state.Item2));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             return BufferAllocationDiagnostics.Observe("Vulkan", (long)size * sizeof(float), (this, size),
                 static state => state.Item1.AllocateBuffer(state.Item2));
@@ -602,6 +608,9 @@ void main() {
 
     private IGpuBuffer AllocateIntBufferCore(int size)
     {
+        if (ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)size * sizeof(float), (this, size),
+                static state => state.Item1.AllocateIntBufferCore(state.Item2));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             return BufferAllocationDiagnostics.Observe("Vulkan", (long)size * sizeof(float), (this, size),
                 static state => state.Item1.AllocateIntBufferCore(state.Item2));
@@ -617,6 +626,9 @@ void main() {
 
     private IGpuBuffer AllocateIntBufferCore(int[] data)
     {
+        if (data is not null && ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)data.Length * sizeof(float), (this, data),
+                static state => state.Item1.AllocateIntBufferCore(state.Item2));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest && data is not null)
             return BufferAllocationDiagnostics.Observe("Vulkan", (long)data.Length * sizeof(float), (this, data),
                 static state => state.Item1.AllocateIntBufferCore(state.Item2));
@@ -655,6 +667,9 @@ void main() {
 
     private IGpuBuffer AllocateByteBufferCore(int size)
     {
+        if (ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)size * sizeof(byte), (this, size),
+                static state => state.Item1.AllocateByteBufferCore(state.Item2));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             return BufferAllocationDiagnostics.Observe("Vulkan", (long)size * sizeof(byte), (this, size),
                 static state => state.Item1.AllocateByteBufferCore(state.Item2));

@@ -443,10 +443,24 @@ internal sealed class DeviceMemoryAccount
 /// </summary>
 internal struct DeviceMemoryHold
 {
+    private DirectGpu.ModelGpuMemory.Charge? _modelCharge;
     private DeviceMemoryAccount? _account;
     private long _bytes;
     private int _reserved;
     private int _inUse;
+
+    // One allocation or pool checkout belongs to one model until returned, even when
+    // that happens on a different thread or after the initiating scope has ended.
+    internal void AttachModelCharge(DirectGpu.ModelGpuMemory.Charge charge)
+    {
+        if (_modelCharge is { } existing)
+        {
+            charge.Reuse(existing);
+            return;
+        }
+        charge.Commit(_bytes);
+        _modelCharge = charge;
+    }
 
     /// <summary>Counts a fresh allocation handed straight to its caller. <paramref name="countReserved"/> is false when
     /// the driver pool's own reserved counter covers this memory.</summary>
@@ -468,6 +482,7 @@ internal struct DeviceMemoryHold
     /// <summary>The caller gave the buffer back; its memory may stay reserved in a pool.</summary>
     internal void OnReturned()
     {
+        Interlocked.Exchange(ref _modelCharge, null)?.Dispose();
         if (_account is { } account && Interlocked.Exchange(ref _inUse, 0) == 1) account.Relinquish(_bytes);
     }
 

@@ -225,6 +225,8 @@ public sealed class GpuExecutionContext : IDisposable
 
         IGpuBuffer? buffer = null;
         Tensor<T>? tensor = null;
+        using var engineOp = _owner?.EnterGpuOp();
+        if (engineOp is { Held: false }) throw new ObjectDisposedException(nameof(DirectGpuTensorEngine));
         // All four context allocation methods request float storage, independent of the host type.
         long requested = (long)size * sizeof(float);
         Registry.Reserve(requested);

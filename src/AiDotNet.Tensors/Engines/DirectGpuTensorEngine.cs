@@ -320,6 +320,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     // Leases every op takes while it uses the backend, so Dispose (and AiDotNetEngine.ReleaseGpu) frees native
     // resources only after ops on other threads are done with them. See GpuOpGate.
     private readonly GpuOpGate _opGate = new();
+    internal ModelGpuMemory? ModelMemory => _opGate.ModelMemory;
     // The results this engine handed out whose tensors own their buffers (weakly): its release downloads the live ones.
     private readonly DeviceResultRegistry _ownedResults = new();
     internal int LiveOwnedResultsForTest => _ownedResults.CountLive();
@@ -1563,6 +1564,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         _modelOptions?.Validate();
         _directGpu = ownsDevice ? new DirectGpuEngine() : device;
         _ownsDirectGpu = ownsDevice;
+        if (_modelOptions is not null && _directGpu?.Backend is { } backend)
+            _opGate.ModelMemory = ModelGpuMemory.Create(backend, _modelOptions.MaxMemoryUsage);
         RegisterAsBackendOwner();
         Helpers.PooledArrayRecycling.Register(this);
     }
@@ -4562,7 +4565,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     internal static IGpuBuffer AllocateReclaiming(IDirectGpuBackend backend, Func<IDirectGpuBackend, IGpuBuffer> allocate)
     {
         try { return allocate(backend); }
-        catch (Exception ex) when (backend is not IDeviceMemoryPressure { ReclaimsOnAllocationFailure: true } && ex is not ObjectDisposedException)
+        catch (Exception ex) when (!GpuOpGate.IsPolicyRejection(ex) &&
+            backend is not IDeviceMemoryPressure { ReclaimsOnAllocationFailure: true } && ex is not ObjectDisposedException)
         {
             GC.Collect();
             GC.WaitForPendingFinalizers();

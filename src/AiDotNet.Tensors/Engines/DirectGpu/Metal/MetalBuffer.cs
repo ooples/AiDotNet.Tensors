@@ -30,7 +30,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.Metal;
 /// <item><b>Managed</b>: Metal manages synchronization (macOS only).</item>
 /// </list>
 /// </remarks>
-public sealed class MetalGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferViewSource, IRetypableGpuBuffer,
+public sealed class MetalGpuBuffer : IGpuBuffer, IModelGpuBuffer, IPoolableGpuBuffer, IGpuBufferViewSource, IRetypableGpuBuffer,
     IElementTypedByteBuffer
 {
     private const long MinimumReclaimCharge = 128 * 1024;
@@ -83,6 +83,7 @@ public sealed class MetalGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferV
     /// <summary>Marks a device copy from <see cref="BeginDeviceRead"/> as completed.</summary>
     internal void EndDeviceRead() => System.Threading.Interlocked.Decrement(ref Owner._deviceReadsInFlight);
     private DeviceMemoryHold _memory; // what GpuMemoryStats counts for this memory (nothing for a view)
+    void IModelGpuBuffer.AttachModelCharge(ModelGpuMemory.Charge charge) => _memory.AttachModelCharge(charge);
     private long _reclaimCharge;
     private long _reclaimEpoch = -1;
 
