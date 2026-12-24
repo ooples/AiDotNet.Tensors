@@ -65,6 +65,60 @@ public class LazyInPlaceReaderOrderingTests
     }
 
     [Fact]
+    public void Host_read_of_a_leaf_observes_a_view_write_only_once_and_only_in_its_scope()
+    {
+        var engine = new CpuEngine();
+        var input = Values(1, 2, 3, 4);
+        var target = input.Reshape(2, 2);
+        using (GraphMode.Enable())
+        {
+            engine.TensorMultiplyScalarInPlace(target, 3f);
+            Assert.Equal(new[] { 3f, 6f, 9f, 12f }, input.ToArray());
+            Assert.Equal(3f, input[0]);
+            Assert.Equal(12f, target[1, 1]);
+        }
+
+        Assert.Equal(new[] { 3f, 6f, 9f, 12f }, input.ToArray());
+        input.Fill(7f);
+        Assert.Equal(new[] { 7f, 7f, 7f, 7f }, target.ToArray());
+        using (GraphMode.Enable())
+            Assert.Equal(7f, input[3]);
+    }
+
+    [Fact]
+    public void Host_read_of_a_sibling_observes_ordered_writes_and_preserves_earlier_reads()
+    {
+        var engine = new CpuEngine();
+        var input = Values(1, 2, 3, 4);
+        using (GraphMode.Enable())
+        {
+            var parent = engine.TensorAddScalar(input, 1f);
+            var sibling = parent.Reshape(2, 2);
+            var target = parent.Reshape(1, 4);
+            var before = engine.TensorMultiplyScalar(parent, 2f);
+            engine.TensorMultiplyScalarInPlace(target, 3f);
+            Assert.Equal(6f, sibling[0, 0]);
+            Assert.Equal(new[] { 4f, 6f, 8f, 10f }, before.ToArray());
+            engine.TensorMultiplyScalarInPlace(parent, 5f);
+            Assert.Equal(new[] { 30f, 45f, 60f, 75f }, sibling.ToArray());
+        }
+    }
+
+    [Fact]
+    public void Host_data_read_of_an_input_changed_through_a_view_is_an_inference_escape()
+    {
+        var engine = new CpuEngine();
+        var input = Values(1, 2, 3, 4);
+        var target = input.Reshape(2, 2);
+        using var scope = GraphMode.EnableInference();
+        Assert.Equal(1f, input.DataVector.GetDataArray()[0]);
+        Assert.Null(scope.HostEscape);
+        engine.TensorMultiplyScalarInPlace(target, 3f);
+        Assert.Equal(3f, input.DataVector.GetDataArray()[0]);
+        Assert.NotNull(scope.HostEscape);
+    }
+
+    [Fact]
     public void Write_through_new_view_waits_for_reads_that_predate_the_view()
     {
         var engine = new CpuEngine();

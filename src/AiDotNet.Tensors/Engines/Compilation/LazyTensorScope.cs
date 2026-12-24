@@ -921,6 +921,17 @@ internal sealed class LazyTensorScope : IDisposable
         return null;
     }
 
+    /// <summary>
+    /// A direct host read has no recorded consumer to order after a pending write
+    /// through a different view. Complete that write before exposing the data.
+    /// </summary>
+    internal void RealizeAliasedWrite(object storage)
+    {
+        if (_realized || LastStorageWriter(storage) is not { IsRealized: false } writer) return;
+        if (_traceKind == GraphTraceKind.Inference) MarkHostEscape(writer);
+        writer.Realize(writer.RecordingEngine);
+    }
+
     // A view may have been created after a read of its parent. Creating the view
     // does not overwrite the storage and cannot be the cutoff for earlier readers.
     private long LastStorageWriteOrder<T>(Tensor<T> target)
