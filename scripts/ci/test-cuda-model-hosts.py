@@ -72,7 +72,12 @@ function Start-Process {
         self.assertCountEqual(matrix, [{'arch': 'pr-models'}, {'arch': 'pr', 'shard': 'directgpu'},
                                        {'arch': 'pr', 'shard': 'rest'}])
         self.assertFalse(job['strategy']['fail-fast'])
-        self.assertEqual(WORKFLOW['jobs']['cuda-pr-gate']['needs'], 'cuda')
+        gate = WORKFLOW['jobs']['cuda-pr-gate']
+        self.assertEqual(gate['needs'], 'cuda')
+        self.assertIn('always()', gate['if'])
+        self.assertNotIn('!cancelled()', gate['if'])
+        self.assertEqual(gate['steps'][0]['if'], 'always()')
+        self.assertEqual(gate['steps'][0]['run'], 'test "${{ needs.cuda.result }}" = success')
         interop = next(s for s in STEPS if s.get('name', '').startswith('Embedded torch interop'))
         self.assertIn("matrix.shard != 'directgpu'", interop['if'])
         self.assertIn("matrix.arch != 'pr-models'", interop['if'])

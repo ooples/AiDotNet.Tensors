@@ -1379,11 +1379,12 @@ jobs:
   cuda-pr-gate:
     name: cuda
     needs: cuda
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.cuda.result != 'skipped' }}
+    if: ${{ always() && github.event_name == 'pull_request' && needs.cuda.result != 'skipped' }}
     runs-on: ubuntu-latest
     permissions: {}
     steps:
       - name: Check CUDA shards
+        if: always()
         run: test "${{ needs.cuda.result }}" = success
 
   # A pull request's coverage is uploaded by ci.yml's cuda-coverage job (on a hosted runner). A scheduled or dispatched
