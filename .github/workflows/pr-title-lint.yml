@@ -7,10 +7,11 @@ name: Lint PR Title (Conventional Commits)
 
 on:
   pull_request:
-    types: [opened, edited, reopened, synchronize]
+    types: [opened, edited, reopened, synchronize, closed]
 
 concurrency:
-  group: pr-title-lint-${{ github.event.pull_request.number }}
+  # Closing supersedes any queued title check. Replaying a close must not affect a reopened PR.
+  group: pr-title-lint-${{ github.event.action == 'closed' && github.run_attempt > 1 && format('close-rerun-{0}', github.run_id) || github.event.pull_request.number }}
   cancel-in-progress: true
 
 # contents: read is used for exactly one thing — reading release-please-config.json from the base
@@ -21,6 +22,7 @@ permissions:
 
 jobs:
   lint-title:
+    if: github.event.action != 'closed'
     name: Validate PR title
     runs-on: ubuntu-latest
     # Deliberately no release-please exemption. Its default PR title is "chore(main): release

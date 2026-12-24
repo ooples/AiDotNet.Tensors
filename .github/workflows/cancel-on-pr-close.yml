@@ -1,44 +1,22 @@
 name: Cancel runs of a closed pull request
 
-# A merged or closed pull request's checks can no longer gate anything; main runs its own CI for the merge commit.
-# Without this, ci.yml's per-PR concurrency group only cancels on a newer push, so a merged PR's run kept its jobs on
-# the account's hosted runners and queued ahead of open pull requests (2026-11-27: 11 running jobs and about 150
-# queued for #1868-#1870 after they had merged).
-#
-# pull_request_target so the token can cancel runs for pull requests from forks too. Nothing from the pull request
-# is checked out or executed; the job only reads its number and head branch from the event.
+# A close event supersedes the PR run of ci.yml, including queued and running
+# reusable workflows. GitHub evaluates this before assigning a runner. The
+# merge commit uses push-main and cannot be cancelled by this group.
 on:
-  pull_request_target:
-    types: [ closed ]
+  pull_request:
+    types: [closed]
 
-permissions:
-  actions: write
+permissions: {}
+
+concurrency:
+  # Keep a manual rerun of this cleanup from cancelling CI after a reopen.
+  group: ${{ github.run_attempt == 1 && format('ci-pr-{0}', github.event.pull_request.number) || format('close-rerun-{0}', github.run_id) }}
+  cancel-in-progress: true
 
 jobs:
   cancel:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 2
     steps:
-      - name: Cancel the pull request's queued and running runs
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          BRANCH: ${{ github.event.pull_request.head.ref }}
-          NUMBER: ${{ github.event.pull_request.number }}
-          SELF: ${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          cancelled=0
-          for status in queued in_progress pending waiting requested; do
-            ids=$(gh api -X GET "repos/$REPO/actions/runs" -f branch="$BRANCH" -f event=pull_request \
-              -f status="$status" -f per_page=100 \
-              --jq ".workflow_runs[] | select(any(.pull_requests[]?; .number == $NUMBER) or (.pull_requests | length) == 0) | .id")
-            for id in $ids; do
-              [ "$id" = "$SELF" ] && continue
-              if gh api -X POST "repos/$REPO/actions/runs/$id/cancel" --silent 2>/dev/null; then
-                cancelled=$((cancelled + 1))
-              fi
-            done
-          done
-          echo "Cancelled $cancelled run(s) of #$NUMBER ($BRANCH)." | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: echo "Superseded pull request CI on close."
