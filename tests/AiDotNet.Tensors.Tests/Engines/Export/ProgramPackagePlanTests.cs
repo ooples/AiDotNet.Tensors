@@ -297,6 +297,46 @@ public class ProgramPackagePlanTests : IDisposable
     }
 
     [Fact]
+    public void RadialTarget_RejectsInconsistentShapesOnBothReplayPaths()
+    {
+        void Reject(OpType op, Tensor<float>[] inputs, Tensor<float> output, object[]? state = null)
+        {
+            Assert.Throws<InvalidDataException>(() =>
+                OpSerializationRegistry<float>.RebuildForwardClosure(op, inputs, output, state));
+            Assert.Throws<InvalidDataException>(() =>
+                OpReplay.ReplayThroughEngine(Engine, op, op.ToString(), inputs, state, output._shape));
+        }
+
+        var x = Random(1, 3, 2);
+        var centers = Random(2, 2, 2);
+        var widths = Random(3, 2);
+        var order = new object[] { 2d };
+        Reject(OpType.TensorCDist, new[] { x, centers }, Random(4, 3, 3), order);
+        Reject(OpType.TensorCDist, new[] { x, Random(5, 2, 1) }, x, order);
+        Reject(OpType.TensorBroadcastDivide, new[] { x, widths }, Random(6, 2, 3));
+        Reject(OpType.TensorBroadcastDivide, new[] { x, Random(7, 3) }, x);
+        Reject(OpType.TensorMultiplyScalar, new[] { x }, Random(8, 6), new object[] { 2f });
+        Reject(OpType.RBFKernel, new[] { x, centers, widths }, Random(9, 3, 3));
+    }
+
+    [Fact]
+    public void RadialTarget_BroadcastsOnlyTheBatchPrefixOfDifferentRankDistanceInputs()
+    {
+        var x = Random(1, 2, 1, 3, 2);
+        var centers = Random(2, 4, 1, 2);
+        var widths = Tensor<float>.CreateDefault(new[] { 4, 1, 1 }, 2f);
+        var output = new Tensor<float>(new[] { 2, 4, 3, 1 });
+        var distance = OpSerializationRegistry<float>.RebuildForwardClosure(
+            OpType.TensorCDist, new[] { x, centers }, output, new object[] { 1.5d });
+        distance(Engine, output);
+        var scaled = new Tensor<float>(output._shape);
+        var divide = OpSerializationRegistry<float>.RebuildForwardClosure(
+            OpType.TensorBroadcastDivide, new[] { output, widths }, scaled, null);
+        divide(Engine, scaled);
+        Close(Engine.TensorDivide(Engine.TensorCDist(x, centers, 1.5d), widths).GetDataArray(), scaled.GetDataArray());
+    }
+
+    [Fact]
     public void Targets_DoNotStoreWeights()
     {
         var program = DenseMlp(10, out var parameters, inputs: 64, hidden: 128, outputs: 32);
