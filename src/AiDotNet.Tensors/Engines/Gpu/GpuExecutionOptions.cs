@@ -52,10 +52,17 @@ public sealed class GpuExecutionOptions
     public bool EnableAutoFusion { get; set; } = true;
 
     /// <summary>
-    /// Gets or sets the maximum fraction of GPU memory to use (0.0 to 1.0).
-    /// Exceeding this triggers memory pressure handling.
-    /// Default: 0.8 (80%). Environment variable: AIDOTNET_GPU_MAX_MEMORY
+    /// Gets or sets the fraction of device memory available for GPU buffers, from 0 to 1.
+    /// Defaults to 0.8. <see cref="FromEnvironment"/> reads <c>AIDOTNET_GPU_MAX_MEMORY</c>.
     /// </summary>
+    /// <remarks>
+    /// Explicit context allocations use the context's allowance. A model engine also shares one
+    /// allowance across operations and contexts, including concurrent requests. Native buffer leases
+    /// count at their physical capacity until returned or freed. A live view can extend that lifetime.
+    /// A request that cannot fit throws <see cref="OutOfMemoryException"/> without evicting live data.
+    /// If device capacity is unknown, only an explicit zero imposes a limit.
+    /// This setting does not change the process limit or bound driver-private allocations.
+    /// </remarks>
     public double MaxMemoryUsage { get; set; } = 0.8;
 
     /// <summary>
