@@ -1,0 +1,225 @@
+// Copyright (c) CrowdTrainer LLC. All rights reserved.
+
+using System;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using AiDotNet.Tensors.Engines;
+using AiDotNet.Tensors.Engines.DevicePrimitives;
+using AiDotNet.Tensors.Engines.DirectGpu;
+using AiDotNet.Tensors.Engines.Gpu;
+using AiDotNet.Tensors.LinearAlgebra;
+using AiDotNet.Tensors.Tests.Engines.DirectGpu;
+using Xunit;
+
+namespace AiDotNet.Tensors.Tests.Engines.Gpu;
+
+public sealed class ModelGpuMemoryTests
+{
+    private static GpuExecutionOptions Options(double fraction) => new()
+        { ForceGpu = true, MinGpuElements = 1, MaxMemoryUsage = fraction };
+
+    [Fact]
+    public void TensorAddHonorsTheSelectedModelEvenWithoutAnExplicitContext()
+    {
+        var state = new MockBackendState { GlobalMemoryBytes = 1024 };
+        using var device = new DirectGpuEngine(MockDirectGpuBackend.Create(state));
+        using var blocked = DirectGpuTensorEngine.CreateForModel(device, Options(0));
+        using var allowed = DirectGpuTensorEngine.CreateForModel(device, Options(1));
+        using var x = new Tensor<float>(Enumerable.Repeat(1f, 32).ToArray(), new[] { 32 });
+        using var y = new Tensor<float>(Enumerable.Repeat(2f, 32).ToArray(), new[] { 32 });
+
+        using var entered = AiDotNetEngine.UseInCurrentContext(allowed);
+        using (AiDotNetEngine.UseInCurrentContext(blocked))
+        {
+            var error = Assert.Throws<OutOfMemoryException>(() => AiDotNetEngine.Current.TensorAdd(x, y));
+            Assert.Contains("GPU model memory budget exceeded:", error.Message);
+            Assert.Contains("requested=128 bytes", error.Message);
+            Assert.Contains("budget=0 bytes", error.Message);
+            Assert.Empty(state.AllocatedBuffers);
+        }
+        using var result = AiDotNetEngine.Current.TensorAdd(x, y);
+        Assert.Equal(Enumerable.Repeat(3f, 32), result.ToArray());
+        Assert.NotEmpty(state.AllocatedBuffers);
+    }
+
+    [Fact]
+    public void EngineContextsAndRawAllocationsShareOneAllowanceUntilLastViewDisposal()
+    {
+        var backend = new LeaseBackend();
+        using var device = new DirectGpuEngine(backend);
+        using var engine = DirectGpuTensorEngine.CreateForModel(device, Options(.5));
+        using var entered = AiDotNetEngine.UseInCurrentContext(engine);
+        using var first = engine.BeginGpuContext()!;
+        using var original = first.Empty<float>(new[] { 4 });
+        using var view = original.Reshape(2, 2);
+        original.Dispose();
+        first.Dispose();
+        Assert.Equal(16L, backend.Account.AllocatedBytes);
+        using var second = engine.BeginGpuContext()!;
+        var error = Assert.Throws<OutOfMemoryException>(() => second.Empty<float>(new[] { 1 }));
+        Assert.Contains("allocated=16 bytes", error.Message);
+        Assert.Contains("available=0 bytes", error.Message);
+        Assert.Throws<OutOfMemoryException>(() => backend.AllocateBuffer(1));
+        view.Dispose();
+        Assert.Equal(0L, backend.Account.AllocatedBytes);
+        using var next = second.Empty<float>(new[] { 4 });
+        Assert.Equal(16L, backend.Account.AllocatedBytes);
+    }
+
+    [Fact]
+    public void SharedDeviceKeepsLiveAndParkedMemorySeparateAcrossModels()
+    {
+        using var backend = new LeaseBackend();
+        var a = ModelGpuMemory.Create(backend, .5)!;
+        var b = ModelGpuMemory.Create(backend, .25)!;
+        var account = backend.Account;
+        using var original = a.Allocate(16, account, static acc => new LeaseBuffer(acc, 4));
+        Assert.Equal(16L, a.AllocatedBytes);
+        Assert.Equal(16L, account.ReservedBytes);
+        Assert.Equal(16L, account.AllocatedBytes);
+
+        // A second owner cannot invalidate or take credit for anyone else's live lease.
+        Assert.Throws<InvalidOperationException>(() => b.Allocate(4, original, static buffer => buffer));
+        Assert.Equal(16L, a.AllocatedBytes);
+        Assert.Equal(16L, account.AllocatedBytes);
+        Assert.Equal(0L, b.ReservedBytes);
+        using var parked = original.Park();
+        Assert.Equal(0L, a.AllocatedBytes);
+        Assert.Equal(0L, account.AllocatedBytes);
+        Assert.Equal(16L, account.ReservedBytes);
+
+        // The pool offered a 16-byte block for a 4-byte logical request. Charge physical capacity.
+        var error = Assert.Throws<OutOfMemoryException>(() =>
+            b.Allocate(4, parked, static pool => pool.Rent()));
+        Assert.Contains("requested=16 bytes", error.Message);
+        Assert.Equal(0L, b.AllocatedBytes);
+        Assert.Equal(0L, b.ReservedBytes);
+        Assert.Equal(0L, account.AllocatedBytes);
+        Assert.Equal(0L, account.ReservedBytes);
+
+        using var replacement = a.Allocate(16, account, static acc => new LeaseBuffer(acc, 4));
+        using var cached = replacement.Park();
+        using var reused = a.Allocate(4, cached, static pool => pool.Rent());
+        Assert.Equal(16L, a.AllocatedBytes);
+        Assert.Equal(16L, account.AllocatedBytes);
+        Assert.Equal(16L, account.ReservedBytes);
+        reused.Dispose();
+        Assert.Equal(0L, a.AllocatedBytes);
+        Assert.Equal(0L, account.ReservedBytes);
+    }
+
+    [Fact]
+    public void GateRestoresOuterModelAndPropagatesSwallowedBudgetFailures()
+    {
+        using var backend = new LeaseBackend();
+        var outer = new GpuOpGate { ModelMemory = ModelGpuMemory.Create(backend, .5) };
+        var inner = new GpuOpGate { ModelMemory = ModelGpuMemory.Create(backend, 0) };
+        Assert.Throws<OutOfMemoryException>(() =>
+        {
+            using var held = outer.Enter(backend);
+            using var buffer = backend.AllocateBuffer(4);
+            Assert.Equal(16L, outer.ModelMemory!.AllocatedBytes);
+            using (inner.Enter(backend))
+            {
+                try { using var unexpected = backend.AllocateBuffer(1); }
+                catch (OutOfMemoryException) { /* Simulate a kernel that falls back to CPU. */ }
+            }
+            Assert.Same(outer.ModelMemory, ModelGpuMemory.For(backend));
+        });
+        Assert.Equal(0L, backend.Account.AllocatedBytes);
+        Assert.Null(GpuOpGate.CurrentModelMemory);
+        using var again = outer.Enter(backend);
+        using var reused = backend.AllocateBuffer(4);
+    }
+
+    [Fact]
+    public async Task PendingRequestIsExclusiveAndReleasesAfterFailureOrCrossThreadDisposal()
+    {
+        using var backend = new LeaseBackend();
+        var memory = ModelGpuMemory.Create(backend, .5)!;
+        var other = ModelGpuMemory.Create(backend, .5)!;
+        using var admitted = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        var pending = Task.Run(() => memory.Allocate(16, backend.Account, account =>
+        {
+            admitted.Set();
+            if (!resume.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+            return new LeaseBuffer(account, 4);
+        }));
+        try
+        {
+            Assert.True(admitted.Wait(TimeSpan.FromSeconds(10)));
+            var error = Assert.Throws<OutOfMemoryException>(() =>
+                memory.Allocate(4, backend.Account, static account => new LeaseBuffer(account, 1)));
+            Assert.Contains("reserved=16 bytes", error.Message);
+            using var independent = other.Allocate(16, backend.Account, static account => new LeaseBuffer(account, 4));
+            Assert.Equal(16L, other.AllocatedBytes);
+        }
+        finally { resume.Set(); }
+        using var leased = await pending;
+        Assert.Equal(16L, memory.AllocatedBytes);
+        leased.Dispose();
+        Assert.Equal(0L, memory.AllocatedBytes);
+        Assert.Throws<InvalidOperationException>(() =>
+            memory.Allocate<int, LeaseBuffer>(16, 0, static _ => throw new InvalidOperationException()));
+        Assert.Equal(0L, memory.ReservedBytes);
+        using var retry = memory.Allocate(16, backend.Account, static account => new LeaseBuffer(account, 4));
+        Assert.Equal(16L, memory.AllocatedBytes);
+    }
+
+    [Fact]
+    public void UnknownCapacityDoesNotInventALimitAndStillHonorsZero()
+    {
+        using var backend = MockDirectGpuBackend.Create(new MockBackendState { GlobalMemoryBytes = 0 });
+        Assert.Null(ModelGpuMemory.Create(backend, .5));
+        var gate = new GpuOpGate { ModelMemory = ModelGpuMemory.Create(backend, 0) };
+        Assert.Throws<OutOfMemoryException>(() =>
+        {
+            using var op = gate.Enter(backend);
+            using var unexpected = backend.AllocateBuffer(1);
+        });
+    }
+
+    // Mimic the backend's scalar -> typed delegation and the real DeviceMemoryHold handoff.
+    private sealed class LeaseBackend : DelegatingGpuBackend
+    {
+        internal readonly DeviceMemoryAccount Account = DeviceMemoryAccount.CreateDetachedForTests("model-test");
+        internal LeaseBackend() : base(MockDirectGpuBackend.Create(new MockBackendState { GlobalMemoryBytes = 32 })) { }
+
+        public override IGpuBuffer AllocateBuffer(int size)
+        {
+            if (ModelGpuMemory.For(this) is { } memory)
+                return memory.Allocate((long)size * sizeof(float), (this, size),
+                    static state => state.Item1.AllocateBuffer(state.Item2));
+            return new LeaseBuffer(Account, size);
+        }
+    }
+
+    private sealed class LeaseBuffer : IGpuBuffer, IModelGpuBuffer
+    {
+        private DeviceMemoryHold _memory;
+        private static int s_id;
+        public IntPtr Handle { get; } = (IntPtr)Interlocked.Increment(ref s_id);
+        public int Size { get; }
+        public long SizeInBytes => (long)Size * sizeof(float);
+        public GpuElementType ElementType => GpuElementType.Float32;
+
+        private LeaseBuffer(int size) => Size = size;
+
+        internal LeaseBuffer(DeviceMemoryAccount account, int size) : this(size)
+            => _memory.OnAllocated(account, SizeInBytes);
+
+        void IModelGpuBuffer.AttachModelCharge(ModelGpuMemory.Charge charge) => _memory.AttachModelCharge(charge);
+
+        internal LeaseBuffer Park() => new(Size) { _memory = _memory.TransferToLease() };
+
+        internal LeaseBuffer Rent()
+        {
+            _memory.OnRented();
+            return this;
+        }
+
+        public void Dispose() => _memory.OnFreed();
+    }
+}
