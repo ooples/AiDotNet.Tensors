@@ -1642,7 +1642,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         if (_containsCrossEngineSteps || _containsStitchedState) return null;
         if (typeof(T) != typeof(float)) return null;
         if (!_engine.TryGet<DirectGpuTensorEngine>(out var gte)) return null;
-        return gte.GetBackend() is Engines.DirectGpu.IGpuGraphCapture { SupportsGraphCapture: true } backend ? backend : null;
+        return gte.ResidentGraphBackend;
     }
 
     /// <summary>

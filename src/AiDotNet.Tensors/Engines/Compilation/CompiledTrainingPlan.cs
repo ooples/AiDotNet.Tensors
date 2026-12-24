@@ -4918,7 +4918,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         if (s_graphStepEnabled && !_graphStepDisabled && _graphStepEligible && typeof(T) == typeof(float)
             && _checkpointing is null
             && _engine.TryGet<Engines.DirectGpuTensorEngine>(out var gte)
-            && gte.GetBackend() is Engines.DirectGpu.IGpuGraphCapture { SupportsGraphCapture: true } cb
+            && gte.ResidentGraphBackend is { } cb
             && RetireGraphIfEngineShared(gte))
         {
             // Another plan revoked memory this plan's graph names (it keeps a value there past its step): re-record.
@@ -5265,6 +5265,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         if (s_residentStepEnabled && !_residentStepFailed && _graphStepEligible && typeof(T) == typeof(float)
             && _checkpointing is null
             && _engine.TryGet<Engines.DirectGpuTensorEngine>(out var gte)
+            && gte.AllowsResidentSteps
             && gte.GetBackend() is { } cb
             && DeviceParametersLiveOn(cb))
         {

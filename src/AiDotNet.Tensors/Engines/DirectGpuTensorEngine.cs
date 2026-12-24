@@ -1018,7 +1018,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         using var __gpuOp = EnterGpuOp();
         // Reject API misuse here rather than letting a null delegate surface as a backend-side failure.
         if (forward is null) throw new System.ArgumentNullException(nameof(forward));
-        return AllowsResidentGraphCapture && GetBackend() is IGpuGraphCapture capture
+        return ResidentGraphBackend is { } capture
             ? CaptureGraphWithIndexBindings(capture, forward)
             : System.IntPtr.Zero;
     }
@@ -1581,10 +1581,17 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         }
     }
 
+    internal bool AllowsResidentSteps => _modelOptions?.EnableGpuResidency != false;
+
     // Resident graph replay requires stable device allocations and retained compiled state.
     internal bool AllowsResidentGraphCapture => _modelOptions is null
         || (_modelOptions.EnableGraphCompilation && _modelOptions.CacheCompiledGraphs
-            && _modelOptions.EnableGpuResidency && _modelOptions.ExecutionMode != GpuExecutionMode.Eager);
+            && AllowsResidentSteps && _modelOptions.ExecutionMode != GpuExecutionMode.Eager);
+
+    // Compiled plans dispatch to the backend directly. Check the same policy before any warmup,
+    // capture or replay, retaining the caller's op lease and the usual backend for graph teardown.
+    internal IGpuGraphCapture? ResidentGraphBackend => AllowsResidentGraphCapture
+        && GetBackend() is IGpuGraphCapture { SupportsGraphCapture: true } capture ? capture : null;
 
     /// <summary>
     /// A pooled array is being recycled: its tensor is gone, so a device copy cached under it would be served to

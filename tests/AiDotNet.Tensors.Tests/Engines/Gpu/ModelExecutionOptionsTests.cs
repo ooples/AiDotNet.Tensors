@@ -18,7 +18,7 @@ public class ModelExecutionOptionsTests
             var method = targetMethod ?? throw new InvalidOperationException();
             return method.Name switch
             {
-                "get_IsAvailable" or "get_SupportsMultiStream" => true,
+                "get_IsAvailable" or "get_SupportsMultiStream" or "get_SupportsGraphCapture" => true,
                 "get_GlobalMemoryBytes" => 1L << 30,
                 "CreateStream" => DispatchProxy.Create<IGpuStream, Device>(),
                 _ when method.ReturnType == typeof(void) => null,
@@ -124,8 +124,14 @@ public class ModelExecutionOptionsTests
     [Fact]
     public void DisablingGraphCompilationCacheOrResidencySuppressesResidentReplayOnlyForThatModel()
     {
-        using var device = CreateDevice();
+        var backend = DispatchProxy.Create<IGpuGraphCapture, Device>();
+        using var device = new DirectGpuEngine(backend);
         using var defaults = DirectGpuTensorEngine.CreateForModel(device, new GpuExecutionOptions());
+        static IGpuGraphCapture? PlanBackend(DirectGpuTensorEngine engine)
+        {
+            using var op = engine.EnterGpuOp();
+            return engine.ResidentGraphBackend;
+        }
         foreach (var config in new[]
         {
             new GpuExecutionOptions { EnableGraphCompilation = false },
@@ -135,8 +141,9 @@ public class ModelExecutionOptionsTests
         })
         {
             using var engine = DirectGpuTensorEngine.CreateForModel(device, config);
-            Assert.False(engine.AllowsResidentGraphCapture);
-            Assert.True(defaults.AllowsResidentGraphCapture);
+            Assert.Null(PlanBackend(engine));
+            Assert.Equal(config.EnableGpuResidency, engine.AllowsResidentSteps);
+            Assert.Same(backend, PlanBackend(defaults));
         }
     }
 
