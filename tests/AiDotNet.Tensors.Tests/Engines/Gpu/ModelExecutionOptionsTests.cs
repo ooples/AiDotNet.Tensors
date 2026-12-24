@@ -1,5 +1,8 @@
 using System;
 using System.Reflection;
+using AiDotNet.Tensors.Engines.Optimization;
+using AiDotNet.Tensors.Engines.Profiling;
+using AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 using System.Threading.Tasks;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.DirectGpu;
@@ -167,6 +170,69 @@ public class ModelExecutionOptionsTests
             Assert.Equal(config.EnableGpuResidency, engine.AllowsResidentSteps);
             Assert.Same(backend, PlanBackend(defaults));
         }
+    }
+
+    [Fact]
+    public async Task ModelProfilesFollowTheirOperationsAndIgnoreDisabledOrUnprofiledChildren()
+    {
+        var caller = PerformanceProfiler.Current;
+        var first = PerformanceProfiler.CreateForModel();
+        var second = PerformanceProfiler.CreateForModel();
+        using (PerformanceProfiler.UseForModel(first))
+        {
+            await Task.Yield();
+            var startedOnFirst = Profiler.OpScope("outer");
+            using (PerformanceProfiler.UseForModel(second))
+            {
+                await Task.Yield();
+                startedOnFirst.Dispose();
+                using (Profiler.FusedOpScope("inner", new[] { "a", "b" })) { }
+                // Exercise the CUDA label bridge without loading a driver or running any kernels.
+                using (CudaDispatchPolicy.Scope("MatMul", useVendor: true)) { }
+                second.Enabled = false;
+                using (Profiler.OpScope("disabled")) { }
+                second.Enabled = true;
+            }
+            using (PerformanceProfiler.UseForModel(null))
+            {
+                Assert.Same(PerformanceProfiler.Instance, PerformanceProfiler.Current);
+                using (Profiler.OpScope("unprofiled")) { }
+            }
+            Assert.Same(first, PerformanceProfiler.Current);
+        }
+        Assert.Same(caller, PerformanceProfiler.Current);
+        Assert.Equal("outer", Assert.Single(first.GetAllStats()).OperationName);
+        Assert.Equal(2, second.GetAllStats().Length);
+        Assert.NotNull(second.GetStats("inner"));
+        Assert.NotNull(second.GetStats("MatMul.cuBLAS"));
+    }
+
+    [Fact]
+    public async Task SimultaneousProfilesDoNotLeakToOtherModelsOrDetachedContinuations()
+    {
+        var caller = PerformanceProfiler.Current;
+        async Task Run(string name)
+        {
+            var resume = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var profile = PerformanceProfiler.CreateForModel();
+            Task detached;
+            using (PerformanceProfiler.UseForModel(profile))
+            {
+                detached = Task.Run(async () =>
+                {
+                    await resume.Task;
+                    Assert.NotSame(profile, PerformanceProfiler.Current);
+                });
+                await Task.Yield();
+                using (Profiler.OpScope(name)) { }
+                Assert.Equal(name, Assert.Single(profile.GetAllStats()).OperationName);
+            }
+            Assert.Same(caller, PerformanceProfiler.Current);
+            resume.TrySetResult(true);
+            await detached;
+        }
+        await Task.WhenAll(Run("first"), Run("second"));
+        Assert.Same(caller, PerformanceProfiler.Current);
     }
 
     [Fact]

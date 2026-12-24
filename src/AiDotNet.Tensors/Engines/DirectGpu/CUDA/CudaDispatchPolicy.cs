@@ -144,6 +144,6 @@ internal static class CudaDispatchPolicy
         string label = useVendor ? $"{op}.cuDNN" : $"{op}.generic";
         // Special case: MatMul + useVendor == true is cuBLAS, not cuDNN.
         if (useVendor && op == "MatMul") label = "MatMul.cuBLAS";
-        return PerformanceProfiler.Instance.Profile(label);
+        return PerformanceProfiler.Current.Profile(label);
     }
 }
