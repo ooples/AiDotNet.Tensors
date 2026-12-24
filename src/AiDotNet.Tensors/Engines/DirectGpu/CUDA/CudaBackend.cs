@@ -3407,6 +3407,24 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
         ValidateGemmArgs(A, B, C, M, N, K);
 
+        // Even querying GemmAutocastActive can initialize this thread's cuBLAS handle. For an
+        // FP32 operation whose model cannot fit the optional workspace and counters, choose
+        // the existing workspace-free CUDA kernel before that first allocation. The generated
+        // kernel cannot be compiled during capture; the capture path already omits the workspace.
+        if (GemmAutocastState == 0 && _threadCublas?.IsValueCreated != true &&
+            ModelGpuMemory.For(this) is { } memory &&
+            !memory.CanFit((long)(CublasWorkspaceFloats + SkinnyCounterSlots) * sizeof(float)))
+        {
+            using var context = PushContext();
+            if (!IsStreamCapturing())
+            {
+                System.Threading.Volatile.Write(ref _lastGemmDispatchPath, (int)CudaGemmDispatchPath.GeneratedFallback);
+                FallbackGemm(PtxGemmPrecision.Fp32, CublasOperation.None, CublasOperation.None, N, M, K, alpha,
+                    B.Handle, N, A.Handle, K, beta, C.Handle, N, 1, 0, 0, 0, GemmLaunchStream);
+                return;
+            }
+        }
+
         if (GemmAutocastActive)
         {
             using var autocastContext = PushContext();
