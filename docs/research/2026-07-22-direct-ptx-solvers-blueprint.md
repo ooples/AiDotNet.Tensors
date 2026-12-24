@@ -10,7 +10,7 @@ The first full solver-family specialization is FP32, contiguous row-major, batch
 |---|---|---|
 | Cholesky | One thread loads 16 values, computes lower factor in registers, writes factor and info | `parity211_cholesky` NVRTC, then managed fallback |
 | LU factor | One thread performs four partial-pivot stages in registers and writes packed LU plus zero-based pivots | `parity211_lu_factor` NVRTC, then managed fallback |
-| QR reduced/complete/R-only | One thread performs fixed modified Gram-Schmidt in registers and writes Q and R; square complete/reduced extents coincide and R-only projects R | `parity211_qr_reduced` NVRTC, then managed fallback |
+| QR reduced/complete/R-only | One thread performs fixed Householder reflections in registers (LAPACK signs) and writes Q and R; square complete/reduced extents coincide and R-only projects R | `parity211_qr_reduced` NVRTC, then managed fallback |
 | Symmetric Eigh upper/lower | Separate entry points symmetrize from the authoritative triangle, perform fixed Jacobi sweeps, sort eigenpairs, and write W and V | Upper uses `parity211_eigh` NVRTC; lower uses managed fallback |
 | Reduced SVD | One thread forms AtA, performs Jacobi eigensolve, reconstructs U, and writes U/S/Vh | Managed SVD fallback (no previous executable CUDA route) |
 | LU solve | One thread applies four pivots and performs forward/back substitution for one vector RHS | Managed LU-solve fallback (no previous executable CUDA route) |

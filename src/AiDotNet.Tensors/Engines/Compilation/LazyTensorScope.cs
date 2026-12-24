@@ -1020,12 +1020,13 @@ internal sealed class LazyTensorScope : IDisposable
     {
         EnsureTrainingParametersPrepared(parameters);
         // Signed before compilation, which may rewrite the node list (fusion, DCE).
-        ClosureObjectiveGuard<T>.OnCompileTraining(this, parameters, explicitLoss: null);
-        return CompilePlan(() =>
-        {
-            ThrowIfLossNeedsUntracedOp(parameters, explicitLoss: null);
-            return CompiledTrainingPlan<T>.Compile(this, _engine, parameters, explicitLoss: null);
-        });
+        return CompilePlan(
+            () => CompiledTrainingPlan<T>.Compile(this, _engine, parameters, explicitLoss: null),
+            () =>
+            {
+                ClosureObjectiveGuard<T>.OnCompileTraining(this, parameters, explicitLoss: null);
+                ThrowIfLossNeedsUntracedOp(parameters, explicitLoss: null);
+            });
     }
 
     /// <summary>
@@ -1036,27 +1037,31 @@ internal sealed class LazyTensorScope : IDisposable
     {
         EnsureTrainingParametersPrepared(parameters);
         // Signed before compilation, which may rewrite the node list (fusion, DCE).
-        ClosureObjectiveGuard<T>.OnCompileTraining(this, parameters, explicitLoss);
-        return CompilePlan(() =>
-        {
-            ThrowIfLossNeedsUntracedOp(parameters, explicitLoss);
-            return CompiledTrainingPlan<T>.Compile(this, _engine, parameters, explicitLoss);
-        });
+        return CompilePlan(
+            () => CompiledTrainingPlan<T>.Compile(this, _engine, parameters, explicitLoss),
+            () =>
+            {
+                ClosureObjectiveGuard<T>.OnCompileTraining(this, parameters, explicitLoss);
+                ThrowIfLossNeedsUntracedOp(parameters, explicitLoss);
+            });
     }
 
     /// <summary>
-    /// Completes the terminal transition from a trace to a compiled plan. Any compiler failure
-    /// abandons the trace before the original exception continues to the caller.
+    /// Completes the terminal transition from a trace to a compiled plan. Any compiler failure, or a trace that
+    /// <paramref name="validate"/> refuses, abandons the trace before the original exception continues to the caller.
     /// </summary>
-    private TPlan CompilePlan<TPlan>(Func<TPlan> compile)
+    private TPlan CompilePlan<TPlan>(Func<TPlan> compile, Action? validate = null)
     {
         try
         {
+            validate?.Invoke();
             MarkCompiled();
             return compile();
         }
         catch
         {
+            // A refused trace must not stay the current one either.
+            MarkCompiled();
             Abandon();
             throw;
         }
@@ -1073,7 +1078,7 @@ internal sealed class LazyTensorScope : IDisposable
     /// </summary>
     // Results computed while tracing without a node in the trace, by tensor and by storage (a view shares it). After is
     // the record order of the last node before the computation: later writes to its inputs did not reach it.
-    private Dictionary<object, List<(string Method, object[] Inputs, long After)>>? _untracedResults;
+    private Dictionary<object, List<(string Method, object Output, object[] Inputs, long After)>>? _untracedResults;
 
     /// <summary>Records that <paramref name="output"/> was computed from <paramref name="inputs"/> outside the trace.</summary>
     internal void NoteUntracedResult(string method, object output, object[] inputs)
@@ -1087,7 +1092,7 @@ internal sealed class LazyTensorScope : IDisposable
         void Note(object key)
         {
             if (!results.TryGetValue(key, out var notes)) results[key] = notes = new(1);
-            notes.Add((method, inputs, after));
+            notes.Add((method, output, inputs, after));
         }
     }
 
@@ -1128,22 +1133,25 @@ internal sealed class LazyTensorScope : IDisposable
         // Backwards from the loss; Method names the untraced result nearest to the loss on the way. A value read when only
         // the nodes up to Before were recorded depends on no write recorded after them. A tensor is looked at again only
         // when a later read of it is found.
-        var visited = new Dictionary<(IdentityKey Tensor, bool Untraced), long>();
-        var pending = new Stack<(object Tensor, string? Method, long Before)>();
-        if (loss is not null) pending.Push((loss, null, long.MaxValue));
+        // A missing derivative matters only along a gradient path. A value with no replay
+        // producer would be frozen even if a later operation stops the gradient.
+        var visited = new Dictionary<(IdentityKey Tensor, bool Untraced, bool Trains, bool Frozen), long>();
+        var pending = new Stack<(object Tensor, string? Method, long Before, bool Trains, bool Frozen)>();
+        if (loss is not null) pending.Push((loss, null, long.MaxValue, true, false));
         while (pending.Count > 0)
         {
-            var (tensor, method, before) = pending.Pop();
+            var (tensor, method, before, trains, frozen) = pending.Pop();
             object storage = tensor is ISignatureTensor signature ? signature.SignatureStorageIdentity : tensor;
-            var visit = (new IdentityKey(tensor), method is not null);
+            var visit = (new IdentityKey(tensor), method is not null, trains, frozen);
             if (visited.TryGetValue(visit, out long seen) && seen >= before) continue;
             visited[visit] = before;
-            if (method is not null && (trained.Contains(tensor) || trained.Contains(storage)))
+            if (method is not null && (trains || frozen) && (trained.Contains(tensor) || trained.Contains(storage)))
                 throw new NotSupportedException(
                     $"{method} cannot be part of a compiled training step when its input depends on a trained parameter: " +
-                    "the step would keep the result from the time it was compiled, and no gradient would pass through it. " +
+                    "the result would be frozen at compile time or no gradient would pass through it. " +
                     "Train without compilation, on a GradientTape.");
-            if (producers.TryGetValue(tensor, out var writers)) Follow(writers);
+            producers.TryGetValue(tensor, out var writers);
+            if (writers is not null) Follow(writers);
             if (storageWrites.TryGetValue(storage, out var writes)) Follow(writes);
 
             void Follow(List<ISignableLazyNode> sources)
@@ -1151,16 +1159,27 @@ internal sealed class LazyTensorScope : IDisposable
                 foreach (var producer in sources)
                 {
                     if (producer.RecordOrder > before) continue;
+                    // A comparison or StopGradient needs the value again, but no derivative.
+                    // A write to shared storage can introduce a trained value without a
+                    // separate backward delegate. Only an explicit no-grad write stops it.
+                    bool passes = trains && (producer.BackwardDelegate is not null
+                        || producer is LazyNode<T> { WritesInPlace: true, RecordedUnderNoGrad: false });
+                    int[]? differentiable = passes ? producer.DifferentiableInputIndices : null;
                     for (int i = 0; i < producer.SignatureInputCount; i++)
-                        if (producer.GetSignatureInput(i) is { } input) pending.Push((input, method, producer.RecordOrder - 1));
+                        if (producer.GetSignatureInput(i) is { } input)
+                            pending.Push((input, method, producer.RecordOrder - 1,
+                                passes && (differentiable is null || Array.IndexOf(differentiable, i) >= 0), frozen));
                 }
             }
 
-            if (_untracedResults.TryGetValue(tensor, out var notes) || _untracedResults.TryGetValue(storage, out notes))
+            if (_untracedResults.TryGetValue(tensor, out var notes) || writers is null && _untracedResults.TryGetValue(storage, out notes))
                 foreach (var untraced in notes)
                 {
                     if (untraced.After > before) continue;
-                    foreach (object input in untraced.Inputs) pending.Push((input, method ?? untraced.Method, untraced.After));
+                    bool replays = producers.ContainsKey(untraced.Output);
+                    if (!trains && replays) continue;
+                    foreach (object input in untraced.Inputs)
+                        pending.Push((input, method ?? untraced.Method, untraced.After, trains, frozen || !replays));
                 }
         }
     }

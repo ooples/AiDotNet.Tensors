@@ -110,8 +110,8 @@ public class CpuGeneralAndServingWave25Tests
         var q = LinalgStructural.HouseholderProduct(refl, tau);
         for (int b = 0; b < 2; b++)
         {
-            for (int i = 0; i < 4; i++)
-            for (int j = 0; j < 4; j++)
+            for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++)
             {
                 double dot = 0.0;
                 for (int r = 0; r < 4; r++) dot += q[b, r, i] * q[b, r, j];

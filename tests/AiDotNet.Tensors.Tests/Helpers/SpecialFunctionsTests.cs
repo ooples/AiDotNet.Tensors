@@ -1,6 +1,9 @@
 using System;
+using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Helpers;
+using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
+using DistributionSpecial = AiDotNet.Tensors.Distributions.Helpers.SpecialFunctions;
 
 namespace AiDotNet.Tensors.Tests.Helpers;
 
@@ -36,12 +39,92 @@ public class SpecialFunctionsTests
     [InlineData(2.0, -0.023012909328963493)]
     public void LogNdtr(double x, double expected) => Close(expected, SpecialFunctions.LogNdtr(x));
 
+    // Quantiles below are correctly rounded 40-digit values; SciPy's ndtri and erfinv agree to the last digit or two.
     [Theory]
-    [InlineData(0.975, 1.959963984540054)]
+    [InlineData(0.975, 1.9599639845400538)]
     [InlineData(0.5, 0.0)]
+    [InlineData(0.3, -0.5244005127080408)]
+    [InlineData(0.01, -2.326347874040841)]
+    [InlineData(1e-9, -5.9978070150076865)]
     [InlineData(1e-10, -6.3613409024040557)]
-    public void Ndtri(double p, double expected)
-        => Assert.True(Math.Abs(expected - SpecialFunctions.Ndtri(p)) <= 1e-12 * Math.Max(1, Math.Abs(expected)));
+    [InlineData(1e-17, -8.493793224109599)]
+    public void Ndtri(double p, double expected) => RelativelyClose(expected, SpecialFunctions.Ndtri(p));
+
+    [Theory]
+    [InlineData(double.Epsilon)]
+    [InlineData(-double.Epsilon)]
+    public void ErfInv_PreservesSmallestSubnormal(double x)
+    {
+        Assert.Equal(x, SpecialFunctions.ErfInv(x));
+        var result = new CpuEngine().TensorErfinv(new Tensor<double>(new[] { x }, new[] { 1 }));
+        Assert.Equal(x, result.ToArray()[0]);
+    }
+
+    [Theory]
+    [InlineData(0.0, 0.0)]
+    [InlineData(1e-20, 8.86226925452758e-21)]
+    [InlineData(1e-5, 8.862269254759594e-6)]
+    [InlineData(0.3, 0.2724627147267543)]
+    [InlineData(0.5, 0.4769362762044699)]
+    [InlineData(-0.7, -0.7328690779592167)]
+    [InlineData(0.85, 1.0179024648320276)]
+    [InlineData(0.99, 1.8213863677184494)]
+    [InlineData(0.999999, 3.458910737275499)]
+    [InlineData(-0.999999999999, -5.042031898572696)]
+    [InlineData(0.99999999999999989, 5.8635847487551676)]
+    public void ErfInv(double x, double expected)
+    {
+        RelativelyClose(expected, SpecialFunctions.ErfInv(x));
+        var tensor = new CpuEngine().TensorErfinv(new Tensor<double>(new[] { x }, new[] { 1 }));
+        RelativelyClose(expected, tensor.ToArray()[0]);
+    }
+
+    [Theory]
+    [InlineData(1e-6f, 8.862269e-07f)]
+    [InlineData(0.1f, 0.08885599f)]
+    [InlineData(0.5f, 0.47693628f)]
+    [InlineData(-0.9f, -1.1630871f)]
+    [InlineData(0.999f, 2.3267562f)]
+    [InlineData(0.9999999f, 3.7439213f)]
+    public void DistributionErfInvIsRoundedToFloat(float x, float expected)
+        => Assert.Equal(expected, DistributionSpecial.ErfInv(x));
+
+    [Theory]
+    [InlineData(1e-30f, -11.464025f)]
+    [InlineData(1e-9f, -5.997807f)]
+    [InlineData(0.01f, -2.3263478f)]
+    [InlineData(0.3f, -0.5244005f)]
+    [InlineData(0.5f, 0f)]
+    [InlineData(0.975f, 1.9599644f)]
+    [InlineData(0.9999999f, 5.1665783f)]
+    public void DistributionNormalIcdfIsRoundedToFloat(float p, float expected)
+        => Assert.Equal(expected, DistributionSpecial.NormalIcdf(p));
+
+    [Theory]
+    [InlineData(-10f, 7.619853e-24f)]
+    [InlineData(-5f, 2.8665158e-07f)]
+    [InlineData(-1f, 0.15865526f)]
+    [InlineData(3f, 0.9986501f)]
+    public void DistributionNormalCdfKeepsTheLowerTail(float x, float expected)
+        => Assert.Equal(expected, DistributionSpecial.NormalCdf(x));
+
+    [Fact]
+    public void InverseFunctionsAtAndBeyondTheEndsOfTheirRange()
+    {
+        Assert.Equal(double.PositiveInfinity, SpecialFunctions.ErfInv(1));
+        Assert.Equal(double.NegativeInfinity, SpecialFunctions.ErfInv(-1));
+        Assert.Equal(double.NegativeInfinity, SpecialFunctions.Ndtri(0));
+        Assert.Equal(double.PositiveInfinity, SpecialFunctions.Ndtri(1));
+        Assert.Equal(float.PositiveInfinity, DistributionSpecial.ErfInv(1f));
+        Assert.Equal(float.NegativeInfinity, DistributionSpecial.NormalIcdf(0f));
+        Assert.True(float.IsNaN(DistributionSpecial.ErfInv(1.5f)));
+        Assert.True(float.IsNaN(DistributionSpecial.ErfInv(float.NaN)));
+        Assert.True(float.IsNaN(DistributionSpecial.NormalIcdf(-0.1f)));
+        Assert.True(double.IsNaN(SpecialFunctions.ErfInv(-1.5)));
+    }
+
+    private static void RelativelyClose(double expected, double actual)
+        => Assert.True(Math.Abs(expected - actual) <= 2e-15 * Math.Abs(expected), $"expected {expected:R}, got {actual:R}");
 
     [Theory]
     [InlineData(0.5, 0.57236494292470008)]

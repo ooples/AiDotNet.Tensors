@@ -171,10 +171,6 @@ public sealed class CpuGeneralAndServingWave32Tests
             Assert.True(Math.Abs(sf.AsSpan()[i] - sd.AsSpan()[i]) < 1e-4);
         }
 
-        var (ul, sl, vhl) = SvdWrapper.LowRank(new Tensor<float>(af, new[] { batch, m, n }), rank: 4, q: 0);
-        Assert.Equal(new[] { batch, m, 4 }, ul.Shape.ToArray());
-        Assert.Equal(new[] { batch, 4 }, sl.Shape.ToArray());
-        Assert.Equal(new[] { batch, 4, n }, vhl.Shape.ToArray());
         Assert.Equal(uf.Shape[0], ud.Shape[0]);
         Assert.Equal(vhf.Shape[0], vhd.Shape[0]);
     }

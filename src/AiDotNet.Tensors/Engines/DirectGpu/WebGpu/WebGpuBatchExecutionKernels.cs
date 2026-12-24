@@ -789,18 +789,31 @@ fn la_lu(w: ptr<function, array<f32, 64>>, pv: ptr<function, array<i32, 8>>, n: 
     let qo = b * m * k; let ro = b * k * n;
     for (var t = 0; t < m * n; t++) { work[wo + t] = a[ao + t]; }
     for (var j = 0; j < k; j++) {
+        // A column that is already zero below the diagonal stays as it is, and the others are divided by their largest
+        // entry, so that no square underflows.
+        let first = work[wo + j * n + j];
+        var big = abs(first);
+        var below = false;
+        for (var q2 = j + 1; q2 < m; q2++) {
+            let t = abs(work[wo + q2 * n + j]);
+            if (t != 0.0) { below = true; }
+            if (t > big) { big = t; }
+        }
+        if (!below) { work[bo + j] = 0.0; work[dg + j] = first; continue; }
         var norm2 = 0.0;
-        for (var q2 = j; q2 < m; q2++) { norm2 += work[wo + q2 * n + j] * work[wo + q2 * n + j]; }
+        for (var q2 = j; q2 < m; q2++) {
+            work[wo + q2 * n + j] = work[wo + q2 * n + j] / big;
+            norm2 += work[wo + q2 * n + j] * work[wo + q2 * n + j];
+        }
         let norm = sqrt(norm2);
         let x0 = work[wo + j * n + j];
-        var alpha = select(select(0.0, norm, x0 < 0.0), -norm, x0 > 0.0);
-        if (x0 == 0.0 && alpha == 0.0) { alpha = norm; }
+        let alpha = select(norm, -norm, x0 >= 0.0);
         work[wo + j * n + j] = x0 - alpha;
         var vnorm2 = 0.0;
         for (var q2 = j; q2 < m; q2++) { vnorm2 += work[wo + q2 * n + j] * work[wo + q2 * n + j]; }
         let beta = select(2.0 / vnorm2, 0.0, vnorm2 == 0.0);
         work[bo + j] = beta;
-        work[dg + j] = alpha;
+        work[dg + j] = alpha * big;
         for (var c = j + 1; c < n; c++) {
             var dot = 0.0;
             for (var q2 = j; q2 < m; q2++) { dot += work[wo + q2 * n + j] * work[wo + q2 * n + c]; }

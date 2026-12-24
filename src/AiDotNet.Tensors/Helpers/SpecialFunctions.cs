@@ -16,11 +16,6 @@ internal static class SpecialFunctions
     private const double EulerGamma = 0.57721566490153286061;
     private static readonly double ErfcAt2_5 = ErfcLarge(2.5);
 
-    private static readonly double[] NdtriA = { -3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02, 1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00 };
-    private static readonly double[] NdtriB = { -5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02, 6.680131188771972e+01, -1.328068155288572e+01 };
-    private static readonly double[] NdtriC = { -7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00, -2.549732539343734e+00, 4.374664141464968e+00, 2.938163982698783e+00 };
-    private static readonly double[] NdtriD = { 7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00, 3.754408661907416e+00 };
-
     // ---- error function family -------------------------------------------------------------------------------
 
     /// <summary>erf(x).</summary>
@@ -152,40 +147,65 @@ internal static class SpecialFunctions
         return a > 0.5 ? -Math.Sin(Math.PI * (a - 0.5)) : Math.Sin(Math.PI * (0.5 - a));
     }
 
-    /// <summary>The standard normal quantile Φ⁻¹(p): Acklam's rational approximation refined by Halley steps.</summary>
+    /// <summary>The standard normal quantile Φ⁻¹(p) by Wichura's algorithm AS 241 (PPND16, relative error about 1e-16).</summary>
     public static double Ndtri(double p)
     {
         if (double.IsNaN(p) || p < 0 || p > 1) return double.NaN;
-        if (p == 0) return double.NegativeInfinity;
-        if (p == 1) return double.PositiveInfinity;
-        double[] a = NdtriA;
-        double[] b = NdtriB;
-        double[] c = NdtriC;
-        double[] d = NdtriD;
-        double x;
-        if (p < 0.02425)
+        double q = p - 0.5;
+        return NormalQuantile(q, q < 0 ? p : 1.0 - p);
+    }
+
+    /// <summary>
+    /// The inverse error function: erf⁻¹(x) = Φ⁻¹((1 + x) / 2) / √2. The distance from the median is x / 2, so
+    /// small arguments keep all their digits instead of losing them in 1 + x. NaN outside [-1, 1].
+    /// </summary>
+    public static double ErfInv(double x)
+    {
+        if (double.IsNaN(x) || x < -1 || x > 1) return double.NaN;
+        // The cubic term is below rounding error here. Halving a subnormal first can lose its last bit.
+        if (Math.Abs(x) < 1e-9) return x * (SqrtPi / 2);
+        return NormalQuantile(0.5 * x, 0.5 * (1.0 - Math.Abs(x))) / Sqrt2;
+    }
+
+    /// <summary>AS 241: the quantile at distance <paramref name="q"/> from the median, where <paramref name="tail"/>
+    /// is the probability of the nearer tail.</summary>
+    private static double NormalQuantile(double q, double tail)
+    {
+        if (Math.Abs(q) <= 0.425)
         {
-            double q = Math.Sqrt(-2 * Math.Log(p));
-            x = (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1);
+            double r = 0.180625 - q * q;
+            return q * (((((((2509.0809287301226727 * r + 33430.575583588128105) * r + 67265.770927008700853) * r
+                        + 45921.953931549871457) * r + 13731.693765509461125) * r + 1971.5909503065514427) * r
+                        + 133.14166789178437745) * r + 3.387132872796366608)
+                / (((((((5226.495278852545925 * r + 28729.085735721942674) * r + 39307.89580009271061) * r
+                        + 21213.794301586595867) * r + 5394.1960214247511077) * r + 687.1870074920579083) * r
+                        + 42.313330701600911252) * r + 1.0);
         }
-        else if (p > 1 - 0.02425)
+
+        if (tail <= 0) return q < 0 ? double.NegativeInfinity : double.PositiveInfinity;
+        double s = Math.Sqrt(-Math.Log(tail));
+        double value;
+        if (s <= 5.0)
         {
-            double q = Math.Sqrt(-2 * Math.Log(1 - p));
-            x = -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1);
+            s -= 1.6;
+            value = (((((((7.7454501427834140764e-4 * s + 0.0227238449892691845833) * s + 0.24178072517745061177) * s
+                        + 1.27045825245236838258) * s + 3.64784832476320460504) * s + 5.7694972214606914055) * s
+                        + 4.6303378461565452959) * s + 1.42343711074968357734)
+                / (((((((1.05075007164441684324e-9 * s + 5.475938084995344946e-4) * s + 0.0151986665636164571966) * s
+                        + 0.14810397642748007459) * s + 0.68976733498510000455) * s + 1.6763848301838038494) * s
+                        + 2.05319162663775882187) * s + 1.0);
         }
         else
         {
-            double q = p - 0.5, r = q * q;
-            x = (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1);
+            s -= 5.0;
+            value = (((((((2.01033439929228813265e-7 * s + 2.71155556874348757815e-5) * s + 0.0012426609473880784386) * s
+                        + 0.026532189526576123093) * s + 0.29656057182850489123) * s + 1.7848265399172913358) * s
+                        + 5.4637849111641143699) * s + 6.6579046435011037772)
+                / (((((((2.04426310338993978564e-15 * s + 1.4215117583164458887e-7) * s + 1.8463183175100546818e-5) * s
+                        + 7.868691311456132591e-4) * s + 0.0148753612908506148525) * s + 0.13692988092273580531) * s
+                        + 0.59983220655588793769) * s + 1.0);
         }
-        // Halley refinement against Φ.
-        for (int i = 0; i < 2; i++)
-        {
-            double e = Ndtr(x) - p;
-            double u = e * Math.Sqrt(2 * Math.PI) * Math.Exp(x * x / 2);
-            x -= u / (1 + x * u / 2);
-        }
-        return x;
+        return q < 0 ? -value : value;
     }
 
     // ---- gamma family ------------------------------------------------------------------------------------------

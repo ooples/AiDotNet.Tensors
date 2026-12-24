@@ -721,16 +721,16 @@ public class LinalgTests
         var tau = new Tensor<double>(new[] { 2, 2 });    // 2 batches, each k=2
 
         var Q = Linalg.HouseholderProduct(refl, tau);
-        Assert.Equal(new[] { 2, 3, 3 }, Q.Shape.ToArray());
+        Assert.Equal(new[] { 2, 3, 2 }, Q.Shape.ToArray()); // As torch.linalg.householder_product.
 
-        // Each batch's Q should be identity (tau=0 → no reflection).
+        // Each batch's Q should be the first columns of the identity (tau=0 → no reflection).
         var qd = Q.GetDataArray();
         for (int b = 0; b < 2; b++)
             for (int i = 0; i < 3; i++)
-                for (int j = 0; j < 3; j++)
+                for (int j = 0; j < 2; j++)
                 {
                     double expected = i == j ? 1.0 : 0.0;
-                    Assert.Equal(expected, qd[b * 9 + i * 3 + j], 10);
+                    Assert.Equal(expected, qd[b * 6 + i * 2 + j], 10);
                 }
     }
 
