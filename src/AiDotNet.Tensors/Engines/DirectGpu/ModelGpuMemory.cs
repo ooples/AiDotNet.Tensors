@@ -44,6 +44,14 @@ internal sealed class ModelGpuMemory
     internal long AllocatedBytes { get { lock (_gate) return _allocated; } }
     internal long ReservedBytes { get { lock (_gate) return _reserved; } }
 
+    // The logical request is already reserved. Avoid optional padding the model cannot afford
+    // while retaining the atomic check of the returned lease in case another request raced us.
+    internal static bool CanPadRequest(long padding)
+    {
+        if (padding <= 0 || t_issuing is not { } owner) return true;
+        lock (owner._gate) return padding <= owner._budget - owner._allocated - owner._reserved;
+    }
+
     internal static ModelGpuMemory? For(IDirectGpuBackend backend)
     {
         var memory = GpuOpGate.CurrentOpBackend is not null

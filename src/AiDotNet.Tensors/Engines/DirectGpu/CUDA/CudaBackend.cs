@@ -580,7 +580,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         }
 
         int rounded = _bufferPool.RoundUpToBucketCapacity(requestedSize);
-        if (rounded <= requestedSize)
+        if (rounded <= requestedSize ||
+            !ModelGpuMemory.CanPadRequest((long)(rounded - requestedSize) * elementSizeBytes))
         {
             return requestedSize;
         }

@@ -1457,7 +1457,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             }
 
             int rounded = _bufferPool.RoundUpToBucketCapacity(requestedSize);
-            if (rounded <= requestedSize)
+            if (rounded <= requestedSize ||
+                !ModelGpuMemory.CanPadRequest((long)(rounded - requestedSize) * elementSizeBytes))
             {
                 return requestedSize;
             }

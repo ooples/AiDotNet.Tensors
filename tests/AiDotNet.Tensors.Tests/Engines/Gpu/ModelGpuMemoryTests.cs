@@ -110,6 +110,37 @@ public sealed class ModelGpuMemoryTests
     }
 
     [Fact]
+    public void PoolSkipsUnaffordablePaddingAndRetainsTheBlockForAnotherModel()
+    {
+        using var backend = new LeaseBackend();
+        using var pool = new GpuBufferPool<LeaseBuffer>(2, 64);
+        var account = backend.Account;
+        var limited = ModelGpuMemory.Create(backend, .875)!;
+        var full = ModelGpuMemory.Create(backend, 1)!;
+        using var original = new LeaseBuffer(account, 8);
+        var parked = original.Park();
+        pool.Return(parked);
+
+        LeaseBuffer Rent(int size)
+            => pool.TryRent(size, out var cell) ? cell! : new LeaseBuffer(account, size);
+
+        // Seven and eight elements share a bucket. A 28-byte cap must still admit seven.
+        using var exact = limited.Allocate(28, 7, Rent);
+        Assert.NotSame(parked, exact);
+        Assert.Equal(28L, limited.AllocatedBytes);
+        Assert.Equal(60L, account.ReservedBytes);
+        Assert.Equal(28L, account.AllocatedBytes);
+        using var padded = full.Allocate(28, 7, Rent);
+        Assert.Same(parked, padded);
+        Assert.Equal(32L, full.AllocatedBytes);
+        Assert.Equal(60L, account.ReservedBytes);
+        Assert.Equal(60L, account.AllocatedBytes);
+        padded.Dispose();
+        exact.Dispose();
+        Assert.Equal(0L, account.ReservedBytes);
+    }
+
+    [Fact]
     public void GateRestoresOuterModelAndPropagatesSwallowedBudgetFailures()
     {
         using var backend = new LeaseBackend();
@@ -196,12 +227,13 @@ public sealed class ModelGpuMemoryTests
         }
     }
 
-    private sealed class LeaseBuffer : IGpuBuffer, IModelGpuBuffer
+    private sealed class LeaseBuffer : IGpuBuffer, IModelGpuBuffer, IPoolableGpuBuffer
     {
         private DeviceMemoryHold _memory;
         private static int s_id;
         public IntPtr Handle { get; } = (IntPtr)Interlocked.Increment(ref s_id);
         public int Size { get; }
+        public int Capacity => Size;
         public long SizeInBytes => (long)Size * sizeof(float);
         public GpuElementType ElementType => GpuElementType.Float32;
 
@@ -220,6 +252,8 @@ public sealed class ModelGpuMemoryTests
             return this;
         }
 
+        public void MarkRented(int size) => _memory.OnRented();
+        public void Release() => Dispose();
         public void Dispose() => _memory.OnFreed();
     }
 }
