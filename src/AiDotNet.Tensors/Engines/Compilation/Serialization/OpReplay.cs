@@ -67,6 +67,16 @@ internal static class OpReplay
             OpType.TensorBroadcastAdd      => engine.TensorAdd(inputs[0], inputs[1]),
             OpType.TensorBroadcastSubtract => engine.TensorSubtract(inputs[0], inputs[1]),
             OpType.TensorBroadcastMultiply => engine.TensorMultiply(inputs[0], inputs[1]),
+            OpType.TensorBroadcastDivide => engine.TensorDivide(inputs[0], inputs[1]),
+            OpType.RBFKernel => inputs.Length == 3
+                ? engine.RBFKernel(inputs[0], inputs[1], inputs[2])
+                : throw new InvalidDataException("RBFKernel replay requires input, centers and epsilons."),
+            OpType.TensorCDist => inputs.Length == 2
+                ? engine.TensorCDist(inputs[0], inputs[1], OpSerializationRegistry<T>.ReadCDistOrder(savedState))
+                : throw new InvalidDataException("TensorCDist replay requires exactly two inputs."),
+            OpType.TensorMultiplyScalar => inputs.Length == 1 && savedState is { Length: 1 } && savedState[0] is T scalar
+                ? engine.TensorMultiplyScalar(inputs[0], scalar)
+                : throw new InvalidDataException("TensorMultiplyScalar replay requires one input and its saved scalar."),
 
             // ── Batch MatMul ────────────────────────────────────────
             OpType.BatchMatMul => engine.TensorBatchMatMul(inputs[0], inputs[1]),

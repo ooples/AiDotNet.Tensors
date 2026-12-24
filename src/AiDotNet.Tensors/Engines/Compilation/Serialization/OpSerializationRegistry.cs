@@ -105,6 +105,9 @@ internal static class OpSerializationRegistry<T>
             OpType.TensorBroadcastAdd      => Binary(inputs, (e, a, b) => e.TensorAdd(a, b)),
             OpType.TensorBroadcastSubtract => Binary(inputs, (e, a, b) => e.TensorSubtract(a, b)),
             OpType.TensorBroadcastMultiply => Binary(inputs, (e, a, b) => e.TensorMultiply(a, b)),
+            OpType.TensorBroadcastDivide   => Binary(inputs, (e, a, b) => e.TensorDivide(a, b)),
+            OpType.RBFKernel   => RebuildRbfKernel(inputs, output),
+            OpType.TensorCDist => RebuildCDist(inputs, savedState),
 
             // ── Batch MatMul ────────────────────────────────────────────
             OpType.BatchMatMul => Binary(inputs, (e, a, b) => e.TensorBatchMatMul(a, b)),
@@ -196,6 +199,36 @@ internal static class OpSerializationRegistry<T>
                 $"Binary op rebuild requires exactly 2 inputs, got {inputs.Length}.");
         var a = inputs[0]; var b = inputs[1];
         return (eng, output) => { var r = op(eng, a, b); AiDotNet.Tensors.Engines.DirectGpuTensorEngine.CopyResultInto(eng, r, output); };
+    }
+
+    private static Action<IEngine, Tensor<T>> RebuildRbfKernel(Tensor<T>[] inputs, Tensor<T> output)
+    {
+        RequireInputs(inputs, 3, "RBFKernel");
+        var input = inputs[0];
+        var centers = inputs[1];
+        var epsilons = inputs[2];
+        if (input.Rank != 2 || centers.Rank != 2 || epsilons.Rank != 1 || output.Rank != 2
+            || input._shape[1] != centers._shape[1] || centers._shape[0] != epsilons._shape[0]
+            || output._shape[0] != input._shape[0] || output._shape[1] != centers._shape[0])
+            throw new InvalidDataException("RBFKernel input, center, epsilon and output shapes are inconsistent.");
+
+        // Epsilons are a tensor computed from the live widths and kernel coefficient.
+        // Re-read it at execution time, including when the plan binds external weights.
+        return (engine, destination) => DirectGpuTensorEngine.CopyResultInto(engine,
+            engine.RBFKernel(input, centers, epsilons), destination);
+    }
+
+    internal static double ReadCDistOrder(object[]? state)
+    {
+        if (state is not { Length: 1 } || state[0] is not double order || double.IsNaN(order) || order < 0)
+            throw new InvalidDataException("TensorCDist requires a saved p-norm order in [0, +infinity].");
+        return order;
+    }
+
+    private static Action<IEngine, Tensor<T>> RebuildCDist(Tensor<T>[] inputs, object[]? state)
+    {
+        double order = ReadCDistOrder(state);
+        return Binary(inputs, (engine, a, b) => engine.TensorCDist(a, b, order));
     }
 
     private static Action<IEngine, Tensor<T>> RebuildExpand(Tensor<T>[] inputs, Tensor<T> output)

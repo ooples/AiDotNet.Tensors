@@ -226,6 +226,76 @@ public class ProgramPackagePlanTests : IDisposable
         Assert.Single(package.Targets);
     }
 
+    [Theory]
+    [InlineData(1.0f, 2.0)]
+    [InlineData(0.375f, 2.0)]
+    [InlineData(null, 2.0)]
+    [InlineData(null, 1.0)]
+    public void RadialTarget_LoadsWithNewWidthsAndReplaysWithoutRecompiling(float? coefficient, double order)
+    {
+        var centers = new Tensor<float>(new[] { 0f, 0f, 1f, 0.25f, 0.5f, 0.25f }, new[] { 3, 2 });
+        var widths = new Tensor<float>(new[] { 0.5f, 1f, 2f }, new[] { 3 });
+        var ones = Tensor<float>.CreateDefault(new[] { 3 }, 1f);
+        var example = Random(101, 2, 2);
+        var program = TensorProgram.Trace(x =>
+        {
+            var e = Engine;
+            if (coefficient is not float epsilon)
+                return e.TensorDivide(e.TensorCDist(x, centers, order),
+                    e.TensorMultiplyScalar(e.TensorAbs(widths), (float)Math.Sqrt(2)));
+            var scales = e.TensorDivide(ones, e.TensorMultiplyScalar(e.TensorMultiply(widths, widths), 2f));
+            return e.RBFKernel(x, centers, epsilon == 1f ? scales : e.TensorMultiplyScalar(scales, epsilon));
+        }, example, new TraceOptions
+        {
+            Parameters = new object[] { centers, widths },
+            Names = new Dictionary<object, string> { [centers] = "centers", [widths] = "widths" }
+        });
+        var source = new ProgramPackage(program);
+        Assert.True(source.TryExecuteCompiled(Engine, new[] { example }, out _));
+        Assert.Single(source.Targets);
+
+        var loaded = ProgramPackage.Load(new MemoryStream(Bytes(source, includeParameterValues: false)));
+        Assert.False(loaded.Program.ParametersBound);
+        var replacement = new Tensor<float>(new[] { 1.25f, 0.75f, 1.5f }, new[] { 3 });
+        // Gaussian and linear encounter the two parameters in opposite orders.
+        loaded.Program.BindParameters(loaded.Program.ParameterIds.Select(id => loaded.Program.Values[id].Name switch
+        {
+            "centers" => centers,
+            "widths" => replacement,
+            var name => throw new InvalidDataException($"Unexpected radial parameter '{name}'.")
+        }).ToArray());
+        foreach (var input in new[] { example, Random(102, 2, 2) })
+        {
+            Assert.True(loaded.TryExecuteCompiled(Engine, new[] { input }, out var outputs));
+            var actual = Assert.Single(outputs);
+            for (int i = 0; i < 2; i++)
+            for (int j = 0; j < 3; j++)
+            {
+                double dx = input[i, 0] - centers[j, 0];
+                double dy = input[i, 1] - centers[j, 1];
+                double distance = order == 1 ? Math.Abs(dx) + Math.Abs(dy) : Math.Sqrt(dx * dx + dy * dy);
+                double radius = distance / (Math.Sqrt(2) * replacement[j]);
+                double expected = coefficient is float c ? Math.Exp(-c * radius * radius) : radius;
+                Assert.Equal((float)expected, actual[i, j], 5);
+            }
+        }
+        Assert.False(loaded.IsDirty);
+        Assert.Equal(1, loaded.BuildCount);
+    }
+
+    [Fact]
+    public void RadialTarget_RejectsMissingEpsilonsOrInvalidDistanceState()
+    {
+        var point = Random(22, 1, 2);
+        var pair = new[] { point, point };
+        var output = Random(23, 1, 1);
+        Assert.Throws<InvalidDataException>(() =>
+            OpSerializationRegistry<float>.RebuildForwardClosure(OpType.RBFKernel, pair, output, null));
+        foreach (var state in new object[]?[] { null, new object[] { -1d }, new object[] { double.NaN } })
+            Assert.Throws<InvalidDataException>(() =>
+                OpSerializationRegistry<float>.RebuildForwardClosure(OpType.TensorCDist, pair, output, state));
+    }
+
     [Fact]
     public void Targets_DoNotStoreWeights()
     {
