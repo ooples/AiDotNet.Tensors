@@ -109,12 +109,35 @@ Write-Host "Wrote manifest: $manifestPath ($($manifestLines.Count) DLLs, $($chun
 # ── 2. Pack one fragment package per chunk (each well under 250 MB) ───────────────────
 $outFull = (Resolve-Path $OutDir).Path
 function Invoke-DotnetPack([string]$csproj, [switch]$NeedsFragments) {
-    # The meta package depends on the freshly-packed fragment packages, which only exist
-    # in $OutDir yet. Use RestoreAdditionalProjectSources to ADD $OutDir to the machine's
-    # configured sources (it keeps nuget.org for the netstandard ref) — unlike `--source`,
-    # which REPLACES the source list and mangles the nuget.org URL into a relative path.
+    # The meta package depends on the fragment packages packed just above, which exist only in $OutDir. The root
+    # nuget.config clears every inherited source and maps all package IDs to nuget.org, so a source added with
+    # RestoreAdditionalProjectSources is never considered (NU1102). Restore the meta project against its own config
+    # instead. NuGet uses the most specific matching pattern, so the fragments can come only from $OutDir, never
+    # from nuget.org, and everything else still comes only from nuget.org.
     $extra = @()
-    if ($NeedsFragments) { $extra = @("/p:RestoreAdditionalProjectSources=$outFull") }
+    if ($NeedsFragments) {
+        $restoreConfig = Join-Path $work "meta-restore.config"
+        @"
+<?xml version="1.0" encoding="utf-8"?>
+<configuration>
+  <packageSources>
+    <clear />
+    <add key="nuget.org" value="https://api.nuget.org/v3/index.json" protocolVersion="3" />
+    <add key="cuda-fragments" value="$([System.Security.SecurityElement]::Escape($outFull))" />
+  </packageSources>
+  <packageSourceMapping>
+    <clear />
+    <packageSource key="nuget.org">
+      <package pattern="*" />
+    </packageSource>
+    <packageSource key="cuda-fragments">
+      <package pattern="AiDotNet.Native.CUDA.Fragments.*" />
+    </packageSource>
+  </packageSourceMapping>
+</configuration>
+"@ | Set-Content -LiteralPath $restoreConfig -Encoding UTF8
+        $extra = @("/p:RestoreConfigFile=$restoreConfig")
+    }
     & dotnet pack $csproj -c Release -o $OutDir --nologo -v minimal "/p:PackageVersion=$Version" @extra
     if ($LASTEXITCODE -ne 0) { throw "dotnet pack failed for $csproj" }
 }

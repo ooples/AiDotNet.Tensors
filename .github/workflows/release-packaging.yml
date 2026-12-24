@@ -1,0 +1,74 @@
+name: Release packaging check
+
+# The release pipeline is otherwise the only place that packs the split CUDA runtime and the packages outside the
+# solution, so a change that breaks packing (a stricter nuget.config, for example) would first show up as a failed
+# release. This packs them on pull requests that touch packaging. The CUDA DLLs are small dummy files, and nothing is
+# signed, uploaded or published.
+
+on:
+  pull_request:
+    paths:
+      - 'nuget.config'
+      - 'Directory.Build.props'
+      - 'Directory.Build.targets'
+      - 'global.json'
+      - 'src/Directory.Build.props'
+      - 'src/AiDotNet.Native.*/**'
+      - 'tools/pack-cuda-split.ps1'
+      - 'tools/stage-cuda-redist.ps1'
+      - 'tools/Test-CudaSplitPack.ps1'
+      - 'tools/Test-NativeManifest.ps1'
+      - '.github/workflows/automated-release.yml'
+      - '.github/workflows/release-packaging.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-packaging-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_NOLOGO: true
+
+jobs:
+  pack:
+    name: Pack with dummy CUDA files (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Releases are packed on Linux; the packages rebuild the DLLs in a consumer's Windows build.
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+          dotnet-quality: 'preview'
+
+      - name: Pack the split CUDA runtime and rebuild its DLLs
+        shell: pwsh
+        run: ./tools/Test-CudaSplitPack.ps1
+
+      - name: Pack the committed native packages
+        shell: pwsh
+        run: |
+          ./tools/Test-NativeManifest.ps1
+          $out = Join-Path $env:RUNNER_TEMP "native-packages"
+          foreach ($name in "CLBlast", "OneDNN", "ROCm", "MoltenVK") {
+            $project = "src/AiDotNet.Native.$name/AiDotNet.Native.$name.csproj"
+            dotnet restore --locked-mode $project
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            dotnet build $project -c Release --no-restore
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            dotnet pack $project -c Release --no-build -o $out
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
