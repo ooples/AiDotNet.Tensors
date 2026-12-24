@@ -158,6 +158,8 @@ jobs:
         continue-on-error: true
         with:
           pattern: gpu-cuda-coverage-*
+          # Two shards upload coverage: without this each lands in a folder of its own, one level below what the upload matches.
+          merge-multiple: true
           path: ${{ runner.temp }}/cuda-coverage
       # A CUDA job that failed before its suites ran (a build failure) left no coverage: nothing to upload, and the
       # failure is already the cuda job's red status.
