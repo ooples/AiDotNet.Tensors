@@ -159,7 +159,7 @@ AssertCloseFloat(c.AsSpan().ToArray(), cRef.AsSpan().ToArray(), absTol: 5e-3f, r
             var memory = ModelGpuMemory.Create(backend, (bytes + 0.5) / backend.GlobalMemoryBytes)!;
             var gate = new GpuOpGate { ModelMemory = memory };
             using (gate.Enter(backend))
-            using (var uploaded = backend.UploadMatrixHalf(data, data.Length))
+            using (var uploaded = DirectGpuTensorEngine.UploadMatrixHalf(backend, data))
             {
                 Assert.Equal(GpuElementType.Float16, uploaded.ElementType);
                 Assert.Equal((long)bytes, memory.AllocatedBytes);
@@ -169,7 +169,7 @@ AssertCloseFloat(c.AsSpan().ToArray(), cRef.AsSpan().ToArray(), absTol: 5e-3f, r
             Assert.Throws<OutOfMemoryException>(() =>
             {
                 using var operation = gate.Enter(backend);
-                using var tooLarge = backend.UploadMatrixHalf(new Half[data.Length + 1], data.Length + 1);
+                using var tooLarge = DirectGpuTensorEngine.UploadMatrixHalf(backend, new Half[data.Length + 1]);
             });
             Assert.Equal(0L, memory.AllocatedBytes);
             Assert.Equal(0L, memory.ReservedBytes);

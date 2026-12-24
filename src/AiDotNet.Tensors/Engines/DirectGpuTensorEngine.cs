@@ -3168,6 +3168,23 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <summary>Test-only: the fully-initialized GPU backend (kernels compiled). Not part of the public API.</summary>
     internal IDirectGpuBackend? TestBackend => _directGpu?.Backend;
 
+    // The host values already have the binary16 layout. Keep the backend's typed
+    // allocation (including the model budget) and transfer only the logical prefix.
+    internal static IGpuBuffer UploadMatrixHalf(IDirectGpuBackend backend, ReadOnlySpan<Half> data)
+    {
+        var buffer = backend.AllocateBuffer(data.Length, GpuElementType.Float16);
+        try
+        {
+            backend.UploadBuffer<Half>(buffer, data);
+            return buffer;
+        }
+        catch
+        {
+            buffer.Dispose();
+            throw;
+        }
+    }
+
     private OwnedBuffer GetOrAllocateBuffer<T>(IDirectGpuBackend backend, [ReadOnlyOperand] T[] data)
         => GetOrAllocateBuffer(backend, data, 0, out _);
 
@@ -3223,10 +3240,11 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         }
 
         if (halfMatrixElements > 0 && data is Half[] halves &&
-            backend is DirectGpu.CUDA.CudaBackend cuda && cuda.SupportsHgemm &&
-            !((IGpuGraphCapture)cuda).CaptureActiveOnThisThread)
+            backend is IGpuHalfFusedKernels { SupportsHgemm: true } &&
+            backend.SupportsElementType(GpuElementType.Float16) &&
+            backend is not IGpuGraphCapture { CaptureActiveOnThisThread: true })
         {
-            var buffer = cuda.UploadMatrixHalf(halves, halfMatrixElements);
+            var buffer = UploadMatrixHalf(backend, halves.AsSpan(0, halfMatrixElements));
             packedHalf = true;
             return new OwnedBuffer(buffer, ownsBuffer: true);
         }

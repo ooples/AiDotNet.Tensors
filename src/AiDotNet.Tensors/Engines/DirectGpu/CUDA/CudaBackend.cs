@@ -2272,46 +2272,6 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         catch { }
     }
 
-    // A host Half already has the exact bits the typed GEMM consumes. Use the
-    // normal typed allocator for admission and the same stream as its async
-    // allocation. A legacy null-stream copy need not wait for that allocation.
-    internal unsafe IGpuBuffer UploadMatrixHalf([ReadOnlyOperand] Half[] data, int count)
-    {
-        if (data is null) throw new ArgumentNullException(nameof(data));
-        if (count <= 0 || count > data.Length) throw new ArgumentOutOfRangeException(nameof(count));
-        if (_backendStreamCaptureActive || IsCapturingOnThisThread)
-            throw new InvalidOperationException("A host matrix cannot be uploaded during CUDA graph capture.");
-
-        int bytes = checked(count * sizeof(ushort));
-        var target = AllocateBuffer(count, GpuElementType.Float16);
-        try
-        {
-            using var context = PushContext();
-            GpuLaunchProbe.OnUpload(bytes, GpuBackendType.Cuda);
-            AuditSyncIO("HtoD-half", bytes);
-            fixed (Half* source = data)
-            {
-                if (!TryStageUploadBytes(target.Handle, source, (ulong)bytes))
-                {
-                    // Staging can decline a large upload or a full staging pool.
-                    // Keep the managed source pinned until the copy completes.
-                    CuBlasNative.CheckCudaResult(
-                        CudaNativeBindings.cuMemcpyHtoDAsync(target.Handle, (IntPtr)source, (ulong)bytes, _stream),
-                        "cuMemcpyHtoDAsync(half matrix)");
-                    CuBlasNative.CheckCudaResult(
-                        CudaNativeBindings.cuStreamSynchronize(_stream),
-                        "cuStreamSynchronize(half matrix)");
-                }
-            }
-            return target;
-        }
-        catch
-        {
-            target.Dispose();
-            throw;
-        }
-    }
-
     public IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data)
     {
         if (ModelGpuMemory.For(this) is { } modelMemory)
@@ -3358,7 +3318,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         return DownloadBytes(buffer, byteCount);
     }
 
-    public void UploadByteBuffer(IGpuBuffer buffer, byte[] data)
+    public unsafe void UploadByteBuffer(IGpuBuffer buffer, byte[] data)
     {
         // Counted once, by DownloadBytes / UploadBytes, which direct callers reach as well.
         if (data is null)
@@ -3366,6 +3326,29 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (data.LongLength > buffer.SizeInBytes)
             throw new ArgumentException($"Host data ({data.Length} bytes) exceeds buffer capacity ({buffer.SizeInBytes} bytes).", nameof(data));
         GpuLaunchProbe.OnUpload(data, sizeof(byte), GpuBackendType.Cuda);
+
+        // Typed half storage can be allocated asynchronously on _stream. Keep
+        // its copy on that same stream instead of relying on null-stream ordering.
+        if (buffer.ElementType == GpuElementType.Float16 && data.Length > 0 &&
+            !_backendStreamCaptureActive && !IsCapturingOnThisThread)
+        {
+            using var context = PushContext();
+            AuditSyncIO("HtoD-half", data.Length);
+            fixed (byte* source = data)
+            {
+                if (!TryStageUploadBytes(buffer.Handle, source, (ulong)data.Length))
+                {
+                    // Without pinned staging the host array must stay pinned until completion.
+                    CuBlasNative.CheckCudaResult(
+                        CudaNativeBindings.cuMemcpyHtoDAsync(buffer.Handle, (IntPtr)source, (ulong)data.Length, _stream),
+                        "cuMemcpyHtoDAsync(half)");
+                    CuBlasNative.CheckCudaResult(
+                        CudaNativeBindings.cuStreamSynchronize(_stream),
+                        "cuStreamSynchronize(half)");
+                }
+            }
+            return;
+        }
 
         UploadBytes(buffer, data);
     }
