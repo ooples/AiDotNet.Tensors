@@ -204,13 +204,17 @@ public class AxisSumTests
     private static void CheckSums<T>(Tensor<T> view, int[] axes, Tensor<T> sums, double tolerance)
     {
         var expected = Reference(view, axes, (sum, value) => sum + value);
+        var magnitude = Reference(view, axes, (sum, value) => sum + Math.Abs(value));
+        var shape = view.Shape.ToArray();
+        double count = axes.Aggregate(1.0, (product, axis) => product * shape[axis]);
+        double rounding = typeof(T) == typeof(float) ? Math.Pow(2, -24) : Math.Pow(2, -52);
         var actual = sums.ToArray();
         Assert.Equal(expected.Length, actual.Length);
         for (int i = 0; i < expected.Length; i++)
         {
-            // The step between neighbouring floats near a large sum can exceed the tolerance.
-            double spacing = typeof(T) == typeof(float) ? Math.Abs(expected[i]) * Math.Pow(2, -23) : 0;
-            Assert.True(Math.Abs(expected[i] - Convert.ToDouble(actual[i])) <= Math.Max(tolerance, spacing), $"[{i}] {actual[i]} instead of {expected[i]}");
+            // The rounding error a running sum of this many terms can have; for double the reference has one as well.
+            double bound = Math.Max(tolerance, count * rounding * magnitude[i]);
+            Assert.True(Math.Abs(expected[i] - Convert.ToDouble(actual[i])) <= bound, $"[{i}] {actual[i]} instead of {expected[i]}");
         }
     }
 

@@ -35,14 +35,8 @@ internal static class AxisSumKernel
     /// <summary>Column sums are held in a buffer of this many elements, which stays in the first-level cache.</summary>
     private const int ColumnRange = 2048;
 
-    /// <summary>Up to this many columns are summed in registers for a block of rows.</summary>
+    /// <summary>Up to this many columns are summed in registers for the whole axis.</summary>
     private const int RegisterColumns = 256;
-
-    /// <summary>
-    /// Rows are added to a sum of their own in blocks of this many, and the blocks' sums to each other, so the rounding
-    /// errors of a long axis stay small.
-    /// </summary>
-    private const int RowBlock = 256;
 
     /// <summary>Columns are shared out in units of this many bytes, so two threads don't write the same cache line.</summary>
     private const int ColumnUnitBytes = 128;
@@ -410,23 +404,9 @@ internal static class AxisSumKernel
         }
     }
 
-    /// <summary>Writes the sum of each column over the rows: blocks of <see cref="RowBlock"/> rows, added in order.</summary>
-    private static unsafe void RowTotals<T>([ReadOnlyOperand] T* src, long rowStep, int rows, long columnStep, int columns, T* totals)
-        where T : unmanaged
-    {
-        BlockTotals(src, rowStep, Math.Min(RowBlock, rows), columnStep, columns, totals);
-        if (rows <= RowBlock) return;
-        T* block = stackalloc T[columns];
-        for (int from = RowBlock; from < rows; from += RowBlock)
-        {
-            BlockTotals(src + from * rowStep, rowStep, Math.Min(RowBlock, rows - from), columnStep, columns, block);
-            AddTo(totals, block, columns);
-        }
-    }
-
-    /// <summary>Writes the sum of each column over a block of rows, starting at zero and in the order of the rows.</summary>
+    /// <summary>Writes the sum of each column over the rows, starting at zero and in the order of the rows.</summary>
     [MethodImpl(Hot)]
-    private static unsafe void BlockTotals<T>([ReadOnlyOperand] T* src, long rowStep, int rows, long columnStep, int columns, T* totals)
+    private static unsafe void RowTotals<T>([ReadOnlyOperand] T* src, long rowStep, int rows, long columnStep, int columns, T* totals)
         where T : unmanaged
     {
         if (columnStep == 1 && columns <= RegisterColumns && rowStep == (int)rowStep)
