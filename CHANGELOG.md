@@ -1,5 +1,55 @@
 # Changelog
 
+## [0.157.0](https://github.com/ooples/AiDotNet.Tensors/compare/v0.156.0...v0.157.0) (2026-12-24)
+
+
+### ⚠ BREAKING CHANGES
+
+* **linalg:** match numpy and pytorch in results, errors and gradients ([#1993](https://github.com/ooples/AiDotNet.Tensors/issues/1993))
+* 113 public DirectGpuTensorEngine device-only methods and both GpuExecutionContext.Upload overloads throw NotSupportedException for double. Use float tensors or the CPU engine.
+
+### Features
+
+* compile every optimizer in double, stop silent gradient losses and stale cached weights ([#1992](https://github.com/ooples/AiDotNet.Tensors/issues/1992)) ([5707764](https://github.com/ooples/AiDotNet.Tensors/commit/570776483b940d9a40d2500fd46389306e9f1a29))
+* **cpu:** add bf16 and fp16 cpu gemm kernels and route cpu autocast through them ([#1960](https://github.com/ooples/AiDotNet.Tensors/issues/1960)) ([40fc43e](https://github.com/ooples/AiDotNet.Tensors/commit/40fc43e6996d5588a9f36b628a85c3ca7d4a3c78))
+* fused attention dropout in flash attention on cpu and every gpu backend ([#1945](https://github.com/ooples/AiDotNet.Tensors/issues/1945)) ([55b8146](https://github.com/ooples/AiDotNet.Tensors/commit/55b8146b5eae9e986f619b966670f5815280459a))
+* fwht on all gpu backends, layer statistics capture, blocked cholesky, distillation signing ([#1937](https://github.com/ooples/AiDotNet.Tensors/issues/1937)) ([14758df](https://github.com/ooples/AiDotNet.Tensors/commit/14758df788856a3934c096ba9d37c12c39f45a9f))
+* int4 integer GEMM paths, inner-axis softmax, Griffin-Lim momentum, streaming-store promotion ([#1974](https://github.com/ooples/AiDotNet.Tensors/issues/1974)) ([d4259fe](https://github.com/ooples/AiDotNet.Tensors/commit/d4259fe2ba87c06f7271cf4f7d2f0e08e3c5b16f))
+* **linalg:** match numpy and pytorch in results, errors and gradients ([#1993](https://github.com/ooples/AiDotNet.Tensors/issues/1993)) ([a865059](https://github.com/ooples/AiDotNet.Tensors/commit/a865059baa5a195f1c36a66a584f08bfba54ebe4))
+
+
+### Bug Fixes
+
+* **ann:** train and encode PQ with L2 and score IVF-PQ inner product as &lt;q,c&gt;+&lt;q,r&gt; ([#1966](https://github.com/ooples/AiDotNet.Tensors/issues/1966)) ([7cb47dd](https://github.com/ooples/AiDotNet.Tensors/commit/7cb47dd649b9ce4d7dbf19a6e0eec0f62a8d4e97))
+* combined fused FWHT + LUT GEMV, licensing seat_mode, arena suspend, GPU Muon + fused KL, dep bumps ([#1950](https://github.com/ooples/AiDotNet.Tensors/issues/1950)) ([a7c2cb7](https://github.com/ooples/AiDotNet.Tensors/commit/a7c2cb7bd9aa563f8849493a44337de60451c5c9))
+* **compilation:** onecycle schedule follows torch phase boundaries ([#1964](https://github.com/ooples/AiDotNet.Tensors/issues/1964)) ([356544b](https://github.com/ooples/AiDotNet.Tensors/commit/356544b1e4218fd0d1703b76727731bf792d02e2))
+* **cpu:** propagate NaN through sigmoid, tanh and gelu clamps ([#1962](https://github.com/ooples/AiDotNet.Tensors/issues/1962)) ([d1f16a5](https://github.com/ooples/AiDotNet.Tensors/commit/d1f16a58c35ba26e9eff54ad99f0084bdfdab9a9))
+* **cuda:** create cublas state before graph capture so a first captured gemm works ([#1963](https://github.com/ooples/AiDotNet.Tensors/issues/1963)) ([1a148b8](https://github.com/ooples/AiDotNet.Tensors/commit/1a148b853eb80b405eb568dc34b3482c62b5c729))
+* **cuda:** preserve first GEMM capture and parallelize PR validation ([#1994](https://github.com/ooples/AiDotNet.Tensors/issues/1994)) ([f754928](https://github.com/ooples/AiDotNet.Tensors/commit/f7549289484bc04d6c52b17d01c6a8cda904c30f))
+* **deps:** pin system.text.json 10.0.16 above ghsa-jhxf-6qff-p2jg ([e95e582](https://github.com/ooples/AiDotNet.Tensors/commit/e95e582fae80ff99e191c0abe76e6939a726b901))
+* **deps:** pin system.text.json 10.0.16 above ghsa-jhxf-6qff-p2jg ([0f9e92f](https://github.com/ooples/AiDotNet.Tensors/commit/0f9e92fdfa6bc4feec92eb63a73e1f91b143bb00))
+* **gpu:** softplus overflows to +inf for inputs above 88 on CUDA, HIP, Vulkan and WebGPU ([#1949](https://github.com/ooples/AiDotNet.Tensors/issues/1949)) ([a990bf0](https://github.com/ooples/AiDotNet.Tensors/commit/a990bf040264ce28de9c3bbc63c5a169edcb9b35))
+* **memory:** trim free result buffers after every gen-2 gc and add releasecachedresults ([#1953](https://github.com/ooples/AiDotNet.Tensors/issues/1953)) ([07f8a89](https://github.com/ooples/AiDotNet.Tensors/commit/07f8a89eb180d38fe3ea39e81dfad737ff3326ee))
+* **net471:** run the net471 tests in CI and fix all their failures (MAX_PATH, DispatchProxy, signed zero, probe accounting, fp64-free OpenCL parity, cuBLAS workspace) ([#1988](https://github.com/ooples/AiDotNet.Tensors/issues/1988)) ([f3059d3](https://github.com/ooples/AiDotNet.Tensors/commit/f3059d37f4154022ad22a19adcd5df537133d84e))
+* **vulkan:** loader probe ran before its resolver; ci(pocl): bound build memory ([#1951](https://github.com/ooples/AiDotNet.Tensors/issues/1951)) ([513e6b7](https://github.com/ooples/AiDotNet.Tensors/commit/513e6b7dddc2a24fbbeaa8ef6f6871cda21431c7))
+
+
+### Performance
+
+* **cpu+autodiff+autotune:** SIMD transcendental/rounding operators, O(N) graph passes, and zero-alloc/zero-LINQ hot paths across Waves 54-66 ([#1991](https://github.com/ooples/AiDotNet.Tensors/issues/1991)) ([b25afff](https://github.com/ooples/AiDotNet.Tensors/commit/b25afffa5b6cb9ffc4e1d1694888369ec2256477))
+* **cpu+gpu+helpers:** consolidated waves 10-18 lifetime/pooling/fallback hardening, FP8 E4M3 subnormal fix, and thread-pool/gen-2 trim fixes ([#1983](https://github.com/ooples/AiDotNet.Tensors/issues/1983)) ([5baf48d](https://github.com/ooples/AiDotNet.Tensors/commit/5baf48d48277dbb98b3ff0ab8cbd0a0455e55d11))
+* **cpu+gpu:** AVX2/FMA CPU serving kernels, all-6-DirectGpu-backends serving decode, W4/W8 GEMV & chunked sparse KD ([#1967](https://github.com/ooples/AiDotNet.Tensors/issues/1967)) ([4aca86b](https://github.com/ooples/AiDotNet.Tensors/commit/4aca86b1eccdf34c8a6fb7a22f2b4ebb3a98a73b))
+* **cpu+gpu:** consolidate Waves 19-27 pooled CPU paths, all-6-backend GPU dequant/causal-conv1d kernels, and SM89 CI fix ([#1987](https://github.com/ooples/AiDotNet.Tensors/issues/1987)) ([fb73998](https://github.com/ooples/AiDotNet.Tensors/commit/fb7399807772bb26a9592aeff8748052f71a0a03))
+* **cpu+io:** SIMD/AVX2 hot paths, zero-copy serialization, and pooled planners across Waves 41-53 ([#1990](https://github.com/ooples/AiDotNet.Tensors/issues/1990)) ([e5edaba](https://github.com/ooples/AiDotNet.Tensors/commit/e5edaba820cafb5b8f969c7d52f0245f816b5a9b))
+* **cpu:** SIMD vectorization, unboxed fast paths, and ArrayPool scratch pooling across Waves 28-40 ([#1989](https://github.com/ooples/AiDotNet.Tensors/issues/1989)) ([8a3bfbb](https://github.com/ooples/AiDotNet.Tensors/commit/8a3bfbb5ce1447cd3e090667015111dda69f6118))
+* **cuda:** add headDim 80/96/128 FlashAttention-2, runtime TF32 sync, and GPU tape paths for losses & embedding ([#1961](https://github.com/ooples/AiDotNet.Tensors/issues/1961)) ([3737709](https://github.com/ooples/AiDotNet.Tensors/commit/37377090b3e1073891b3012a89a901a327441769))
+* **gpu:** consolidate GPU residency, zero-readback autograd/serving, and all-backend loss/index kernels ([#1978](https://github.com/ooples/AiDotNet.Tensors/issues/1978)) ([fcc252d](https://github.com/ooples/AiDotNet.Tensors/commit/fcc252d4a0150ac91f0fb16bb6cd8b39ac2e54b0))
+
+
+### Build System
+
+* lock nuget restores, verify ci downloads, add offline licensing switch ([#1975](https://github.com/ooples/AiDotNet.Tensors/issues/1975)) ([921853c](https://github.com/ooples/AiDotNet.Tensors/commit/921853c82f919f821fefdf4689d586b7a385896f))
+
 ## [0.156.0](https://github.com/ooples/AiDotNet.Tensors/compare/v0.155.0...v0.156.0) (2026-12-08)
 
 
