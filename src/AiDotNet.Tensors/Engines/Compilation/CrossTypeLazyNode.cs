@@ -144,8 +144,10 @@ internal sealed class CrossTypeLazyNode<TIn, TOut> : ILazyNode, ISignableLazyNod
             if (asOf is { IsRealized: false } inputNode)
                 inputNode.Realize(engine);
             if (OrderPrerequisites is { } prerequisites)
-                foreach (var prior in prerequisites)
-                    if (!prior.IsRealized) prior.Realize(engine);
+            {
+                for (int i = 0; i < prerequisites.Length; i++)
+                    if (prerequisites[i] is { IsRealized: false } prior) prior.Realize(engine);
+            }
 
             // Execute with the input showing its producer as of this node, as LazyNode does: a read of the input
             // auto-realizes its LazySource, which for a tensor written in place later in the trace is that later write,

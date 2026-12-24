@@ -349,8 +349,10 @@ internal sealed class LazyNode<T> : ILazyNode, IInPlaceReadOrdering, ISignableLa
             foreach (var inp in InputsOverflow)
                 if (ProducerOf(inp) is { IsRealized: false } n && !ReferenceEquals(n, this)) n.Realize(engine);
         if (OrderPrerequisites is { } prerequisites)
-            foreach (var prior in prerequisites)
-                if (!prior.IsRealized && !ReferenceEquals(prior, this)) prior.Realize(engine);
+        {
+            for (int i = 0; i < prerequisites.Length; i++)
+                if (prerequisites[i] is { IsRealized: false } prior && !ReferenceEquals(prior, this)) prior.Realize(engine);
+        }
     }
 
     /// <summary>The prior producer of an in-place target (see <c>_externalPrerequisite</c>), or null.</summary>
@@ -409,8 +411,10 @@ internal sealed class LazyNode<T> : ILazyNode, IInPlaceReadOrdering, ISignableLa
             foreach (var inp in InputsOverflow)
                 if (ProducerOf(inp) is { } n && !ReferenceEquals(n, this)) nodes.Add(n);
         if (includeOrdering && OrderPrerequisites is { } prerequisites)
-            foreach (var prior in prerequisites)
-                if (!ReferenceEquals(prior, this)) nodes.Add(prior);
+        {
+            for (int i = 0; i < prerequisites.Length; i++)
+                if (prerequisites[i] is { } prior && !ReferenceEquals(prior, this)) nodes.Add(prior);
+        }
         return nodes.ToArray();
     }
 
