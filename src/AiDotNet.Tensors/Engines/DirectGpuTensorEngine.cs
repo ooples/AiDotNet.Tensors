@@ -1571,6 +1571,11 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     internal GpuExecutionOptions ResolveExecutionOptions(GpuExecutionOptions? supplied = null)
         => supplied ?? _modelOptions?.Clone() ?? GpuExecutionOptions.FromEnvironment();
 
+    // A recording belongs to one dispatcher. Different models can borrow the same device,
+    // and the recorder must never pick up another model's kernels or deferred buffers.
+    private DeferredScope? ActiveRecording => DeferredScope.Current is { IsRecording: true } scope
+        && _directGpu?.Backend is { } backend && scope.IsFor(this, backend) ? scope : null;
+
     private GpuExecutionContext? ActiveContext
     {
         get
@@ -1791,20 +1796,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             return false;
         }
 
-        // Check if there's an active DeferredScope - use its RecordingBackend for deferred execution
-        var deferredScope = Gpu.DeferredScope.Current;
-        if (deferredScope != null && deferredScope.IsRecording)
+        if (ActiveRecording is { } recording)
         {
-            // Only a scope recording THIS engine's backend. The op lease made this engine's backend the thread's op
-            // backend, which is what tensors are resolved against: dispatching through another engine's recording
-            // backend would hand that backend's kernels buffers resolved for this one. Such an op is not part of that
-            // scope's graph; it runs on its own backend, below.
-            var recording = deferredScope.RecordingBackend;
-            if (_directGpu?.Backend is not { } own || CrossBackendTensors.SameAddressSpace(recording, own))
-            {
-                backend = recording;
-                return true;
-            }
+            backend = recording.RecordingBackend;
+            return true;
         }
 
         // No deferred scope - use regular backend
@@ -1925,7 +1920,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // transfers ownership of that pool to the compiled graph. Supplying a second pool here
         // made DeferredScope execute/synchronize a different set of streams from the ones the
         // graph actually used, allowing resident producer/consumer chains to race completion.
-        return new DeferredScope(asyncBackend, effectiveOptions);
+        return new DeferredScope(this, asyncBackend, effectiveOptions);
     }
 
     /// <summary>
@@ -10944,7 +10939,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     private bool TryRunUnaryInPlaceResident<T>(Tensor<T> tensor, Action<IDirectGpuBackend, IGpuBuffer, int> op)
     {
         using var __gpuOp = EnterGpuOp();
-        bool isRecording = Gpu.DeferredScope.Current?.IsRecording == true;
+        bool isRecording = ActiveRecording is not null;
         if (!isRecording && !tensor.IsGpuResident && !tensor.HasPendingGpuData && !IsDeviceAuthoritative(tensor)) return false;
         if (AutocastUsesTypedElementwise || typeof(T) != typeof(float)) return false;
         if (!TryGetBackend(out var backend)) return false;
@@ -29596,7 +29591,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             for (int i = 0; i < indices.Shape._dims.Length; i++)
                 outShape[i] = indices.Shape._dims[i];
             outShape[^1] = embeddingDim;
-            bool isDeferredRecording = Gpu.DeferredScope.Current?.IsRecording == true;
+            bool isDeferredRecording = ActiveRecording is not null;
 
             using var bufTable = GetWeightBufferPreferResident(backend, embeddingTable, PersistentTensorRole.Embeddings);
             using var bufIdx = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices);
@@ -29773,8 +29768,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     // A taped loss inside a deferred scope that does not execute while recording: its kernels would run now while
     // its mean scaling stays queued, so a later op on the tape could read the unscaled sum. Such a call takes the
     // base path, as every taped loss did before the GPU tape paths.
-    private static bool TapedInLazyDeferredScope<T>()
-        => IsTapeActive<T>() && Gpu.DeferredScope.Current is { IsRecording: true } scope
+    private bool TapedInLazyDeferredScope<T>()
+        => IsTapeActive<T>() && ActiveRecording is { } scope
             && !scope.Options.ExecuteEagerlyWhileRecording;
 
     public override Tensor<T> TensorBCEWithLogitsLoss<T>(Tensor<T> logits, Tensor<T> targets)

@@ -168,7 +168,9 @@ public static class GpuRoutingHelpers
         // dominated the VGG11 profile. EnableGraphCompilation = true (the
         // GpuExecutionOptions default) compiles the recorded graph for
         // repeated training steps.
-        backend.ExecuteDeferred(gpuAction, gpu.ResolveExecutionOptions(options));
+        using var scope = new DeferredScope(gpu, backend, gpu.ResolveExecutionOptions(options));
+        gpuAction(scope);
+        scope.Execute();
         reason = null;
         return true;
     }

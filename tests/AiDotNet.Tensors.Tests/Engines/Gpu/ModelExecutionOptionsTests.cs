@@ -97,6 +97,28 @@ public class ModelExecutionOptionsTests
     }
 
     [Fact]
+    public void ADeferredRecordingStaysWithItsOwningDispatcher()
+    {
+        using var device = CreateDevice();
+        using var first = DirectGpuTensorEngine.CreateForModel(device, new GpuExecutionOptions());
+        using var second = DirectGpuTensorEngine.CreateForModel(device, new GpuExecutionOptions());
+        var physical = second.QueryBackend;
+        Assert.NotNull(physical);
+        using var parent = first.BeginDeferredScope();
+        Assert.NotNull(parent);
+        Assert.Same(parent.RecordingBackend, first.QueryBackend);
+        Assert.Same(physical, second.QueryBackend);
+        using (var child = second.BeginDeferredScope())
+        {
+            Assert.NotNull(child);
+            Assert.Same(child.RecordingBackend, second.QueryBackend);
+            Assert.Same(physical, first.QueryBackend);
+        }
+        Assert.Same(parent.RecordingBackend, first.QueryBackend);
+        Assert.Same(physical, second.QueryBackend);
+    }
+
+    [Fact]
     public async Task ConcurrentModelsKeepTheirOwnThresholdAcrossAwaits()
     {
         var caller = AiDotNetEngine.PeekCurrent();
