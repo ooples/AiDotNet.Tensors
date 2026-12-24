@@ -5,6 +5,7 @@ using System.Reflection;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
+using AiDotNet.Tensors.Engines.Optimization;
 using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
 
@@ -148,7 +149,21 @@ public class LinalgMissingGradientTests
 
     [Theory]
     [MemberData(nameof(Indices))]
+    public void PooledCompiledStep_PreservesTheTrainedAndConstantGradientContract(int index)
+    {
+        using var restore = TensorCodecOptions.Save();
+        var options = TensorCodecOptions.Default;
+        options.EnableBackwardGradientPooling = true;
+        TensorCodecOptions.SetCurrent(options);
+        CheckCompiledStep(index);
+    }
+
+    [Theory]
+    [MemberData(nameof(Indices))]
     public void CompiledStep_ThrowsForATrainedInput_AndKeepsConstants(int index)
+        => CheckCompiledStep(index);
+
+    private static void CheckCompiledStep(int index)
     {
         var x = Spd();
         var y = Constant(4, 2);

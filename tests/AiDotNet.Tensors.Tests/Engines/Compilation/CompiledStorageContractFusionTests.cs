@@ -273,6 +273,245 @@ public sealed class CompiledStorageContractFusionTests
         }
     }
 
+    public enum Chain
+    {
+        Single,
+        Adjacent,
+        Mixed,
+        Overlap,
+        SharedWeight,
+        Disabled,
+    }
+
+    // Every block has a hidden width large enough to exercise the real fused kernel.
+    // These checks use closed-form derivatives, so matching mistakes in pooled and
+    // unpooled execution cannot make the test pass.
+    [Theory]
+    [InlineData(false, Chain.Single)]
+    [InlineData(true, Chain.Single)]
+    [InlineData(false, Chain.Adjacent)]
+    [InlineData(true, Chain.Adjacent)]
+    [InlineData(true, Chain.Mixed)]
+    [InlineData(true, Chain.Overlap)]
+    [InlineData(true, Chain.SharedWeight)]
+    [InlineData(true, Chain.Disabled)]
+    public void DataflowFusion_ReplaysInGraphOrderAndPreservesEveryGradient(bool pool, Chain chain)
+    {
+        const int rows = 2, width = 2, hidden = 128;
+        var engine = new CpuEngine();
+        var previousEngine = AiDotNetEngine.Current;
+        using var restore = TensorCodecOptions.Save();
+        string? previousCross = Environment.GetEnvironmentVariable("AIDOTNET_CROSS_LAYER_FUSION");
+        string? previousPool = Environment.GetEnvironmentVariable("AIDOTNET_COMPILED_GRAD_POOL");
+        try
+        {
+            Environment.SetEnvironmentVariable("AIDOTNET_COMPILED_GRAD_POOL", null);
+            Environment.SetEnvironmentVariable("AIDOTNET_CROSS_LAYER_FUSION", chain is Chain.Mixed or Chain.Overlap ? "1" : "0");
+            TensorCodecOptions.SetCurrent(new TensorCodecOptions
+            {
+                EnableDataflowFusion = chain != Chain.Disabled,
+                EnableBackwardGradientPooling = pool,
+            });
+            AiDotNetEngine.Current = engine;
+
+            var p = Tensor<float>.CreateDefault(new[] { rows, width }, 1f);
+            var a = Tensor<float>.CreateDefault(new[] { width, hidden }, 1f / width);
+            var b = Tensor<float>.CreateDefault(new[] { hidden, width }, 1f / hidden);
+            var c = chain == Chain.SharedWeight ? a : Tensor<float>.CreateDefault(new[] { width, hidden }, 1f / width);
+            var d = Tensor<float>.CreateDefault(new[] { hidden, width }, 1f / hidden);
+            bool single = chain is Chain.Single or Chain.Disabled;
+            var parameters = single ? new[] { p, a, b } : chain == Chain.SharedWeight ? new[] { p, a, b, d } : new[] { p, a, b, c, d };
+            CompiledTrainingPlan<float> plan;
+            using (var scope = GraphMode.EnableTraining(parameters))
+            {
+                // dp needs the first fused group's backward result before the scale's backward runs.
+                var scaled = engine.TensorMultiplyScalar(p, 2f);
+                var y = engine.TensorMatMul(engine.ReLU(engine.TensorMatMul(scaled, a)), b);
+                if (chain == Chain.Mixed)
+                {
+                    // The pair detector discovers this later group before the earlier triple.
+                    y = engine.TensorMatMul(engine.TensorMatMul(engine.TensorMultiplyScalar(y, 0.5f), c), d);
+                }
+                else if (!single)
+                {
+                    // With cross-layer fusion, the middle two matmuls form a pair.
+                    // Neither overlapping activation triple may also claim those steps.
+                    y = engine.TensorMatMul(engine.ReLU(engine.TensorMatMul(y, c)), d);
+                }
+                var loss = engine.ReduceSum(y, axes: null, keepDims: false);
+                plan = scope.CompileTraining(parameters, loss);
+            }
+
+            using (plan)
+            {
+                int groups = chain switch
+                {
+                    Chain.Disabled or Chain.SharedWeight => 0,
+                    Chain.Single or Chain.Overlap => 1,
+                    _ => 2
+                };
+                Assert.Equal(groups, plan.FusedMatMulCount);
+                for (int step = 1; step <= 3; step++)
+                {
+                    Fill(p, step);
+                    // The averaging matrices preserve a constant row in each block.
+                    float scale = chain == Chain.Mixed ? 1f : 2f;
+                    float value = scale * step;
+                    Assert.Equal(rows * width * value, plan.Step()[0], 4);
+                    AssertAllClose(plan.Gradients[0], scale);
+                    float upstream = rows * width * value / hidden;
+                    AssertAllClose(plan.Gradients[1], chain == Chain.SharedWeight ? 2 * upstream : upstream);
+                    AssertAllClose(plan.Gradients[2], rows * value);
+                    if (!single)
+                    {
+                        if (chain != Chain.SharedWeight) AssertAllClose(plan.Gradients[3], upstream);
+                        AssertAllClose(plan.Gradients[parameters.Length - 1], rows * value);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            AiDotNetEngine.Current = previousEngine;
+            Environment.SetEnvironmentVariable("AIDOTNET_CROSS_LAYER_FUSION", previousCross);
+            Environment.SetEnvironmentVariable("AIDOTNET_COMPILED_GRAD_POOL", previousPool);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PooledFusion_BackpropagatesIntoAConstantBranchOnlyForRequestedInputs(bool inputGradients)
+    {
+        var previousEngine = AiDotNetEngine.Current;
+        bool? previousRequest = CompiledTrainingPlan<float>.CompiledInputGradientsForTests;
+        using var restore = TensorCodecOptions.Save();
+        try
+        {
+            var engine = new CpuEngine();
+            AiDotNetEngine.Current = engine;
+            TensorCodecOptions.SetCurrent(new TensorCodecOptions
+            {
+                EnableDataflowFusion = true,
+                EnableBackwardGradientPooling = true,
+            });
+            CompiledTrainingPlan<float>.CompiledInputGradientsForTests = inputGradients;
+            var x = Tensor<float>.CreateDefault(new[] { 2, 2 }, 3f);
+            var a = Tensor<float>.CreateDefault(new[] { 2, 128 }, 0.5f);
+            var b = Tensor<float>.CreateDefault(new[] { 128, 2 }, 1f / 128);
+            var weights = new[] { Tensor<float>.CreateDefault(new[] { 2, 2 }, 2f) };
+            CompiledTrainingPlan<float> plan;
+            using (var scope = GraphMode.EnableTraining(weights))
+            {
+                var y = engine.TensorMatMul(engine.ReLU(engine.TensorMatMul(x, a)), b);
+                var loss = engine.ReduceSum(engine.TensorMultiply(y, weights[0]), axes: null, keepDims: false);
+                plan = scope.CompileTraining(weights, loss);
+            }
+            using (plan)
+            {
+                Assert.Equal(1, plan.FusedMatMulCount);
+                for (int step = 1; step <= 3; step++)
+                {
+                    Fill(x, step);
+                    Assert.Equal(8f * step, plan.Step()[0], 4);
+                    AssertAllClose(plan.Gradients[0], step);
+                    if (inputGradients)
+                    {
+                        Assert.NotNull(x.Grad);
+                        AssertAllClose(x.Grad!, 2f);
+                    }
+                    else Assert.Null(x.Grad);
+                }
+            }
+        }
+        finally
+        {
+            CompiledTrainingPlan<float>.CompiledInputGradientsForTests = previousRequest;
+            AiDotNetEngine.Current = previousEngine;
+        }
+    }
+
+    [Theory]
+    [InlineData(false, "pair")]
+    [InlineData(true, "pair")]
+    [InlineData(false, "relu")]
+    [InlineData(true, "relu")]
+    [InlineData(false, "second")]
+    [InlineData(true, "second")]
+    [InlineData(false, "analytic")]
+    [InlineData(true, "analytic")]
+    public void CachedWeights_RefreshWhenAnEarlierActionProducesThem(bool pool, string producer)
+    {
+        var previousEngine = AiDotNetEngine.Current;
+        using var restore = TensorCodecOptions.Save();
+        string? previousCross = Environment.GetEnvironmentVariable("AIDOTNET_CROSS_LAYER_FUSION");
+        string? previousAnalytic = Environment.GetEnvironmentVariable("AIDOTNET_ANALYTIC_FORWARD");
+        string? previousPool = Environment.GetEnvironmentVariable("AIDOTNET_COMPILED_GRAD_POOL");
+        try
+        {
+            Environment.SetEnvironmentVariable("AIDOTNET_CROSS_LAYER_FUSION", "1");
+            Environment.SetEnvironmentVariable("AIDOTNET_ANALYTIC_FORWARD", producer == "analytic" ? "1" : "0");
+            Environment.SetEnvironmentVariable("AIDOTNET_COMPILED_GRAD_POOL", null);
+            TensorCodecOptions.SetCurrent(new TensorCodecOptions
+            {
+                EnableDataflowFusion = true,
+                EnableBackwardGradientPooling = pool,
+            });
+            var engine = new CpuEngine();
+            AiDotNetEngine.Current = engine;
+            int hidden = producer == "relu" ? 128 : 2;
+            using var x = Tensor<float>.CreateDefault(new[] { 2, 2 }, 1f);
+            using var p = Tensor<float>.CreateDefault(new[] { 2, 2 }, 1f);
+            using var a = Tensor<float>.CreateDefault(new[] { 2, hidden }, 0.5f);
+            using var b = Tensor<float>.CreateDefault(new[] { hidden, 2 }, 1f / hidden);
+            using var w = Tensor<float>.CreateDefault(new[] { 2, 2 }, 0.5f);
+            var parameters = new[] { x, p, a, b, w };
+            CompiledTrainingPlan<float> plan;
+            using (var scope = GraphMode.EnableTraining(parameters))
+            {
+                // The weight comes from a specialized op, a fused pair or a fused triple.
+                // Its live storage changes on replay without any external parameter write.
+                Tensor<float> derived;
+                if (producer == "second") derived = engine.ReLU(p);
+                else
+                {
+                    var first = engine.TensorMatMul(p, a);
+                    derived = engine.TensorMatMul(producer == "relu" ? engine.ReLU(first) : first, b);
+                }
+                var output = producer switch
+                {
+                    "second" => engine.TensorMatMul(engine.TensorMatMul(x, w), derived),
+                    "analytic" => engine.TensorMatMul(x, derived),
+                    _ => engine.TensorMatMul(engine.TensorMatMul(x, derived), w),
+                };
+                var loss = engine.ReduceSum(output, axes: null, keepDims: false);
+                plan = scope.CompileTraining(parameters, loss);
+            }
+            using (plan)
+            {
+                Assert.Equal(producer is "pair" or "relu" ? 2 : 1, plan.FusedMatMulCount);
+                for (int step = 1; step <= 3; step++)
+                {
+                    p.Fill(step);
+                    Assert.Equal(8f * step, plan.Step()[0], 4);
+                    var gradients = plan.Gradients;
+                    AssertAllClose(gradients[0], 2f * step);
+                    AssertAllClose(gradients[1], 2f);
+                    AssertAllClose(gradients[2], producer == "second" ? 0f : 8f * step / hidden);
+                    AssertAllClose(gradients[3], producer == "second" ? 0f : 4f * step);
+                    AssertAllClose(gradients[4], producer == "analytic" ? 0f : 4f * step);
+                }
+            }
+        }
+        finally
+        {
+            AiDotNetEngine.Current = previousEngine;
+            Environment.SetEnvironmentVariable("AIDOTNET_CROSS_LAYER_FUSION", previousCross);
+            Environment.SetEnvironmentVariable("AIDOTNET_ANALYTIC_FORWARD", previousAnalytic);
+            Environment.SetEnvironmentVariable("AIDOTNET_COMPILED_GRAD_POOL", previousPool);
+        }
+    }
+
     private static Tensor<float> PooledTensor(int[] shape, float value)
     {
         int length = 1;

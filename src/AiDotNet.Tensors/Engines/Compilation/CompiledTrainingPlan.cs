@@ -1,4 +1,4 @@
-﻿#pragma warning disable CS0618 // SimdGemm.Sgemm/Dgemm (no-trans shims) are [Obsolete] — pending migration to BlasManaged.Gemm<T> in later K tasks.
+﻿﻿#pragma warning disable CS0618 // SimdGemm.Sgemm/Dgemm (no-trans shims) are [Obsolete] — pending migration to BlasManaged.Gemm<T> in later K tasks.
 using System.Buffers;
 using System.Diagnostics;
 using System.IO;
@@ -224,6 +224,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
 
     private readonly int[]? _fusedStepIndices;
     private readonly Action<IEngine>[]? _fusedForwardActions;
+    internal int FusedMatMulCount => _fusedForwardActions?.Length ?? 0;
     private bool _isFrozenWeights;
 
     // Indices of gradient buffers that need zeroing (used by generic/accumulating backward only)
@@ -2475,32 +2476,6 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     }
 
     /// <summary>
-    /// #1624: build a LIVENESS-POOLED gradient map that is FUSION-COMPATIBLE.
-    /// Intermediate gradients with disjoint backward lifetimes and the same shape
-    /// share one physical buffer, shrinking the resident set from "one buffer per
-    /// traced tensor" to the peak live frontier. Unlike the original 1:1-only
-    /// version, this computes liveness over the FINAL backward ACTION stream (after
-    /// dataflow fusion + analytic-loss backward), so pooling no longer has to
-    /// disable those optimizations.
-    /// <para><b>How fusion compatibility works.</b> The backward delegates capture
-    /// <c>gradMap[tensor]</c> (build-time tensor ref; specialized backward resolves
-    /// its array lazily on first <c>Step()</c>), and the fusion passes run AFTER
-    /// gradMap is built — so the shared buffers must already be in gradMap before
-    /// fusion. But the buffer ASSIGNMENT needs action-space liveness, which depends
-    /// on the fusion DECISIONS (which contiguous step-runs fuse, which ReduceSums
-    /// are skipped). We therefore run the fusion + analytic DETECTION here against a
-    /// throwaway shape-keyed gradMap (decisions are graph-based, independent of the
-    /// gradMap's values), derive the action coverage with the same enumerator the
-    /// real backward loop uses, plan the buffers, and install the aliased gradMap.
-    /// The caller then re-runs detection against this aliased gradMap to build the
-    /// real delegates (identical decisions ⇒ identical action stream), and asserts
-    /// the decision sets + action count match before trusting the re-zero schedule.</para>
-    /// <para>Fills <paramref name="gradMap"/> (tensor → shared buffer) and
-    /// <paramref name="allGrads"/> (distinct physical buffers, id == index); returns
-    /// the re-zero schedule indexed by backward ACTION index, plus the fused-step
-    /// and skippable-ReduceSum decision sets for the caller's drift guard.</para>
-    /// </summary>
-    /// <summary>
     /// A reshape that is a view (its output shares its input's storage) has the identity as its backward: the input
     /// gradient is the output gradient read in the input's shape. When the reshape is the input's only consumer and the
     /// input is not a parameter, the input's gradient buffer becomes a view of the output's, so the backward step -- a
@@ -2794,16 +2769,41 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         return t_requestedInputGradientLeaves = leaves;
     }
 
+    /// <summary>
+    /// #1624: build a LIVENESS-POOLED gradient map that is FUSION-COMPATIBLE.
+    /// Intermediate gradients with disjoint backward lifetimes and the same shape
+    /// share one physical buffer, shrinking the resident set from "one buffer per
+    /// traced tensor" to the peak live frontier. Unlike the original 1:1-only
+    /// version, this computes liveness over the FINAL backward ACTION stream (after
+    /// dataflow fusion + analytic-loss backward), so pooling no longer has to
+    /// disable those optimizations.
+    /// <para><b>How fusion compatibility works.</b> The backward delegates capture
+    /// <c>gradMap[tensor]</c> (build-time tensor ref; specialized backward resolves
+    /// its array lazily on first <c>Step()</c>), and the fusion passes run AFTER
+    /// gradMap is built — so the shared buffers must already be in gradMap before
+    /// fusion. But the buffer ASSIGNMENT needs action-space liveness, which depends
+    /// on the fusion DECISIONS (which contiguous step-runs fuse, which ReduceSums
+    /// are skipped). We therefore run the fusion + analytic DETECTION here against a
+    /// throwaway shape-keyed gradMap (decisions are graph-based, independent of the
+    /// gradMap's values), derive the action coverage with the same enumerator the
+    /// real backward loop uses, plan the buffers, and install the aliased gradMap.
+    /// The caller then re-runs detection against this aliased gradMap to build the
+    /// real delegates (identical decisions ⇒ identical action stream), and asserts
+    /// the projected and emitted step groups match before trusting the re-zero schedule.</para>
+    /// <para>Fills <paramref name="gradMap"/> (tensor → shared buffer) and
+    /// <paramref name="allGrads"/> (distinct physical buffers, id == index); returns
+    /// the re-zero schedule indexed by backward ACTION index, plus the planned coverage for the caller's drift guard.</para>
+    /// </summary>
     private static int[][] BuildPooledGradMap(
         System.Collections.Generic.HashSet<Tensor<T>> allTensors,
         System.Collections.Generic.List<CompiledStep<T>> forwardSteps,
         Tensor<T>[] parameters,
+        HashSet<Tensor<T>>? gradRequired,
         System.Collections.Generic.Dictionary<Tensor<T>, int> consumerCount,
         IEngine engine,
         System.Collections.Generic.Dictionary<Tensor<T>, Tensor<T>> gradMap,
         System.Collections.Generic.List<Tensor<T>> allGrads,
-        out System.Collections.Generic.HashSet<int> decidedFusedSteps,
-        out System.Collections.Generic.HashSet<int> decidedSkippableReduceSum,
+        out List<int[]> coverage,
         bool allowProjectedFusion)
     {
         var idOf = new System.Collections.Generic.Dictionary<Tensor<T>, int>(allTensors.Count);
@@ -2833,9 +2833,10 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // are trying to shrink, while still satisfying any shape/ContainsKey probe
         // in the detectors. The delegates the detectors build here capture these
         // dummies and are discarded.
-        decidedFusedSteps = new System.Collections.Generic.HashSet<int>();
-        decidedSkippableReduceSum = new System.Collections.Generic.HashSet<int>();
-        if (allowProjectedFusion && (typeof(T) == typeof(float) || typeof(T) == typeof(double)))
+        var projectedGroups = new Dictionary<int, FusedMatMul>();
+        var decidedFusedSteps = new HashSet<int>();
+        var decidedSkippableReduceSum = new HashSet<int>();
+        if (allowProjectedFusion && typeof(T) == typeof(float))
         {
             var dummyByShape = new System.Collections.Generic.Dictionary<string, Tensor<T>>();
             var tempGrad = new System.Collections.Generic.Dictionary<Tensor<T>, Tensor<T>>(tc);
@@ -2846,10 +2847,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     dummyByShape[canon] = dummy = TensorAllocator.RentUninitialized<T>(t._shape);
                 tempGrad[t] = dummy;
             }
-            var tFusedFwd = new System.Collections.Generic.List<Action<IEngine>>();
-            var tFusedBwd = new System.Collections.Generic.List<Action<IEngine>>();
-            TryFuseForwardBackward(forwardSteps, tempGrad, consumerCount, engine,
-                tFusedFwd, tFusedBwd, decidedFusedSteps);
+            TryFuseForwardBackward(forwardSteps, tempGrad, consumerCount, projectedGroups, decidedFusedSteps);
             var tAnalytic = new System.Collections.Generic.Dictionary<int, Action<IEngine>>();
             var tAnalyticFwd = new System.Collections.Generic.Dictionary<int, Action<IEngine>>();
             var tSkipFwd = new System.Collections.Generic.HashSet<int>();
@@ -2861,7 +2859,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         }
 
         // ---- Action-space liveness over the decided action stream.
-        var coverage = EnumerateBackwardActionCoverage(forwardSteps, decidedFusedSteps, decidedSkippableReduceSum);
+        coverage = EnumerateBackwardActionCoverage(forwardSteps, projectedGroups, decidedFusedSteps,
+            decidedSkippableReduceSum, gradRequired);
         var actions = new System.Collections.Generic.List<BackwardGradientBufferPlanner.GradAction>(coverage.Count);
         foreach (var covered in coverage)
         {
@@ -2913,48 +2912,33 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     }
 
     /// <summary>
-    /// Enumerates, in backward EXECUTION order, the forward-step set each backward
-    /// action covers — mirroring the real backward construction loop EXACTLY so the
-    /// pooler's action-space liveness can't drift from what actually runs. Per-step
-    /// actions (specialized / generic / analytic — all cover a single step) come
-    /// first in descending forward index, then the fused groups (maximal contiguous
-    /// runs of <paramref name="fusedSteps"/>) appended in descending start order —
-    /// matching how the loop appends <c>fusedBackwardActions</c> in reverse. Steps
-    /// with no backward (null BackwardFn) and skipped ReduceSums emit no action.
+    /// Projects the reverse graph traversal for the CPU gradient pool. Each fused group
+    /// occupies one action at its first step, even when the next step starts another group.
     /// </summary>
-    private static System.Collections.Generic.List<int[]> EnumerateBackwardActionCoverage(
-        System.Collections.Generic.List<CompiledStep<T>> forwardSteps,
-        System.Collections.Generic.HashSet<int> fusedSteps,
-        System.Collections.Generic.HashSet<int> skippableReduceSum)
+    private static List<int[]> EnumerateBackwardActionCoverage(
+        List<CompiledStep<T>> forwardSteps,
+        Dictionary<int, FusedMatMul> groups,
+        HashSet<int> fusedSteps,
+        HashSet<int> skippableReduceSum,
+        HashSet<Tensor<T>>? gradRequired)
     {
-        var cov = new System.Collections.Generic.List<int[]>(forwardSteps.Count);
+        var coverage = new List<int[]>(forwardSteps.Count);
         for (int i = forwardSteps.Count - 1; i >= 0; i--)
         {
-            if (fusedSteps.Contains(i)) continue;
-            if (forwardSteps[i].BackwardFn == null) continue;
-            if (skippableReduceSum.Contains(i)) continue;
-            cov.Add(new[] { i });
+            if (fusedSteps.Contains(i))
+            {
+                if (groups.TryGetValue(i, out var group) && NeedsOutputGradient(forwardSteps[group.Last], gradRequired))
+                    coverage.Add(group.Steps);
+                continue;
+            }
+            if (forwardSteps[i].BackwardFn == null || !NeedsOutputGradient(forwardSteps[i], gradRequired)) continue;
+            if (!skippableReduceSum.Contains(i)) coverage.Add(new[] { i });
         }
-        // Maximal contiguous runs of fused step indices, ascending by start.
-        var sorted = new System.Collections.Generic.List<int>(fusedSteps);
-        sorted.Sort();
-        var runs = new System.Collections.Generic.List<int[]>();
-        int r = 0;
-        while (r < sorted.Count)
-        {
-            int start = r;
-            while (r + 1 < sorted.Count && sorted[r + 1] == sorted[r] + 1) r++;
-            int len = r - start + 1;
-            var run = new int[len];
-            for (int k = 0; k < len; k++) run[k] = sorted[start + k];
-            runs.Add(run);
-            r++;
-        }
-        // Appended in reverse (matches the loop's reverse append of fusedBackwardActions).
-        for (int g = runs.Count - 1; g >= 0; g--)
-            cov.Add(runs[g]);
-        return cov;
+        return coverage;
     }
+
+    private static bool NeedsOutputGradient(CompiledStep<T> step, HashSet<Tensor<T>>? gradRequired)
+        => gradRequired is null || gradRequired.Contains(step.OutputBuffer);
 
     private static string CanonShape(int[] shape)
     {
@@ -11577,13 +11561,36 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         }
         foreach (var p in parameters) allTensors.Add(p);
 
+        // The tensors whose gradient can matter: the parameters and everything computed from one. A tensor outside
+        // this set (the network input, a constant) feeds no parameter's gradient, so a backward may skip computing the
+        // gradient INTO it. Used by the Conv2D backwards below, where the input gradient of the first layer is a whole
+        // extra convolution. With AIDOTNET_COMPILED_INPUT_GRADS=1 the plan also exposes the external leaves' gradients,
+        // so they join the set; every pass that reads it (the shortcut pair, the conv-epilogue fusion's needInputGrad,
+        // the gradRequired pruning) then treats them like parameter-derived tensors, which is what makes .Grad appear.
+        var requiresGradTensors = new HashSet<Tensor<T>>(parameters);
+        // AIDOTNET_COMPILED_INPUT_GRADS=1 (#1096 follow-up): also treat the graph's external leaves (the network input,
+        // labels, masks) as gradient sources, so the compiled step sets .Grad on them the way the eager tape does.
+        // Saliency maps and adversarial examples need the input gradient; training does not, so it stays off.
+        requiresGradTensors.UnionWith(RequestedInputGradientLeaves(forwardSteps));
+        foreach (var fwdStep in forwardSteps)
+            foreach (var fwdInput in DifferentiableInputs(fwdStep))
+                if (fwdInput is not null && requiresGradTensors.Contains(fwdInput))
+                {
+                    requiresGradTensors.Add(fwdStep.OutputBuffer);
+                    break;
+                }
+
+        // Compute relevance before assigning physical buffers. Otherwise a pooled plan
+        // replays even constant, non-differentiable operations in reverse, and pruning
+        // after allocation would shift the re-zero schedule relative to real actions.
+        HashSet<Tensor<T>>? gradRequired = parameters.Length > 0 ? requiresGradTensors : null;
+
         // #1624: opt-in liveness pooling of the backward gradient buffers. When on
         // (CPU only), share buffers across disjoint-lifetime same-shape
         // intermediates instead of one-per-traced-tensor. Liveness is computed over
         // the FINAL backward ACTION stream, so pooling stays compatible with
         // dataflow fusion + analytic-loss backward (the default-on optimizations);
-        // only slice-prefix/dW-batching (env-opt-in) and backward pruning remain
-        // disabled below — see BuildPooledGradMap. The re-zero schedule is indexed
+        // slice-prefix/dW-batching stays disabled. The re-zero schedule is indexed
         // by backward action index, validated against the real stream by the drift
         // guard before use.
         bool useGradPool = (Optimization.TensorCodecOptions.Current.EnableBackwardGradientPooling
@@ -11593,11 +11600,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // Reshape steps whose input gradient is a view of their output gradient; their backward is the identity.
         HashSet<CompiledStep<T>>? aliasedReshapeSteps = null;
         List<(Tensor<T> View, Tensor<T> Target)>? aliasedGradViews = null;
-        // Decision sets the pooler used to plan the re-zero schedule; populated by
-        // BuildPooledGradMap when pooling, left empty otherwise. Non-null so the
-        // drift guard never needs a null-forgiving access.
-        var decidedFusedSteps = new System.Collections.Generic.HashSet<int>();
-        var decidedSkippableReduceSum = new System.Collections.Generic.HashSet<int>();
+        List<int[]>? plannedCoverage = null;
         // Gradient pooling: every gradient starts as a placeholder view of one shared scratch array, so building
         // the backward does not materialize a buffer per traced tensor (the gradients were the largest part of a CPU
         // training plan's footprint). Once the backward is built, PoolGradientBuffers gives gradients with disjoint
@@ -11616,9 +11619,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         bool recordsLayerStatistics = Autodiff.LayerStatisticsCapture<T>.WatchesAny(parameters);
         if (useGradPool)
         {
-            gradPoolReZeroByPosition = BuildPooledGradMap(allTensors, forwardSteps, parameters,
+            gradPoolReZeroByPosition = BuildPooledGradMap(allTensors, forwardSteps, parameters, gradRequired,
                 fusionConsumerCount, engine, gradMap, allGrads,
-                out decidedFusedSteps, out decidedSkippableReduceSum,
+                out plannedCoverage,
                 allowProjectedFusion: dataReplay is null && !recordsLayerStatistics);
         }
         else
@@ -11662,7 +11665,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
 
         // Phase B integration: detect MatMul→ReLU→MatMul patterns and replace with fused kernel
         var fusedForwardActions = new List<Action<IEngine>>();
-        var fusedBackwardActions = new List<Action<IEngine>>();
+        var fusedGroups = new Dictionary<int, FusedMatMul>();
         var fusedStepIndices = new HashSet<int>(); // indices consumed by fusion
 
         // CUDA-graph eligibility: on a GPU engine, prefer the generic engine-dispatched (GPU-stream) path over
@@ -11701,11 +11704,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // for the fused action stream when assigning shared buffers, so we run the
         // real fusion pass against the aliased gradMap here exactly as on the
         // non-pooled path (the drift guard later asserts the decisions matched).
-        if (dataReplay is null && typeof(T) == typeof(float) && Optimization.TensorCodecOptions.Current.EnableDataflowFusion
-            && !preferGenericForGpu && !recordsLayerStatistics)
+        if (dataReplay is null && typeof(T) == typeof(float) && !preferGenericForGpu && !recordsLayerStatistics)
         {
-            TryFuseForwardBackward(forwardSteps, gradMap, fusionConsumerCount, engine,
-                fusedForwardActions, fusedBackwardActions, fusedStepIndices);
+            TryFuseForwardBackward(forwardSteps, gradMap, fusionConsumerCount, fusedGroups, fusedStepIndices);
             bypassesLayerStatistics |= fusedStepIndices.Any(f => ReportsLayerStatistics(forwardSteps[f].OpType));
         }
 
@@ -11780,31 +11781,12 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             && CompiledTrainingOptions.SlicePrefixFusion)
         {
             DetectMatMulSlicePrefixFusion(forwardSteps, fusionConsumerCount, gradMap,
-                slicePrefixForwardSpecs, slicePrefixBackwardSpecs, consumedBySlicePrefix);
+                slicePrefixForwardSpecs, slicePrefixBackwardSpecs, consumedBySlicePrefix, fusedStepIndices);
         }
 
         // Conv2D -> channel-bias add [-> ReLU]: one forward and one backward action per chain on a CPU float plan
         // (see DetectConvBiasActivationFusion). Off under grad pooling, whose re-zero schedule is planned per
         // backward action of the unfused stream, and on GPU engines, which keep the capturable generic path.
-        // The tensors whose gradient can matter: the parameters and everything computed from one. A tensor outside
-        // this set (the network input, a constant) feeds no parameter's gradient, so a backward may skip computing the
-        // gradient INTO it. Used by the Conv2D backwards below, where the input gradient of the first layer is a whole
-        // extra convolution. With AIDOTNET_COMPILED_INPUT_GRADS=1 the plan also exposes the external leaves' gradients,
-        // so they join the set; every pass that reads it (the shortcut pair, the conv-epilogue fusion's needInputGrad,
-        // the gradRequired pruning) then treats them like parameter-derived tensors, which is what makes .Grad appear.
-        var requiresGradTensors = new HashSet<Tensor<T>>(parameters);
-        // AIDOTNET_COMPILED_INPUT_GRADS=1 (#1096 follow-up): also treat the graph's external leaves (the network input,
-        // labels, masks) as gradient sources, so the compiled step sets .Grad on them the way the eager tape does.
-        // Saliency maps and adversarial examples need the input gradient; training does not, so it stays off.
-        requiresGradTensors.UnionWith(RequestedInputGradientLeaves(forwardSteps));
-        foreach (var fwdStep in forwardSteps)
-            foreach (var fwdInput in DifferentiableInputs(fwdStep))
-                if (fwdInput is not null && requiresGradTensors.Contains(fwdInput))
-                {
-                    requiresGradTensors.Add(fwdStep.OutputBuffer);
-                    break;
-                }
-
         var convEpilogueForwardSpecs = new Dictionary<int, Action<IEngine>>();
         var convEpilogueBackwardSpecs = new Dictionary<int, Action<IEngine>>();
         var consumedByConvEpilogue = new HashSet<int>();
@@ -11876,7 +11858,6 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         var genericActionOfStep = new int[forwardSteps.Count];
         for (int g = 0; g < genericActionOfStep.Length; g++) genericActionOfStep[g] = -1;
         int genericForwardCount = 0; // engine-dispatched forward actions (for CUDA-graph eligibility)
-        int nextFusedGroupIdx = 0; // index into fusedForwardActions
         // The verdict for each step, recorded as it is reached, so a later rebuild replays this
         // walk instead of re-deriving it from a subset of the inputs.
         var forwardEmitKinds = new ForwardEmit[forwardSteps.Count];
@@ -11928,17 +11909,13 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             }
             if (fusedStepIndices.Contains(i))
             {
-                // A fused step starts a new group when its predecessor is NOT fused.
-                // This correctly handles consecutive groups (e.g., {0,1,2, 3,4,5}).
-                bool isFirstInGroup = i == 0 || !fusedStepIndices.Contains(i - 1);
                 forwardEmitKinds[i] = ForwardEmit.Skip;
-                if (isFirstInGroup && nextFusedGroupIdx < fusedForwardActions.Count)
+                if (fusedGroups.TryGetValue(i, out var group))
                 {
-                    var fusedGroupAction = fusedForwardActions[nextFusedGroupIdx];
-                    allForwardActions.Add(fusedGroupAction);
+                    allForwardActions.Add(group.Forward);
+                    fusedForwardActions.Add(group.Forward);
                     forwardEmitKinds[i] = ForwardEmit.Fixed;
-                    forwardFixedActions[i] = fusedGroupAction;
-                    nextFusedGroupIdx++;
+                    forwardFixedActions[i] = group.Forward;
                 }
                 continue;
             }
@@ -11996,19 +11973,6 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // Specialized steps whose delegates claim each multi-consumer input gradient's first write (AccumulatesInto).
         var firstWriteClaimingSteps = new List<CompiledStep<T>>();
 
-        // Gradient relevance: a tensor's gradient can reach a parameter only when the tensor was COMPUTED FROM one
-        // (requiresGradTensors, above). The traced input batch, the labels, and everything derived from them alone
-        // have gradients nothing reads: the optimizer reads parameter gradients only, and the only reader of a
-        // tensor's gradient is its producer's backward, which is itself irrelevant. The plan used to run every
-        // step's backward regardless -- for a dense first layer that is the full dX = dY.W^T GEMM over the input
-        // features (784x512 on the parity MLP, about a third of the whole backward), computed and discarded.
-        // PyTorch skips it because the input does not require grad; this is the same rule, derived from the graph.
-        // Whole steps are not pruned under gradient pooling (its re-zero schedule is indexed by the unpruned action
-        // stream) or for an FP16 heterogeneous graph (its Half nodes are not in forwardSteps, so a path through them
-        // would be missed).
-        HashSet<Tensor<T>>? gradRequired =
-            parameters.Length > 0 && !useGradPool ? requiresGradTensors : null;
-
         // ResNet's downsampling pairs (a 3x3 stride-2 convolution and its 1x1 projection shortcut reading the same
         // input): one GPU-dispatched action writes the input's gradient once (CompiledTrainingPlan.ShortcutPair.cs).
         var shortcutPairs = new Dictionary<int, (int Main, int Shortcut)>();
@@ -12027,7 +11991,18 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
 
         for (int i = forwardSteps.Count - 1; i >= 0; i--)
         {
-            if (fusedStepIndices.Contains(i)) continue;
+            if (fusedStepIndices.Contains(i))
+            {
+                // A producer preceding this group needs its input gradient before its
+                // own backward runs. Emit at the group boundary in reverse graph order.
+                if (fusedGroups.TryGetValue(i, out var group) && NeedsOutputGradient(forwardSteps[group.Last], gradRequired))
+                {
+                    backwardActions.Add(group.Backward);
+                    actionCoverage.Add(useGradPool ? group.Steps : null);
+                    backwardStepNames.Add($"fused-backward-{i}");
+                }
+                continue;
+            }
             if (consumedByShortcutPair.Contains(i)) continue;
             if (shortcutPairs.TryGetValue(i, out var shortcutPair))
             {
@@ -12047,9 +12022,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 continue;
             }
             var step = forwardSteps[i];
-            if (step.BackwardFn == null) continue;
-            // No parameter upstream of this step's output: its backward only produces gradients nothing reads.
-            if (gradRequired is not null && !gradRequired.Contains(step.OutputBuffer)) continue;
+            if (step.BackwardFn == null || !NeedsOutputGradient(step, gradRequired)) continue;
             // A view reshape whose input gradient aliases its output gradient: the gradient is already in place.
             if (aliasedReshapeSteps is not null && aliasedReshapeSteps.Contains(step)) continue;
 
@@ -12060,7 +12033,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             if (analyticBackwardSpecs.TryGetValue(i, out var analyticAction))
             {
                 backwardActions.Add(analyticAction);
-                actionCoverage.Add(null);
+                actionCoverage.Add(useGradPool ? new[] { i } : null);
                 gradientReadOverrides[backwardActions.Count - 1] = Array.Empty<int>();   // its gradOut is a scaled ones, not read
                 continue;
             }
@@ -12184,14 +12157,6 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 });
             }
         }
-        // Append fused backward actions in reverse order — TryFuseForwardBackward records
-        // them in forward order, but autodiff requires backward (reverse) order.
-        for (int i = fusedBackwardActions.Count - 1; i >= 0; i--)
-        {
-            backwardActions.Add(fusedBackwardActions[i]);
-            actionCoverage.Add(null);
-            backwardStepNames.Add($"fused-backward-{i}");
-        }
         // Name publication is deferred until AFTER BackwardPruningPass
         // runs (line below) — Prune is a no-op today, but it's allowed
         // to shrink the actions list, and publishing here would leave
@@ -12272,7 +12237,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // Phase 6.3: Backward pruning — skip gradient computation for non-trainable tensors.
         // Skipped under gradient pooling: pruning removes backward actions, which
         // would break the 1:1 position↔action-index mapping the re-zero schedule
-        // depends on (the schedule was computed assuming every step's backward runs).
+        // depends on (irrelevant steps were already excluded during planning).
         if (!useGradPool)
             backwardActions = BackwardPruningPass.Prune(backwardActions, forwardSteps, parameters, gradMap);
 
@@ -12398,24 +12363,18 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // on a throwaway gradMap. The real passes above re-made those decisions
         // against the aliased gradMap; they MUST be identical (decisions are
         // graph-based) for the schedule to line up with the real action stream.
-        // Re-derive the coverage from the REAL decision sets with the SAME
-        // enumerator the planner used, and assert the decisions + the resulting
-        // action count match what actually got built. A mismatch means an
-        // unexpected transform slipped through — fail loud rather than apply a
-        // misaligned schedule (this is an opt-in path; a clear error beats silent
-        // gradient corruption).
+        // Compare each emitted action to its projected step indices, including group
+        // boundaries. A count alone would miss two groups emitted in the wrong order.
         int[][]? gradPoolReZeroByStep = null;
-        if (useGradPool)
+        if (plannedCoverage is not null)
         {
-            var realCoverage = EnumerateBackwardActionCoverage(
-                forwardSteps, fusedStepIndices, skippableReduceSumIndices);
-            bool decisionsMatch = fusedStepIndices.SetEquals(decidedFusedSteps)
-                && skippableReduceSumIndices.SetEquals(decidedSkippableReduceSum);
-            if (!decisionsMatch || realCoverage.Count != backwardActions.Count)
+            if (plannedCoverage.Count != backwardActions.Count || actionCoverage.Count != backwardActions.Count)
                 throw new InvalidOperationException(
-                    "Gradient pooling: the backward action stream diverged from the planned " +
-                    $"coverage (decisionsMatch={decisionsMatch}, plannedActions={realCoverage.Count}, " +
-                    $"builtActions={backwardActions.Count}); refusing to apply a misaligned re-zero schedule.");
+                    $"Gradient pooling: planned {plannedCoverage.Count} actions but built {backwardActions.Count}.");
+            for (int i = 0; i < plannedCoverage.Count; i++)
+                if (actionCoverage[i] is not { } emitted || !emitted.SequenceEqual(plannedCoverage[i]))
+                    throw new InvalidOperationException(
+                        $"Gradient pooling: backward action {i} differs from its planned steps. Refusing a misaligned re-zero schedule.");
             gradPoolReZeroByStep = gradPoolReZeroByPosition;
         }
 
@@ -18173,6 +18132,41 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         return null; // Not specialized — use generic fallback
     }
 
+    // Keep the boundaries and both delegates together. Pair and triple detectors can
+    // discover adjacent groups, and their discovery order need not be graph order.
+    private sealed class FusedMatMul
+    {
+        internal readonly int[] Steps;
+        internal readonly Action<IEngine> Forward;
+        internal readonly Action<IEngine> Backward;
+        internal int Last => Steps[Steps.Length - 1];
+
+        internal FusedMatMul(int[] steps, Action<IEngine> forward, Action<IEngine> backward)
+        {
+            Steps = steps;
+            Forward = forward;
+            Backward = backward;
+        }
+    }
+
+    // The fused GEMMs overwrite all three input gradients. A shared input or
+    // tied weight needs the ordinary backward path to accumulate contributions.
+    private static bool HasSharedOperand(Dictionary<Tensor<T>, int> consumers, CompiledStep<T> first, CompiledStep<T> last)
+        => consumers[first.Inputs[0]] > 1 || consumers[first.Inputs[1]] > 1 || consumers[last.Inputs[1]] > 1;
+
+    // Specialized and fused producers can write directly into the live backing array without
+    // incrementing its version. A derived weight must be read anew on every replay even when
+    // the underlying parameters are frozen, since a changing input can also produce a weight.
+    private static bool WrittenByForwardPlan(Tensor<T> weight, List<CompiledStep<T>> steps, ref HashSet<object>? outputs)
+    {
+        if (outputs is null)
+        {
+            outputs = new HashSet<object>(ReferenceEqualityComparer<object>.Instance);
+            foreach (var step in steps) outputs.Add(step.OutputBuffer.StorageIdentity);
+        }
+        return outputs.Contains(weight.StorageIdentity);
+    }
+
     /// <summary>
     /// Detects MatMul→ReLU→MatMul patterns in forward steps and replaces them with
     /// FusedMultiLayerGemm (Phase B dataflow fusion). The fused kernel keeps inter-layer
@@ -18182,11 +18176,12 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         List<CompiledStep<T>> steps,
         Dictionary<Tensor<T>, Tensor<T>> gradMap,
         Dictionary<Tensor<T>, int> consumerCount,
-        IEngine engine,
-        List<Action<IEngine>> fusedForward,
-        List<Action<IEngine>> fusedBackward,
+        Dictionary<int, FusedMatMul> groups,
         HashSet<int> consumedIndices)
     {
+        // Keep the projected and real passes under the same option. The analytic
+        // loss replacement is independent of this switch.
+        if (!Optimization.TensorCodecOptions.Current.EnableDataflowFusion) return;
         // Only the float FusedMultiLayerGemm kernel exists (it takes float[]); every other T, double included, runs
         // the triple through the ordinary compiled steps.
         if (typeof(T) != typeof(float)) return;
@@ -18216,12 +18211,12 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         if (typeof(T) == typeof(float)
             && CompiledTrainingOptions.CrossLayerFusion)
         {
-            TryFuseMatMulMatMul(steps, gradMap, consumerCount, fusedForward, fusedBackward, consumedIndices);
+            TryFuseMatMulMatMul(steps, gradMap, consumerCount, groups, consumedIndices);
         }
 
         for (int i = 0; i + 2 < steps.Count; i++)
         {
-            if (consumedIndices.Contains(i)) continue;
+            if (consumedIndices.Contains(i) || consumedIndices.Contains(i + 1) || consumedIndices.Contains(i + 2)) continue;
 
             var step0 = steps[i];
             var step1 = steps[i + 1];
@@ -18242,6 +18237,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             if (step0.Inputs.Length != 2 || step2.Inputs.Length != 2)
                 continue;
 
+            if (HasSharedOperand(consumerCount, step0, step2)) continue;
             // Verify chain: matmul0.output → relu.input, relu.output → matmul2.input
             if (!ReferenceEquals(step0.OutputBuffer, step1.Inputs[0]))
                 continue;
@@ -18372,7 +18368,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             // GELU path uses SIMD GELU (FusedGemmGeluGemm); ReLU path uses
             // the scalar-Func variant — ReLU is cheap enough that the
             // delegate dispatch isn't a bottleneck.
-            fusedForward.Add(eng =>
+            Action<IEngine> forward = eng =>
             {
                 if (capturedIsGelu)
                 {
@@ -18384,10 +18380,10 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     FusedMultiLayerGemm.FusedGemmActivationGemm(inputArray, w1Array, w2Array,
                         outputArray, activatedArray, cm, ck, ch, cn, activation);
                 }
-            });
+            };
 
             // Fused backward: pre-allocated workspace, zero alloc during replay
-            fusedBackward.Add(eng =>
+            Action<IEngine> backward = eng =>
             {
                 if (gradOutArray is null) return;
 
@@ -18413,8 +18409,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 capturedW1.Grad = gradW1Tensor;
                 capturedW2.Grad = gradW2Tensor;
                 capturedInput.Grad = gradInputTensor;
-            });
+            };
 
+            groups.Add(i, new FusedMatMul(new[] { i, i + 1, i + 2 }, forward, backward));
             consumedIndices.Add(i);
             consumedIndices.Add(i + 1);
             consumedIndices.Add(i + 2);
@@ -18479,6 +18476,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         if (typeof(T) != typeof(float)) return;
         if (forwardSteps.Count < 2) return;
 
+        HashSet<object>? writtenStorage = null;
         // Walk pairs (matmul, reducesum) and check the link.
         for (int i = 0; i + 1 < forwardSteps.Count; i++)
         {
@@ -18598,12 +18596,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 : reduce.OutputBuffer;
             var capRowSum = new float[cK];
             sharedRowSumCache[matmulStepIndex] = capRowSum;
-            // Refresh row_sum_W whenever inputW's version changes. The
-            // version counter is incremented by every in-place mutator
-            // (optimizer.step etc), so this cache stays consistent under
-            // training and only does the K*V scan once per actual weight
-            // update — frozen-weights workloads still get the one-shot
-            // path the comment above promises.
+            // Only leaf weights can reuse their row sums across replays at the same version.
+            bool derivedWeight = enableAnalyticForward &&
+                WrittenByForwardPlan(inputW, forwardSteps, ref writtenStorage);
             int rowSumWVersion = -1;
             // Reference the captures
             int gM = cM, gK = cK, gV = cV;
@@ -18613,13 +18608,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
 
             if (enableAnalyticForward) analyticForwardSpecs[matmulStepIndex] = eng =>
             {
-                // Compute row_sum_W on first call and whenever weights
-                // change (detected via gW.Version increment from the
-                // optimizer's in-place mutators). Frozen-weights workloads
-                // get the one-shot path; training workloads pay the
-                // K*V scan only when weights actually moved.
                 int wVersion = gW.StorageMutationVersion;
-                if (wVersion != rowSumWVersion)
+                if (derivedWeight || wVersion != rowSumWVersion)
                 {
                     for (int k = 0; k < gK; k++)
                     {
@@ -18953,12 +18943,14 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         Dictionary<Tensor<T>, Tensor<T>> gradMap,
         Dictionary<int, Action<IEngine>> slicePrefixForwardSpecs,
         Dictionary<int, Action<IEngine>> slicePrefixBackwardSpecs,
-        HashSet<int> consumedBySlicePrefix)
+        HashSet<int> consumedBySlicePrefix,
+        HashSet<int> fusedStepIndices)
     {
         if (typeof(T) != typeof(float)) return;
 
         for (int i = 0; i + 1 < forwardSteps.Count; i++)
         {
+            if (fusedStepIndices.Contains(i)) continue;
             var matmul = forwardSteps[i];
             var slice = forwardSteps[i + 1];
             if (!HasCanonicalDerivative(matmul) || !HasCanonicalDerivative(slice)) continue;
@@ -19097,12 +19089,12 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         List<CompiledStep<T>> steps,
         Dictionary<Tensor<T>, Tensor<T>> gradMap,
         Dictionary<Tensor<T>, int> consumerCount,
-        List<Action<IEngine>> fusedForward,
-        List<Action<IEngine>> fusedBackward,
+        Dictionary<int, FusedMatMul> groups,
         HashSet<int> consumedIndices)
     {
         if (typeof(T) != typeof(float)) return;
 
+        HashSet<object>? writtenStorage = null;
         for (int i = 0; i + 1 < steps.Count; i++)
         {
             if (consumedIndices.Contains(i) || consumedIndices.Contains(i + 1)) continue;
@@ -19115,6 +19107,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             if (step0.Inputs.Length != 2 || step1.Inputs.Length != 2) continue;
             if (!ReferenceEquals(step0.OutputBuffer, step1.Inputs[0])) continue;
 
+            if (HasSharedOperand(consumerCount, step0, step1)) continue;
             // Intermediate must be single-consumer for chain-rule fusion
             // to be valid; multi-consumer intermediates leak gradients
             // through paths the fused chain can't see.
@@ -19158,13 +19151,10 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 || (gradInputTensor is not null && gradInputArray is null))
                 continue;
 
-            // Allocate W_fused buffer at compile time. Population is
-            // deferred to the first forward call and refreshed whenever
-            // W1.Version or W2.Version changes (training loops mutate
-            // weights between Step()s, so a one-shot prepack would serve
-            // stale fused weights and silently produce wrong forward
-            // outputs). For frozen-weights workloads, the GEMM only runs
-            // once and is then reused forever.
+            // Preserve the one-time prepack for frozen leaf weights. Recompute the product
+            // when either leaf changes version or either operand is produced by the plan.
+            bool derivedWeight = WrittenByForwardPlan(W1, steps, ref writtenStorage) ||
+                                 WrittenByForwardPlan(W2, steps, ref writtenStorage);
             var wFused = new float[K * N];
 
             // Forward: single MatMul input @ W_fused → output. Skip
@@ -19178,23 +19168,23 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             int wFusedW1Version = -1, wFusedW2Version = -1;
             var capturedGradMap = gradMap;
 
-            fusedForward.Add(eng =>
+            Action<IEngine> forward = eng =>
             {
                 int v1 = capturedW1.StorageMutationVersion;
                 int v2 = capturedW2.StorageMutationVersion;
-                if (v1 != wFusedW1Version || v2 != wFusedW2Version)
+                if (derivedWeight || v1 != wFusedW1Version || v2 != wFusedW2Version)
                 {
                     BlasProvider.Gemm(cK, cN, cH, w1Data, 0, cH, w2Data, 0, cN, cWFused, 0, cN);
                     wFusedW1Version = v1;
                     wFusedW2Version = v2;
                 }
                 BlasProvider.Gemm(cM, cN, cK, inputArray, 0, cK, cWFused, 0, cN, outputArray, 0, cN);
-            });
+            };
 
             // Pre-allocate dW_fused scratch (compile-time, reused per call).
             var dWFused = new float[K * N];
 
-            fusedBackward.Add(eng =>
+            Action<IEngine> backward = eng =>
             {
                 if (gradOutArray is null) return;
 
@@ -19233,8 +19223,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                             gradInputArray, 0, cK);
                     capturedInput.Grad = gradInputTensor;
                 }
-            });
+            };
 
+            groups.Add(i, new FusedMatMul(new[] { i, i + 1 }, forward, backward));
             consumedIndices.Add(i);
             consumedIndices.Add(i + 1);
             i++; // Skip past i+1 — already consumed
