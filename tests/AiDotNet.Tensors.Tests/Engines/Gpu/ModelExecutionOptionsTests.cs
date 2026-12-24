@@ -1,6 +1,8 @@
 using System;
 using System.Reflection;
 using AiDotNet.Tensors.Engines.Optimization;
+using AiDotNet.Tensors.Engines.Compilation;
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Engines.Profiling;
 using AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 using System.Threading.Tasks;
@@ -233,6 +235,50 @@ public class ModelExecutionOptionsTests
         }
         await Task.WhenAll(Run("first"), Run("second"));
         Assert.Same(caller, PerformanceProfiler.Current);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CompilationPolicyFlowsIndependentlyAndHonorsExplicitGlobalOptOuts(bool readEveryTime)
+    {
+        var previous = ModelCompilationPolicy.Current;
+        var flag = new LegacyEnvironmentOption<bool>("AIDOTNET_TEST_NO_MODEL_OVERRIDE", "ModelTest", false,
+            bool.Parse, readEveryTime);
+        Assert.False(flag.Value);
+        Assert.True(flag.ValueWithDefault(true));
+        async Task Check(bool graphs, bool deterministic)
+        {
+            var model = new ModelCompilationPolicy(allowTf32: !deterministic, enableCudaGraphs: graphs, deterministic);
+            ModelCompilationPolicy.Current = model;
+            try
+            {
+                await Task.Yield();
+                Assert.Same(model, ModelCompilationPolicy.Current);
+                Assert.Equal(graphs, ModelCompilationPolicy.GraphEnabled(flag));
+                Assert.Equal(deterministic, CpuParallelSettings.DeterministicReductions);
+                using (TensorCodecOptions.Push(null))
+                    Assert.Equal(deterministic, BlasProvider.IsDeterministicMode);
+                if (deterministic)
+                {
+                    Assert.False(CudaDispatchPolicy.AllowTF32);
+                    Assert.False(CudaDispatchPolicy.ConvReducedPrecisionTF32);
+                }
+            }
+            finally
+            {
+                ModelCompilationPolicy.Current = previous;
+            }
+        }
+        await Task.WhenAll(Check(true, true), Check(false, false));
+        Assert.Same(previous, ModelCompilationPolicy.Current);
+        Assert.False(flag.IsSet);
+        flag.Set(false);
+        Assert.False(flag.ValueWithDefault(true));
+        flag.Set(true);
+        Assert.True(flag.ValueWithDefault(false));
+        flag.Clear();
+        Assert.True(flag.ValueWithDefault(true));
     }
 
     [Fact]

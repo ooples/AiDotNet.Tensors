@@ -92,6 +92,7 @@ internal static class CudaDispatchPolicy
     {
         get
         {
+            if (Compilation.ModelCompilationPolicy.Current is { AllowTf32: false }) return false;
             if (_allowTF32Override.HasValue) return _allowTF32Override.Value;
             return AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.AllowTf32;
         }
@@ -110,7 +111,8 @@ internal static class CudaDispatchPolicy
     /// </summary>
     public static bool ConvReducedPrecisionTF32
     {
-        get => _convTF32Override ?? AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ConvTf32;
+        get => Compilation.ModelCompilationPolicy.Current is not { AllowTf32: false }
+            && (_convTF32Override ?? AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ConvTf32);
         set => _convTF32Override = value;
     }
 
