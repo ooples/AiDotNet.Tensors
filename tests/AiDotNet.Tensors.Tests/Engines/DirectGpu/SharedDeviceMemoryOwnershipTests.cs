@@ -150,6 +150,115 @@ public class SharedDeviceMemoryOwnershipTests
         Assert.Equal(1, idle);
     }
 
+    // A handle left attached to the workspace it used last would write where another thread's product now works.
+    [SkippableFact]
+    public void A_handle_without_scratch_is_detached_from_the_workspace_it_gave_back()
+    {
+        using var backend = OpenDevice();
+        Skip.IfNot(backend.IsCublasAvailable, "Needs cuBLAS.");
+        using var device = new DirectGpuEngine(backend);
+        using var engine = new DirectGpuTensorEngine(device);
+        using (engine.EnterGpuOp()) Assert.Equal((true, true), backend.CublasBindingForTests);
+
+        using var borrowed = new ManualResetEventSlim();
+        using var finish = new ManualResetEventSlim();
+        (bool, bool) other = default;
+        var thread = new Thread(() =>
+        {
+            using (engine.EnterGpuOp())
+            {
+                other = backend.CublasBindingForTests;   // takes the workspace this test's thread gave back
+                borrowed.Set();
+                finish.Wait();
+            }
+        });
+        thread.Start();
+        borrowed.Wait();
+        bool workspaces = CudaBackendOptions.CublasWorkspace;
+        try
+        {
+            CudaBackendOptions.CublasWorkspace = false;   // no second one, as when the device is out of memory
+            using (engine.EnterGpuOp()) Assert.Equal((false, false), backend.CublasBindingForTests);
+        }
+        finally
+        {
+            CudaBackendOptions.CublasWorkspace = workspaces;
+            finish.Set();
+            thread.Join();
+        }
+        Assert.Equal((true, true), other);
+        Assert.Equal(1, backend.CublasScratchCountsForTests.Total);
+    }
+
+    // Released from inside one engine's op while another's is running: waiting would only end at the timeout, and two threads
+    // doing it to each other would both sit it out.
+    [SkippableFact]
+    public void An_engine_released_inside_another_engines_op_does_not_wait_for_the_rest()
+    {
+        using var backend = OpenDevice();
+        using var device = new DirectGpuEngine(backend);
+        using var busy = new DirectGpuTensorEngine(device);
+        using var enclosing = new DirectGpuTensorEngine(device);
+        var released = new DirectGpuTensorEngine(device);
+        foreach (var engine in new[] { busy, enclosing })
+            ((IEngine)engine).TensorMatMul(Filled(24, 32, 1), Filled(32, 16, 2)).ToArray();
+        var result = ((IEngine)released).TensorMatMul(Filled(24, 32, 3), Filled(32, 16, 4));
+        var expected = new CpuEngine().TensorMatMul(Filled(24, 32, 3), Filled(32, 16, 4)).ToArray();
+
+        using var running = new ManualResetEventSlim();
+        using var finish = new ManualResetEventSlim();
+        var thread = new Thread(() =>
+        {
+            using (busy.EnterGpuOp())
+            {
+                running.Set();
+                finish.Wait();
+            }
+        });
+        thread.Start();
+        running.Wait();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            using (enclosing.EnterGpuOp()) released.Dispose();
+        }
+        finally
+        {
+            finish.Set();
+            thread.Join();
+        }
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), $"The release took {clock.Elapsed}.");
+        var actual = result.ToArray();
+        for (int i = 0; i < expected.Length; i++) Assert.Equal(expected[i], actual[i], 4);
+    }
+
+    // One model can be unloaded while another records its step graph, when the streams cannot be waited for.
+    [SkippableFact]
+    public void Staging_released_during_a_capture_is_freed_by_the_next_release()
+    {
+        using var backend = OpenDevice();
+        Skip.IfNot(((IGpuGraphCapture)backend).SupportsGraphCapture, "Needs graph capture.");
+        var overlapped = (IOverlappedUploadBackend)backend;
+        const int n = 4096;
+        using var destination = backend.AllocateBuffer(new float[n]);
+        using var other = backend.AllocateBuffer(new float[n]);
+        Assert.True(overlapped.TryUploadOverlapped(new float[n], destination));
+        var graph = backend.CaptureGraph(() =>
+        {
+            overlapped.ReleaseOverlappedUploads(destination.Handle);
+            backend.Fill(other, 1f, n);
+        });
+        try
+        {
+            overlapped.ReleaseOverlappedUploads(other.Handle);
+            Assert.Equal(0, backend.OverlappedUploadTargetsForTests);
+        }
+        finally
+        {
+            if (graph != IntPtr.Zero) backend.DestroyCapturedGraph(graph);
+        }
+    }
+
     // The captures' workspace is their own: an eager product issued by another thread must not write where a graph does.
     [SkippableFact]
     public void Captured_products_do_not_use_an_eager_workspace()

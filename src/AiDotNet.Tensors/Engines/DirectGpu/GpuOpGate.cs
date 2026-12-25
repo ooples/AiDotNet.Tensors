@@ -88,9 +88,9 @@ internal sealed class GpuOpGate
             if (Interlocked.Decrement(ref _counter.Depth) == 0)
             {
                 Interlocked.Increment(ref _counter.Completed);
-                if (OnThreadOpEnd is { } ended)
+                if (t_onOpEnd is { } ended)
                 {
-                    OnThreadOpEnd = null;
+                    t_onOpEnd = null;
                     ended();
                 }
             }
@@ -105,9 +105,11 @@ internal sealed class GpuOpGate
         }
     }
 
-    /// <summary>Runs once as the calling thread's current op ends (the next lease count to reach zero on it): a backend
-    /// takes back what it lent the op.</summary>
-    [ThreadStatic] internal static Action? OnThreadOpEnd;
+    [ThreadStatic] private static Action? t_onOpEnd;
+
+    /// <summary>Runs <paramref name="action"/> once as the calling thread's current op ends (the next lease count to reach
+    /// zero on it): a backend takes back what it lent the op.</summary>
+    internal static void RunWhenThreadOpEnds(Action action) => t_onOpEnd = action;
 
     // The backend of the innermost engine op running on this thread (null outside every op), with the lease counter
     // that holds it. Tensor.TryGetGpuBuffer compares a tensor's owning backend against it, so a buffer another backend

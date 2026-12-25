@@ -2073,7 +2073,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         }
         if (_captureScratchPool is { } capturePool)
         {
-            BestEffortTeardown(capturePool.Release, "free the capture scratch pool on dispose");
+            BestEffortTeardown(() => capturePool.Release(), "free the capture scratch pool on dispose");
             _captureScratchPool = null;
         }
 

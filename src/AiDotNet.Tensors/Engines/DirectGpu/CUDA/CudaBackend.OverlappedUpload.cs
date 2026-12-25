@@ -42,6 +42,7 @@ public sealed partial class CudaBackend : IOverlappedUploadBackend
         using var _ = PushContext();
         lock (_overlappedUploadLock)
         {
+            FreeReleasedUploadTargets();
             if (_uploadStream == IntPtr.Zero)
                 CuBlasNative.CheckCudaResult(
                     CudaNativeBindings.cuStreamCreate(out _uploadStream, CudaNativeBindings.CU_STREAM_NON_BLOCKING),
@@ -105,20 +106,31 @@ public sealed partial class CudaBackend : IOverlappedUploadBackend
         if (destination == IntPtr.Zero || !IsAvailable) return;
         lock (_overlappedUploadLock)
         {
-            // A stream cannot be waited for while it records a graph: the staging then stays until the next upload to
-            // this address reuses it, or the backend goes.
-            if (!_uploadTargets.TryGetValue(destination, out var target) || _backendStreamCaptureActive || IsStreamCapturing())
-                return;
+            if (_uploadTargets.TryGetValue(destination, out var target))
+            {
+                _uploadTargets.Remove(destination);
+                _releasedUploadTargets.Add(target);
+            }
+            // A stream cannot be waited for while it records a graph: the staging then goes with the next upload or release.
+            if (_backendStreamCaptureActive || IsStreamCapturing()) return;
             using var _ = PushContext();
-            _uploadTargets.Remove(destination);
-            ReleaseUploadTarget(target);
+            FreeReleasedUploadTargets();
         }
+    }
+
+    // Staging whose destination was released while a graph was being recorded. Under _overlappedUploadLock.
+    private readonly List<UploadTarget> _releasedUploadTargets = new List<UploadTarget>();
+
+    private void FreeReleasedUploadTargets()
+    {
+        foreach (var target in _releasedUploadTargets) ReleaseUploadTarget(target);
+        _releasedUploadTargets.Clear();
     }
 
     /// <summary>How many destinations hold upload staging (tests).</summary>
     internal int OverlappedUploadTargetsForTests
     {
-        get { lock (_overlappedUploadLock) return _uploadTargets.Count; }
+        get { lock (_overlappedUploadLock) return _uploadTargets.Count + _releasedUploadTargets.Count; }
     }
 
     private void ReleaseUploadTarget(UploadTarget target)
@@ -142,8 +154,9 @@ public sealed partial class CudaBackend : IOverlappedUploadBackend
     {
         lock (_overlappedUploadLock)
         {
-            if (_uploadTargets.Count == 0 && _uploadStream == IntPtr.Zero) return;
+            if (_uploadTargets.Count == 0 && _releasedUploadTargets.Count == 0 && _uploadStream == IntPtr.Zero) return;
             using var _ = PushContext();
+            try { FreeReleasedUploadTargets(); } catch { }
             foreach (var target in _uploadTargets.Values)
             {
                 try { ReleaseUploadTarget(target); } catch { }

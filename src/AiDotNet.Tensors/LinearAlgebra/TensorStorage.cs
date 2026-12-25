@@ -248,6 +248,9 @@ internal sealed class TensorStorage<T> : Engines.DirectGpu.IDeviceResultStorage,
         return unbound;
     }
 
+    bool Engines.DirectGpu.IDeviceResultStorage.IsBoundTo(Engines.DirectGpu.IGpuBuffer buffer)
+        => ReferenceEquals(_data._deviceState?.Buffer, buffer);
+
     /// <summary>
     /// Creates a new storage wrapping an existing Vector (zero-copy).
     /// </summary>

@@ -102,12 +102,17 @@ public sealed partial class CudaBackend
         {
             // Whatever the thread borrowed stays borrowed, for the eager GEMMs after the capture.
             tc.CaptureScratch = _captureCublasScratch is { } capture && AttachCublasWorkspace(tc, capture) ? capture : null;
+            if (tc.CaptureScratch is null) DetachCublasWorkspace(tc);
             return;
         }
 
         if (tc.Scratch is null)
         {
-            if (tc.WorkspaceRefused) return;
+            if (tc.WorkspaceRefused)
+            {
+                DetachCublasWorkspace(tc);
+                return;
+            }
             CublasScratch? idle = null;
             lock (_cublasScratchLock)
             {
@@ -121,17 +126,48 @@ public sealed partial class CudaBackend
                 }
             }
             tc.Scratch = idle ?? TryCreateCublasScratch();
-            if (tc.Scratch is null) return;
-            tc.NextBorrower = t_scratchBorrowers;
-            t_scratchBorrowers = tc;
-            GpuOpGate.OnThreadOpEnd = s_returnBorrowedCublasScratch;
+            if (tc.Scratch is null)
+            {
+                DetachCublasWorkspace(tc);
+                return;
+            }
+            ReturnWhenOpEnds(tc);
         }
         if (AttachCublasWorkspace(tc, tc.Scratch)) return;
         // Refused (or an older cuBLAS without cublasSetWorkspace): this handle keeps cuBLAS's internal allocator, and the
         // capture paths their per-slice fallback. The scratch goes back when the op ends, for the other handles.
         tc.WorkspaceRefused = true;
+        DetachCublasWorkspace(tc);
         lock (_cublasScratchLock) _idleCublasScratch.Add(tc.Scratch);
         tc.Scratch = null;
+    }
+
+    private static void ReturnWhenOpEnds(ThreadCublas tc)
+    {
+        tc.NextBorrower = t_scratchBorrowers;
+        t_scratchBorrowers = tc;
+        GpuOpGate.RunWhenThreadOpEnds(s_returnBorrowedCublasScratch);
+    }
+
+    // Before a handle works without scratch: it is still attached to the workspace of an earlier op, which another
+    // thread may be using by now. cublasSetStream puts it back on cuBLAS's own pool.
+    private static void DetachCublasWorkspace(ThreadCublas tc)
+    {
+        if (tc.Attached is null) return;
+        CuBlasNative.CheckCublasStatus(CuBlasNative.cublasSetStream(tc.Handle, tc.Stream), "cublasSetStream(detach workspace)");
+        tc.Attached = null;
+    }
+
+    /// <summary>Whether the calling thread's handle has scratch for its next call, and whether a workspace is attached to
+    /// it (tests).</summary>
+    internal (bool HasScratch, bool Attached) CublasBindingForTests
+    {
+        get
+        {
+            _ = _cublasHandle;
+            var tc = _threadCublas?.Value;
+            return (tc?.Current is not null, tc?.Attached is not null);
+        }
     }
 
     // cublasSetStream resets a handle's workspace to cuBLAS's default pool (cuBLAS documentation), so the handle's
@@ -139,7 +175,6 @@ public sealed partial class CudaBackend
     private static bool AttachCublasWorkspace(ThreadCublas tc, CublasScratch scratch)
     {
         if (ReferenceEquals(tc.Attached, scratch)) return true;
-        tc.Attached = null;
         try
         {
             if ((int)CuBlasNative.cublasSetWorkspace(tc.Handle, scratch.Workspace.Handle,

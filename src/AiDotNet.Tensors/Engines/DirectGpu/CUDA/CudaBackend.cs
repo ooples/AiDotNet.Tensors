@@ -7107,7 +7107,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         finally
         {
             // Back to the backend's stream, with its workspace
-            cublas = _cublasHandle;
+            RebindCublasHandle();
         }
     }
 
@@ -7677,6 +7677,9 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             return tc.Handle;
         }
     }
+
+    // Puts the calling thread's handle back on its current stream, with the workspace it works in there.
+    private void RebindCublasHandle() => _ = _cublasHandle;
 
     // For a call site that switched the calling thread's handle to a stream by hand.
     private void NoteCurrentThreadCublasStream(IntPtr handle, IntPtr stream)

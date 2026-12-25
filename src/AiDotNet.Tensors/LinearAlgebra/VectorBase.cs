@@ -150,6 +150,9 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
         return buffer;
     }
 
+    bool Engines.DirectGpu.IDeviceResultStorage.IsBoundTo(Engines.DirectGpu.IGpuBuffer buffer)
+        => ReferenceEquals(_deviceState?.Buffer, buffer);
+
     /// <summary>Installs the owner validation that must run before mutable storage is exposed.</summary>
     internal void SetBeforeWriteGuard(TensorBase<T>? owner)
     {

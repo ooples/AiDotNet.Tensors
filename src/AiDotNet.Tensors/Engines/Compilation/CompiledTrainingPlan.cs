@@ -752,12 +752,12 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         if (_scratchPool is null && _pooledGradDeviceBuffers is null) return;
         // The plan drives the engine's backend directly here: lease it so a concurrent Dispose waits.
         using var __gpuOp = (_engine.As<Engines.DirectGpuTensorEngine>())?.EnterGpuOp() ?? default;
-        if (_engine.TryGet<Engines.DirectGpuTensorEngine>(out var engine)
-            && engine.GetBackend() is Engines.DirectGpu.IGpuGraphCapture { ContextIsLive: true })
+        var backend = _engine.TryGet<Engines.DirectGpuTensorEngine>(out var engine) ? engine.GetBackend() : null;
+        if (backend is not null and not Engines.DirectGpu.IGpuGraphCapture { ContextIsLive: false })
         {
-            foreach (var output in _retainedOutputs.Concat(new[] { _lossOutput }))
+            foreach (var output in _retainedOutputs.Concat(new[] { _lossOutput }).OfType<Tensor<T>>()
+                         .Where(output => output._gpuBuffer is not null && !ReleasedByCaller(output)))
             {
-                if (output?._gpuBuffer is null || ReleasedByCaller(output)) continue;
                 try
                 {
                     if (output.GetBackingArrayForCacheLookupUnsafe() is { } array) Helpers.HostSync.TryMaterialize(array);
@@ -771,10 +771,16 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             }
         }
 
-        _scratchPool?.Release();
+        // A step that has returned can still be queued on the device.
+        var queued = backend is null ? null : Engines.CrossBackendTensors.Unwrap(backend) as Engines.DirectGpu.IQueuedBufferRelease;
+        _scratchPool?.Release(queued);
         _scratchPool = null;
         if (_pooledGradDeviceBuffers is { } pooled)
-            foreach (var buffer in pooled.Values) buffer.Dispose();
+            foreach (var buffer in pooled.Values)
+            {
+                if (queued is null) buffer.Dispose();
+                else queued.ReleaseAfterQueuedWork(buffer);
+            }
         _pooledGradDeviceBuffers = null;
     }
 

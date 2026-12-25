@@ -1669,9 +1669,12 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         lock (s_engineByBackendLock)
         {
             if (s_enginesByBackend.TryGetValue(CrossBackendTensors.Unwrap(own), out var engines))
-                foreach (var reference in engines)
-                    if (reference.TryGetTarget(out var engine) && !ReferenceEquals(engine, this)) peers.Add(engine);
+                peers.AddRange(engines.Select(reference => reference.TryGetTarget(out var engine) ? engine : null)
+                    .OfType<DirectGpuTensorEngine>().Where(engine => !ReferenceEquals(engine, this)));
         }
+        // Asked of every peer before waiting for any: two threads that each release an engine from inside another one's op
+        // would otherwise wait for each other until the timeout.
+        if (peers.Any(peer => peer._opGate.HeldByCurrentThread)) return false;
         var clock = System.Diagnostics.Stopwatch.StartNew();
         foreach (var peer in peers)
         {
@@ -34123,7 +34126,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             // finalized them. Another engine on that backend may be running an op that reads one, so there the buffers
             // are freed only once the ops running when they were unbound have ended.
             Stage(ReleaseIndexReplayBindings);
-            Stage(() => _ownedResults.EvacuateAll(_ownsDirectGpu ? null : () => WaitForPeerOps(drainTimeout)));
+            Stage(() => _ownedResults.EvacuateAll(_ownsDirectGpu ? null : () => WaitForPeerOps(drainTimeout),
+                (owner, buffer) => DisposeBufferAfterQueuedUse(CrossBackendTensors.Unwrap(owner), buffer)));
             Stage(() => { _compiledWorkspaceBroker?.Release(); _compiledWorkspaceBroker = null; });
             Stage(ReleaseOperatorScratch);
 
@@ -34250,11 +34254,13 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         _cachedEmbTableBuffer = null;   // borrowed
 #if NET5_0_OR_GREATER
         // Weakly keyed by host array; .NET Framework cannot enumerate the table, so there an entry goes with its array.
-        foreach (var slices in _persistentSliceCache)
-            foreach (var slice in slices.Value.Values) release.Add(slice.Buffer);
+        release.AddRange(_persistentSliceCache.SelectMany(slices => slices.Value.Values).Select(slice => slice.Buffer));
         _persistentSliceCache.Clear();
 #endif
-        foreach (var buffer in release) buffer?.Dispose();
+        if (_directGpu?.Backend is not { } own) return;
+        var backend = CrossBackendTensors.Unwrap(own);
+        // An op that has returned can still be queued on the device.
+        foreach (var buffer in release.OfType<IGpuBuffer>()) DisposeBufferAfterQueuedUse(backend, buffer);
     }
 
     // Whether this engine's backend is CUDA and the circuit breaker has found its context corrupted.

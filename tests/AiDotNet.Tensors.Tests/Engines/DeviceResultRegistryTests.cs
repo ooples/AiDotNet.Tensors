@@ -26,8 +26,12 @@ public class DeviceResultRegistryTests
         {
             if (Throw) throw new InvalidOperationException("download failed");
             EvacuatedFrom.Add(backend);
+            Bound = null;
             return Buffer;
         }
+
+        internal IGpuBuffer? Bound;
+        public bool IsBoundTo(IGpuBuffer buffer) => ReferenceEquals(Bound, buffer);
     }
 
     // Any backend object will do: the registry only hands it back.
@@ -159,5 +163,28 @@ public class DeviceResultRegistryTests
         Assert.Equal(1, asked);
         Assert.Equal(allowed ? 1 : 0, ((FakeBuffer)a.Buffer!).Disposals);
         Assert.Equal(allowed ? 1 : 0, ((FakeBuffer)b.Buffer!).Disposals);
+    }
+
+    // Another engine's op was writing one of the results in place and bound its buffer again as it ended: the buffer holds
+    // the result's newest values, so freeing it would lose them.
+    [Fact]
+    public void A_buffer_bound_again_while_waiting_is_kept_and_the_others_go_through_their_backend()
+    {
+        var registry = new DeviceResultRegistry();
+        var backend = Backend();
+        var rewritten = new FakeStorage { Buffer = new FakeBuffer() };
+        var idle = new FakeStorage { Buffer = new FakeBuffer() };
+        registry.Add(rewritten, backend);
+        registry.Add(idle, backend);
+        var freed = new List<(IDirectGpuBackend, IGpuBuffer)>();
+
+        registry.EvacuateAll(() =>
+        {
+            rewritten.Bound = rewritten.Buffer;
+            return true;
+        }, (owner, buffer) => freed.Add((owner, buffer)));
+
+        Assert.Equal(new[] { (backend, idle.Buffer!) }, freed);
+        Assert.Equal(0, ((FakeBuffer)rewritten.Buffer!).Disposals + ((FakeBuffer)idle.Buffer!).Disposals);
     }
 }

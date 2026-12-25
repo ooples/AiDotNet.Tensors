@@ -15,6 +15,9 @@ internal interface IDeviceResultStorage
     /// Otherwise does nothing and returns null.
     /// </summary>
     IGpuBuffer? EvacuateToHost(IDirectGpuBackend backend);
+
+    /// <summary>Whether <paramref name="buffer"/> holds this storage's device copy.</summary>
+    bool IsBoundTo(IGpuBuffer buffer);
 }
 
 /// <summary>
@@ -141,11 +144,14 @@ internal sealed class DeviceResultRegistry
     /// A result whose download fails keeps its error for the read that would have needed it; the rest still move.
     /// <paramref name="mayFree"/> is asked once, after every result was unbound and before any buffer is freed; when it
     /// answers false the buffers, which nothing references any more, are left to their finalizers. Null frees at once.
+    /// An op of another engine that was writing a result in place binds its buffer again as it ends: that result keeps
+    /// the buffer, which holds its newest values. <paramref name="free"/> releases a buffer of the given backend once the
+    /// work queued on it can no longer use it; null disposes the buffer.
     /// </summary>
-    public int EvacuateAll(Func<bool>? mayFree = null)
+    public int EvacuateAll(Func<bool>? mayFree = null, Action<IDirectGpuBackend, IGpuBuffer>? free = null)
     {
         int moved = 0;
-        var unbound = new System.Collections.Generic.List<IGpuBuffer>();
+        var unbound = new System.Collections.Generic.List<(IDeviceResultStorage Storage, IDirectGpuBackend Backend, IGpuBuffer Buffer)>();
         foreach (var shard in _shards.Values)
         {
             lock (shard)
@@ -156,7 +162,7 @@ internal sealed class DeviceResultRegistry
                     {
                         try
                         {
-                            if (storage.EvacuateToHost(backend) is { } buffer) unbound.Add(buffer);
+                            if (storage.EvacuateToHost(backend) is { } buffer) unbound.Add((storage, backend, buffer));
                             moved++;
                         }
                         catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException
@@ -175,8 +181,13 @@ internal sealed class DeviceResultRegistry
                 shard.RecheckAt = MinCompactAt;
             }
         }
-        if (unbound.Count > 0 && (mayFree is null || mayFree()))
-            foreach (var buffer in unbound) buffer.Dispose();
+        if (unbound.Count == 0 || (mayFree is not null && !mayFree())) return moved;
+        foreach (var (storage, backend, buffer) in unbound)
+        {
+            if (storage.IsBoundTo(buffer)) continue;
+            if (free is null) buffer.Dispose();
+            else free(backend, buffer);
+        }
         return moved;
     }
 }

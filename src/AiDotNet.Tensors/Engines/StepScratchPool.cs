@@ -625,9 +625,11 @@ internal sealed partial class StepScratchPool
         _leasedThisRun.Clear();
     }
 
-    /// <summary>Frees every buffer now. Only for a caller that knows no captured graph or tensor still uses them.</summary>
-    internal void Release()
+    /// <summary>Frees every buffer now. Only for a caller that knows no captured graph or tensor still uses them.
+    /// With <paramref name="queued"/>, each buffer goes once the work already queued on the device is done with it.</summary>
+    internal void Release(IQueuedBufferRelease? queued = null)
     {
+        _releaseThrough = queued;
         EndLeases(null);
         EndSpanLeases();
         foreach (var buffer in Slots.Values) DisposeReleased(buffer);
@@ -641,13 +643,20 @@ internal sealed partial class StepScratchPool
         _retiredTransient.Clear();
         _free.Clear();
         _leasedThisRun.Clear();
+        _releaseThrough = null;
         Begin(-1);
     }
+
+    private IQueuedBufferRelease? _releaseThrough;
 
     private void DisposeReleased(IGpuBuffer buffer)
     {
         if (ReleaseOwnership(buffer)) return;   // another plan still co-owns it
-        try { buffer.Dispose(); }
+        try
+        {
+            if (_releaseThrough is { } queued) queued.ReleaseAfterQueuedWork(buffer);
+            else buffer.Dispose();
+        }
         catch (ObjectDisposedException ex)
         {
             // Released already, with its backend (an engine disposed before the plan): nothing is left to free.
