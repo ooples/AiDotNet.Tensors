@@ -22,7 +22,12 @@ internal sealed class BufferRetirement
 
     // Beside the bindings rather than in them: only a tensor found without its buffer looks here.
     private static readonly ConditionalWeakTable<IDeviceBufferHolder, Retired> s_retired = new();
+
+    // One sequence for the whole process: an op notes its position through its engine's gate, a release takes its own
+    // for a device, and the two are compared. Engines sharing a device have no other object in common that both reach.
     private static long s_waits;
+
+    private static long NextWait() => Interlocked.Increment(ref s_waits);
 
     private readonly IDirectGpuBackend _device;
     private readonly List<IDeviceBufferHolder> _holders = new();
@@ -43,7 +48,7 @@ internal sealed class BufferRetirement
 
     /// <summary>Called right before the wait. An op that begins after it is not waited for, so it no longer sees the
     /// buffers; one that begins earlier holds its lease before the wait counts the leases.</summary>
-    internal void BeginWait() => Volatile.Write(ref _waitNumber, Interlocked.Increment(ref s_waits));
+    internal void BeginWait() => Volatile.Write(ref _waitNumber, NextWait());
 
     /// <summary>Forgets the buffers. Not called when the wait timed out: the ops still running may ask again, and nothing
     /// is freed then.</summary>
