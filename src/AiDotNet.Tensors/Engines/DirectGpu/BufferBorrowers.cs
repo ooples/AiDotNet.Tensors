@@ -56,6 +56,21 @@ internal static class BufferBorrowers
 
         internal bool Holds(IGpuBuffer root) =>
             Holder.TryGetTarget(out var holder) && holder.HeldBuffer is { } held && ReferenceEquals(GpuBufferViewRoot.Of(held), root);
+
+        internal void MoveToHost(BufferRetirement? retirement)
+        {
+            if (!Storage.TryGetTarget(out var storage) || !Backend.TryGetTarget(out var backend)) return;
+            try
+            {
+                if (Holder.TryGetTarget(out var holder) && holder is IDeviceBufferView view) view.EvacuateView(backend, retirement);
+                else storage.EvacuateToHost(backend, retirement);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
+            {
+                Trace.TraceWarning("[DirectGpu] A tensor sharing a device result's buffer could not be downloaded " +
+                                   $"before the engine was released: {ex.Message}");
+            }
+        }
     }
 
     private sealed class Borrowers
@@ -114,18 +129,6 @@ internal static class BufferBorrowers
     internal static void MoveToHost(IGpuBuffer buffer, long? lender, BufferRetirement? retirement = null)
     {
         foreach (var entry in Holding(GpuBufferViewRoot.Of(buffer)).Where(entry => lender is null || entry.Lender == lender))
-        {
-            if (!entry.Storage.TryGetTarget(out var storage) || !entry.Backend.TryGetTarget(out var backend)) continue;
-            try
-            {
-                if (entry.Holder.TryGetTarget(out var holder) && holder is IDeviceBufferView view) view.EvacuateView(backend, retirement);
-                else storage.EvacuateToHost(backend, retirement);
-            }
-            catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
-            {
-                Trace.TraceWarning("[DirectGpu] A tensor sharing a device result's buffer could not be downloaded " +
-                                   $"before the engine was released: {ex.Message}");
-            }
-        }
+            entry.MoveToHost(retirement);
     }
 }

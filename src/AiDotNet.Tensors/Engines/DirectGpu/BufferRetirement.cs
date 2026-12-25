@@ -1,5 +1,6 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading;
 
@@ -48,8 +49,8 @@ internal sealed class BufferRetirement
     /// is freed then.</summary>
     internal void End()
     {
-        foreach (var holder in _holders)
-            if (s_retired.TryGetValue(holder, out var retired) && ReferenceEquals(retired.By, this)) s_retired.Remove(holder);
+        foreach (var holder in _holders.Where(holder => s_retired.TryGetValue(holder, out var retired) && ReferenceEquals(retired.By, this)))
+            s_retired.Remove(holder);
         _holders.Clear();
     }
 
