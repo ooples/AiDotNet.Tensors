@@ -523,17 +523,21 @@ public class SharedDeviceMemoryOwnershipTests
             {
                 try
                 {
-                    together.SignalAndWait();
+                    Assert.True(together.SignalAndWait(TimeSpan.FromSeconds(60)));
                     var clock = System.Diagnostics.Stopwatch.StartNew();
                     plans[i].Dispose();
-                    together.SignalAndWait();
+                    Assert.True(together.SignalAndWait(TimeSpan.FromSeconds(60)));
                     engines[i].Dispose();
                     took[i] = clock.Elapsed;
                 }
-                catch (Exception ex) { failures[i] = ex; }
-            })).ToArray();
+                catch (Exception ex)
+                {
+                    failures[i] = ex;
+                    together.RemoveParticipant();   // the other thread goes on alone
+                }
+            }) { IsBackground = true }).ToArray();
             foreach (var thread in threads) thread.Start();
-            foreach (var thread in threads) thread.Join();
+            foreach (var thread in threads) Assert.True(thread.Join(TimeSpan.FromSeconds(180)), "A release did not end.");
             Assert.All(failures, Assert.Null);
             Assert.All(took, time => Assert.True(time < TimeSpan.FromSeconds(4), $"A release took {time}."));
             levels.Add(account.AllocatedBytes);

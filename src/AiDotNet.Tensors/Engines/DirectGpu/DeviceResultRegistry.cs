@@ -12,9 +12,10 @@ internal interface IDeviceResultStorage
     /// <summary>
     /// When this storage's device copy lives on <paramref name="backend"/>: downloads it if the host copy is stale, then
     /// unbinds the device buffer, so the host array is the only copy, and returns the buffer for the caller to free.
-    /// Otherwise does nothing and returns null.
+    /// Otherwise does nothing and returns null. <paramref name="retirement"/> keeps the buffer reachable for the ops the
+    /// caller is about to wait for.
     /// </summary>
-    IGpuBuffer? EvacuateToHost(IDirectGpuBackend backend);
+    IGpuBuffer? EvacuateToHost(IDirectGpuBackend backend, BufferRetirement? retirement = null);
 
     /// <summary>Whether <paramref name="buffer"/> holds this storage's device copy.</summary>
     bool IsBoundTo(IGpuBuffer buffer);
@@ -153,6 +154,15 @@ internal sealed class DeviceResultRegistry
     public int EvacuateAll(Func<bool>? mayFree = null, Action<IDirectGpuBackend, IGpuBuffer>? free = null, long? lender = null)
     {
         int moved = 0;
+        // Without a wait no other engine runs ops here, and this one's have drained.
+        var retirements = new System.Collections.Generic.Dictionary<IDirectGpuBackend, BufferRetirement>(
+            Autodiff.ReferenceEqualityComparer<IDirectGpuBackend>.Instance);
+        BufferRetirement? RetirementOn(IDirectGpuBackend backend)
+        {
+            if (mayFree is null) return null;
+            if (!retirements.TryGetValue(backend, out var retirement)) retirements[backend] = retirement = new BufferRetirement(backend);
+            return retirement;
+        }
         var unbound = new System.Collections.Generic.List<(IDeviceResultStorage Storage, IDirectGpuBackend Backend, IGpuBuffer Buffer)>();
         foreach (var shard in _shards.Values)
         {
@@ -164,7 +174,7 @@ internal sealed class DeviceResultRegistry
                     {
                         try
                         {
-                            if (storage.EvacuateToHost(backend) is { } buffer) unbound.Add((storage, backend, buffer));
+                            if (storage.EvacuateToHost(backend, RetirementOn(backend)) is { } buffer) unbound.Add((storage, backend, buffer));
                             moved++;
                         }
                         catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException
@@ -184,8 +194,10 @@ internal sealed class DeviceResultRegistry
             }
         }
         if (unbound.Count == 0) return moved;
-        foreach (var (_, _, buffer) in unbound) BufferBorrowers.MoveToHost(buffer, lender);
+        foreach (var (_, owner, buffer) in unbound) BufferBorrowers.MoveToHost(buffer, lender, RetirementOn(owner));
+        foreach (var retirement in retirements.Values) retirement.BeginWait();
         if (mayFree is not null && !mayFree()) return moved;
+        foreach (var retirement in retirements.Values) retirement.End();
         foreach (var (storage, backend, buffer) in unbound)
         {
             if (storage.IsBoundTo(buffer) || BufferBorrowers.Any(buffer)) continue;

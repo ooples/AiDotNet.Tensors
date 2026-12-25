@@ -239,10 +239,11 @@ internal sealed class TensorStorage<T> : Engines.DirectGpu.IDeviceResultStorage,
     /// Moves the vector's device copy to the host (see <see cref="Engines.DirectGpu.IDeviceResultStorage"/>). When this
     /// storage owns the buffer the vector was bound to, the caller now frees it, so the ownership is dropped too: a later release or rebind then finds no owner and frees nothing twice.
     /// </summary>
-    Engines.DirectGpu.IGpuBuffer? Engines.DirectGpu.IDeviceResultStorage.EvacuateToHost(Engines.DirectGpu.IDirectGpuBackend backend)
+    Engines.DirectGpu.IGpuBuffer? Engines.DirectGpu.IDeviceResultStorage.EvacuateToHost(Engines.DirectGpu.IDirectGpuBackend backend,
+        Engines.DirectGpu.BufferRetirement? retirement)
     {
         var bound = _data._deviceState?.Buffer;
-        var unbound = ((Engines.DirectGpu.IDeviceResultStorage)_data).EvacuateToHost(backend);
+        var unbound = ((Engines.DirectGpu.IDeviceResultStorage)_data).EvacuateToHost(backend, retirement);
         if (bound is not null && !ReferenceEquals(_data._deviceState?.Buffer, bound))
             Interlocked.CompareExchange(ref _gpuBufferOwner, null, bound);
         return unbound;

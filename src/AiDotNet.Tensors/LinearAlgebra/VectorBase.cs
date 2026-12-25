@@ -138,12 +138,14 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
     }
 
     /// <inheritdoc/>
-    Engines.DirectGpu.IGpuBuffer? Engines.DirectGpu.IDeviceResultStorage.EvacuateToHost(Engines.DirectGpu.IDirectGpuBackend backend)
+    Engines.DirectGpu.IGpuBuffer? Engines.DirectGpu.IDeviceResultStorage.EvacuateToHost(Engines.DirectGpu.IDirectGpuBackend backend,
+        Engines.DirectGpu.BufferRetirement? retirement)
     {
         if (_deviceState is not { Buffer: { } buffer } state || !ReferenceEquals(state.Backend, backend)) return null;
         // The same download a host read runs; it throws when the result was released without a host copy, which
         // leaves the binding (and that error) for the read.
         SyncHostFromDevice();
+        retirement?.Add(state, buffer);
         state.Buffer = null;
         state.Backend = null;
         state.DeviceValid = false;

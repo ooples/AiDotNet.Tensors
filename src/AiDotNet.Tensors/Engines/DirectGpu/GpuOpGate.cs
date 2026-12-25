@@ -35,6 +35,9 @@ internal sealed class GpuOpGate
         // two writes that ended the previous one, and the late second write then passed for the new op's end.
         internal long State;
 
+        // BufferRetirement.WaitsBegun as the op holding the first of these leases began.
+        internal long BeganAt;
+
         internal int Depth => DepthOf(Volatile.Read(ref State));
 
         internal static int DepthOf(long state) => unchecked((int)state);
@@ -170,6 +173,9 @@ internal sealed class GpuOpGate
         => t_opBackend is { } backend && t_opCounter is { } counter && counter.Depth > 0
             ? backend : null;
 
+    /// <summary><see cref="BufferRetirement.WaitsBegun"/> as the calling thread's op began; only inside one.</summary>
+    internal static long CurrentOpBeganAt => t_opCounter?.BeganAt ?? long.MaxValue;
+
     /// <summary>Clears the calling thread's op backend until disposed: work done on a tensor's OWNING backend from
     /// inside another backend's op (the cross-backend readback) must not be judged foreign itself.</summary>
     internal static OpBackendSuspension SuspendOpBackend() => new(t_opBackend, t_opCounter);
@@ -238,12 +244,14 @@ internal sealed class GpuOpGate
         // thread and starts with nothing pending: a rejection the other op left behind never reached its rethrow.
         ClearStaleOpEntry();
         // Full fence: the increment is visible before the state is read, the order the drain relies on.
-        Interlocked.Increment(ref counter.State);
+        long held = Interlocked.Increment(ref counter.State);
         if (Volatile.Read(ref _state) != Open)
         {
             counter.Return();
             return default;
         }
+        // After the increment: a release that begins its wait later than the number read here sees this lease.
+        if (Counter.DepthOf(held) == 1) counter.BeganAt = BufferRetirement.WaitsBegun;
         return new Lease(counter, backend);
     }
 

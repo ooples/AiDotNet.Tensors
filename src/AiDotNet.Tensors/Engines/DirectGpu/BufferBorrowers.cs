@@ -14,6 +14,14 @@ internal interface IDeviceBufferHolder
     IGpuBuffer? HeldBuffer { get; }
 }
 
+/// <summary>A partial view, whose binding its vector's evacuation does not reach.</summary>
+internal interface IDeviceBufferView : IDeviceBufferHolder
+{
+    /// <summary>Moves the view's own device copy to the host and unbinds it, when it lives on <paramref name="backend"/>. One
+    /// whose encoding has no plain download stays bound.</summary>
+    void EvacuateView(IDirectGpuBackend backend, BufferRetirement? retirement);
+}
+
 /// <summary>
 /// The tensors bound to a buffer they do not own (a device reshape, a compiled step's alias, an output bound to an
 /// engine's scratch), held weakly. Whoever is about to free a buffer asks here: unbinding the owner does not unbind them,
@@ -29,20 +37,22 @@ internal static class BufferBorrowers
 
     private readonly struct Entry
     {
-        internal Entry(IDeviceBufferHolder holder, IDeviceResultStorage storage, IDirectGpuBackend backend, long lender, bool planInternal)
+        internal Entry(IDeviceBufferHolder holder, IDeviceResultStorage storage, IDirectGpuBackend backend, long lender, object? plan)
         {
             Holder = new WeakReference<IDeviceBufferHolder>(holder);
             Storage = new WeakReference<IDeviceResultStorage>(storage);
             Backend = new WeakReference<IDirectGpuBackend>(backend);
             Lender = lender;
-            PlanInternal = planInternal;
+            Plan = plan is null ? null : new WeakReference<object>(plan);
         }
 
         internal WeakReference<IDeviceBufferHolder> Holder { get; }
         internal WeakReference<IDeviceResultStorage> Storage { get; }
         internal WeakReference<IDirectGpuBackend> Backend { get; }
         internal long Lender { get; }
-        internal bool PlanInternal { get; }
+        private WeakReference<object>? Plan { get; }
+
+        internal bool BelongsTo(object? plan) => plan is not null && Plan is not null && Plan.TryGetTarget(out var own) && ReferenceEquals(own, plan);
 
         internal bool Holds(IGpuBuffer root) =>
             Holder.TryGetTarget(out var holder) && holder.HeldBuffer is { } held && ReferenceEquals(GpuBufferViewRoot.Of(held), root);
@@ -59,10 +69,11 @@ internal static class BufferBorrowers
     /// <summary>
     /// Records that <paramref name="holder"/> (the binding of <paramref name="storage"/>) borrows <paramref name="buffer"/>.
     /// <paramref name="lender"/> is the engine that lent it (<see cref="DirectGpuTensorEngine.LenderId"/>), 0 when unknown;
-    /// <paramref name="planInternal"/> marks a compiled plan's own tensor, which its plan accounts for.
+    /// <paramref name="plan"/> is the scratch pool of the compiled plan whose own tensor this is, which that plan's release
+    /// accounts for; null for any other tensor.
     /// </summary>
     internal static void Add(IGpuBuffer buffer, IDeviceBufferHolder holder, IDeviceResultStorage storage,
-        IDirectGpuBackend backend, long lender, bool planInternal)
+        IDirectGpuBackend backend, long lender, object? plan)
     {
         var root = GpuBufferViewRoot.Of(buffer);
         var borrowers = s_byBuffer.GetValue(root, static _ => new Borrowers());
@@ -78,7 +89,7 @@ internal static class BufferBorrowers
                 borrowers.Entries.Reverse();
                 borrowers.CompactAt = Math.Max(MinCompactAt, borrowers.Entries.Count * 2);
             }
-            borrowers.Entries.Add(new Entry(holder, storage, backend, lender, planInternal));
+            borrowers.Entries.Add(new Entry(holder, storage, backend, lender, plan));
         }
     }
 
@@ -89,21 +100,27 @@ internal static class BufferBorrowers
     }
 
     /// <summary>Whether a tensor other than its owner is still bound to <paramref name="buffer"/>'s memory. A dropped
-    /// tensor counts until it is collected.</summary>
-    internal static bool Any(IGpuBuffer buffer, bool includePlanInternal = true)
-        => Holding(GpuBufferViewRoot.Of(buffer)).Any(entry => includePlanInternal || !entry.PlanInternal);
+    /// tensor counts until it is collected. The tensors of <paramref name="releasing"/> (a plan's scratch pool) do not count;
+    /// another plan's do.</summary>
+    internal static bool Any(IGpuBuffer buffer, object? releasing = null)
+        => Holding(GpuBufferViewRoot.Of(buffer)).Any(entry => !entry.BelongsTo(releasing));
 
     /// <summary>
     /// Moves the values of the tensors borrowing <paramref name="buffer"/> to the host and unbinds them: those
     /// <paramref name="lender"/> lent it to, or all of them when <paramref name="lender"/> is null. One that cannot be moved
-    /// stays bound, so <see cref="Any"/> still reports it.
+    /// stays bound, so <see cref="Any"/> still reports it. <paramref name="retirement"/>: see
+    /// <see cref="IDeviceResultStorage.EvacuateToHost"/>.
     /// </summary>
-    internal static void MoveToHost(IGpuBuffer buffer, long? lender)
+    internal static void MoveToHost(IGpuBuffer buffer, long? lender, BufferRetirement? retirement = null)
     {
         foreach (var entry in Holding(GpuBufferViewRoot.Of(buffer)).Where(entry => lender is null || entry.Lender == lender))
         {
             if (!entry.Storage.TryGetTarget(out var storage) || !entry.Backend.TryGetTarget(out var backend)) continue;
-            try { storage.EvacuateToHost(backend); }
+            try
+            {
+                if (entry.Holder.TryGetTarget(out var holder) && holder is IDeviceBufferView view) view.EvacuateView(backend, retirement);
+                else storage.EvacuateToHost(backend, retirement);
+            }
             catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
             {
                 Trace.TraceWarning("[DirectGpu] A tensor sharing a device result's buffer could not be downloaded " +

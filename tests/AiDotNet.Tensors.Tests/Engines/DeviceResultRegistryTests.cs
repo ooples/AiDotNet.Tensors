@@ -23,7 +23,7 @@ public class DeviceResultRegistryTests
 
         internal IGpuBuffer? Buffer;
 
-        public IGpuBuffer? EvacuateToHost(IDirectGpuBackend backend)
+        public IGpuBuffer? EvacuateToHost(IDirectGpuBackend backend, BufferRetirement? retirement)
         {
             if (Throw) throw new InvalidOperationException("download failed");
             EvacuatedFrom.Add(backend);

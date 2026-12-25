@@ -85,7 +85,7 @@ internal enum StreamingReleaseOutcome
 /// </summary>
 /// <typeparam name="T">The numeric type of the tensor elements (e.g., float, double, int).</typeparam>
 public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorStorageLeaseSource, IBackingArraySource, ISignatureTensor,
-    Engines.DirectGpu.IDeviceBufferHolder
+    Engines.DirectGpu.IDeviceBufferView
 {
     Type ISignatureTensor.ElementType => typeof(T);
     int[] ISignatureTensor.SignatureShape => _shape;
@@ -1369,7 +1369,8 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
             // A buffer the storage lent this view is the view's only while the storage still holds it. The owner frees
             // it when it migrates to another backend, is released or is uploaded afresh, and nothing else tells the
             // view: checked here, where every use of the binding starts, so no op reaches a freed handle through it.
-            if (view is not null && _viewGpuBufferIsStorageOrder && !ReferenceEquals(view, _data?._deviceState?.Buffer))
+            if (view is not null && _viewGpuBufferIsStorageOrder && !ReferenceEquals(view, _data?._deviceState?.Buffer)
+                && !ReferenceEquals(view, Engines.DirectGpu.BufferRetirement.BufferForRunningOp(_data?._deviceState)))
             {
                 DropLentViewBinding();
                 return null;
@@ -1391,15 +1392,35 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     // Only a partial view's own binding: a tensor covering its vector is held through the vector's shared state.
     Engines.DirectGpu.IGpuBuffer? Engines.DirectGpu.IDeviceBufferHolder.HeldBuffer => _viewGpuBuffer;
 
+    void Engines.DirectGpu.IDeviceBufferView.EvacuateView(Engines.DirectGpu.IDirectGpuBackend backend,
+        Engines.DirectGpu.BufferRetirement? retirement)
+    {
+        if (CoversWholeVector || _viewGpuBuffer is not { } bound || !ReferenceEquals(_viewGpuBackend, backend)) return;
+        // Storage order: the whole storage's buffer, which its vector brings home. Otherwise this view's own elements.
+        if (_viewGpuBufferIsStorageOrder) ((Engines.DirectGpu.IDeviceResultStorage)_data).EvacuateToHost(backend, retirement);
+        else if (_viewGpuBufferVersion == GpuCacheVersion)
+        {
+            if (_viewGpuBufferIsSplitComplex || _viewGpuBufferContainsRawInt32 || _viewGpuBufferContainsRawInt64) return;
+            BringBoundBufferHome();
+        }
+        retirement?.Add(this, bound);
+        DropLentViewBinding();
+    }
+
+    /// <summary>Writes the current values of a partial view's own device copy into the host storage.</summary>
+    private protected virtual void BringBoundBufferHome()
+        => throw new NotSupportedException($"{GetType().Name} has no device download.");
+
     /// <summary>
     /// Records that this tensor's bound buffer belongs to someone else, so its owner does not free it under this tensor
-    /// (<see cref="Engines.DirectGpu.BufferBorrowers"/>). Called after the binding is set.
+    /// (<see cref="Engines.DirectGpu.BufferBorrowers"/>). Called after the binding is set. <paramref name="plan"/>: the
+    /// scratch pool of the compiled plan this tensor belongs to, if any.
     /// </summary>
-    internal void NoteBorrowedBuffer(long lender, bool planInternal = false)
+    internal void NoteBorrowedBuffer(long lender, object? plan = null)
     {
         if (_gpuBuffer is not { } buffer || _gpuBackend is not { } backend) return;
         Engines.DirectGpu.BufferBorrowers.Add(buffer,
-            CoversWholeVector ? _data.DeviceState : (Engines.DirectGpu.IDeviceBufferHolder)this, _data, backend, lender, planInternal);
+            CoversWholeVector ? _data.DeviceState : (Engines.DirectGpu.IDeviceBufferHolder)this, _data, backend, lender, plan);
     }
 
     // Forgets a lent buffer the storage no longer holds. Never freed here: the view did not own it, and its owner
@@ -1655,7 +1676,11 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     public Engines.DirectGpu.IGpuBuffer Buffer =>
         _device != TensorDevice.CPU && _gpuBuffer is not null
             ? _gpuBuffer
-            : throw new InvalidOperationException("Tensor is not GPU-resident. Call .Gpu() or .To(device) first.");
+            : RetiredBuffer ?? throw new InvalidOperationException("Tensor is not GPU-resident. Call .Gpu() or .To(device) first.");
+
+    // The buffer a release took from this tensor, for an op that release waits for.
+    private Engines.DirectGpu.IGpuBuffer? RetiredBuffer => Engines.DirectGpu.BufferRetirement.BufferForRunningOp(
+        CoversWholeVector ? _data._deviceState : (Engines.DirectGpu.IDeviceBufferHolder)this);
 
     /// <summary>
     /// Issue #336: returns the GPU buffer backing this tensor, or null
@@ -2074,6 +2099,13 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     /// </summary>
     internal void MarkModified(Engines.Gpu.GpuSyncPoint? syncPoint)
     {
+        // The op wrote into a buffer a release took from this tensor meanwhile: bound again, it keeps the newest values,
+        // and the release leaves it alone.
+        if (_data._deviceState is { Buffer: null } released && CoversWholeVector && RetiredBuffer is { } written)
+        {
+            released.Buffer = written;
+            released.Backend = Engines.DirectGpu.GpuOpGate.CurrentOpBackend;
+        }
         IncrementVersion();
         IsDirty = true;
         var previous = _lastWriteSync;

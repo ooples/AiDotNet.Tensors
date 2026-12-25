@@ -1713,6 +1713,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         return WaitForPeerOps(left > TimeSpan.Zero ? left : TimeSpan.Zero);
     }
 
+    /// <summary>Whether this engine's release frees the device too; false when it runs on a shared one.</summary>
+    internal bool OwnsDevice => _ownsDirectGpu;
+
     /// <summary>The device this engine runs on, unwrapped, also once the engine is closed.</summary>
     internal IDirectGpuBackend? Device => _directGpu?.Backend is { } own ? CrossBackendTensors.Unwrap(own) : null;
 
@@ -6233,7 +6236,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         dest._gpuBackend = backend;
         dest._gpuBufferVersion = dest.GpuCacheVersion;
         // Once per binding: a step that aliases the same buffer again records nothing.
-        if (newlyBorrowed) dest.NoteBorrowedBuffer(LenderId, planInternal: true);
+        if (newlyBorrowed) dest.NoteBorrowedBuffer(LenderId, CurrentScratchPool);
 
         // Host reads of dest (the loss scalar, a debug checksum, a host op) download from the borrowed buffer.
         var hostKey = destArr ?? (object)destVector;

@@ -5445,6 +5445,13 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
     /// int32 / int64: their own materializer decodes them (it ran as the pending download), and reading the words as
     /// floats would overwrite the decoded integers with numeric conversions of their bit patterns.
     /// </summary>
+    private protected override void BringBoundBufferHome()
+    {
+        if (GetBackingArrayForCacheLookupUnsafe() is { } array) Helpers.HostSync.TryMaterialize(array);
+        Helpers.HostSync.TryMaterialize(DataVector);
+        DownloadBoundBufferIntoHost();
+    }
+
     private void DownloadBoundBufferIntoHost()
     {
         if (_gpuBuffer is not { } buffer || _gpuBackend is not { } backend) return;
