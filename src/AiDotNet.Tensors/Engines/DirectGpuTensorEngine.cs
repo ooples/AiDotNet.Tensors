@@ -17968,7 +17968,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (tensor is Tensor<double> unregisteredDoubles) DropResident(unregisteredDoubles);
         DropIntegerResident(tensor);
 
-        var dataVector = tensor.DataVector;
+        var dataVector = StoredValues(tensor);
         _pendingPersistentRoles.Remove(dataVector);
         if (Helpers.HostSync.IsPending(dataVector))
             Helpers.HostSync.TryMaterialize(dataVector);
@@ -18027,6 +18027,13 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     }
 
     /// <summary>
+    /// The storage of <paramref name="tensor"/> as it is now, for cache upkeep. <see cref="TensorBase{T}.DataVector"/>
+    /// runs a recorded in-place write that is still pending; dropping a cached copy while a step is recorded (a BatchNorm
+    /// layer does so after every running-statistic update) then ran the update once more than the compiled step does.
+    /// </summary>
+    private static Vector<T> StoredValues<T>(Tensor<T> tensor) => (Vector<T>)tensor.GraphVectorIdentity;
+
+    /// <summary>
     /// Invalidates a persistent tensor's GPU buffer, triggering re-upload of its
     /// data to GPU memory. Call this after modifying the tensor's data on CPU.
     /// </summary>
@@ -18060,7 +18067,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
             // Materialize deferred input while the old buffer is still live. Cache
             // maintenance must never detach a COW alias just to read its value.
-            T[] hostData = ReadOnlyKernelArray.OfExact(tensor.ReadRealized());
+            var current = tensor.LazySource is Compilation.ILazyNode { IsRealized: false }
+                ? new Tensor<T>(tensor.Shape._dims, StoredValues(tensor))
+                : tensor;
+            T[] hostData = ReadOnlyKernelArray.OfExact(current.ReadRealized());
             if (IsDeviceOptimizerWeightLocked(key))
             {
                 if (backend is IGpuGraphCapture heldCapture && heldCapture.IsStreamCapturing())

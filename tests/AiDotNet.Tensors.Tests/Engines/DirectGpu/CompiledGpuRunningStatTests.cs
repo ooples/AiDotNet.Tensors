@@ -155,4 +155,70 @@ public class CompiledGpuRunningStatTests
                     $"[{i}]: cpu {expected[i]}, gpu {actual[i]} (readBetweenSteps={readBetweenSteps}, relu={relu})");
         }
     }
+
+    /// <summary>
+    /// A BatchNorm layer invalidates its running statistic right after updating it. While the step is recorded that must
+    /// not run the recorded update: the plan's first step runs it, and the statistic took one update too many.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, true)]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    public void InvalidatingARecordedRunningStatistic_DoesNotRunItsUpdate(bool registered, bool unregister, bool doubles)
+    {
+        DirectGpuTensorEngine gpu;
+        try { gpu = new DirectGpuTensorEngine(); }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or DllNotFoundException)
+        {
+            Skip.If(true, "No GPU engine: " + ex.GetType().Name);
+            return;
+        }
+        using (gpu)
+        {
+            Skip.IfNot(gpu.IsGpuAvailable, "No GPU device.");
+            if (doubles) UpdateOncePerStep<double>(gpu, registered, unregister);
+            else UpdateOncePerStep<float>(gpu, registered, unregister);
+        }
+    }
+
+    private static void UpdateOncePerStep<T>(DirectGpuTensorEngine engine, bool registered, bool unregister)
+    {
+        var ops = AiDotNet.Tensors.Helpers.MathHelper.GetNumericOperations<T>();
+        T D(double value) => ops.FromDouble(value);
+        var x = new Tensor<T>(new[] { D(1), D(2), D(3), D(4) }, new[] { 2, 2 });
+        var w = new Tensor<T>(new[] { D(1), D(0), D(0), D(1) }, new[] { 2, 2 });
+        var running = new Tensor<T>(new[] { D(10), D(20) }, new[] { 1, 2 });
+        if (registered) engine.RegisterPersistentTensor(running, PersistentTensorRole.NormalizationParams);
+        // Eager use first: the statistic is on the device when the step is recorded, as after a warm-up forward.
+        RunningStatistics.UpdateInPlace(engine, running, new Tensor<T>(new[] { D(2), D(3) }, new[] { 1, 2 }), D(.5), D(.5));
+
+        ICompiledTrainingPlan<T> plan;
+        using (var scope = GraphMode.EnableTraining(new[] { x }))
+        {
+            var y = engine.TensorMatMul(x, w);
+            RunningStatistics.UpdateInPlace(engine, running, engine.ReduceMean(y, new[] { 0 }, true), D(.5), D(.5));
+            if (unregister) engine.UnregisterPersistentTensor(running);
+            else engine.InvalidatePersistentTensor(running);
+            engine.ReduceSum(engine.TensorMultiply(y, y), null);
+            plan = scope.CompileTraining(new[] { w });
+        }
+        using (plan)
+        {
+            plan.ConfigureOptimizer(OptimizerType.SGD, learningRate: 0f);
+            double first = 6, second = 11.5;   // (10 + 2) / 2 and (20 + 3) / 2; the batch means are 2 and 3
+            for (int step = 0; step < 4; step++)
+            {
+                plan.Step();
+                first = (first + 2) / 2;
+                second = (second + 3) / 2;
+                Assert.Equal(first, ops.ToDouble(running[0, 0]), 5);
+                Assert.Equal(second, ops.ToDouble(running[0, 1]), 5);
+            }
+        }
+    }
 }
