@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Compilation;
@@ -177,6 +178,29 @@ public class SharedDeviceMemoryOwnershipTests
         finally
         {
             backend.DestroyCapturedGraph(graph);
+        }
+    }
+
+    // The backend can serve many models in turn: staging kept per destination for its whole life grew with each one.
+    [SkippableFact]
+    public void ReleasingADestinationFreesItsStagingAndLaterUploadsStillArrive()
+    {
+        using var backend = OpenDevice();
+        var overlapped = (IOverlappedUploadBackend)backend;
+        var account = ((IDeviceMemoryAccounted)backend).MemoryAccount;
+        const int n = 4096;
+        using var destination = backend.AllocateBuffer(new float[n]);
+        long before = account.AllocatedBytes;
+        for (int round = 1; round <= 3; round++)
+        {
+            var data = Enumerable.Range(0, n).Select(i => (float)(round * 10000 + i)).ToArray();
+            Assert.True(overlapped.TryUploadOverlapped(data, destination));
+            Assert.True(overlapped.TryUploadOverlapped(data, destination));
+            Assert.True(account.AllocatedBytes > before);
+            overlapped.ReleaseOverlappedUploads(destination.Handle);
+            Assert.Equal(before, account.AllocatedBytes);
+            Assert.Equal(0, backend.OverlappedUploadTargetsForTests);
+            Assert.Equal(data, backend.DownloadBuffer(destination));
         }
     }
 }

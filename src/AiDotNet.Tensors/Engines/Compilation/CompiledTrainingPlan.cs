@@ -755,7 +755,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         if (_engine.TryGet<Engines.DirectGpuTensorEngine>(out var engine)
             && engine.GetBackend() is Engines.DirectGpu.IGpuGraphCapture { ContextIsLive: true })
         {
-            foreach (var output in _retainedOutputs.Append(_lossOutput))
+            foreach (var output in _retainedOutputs.Concat(new[] { _lossOutput }))
             {
                 if (output?._gpuBuffer is null || ReleasedByCaller(output)) continue;
                 try

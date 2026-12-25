@@ -95,28 +95,4 @@ public class CudaOverlappedUploadTests
             foreach (var s in snapshots) s.Dispose();
         }
     }
-
-    // The backend can serve many models in turn: staging kept per destination for its whole life grew with each one.
-    [SkippableFact]
-    public void ReleasingADestinationFreesItsStagingAndLaterUploadsStillArrive()
-    {
-        using var backend = new CudaBackend();
-        Skip.IfNot(backend.IsAvailable, "CUDA is not available.");
-        var overlapped = (IOverlappedUploadBackend)backend;
-        var account = ((AiDotNet.Tensors.Engines.DevicePrimitives.IDeviceMemoryAccounted)backend).MemoryAccount;
-        const int n = 4096;
-        using var destination = backend.AllocateBuffer(new float[n]);
-        long before = account.AllocatedBytes;
-        for (int round = 1; round <= 3; round++)
-        {
-            var data = Enumerable.Range(0, n).Select(i => (float)(round * 10000 + i)).ToArray();
-            Assert.True(overlapped.TryUploadOverlapped(data, destination));
-            Assert.True(overlapped.TryUploadOverlapped(data, destination));
-            Assert.True(account.AllocatedBytes > before);
-            overlapped.ReleaseOverlappedUploads(destination.Handle);
-            Assert.Equal(before, account.AllocatedBytes);
-            Assert.Equal(0, backend.OverlappedUploadTargetsForTests);
-            Assert.Equal(data, backend.DownloadBuffer(destination));
-        }
-    }
 }
