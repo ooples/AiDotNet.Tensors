@@ -200,6 +200,38 @@ public sealed class ModelGpuMemoryTests
     }
 
     [Fact]
+    public void UnreachableResultsAreCollectedBeforeAModelRequestIsRefused()
+    {
+        using var backend = new LeaseBackend();
+        var memory = ModelGpuMemory.Create(backend, .5)!;
+        Abandon(memory, backend.Account);
+        using var next = memory.Allocate(16, backend.Account, static account => new LeaseBuffer(account, 4));
+        Assert.Equal(16L, memory.AllocatedBytes);
+        // Memory that is still referenced is never reclaimed.
+        Assert.Throws<OutOfMemoryException>(() =>
+            memory.Allocate(4, backend.Account, static account => new LeaseBuffer(account, 1)));
+        Assert.Equal(16L, memory.AllocatedBytes);
+    }
+
+    [Fact]
+    public void UnreachableTensorsAreCollectedBeforeAContextRequestIsRefused()
+    {
+        using var backend = MockDirectGpuBackend.Create(new MockBackendState { GlobalMemoryBytes = 32 });
+        using var context = GpuExecutionContext.Begin(backend, Options(.5));
+        AbandonTensor(context);
+        using var next = context.Empty<float>(new[] { 4 });
+        Assert.Throws<OutOfMemoryException>(() => context.Empty<float>(new[] { 1 }));
+        Assert.Equal(16L, context.GetMemoryStats().TotalAllocatedBytes);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static void Abandon(ModelGpuMemory memory, DeviceMemoryAccount account)
+        => memory.Allocate(16, account, static acc => new LeaseBuffer(acc, 4));
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static void AbandonTensor(GpuExecutionContext context) => context.Empty<float>(new[] { 4 });
+
+    [Fact]
     public void UnknownCapacityDoesNotInventALimitAndStillHonorsZero()
     {
         using var backend = MockDirectGpuBackend.Create(new MockBackendState { GlobalMemoryBytes = 0 });
@@ -255,5 +287,6 @@ public sealed class ModelGpuMemoryTests
         public void MarkRented(int size) => _memory.OnRented();
         public void Release() => Dispose();
         public void Dispose() => _memory.OnFreed();
+        ~LeaseBuffer() => _memory.OnFreed();
     }
 }

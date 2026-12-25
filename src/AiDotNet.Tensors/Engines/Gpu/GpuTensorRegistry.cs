@@ -94,6 +94,19 @@ public sealed class GpuTensorRegistry : IDisposable
     // is queued, and account for concurrent callers until their allocations are committed.
     internal void Reserve(long bytes)
     {
+        // A tensor nothing references stays registered until a collection clears it: collect before refusing.
+        bool collect;
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            collect = _hasLimit && _tensors.Count > 0 && bytes <= MaxMemoryBytes && !Fits(bytes);
+            if (collect)
+            {
+                PruneReleased();
+                collect = !Fits(bytes);
+            }
+        }
+        if (collect) DeviceMemoryReclaim.CollectUnreachable();
         lock (_gate)
         {
             ThrowIfDisposed();
@@ -101,6 +114,8 @@ public sealed class GpuTensorRegistry : IDisposable
             _reservedBytes = checked(_reservedBytes + bytes);
         }
     }
+
+    private bool Fits(long bytes) => bytes <= MaxMemoryBytes - _totalAllocatedBytes - _reservedBytes;
 
     internal void CancelReservation(long bytes)
     {

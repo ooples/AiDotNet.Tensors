@@ -13,6 +13,8 @@ using Xunit;
 
 namespace AiDotNet.Tensors.Tests.Engines.Gpu;
 
+// Compares the process-wide current engine before and after, which other tests replace.
+[Collection("AiDotNetEngineCurrentState")]
 public class ModelExecutionOptionsTests
 {
     // Only the managed dispatch policy is under test. No native GPU discovery, storage or kernels.

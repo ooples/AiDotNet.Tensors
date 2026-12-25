@@ -73,7 +73,20 @@ internal sealed class ModelGpuMemory
     {
         var memory = GpuOpGate.CurrentModelMemory;
         if (memory is null || ReferenceEquals(t_issuing, memory) || bytes <= 0) return;
+        memory.ReclaimIfShort(bytes);
         lock (memory._gate) memory.CheckAvailable(bytes, memory._reserved);
+    }
+
+    // A result nothing references keeps its charge until its buffer's finalizer runs, and the GC cannot see device
+    // memory. Collect before refusing, as the allocators do on a driver out-of-memory. Not under _gate: those
+    // finalizers take it to return their charges.
+    private void ReclaimIfShort(long bytes)
+    {
+        lock (_gate)
+        {
+            if (bytes <= _budget - _allocated - _reserved || _allocated == 0 || bytes > _budget) return;
+        }
+        DeviceMemoryReclaim.CollectUnreachable();
     }
 
     private void CheckAvailable(long requested, long reserved)
@@ -147,6 +160,7 @@ internal sealed class ModelGpuMemory
         internal Charge(ModelGpuMemory owner, long bytes)
         {
             _owner = owner;
+            owner.ReclaimIfShort(bytes);
             lock (owner._gate)
             {
                 owner.CheckAvailable(bytes, owner._reserved);
