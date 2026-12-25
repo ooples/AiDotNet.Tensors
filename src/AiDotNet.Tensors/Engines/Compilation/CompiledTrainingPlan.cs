@@ -773,11 +773,12 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         var engine = _engine.As<Engines.DirectGpuTensorEngine>();
         var bound = _ownedLeafBuffers.Keys.Where(leaf => IsOwnedLeafBinding(leaf) && leaf._gpuBuffer!.Handle != IntPtr.Zero).ToList();
         // The host holds an input's value, unless a device copy rewrote it since: a download a view armed is not newer.
-        foreach (var leaf in bound.Where(leaf => engine?.ResidentInputHoldsDeviceWrite(leaf) != true))
-            if (leaf.GetBackingArrayForCacheLookupUnsafe() is { } array) Helpers.HostSync.Remove(array);
+        foreach (var array in bound.Where(leaf => engine?.ResidentInputHoldsDeviceWrite(leaf) != true)
+                     .Select(leaf => leaf.GetBackingArrayForCacheLookupUnsafe()).OfType<T[]>())
+            Helpers.HostSync.Remove(array);
         buffers = bound.Select(leaf => leaf._gpuBuffer!).ToList();
-        foreach (var retired in _retiredLeafBuffers)
-            if (retired.TryGetTarget(out var buffer) && buffer.Handle != IntPtr.Zero) buffers.Add(buffer);
+        buffers.AddRange(_retiredLeafBuffers.Select(retired => retired.TryGetTarget(out var buffer) ? buffer : null)
+            .OfType<Engines.DirectGpu.IGpuBuffer>().Where(buffer => buffer.Handle != IntPtr.Zero));
         _retiredLeafBuffers.Clear();
         _ownedLeafBuffers.Clear();
         return bound;
@@ -802,7 +803,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         var pooled = new HashSet<Engines.DirectGpu.IGpuBuffer>(PooledGradientBuffers, ReferenceEqualityComparer<Engines.DirectGpu.IGpuBuffer>.Instance);
         bool IsOwn(Tensor<T> gradient) => gradient._gpuBuffer is { } buffer && _gradientsHandedOff?.Contains(gradient) != true
             && IsOwnGradientBuffer(buffer) && !pooled.Contains(buffer);
-        var own = _preAllocatedGrads.Concat(_gradients).Append(_lossGradSeed).Where(gradient => gradient is not null && IsOwn(gradient)).ToArray();
+        var own = _preAllocatedGrads.Concat(_gradients).Concat(new[] { _lossGradSeed }).Where(gradient => gradient is not null && IsOwn(gradient)).ToArray();
         _ownGradientBuffers.AddRange(own.Select(gradient => gradient._gpuBuffer!).Distinct(ReferenceEqualityComparer<Engines.DirectGpu.IGpuBuffer>.Instance));
         foreach (var buffer in _ownGradientBuffers) StepScratchPool.MarkPooled(buffer);
         foreach (var gradient in own.Where(gradient => !kept.Contains(gradient)
@@ -2312,9 +2313,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     {
         var results = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
         bool dropped = Volatile.Read(ref _gradientAccess) == GradientsDropped;
-        if (!dropped)
-            foreach (var gradient in _gradients)
-                if (gradient is not null) results.Add(gradient);
+        if (!dropped) results.UnionWith(_gradients.Where(gradient => gradient is not null));
         var live = _liveGradientMap;
         if (live is not null && !dropped)
             foreach (var parameter in _parameters)
@@ -5080,22 +5079,25 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                         // moved when the capture opens, leaving those tables on the lent address (a scaled step then
                         // never captured: its scaler covered other gradient buffers).
                         using var _loans = (cb as Engines.DirectGpu.IIdleLoanCaptureGuard)?.SuspendLoansForCapture();
-                        if (FailNextCaptureForTesting)
-                        {
-                            FailNextCaptureForTesting = false;
-                            RunGpuStepBodyForCapture(cb);   // the pre-pass runs, as it does before a real failure
-                            throw new InvalidOperationException("capture failure forced for testing");
-                        }
                         // No buffer this capture reads may be a loan of idle step memory when the step I/O's tables
                         // read device addresses below: the capture would move it only after they were written.
                         if (gte.GetBackend() is Engines.DirectGpu.IIdleDeviceMemoryLender lender) lender.MoveLiveLoans();
                         if (_graphHasEmbedding) gte.EmbeddingIndexExternallyManaged = false;
                         RefreshGraphInputInPlace(cb);
                         // The pre-pass executes the step; the graph launch below executes it again. Recomputed outputs
-                        // do not mind, in-place state does: put it back so this step updates it once.
+                        // do not mind, in-place state does: put it back so this step updates it once. Also when the
+                        // pre-pass throws: the eager step that replaces the capture updates it too.
                         var inPlaceState = SnapshotInPlaceState();
-                        RunGpuStepBodyForCapture(cb);
-                        RestoreInPlaceState(inPlaceState);
+                        try
+                        {
+                            RunGpuStepBodyForCapture(cb);
+                            if (FailNextCaptureForTesting)
+                            {
+                                FailNextCaptureForTesting = false;
+                                throw new InvalidOperationException("capture failure forced for testing");
+                            }
+                        }
+                        finally { RestoreInPlaceState(inPlaceState); }
                         if (_graphHasEmbedding) gte.EmbeddingIndexExternallyManaged = true;
                         PrepareLossScalingForCapture();
                         _stepIo = TryCreateStepIo(cb);
