@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.157.1](https://github.com/ooples/AiDotNet.Tensors/compare/v0.157.0...v0.157.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **telemetry:** wait for queued GPU profile writes during flush ([#1997](https://github.com/ooples/AiDotNet.Tensors/issues/1997)) ([b28a350](https://github.com/ooples/AiDotNet.Tensors/commit/b28a3501ef95406c938b252406a83fc7f84b7ed4))
+
+
+### Performance
+
+* **cpu:** zero-alloc hot paths, SIMD kernels & zero-LINQ passes across Waves 67-79 ([#2000](https://github.com/ooples/AiDotNet.Tensors/issues/2000)) ([1e2d72e](https://github.com/ooples/AiDotNet.Tensors/commit/1e2d72e57ac77ac454aebea53fe147844ff60bf4))
+
 ## [0.157.0](https://github.com/ooples/AiDotNet.Tensors/compare/v0.156.0...v0.157.0) (2026-12-24)
 
 
