@@ -221,4 +221,52 @@ public class CompiledGpuRunningStatTests
             }
         }
     }
+
+    /// <summary>
+    /// A graph capture that fails after its pre-pass runs the step again eagerly: the pre-pass's update of the running
+    /// statistic must not count.
+    /// </summary>
+    [SkippableFact]
+    public void FailedCapture_UpdatesTheRunningStatisticOnce()
+    {
+        DirectGpuTensorEngine engine;
+        try { engine = new DirectGpuTensorEngine(); }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or DllNotFoundException)
+        {
+            Skip.If(true, "No GPU engine: " + ex.GetType().Name);
+            return;
+        }
+        using (engine)
+        {
+            Skip.IfNot(engine.IsGpuAvailable && engine.GetBackend() is AiDotNet.Tensors.Engines.DirectGpu.IGpuGraphCapture { SupportsGraphCapture: true },
+                "No graph capture.");
+            var x = new Tensor<float>(new[] { 1f, 2f, 3f, 4f }, new[] { 2, 2 });
+            var w = new Tensor<float>(new[] { 1f, 0f, 0f, 1f }, new[] { 2, 2 });
+            var running = new Tensor<float>(new[] { 10f, 20f }, new[] { 1, 2 });
+            ICompiledTrainingPlan<float> plan;
+            using (var scope = GraphMode.EnableTraining(new[] { x }))
+            {
+                var y = engine.TensorMatMul(x, w);
+                RunningStatistics.UpdateInPlace(engine, running, engine.ReduceMean(y, new[] { 0 }, true), .5f, .5f);
+                engine.ReduceSum(engine.TensorMultiply(y, y), null);
+                plan = scope.CompileTraining(new[] { w });
+            }
+            using (plan)
+            {
+                var compiled = (CompiledTrainingPlan<float>)plan;
+                compiled.FailNextCaptureForTesting = true;
+                plan.ConfigureOptimizer(OptimizerType.SGD, learningRate: 0f);
+                double first = 10, second = 20;
+                for (int step = 0; step < 8; step++)
+                {
+                    plan.Step();
+                    first = (first + 2) / 2;
+                    second = (second + 3) / 2;
+                    Assert.Equal(first, running[0, 0], 4);
+                    Assert.Equal(second, running[0, 1], 4);
+                }
+                Assert.False(compiled.FailNextCaptureForTesting);   // a capture was tried, and failed
+            }
+        }
+    }
 }

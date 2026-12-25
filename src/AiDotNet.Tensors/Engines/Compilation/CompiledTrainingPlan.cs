@@ -5096,22 +5096,25 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                         // moved when the capture opens, leaving those tables on the lent address (a scaled step then
                         // never captured: its scaler covered other gradient buffers).
                         using var _loans = (cb as Engines.DirectGpu.IIdleLoanCaptureGuard)?.SuspendLoansForCapture();
-                        if (FailNextCaptureForTesting)
-                        {
-                            FailNextCaptureForTesting = false;
-                            RunGpuStepBodyForCapture(cb);   // the pre-pass runs, as it does before a real failure
-                            throw new InvalidOperationException("capture failure forced for testing");
-                        }
                         // No buffer this capture reads may be a loan of idle step memory when the step I/O's tables
                         // read device addresses below: the capture would move it only after they were written.
                         if (gte.GetBackend() is Engines.DirectGpu.IIdleDeviceMemoryLender lender) lender.MoveLiveLoans();
                         if (_graphHasEmbedding) gte.EmbeddingIndexExternallyManaged = false;
                         RefreshGraphInputInPlace(cb);
                         // The pre-pass executes the step; the graph launch below executes it again. Recomputed outputs
-                        // do not mind, in-place state does: put it back so this step updates it once.
+                        // do not mind, in-place state does: put it back so this step updates it once. Also when the
+                        // pre-pass throws: the eager step that replaces the capture updates it too.
                         var inPlaceState = SnapshotInPlaceState();
-                        RunGpuStepBodyForCapture(cb);
-                        RestoreInPlaceState(inPlaceState);
+                        try
+                        {
+                            RunGpuStepBodyForCapture(cb);
+                            if (FailNextCaptureForTesting)
+                            {
+                                FailNextCaptureForTesting = false;
+                                throw new InvalidOperationException("capture failure forced for testing");
+                            }
+                        }
+                        finally { RestoreInPlaceState(inPlaceState); }
                         if (_graphHasEmbedding) gte.EmbeddingIndexExternallyManaged = true;
                         PrepareLossScalingForCapture();
                         _stepIo = TryCreateStepIo(cb);
