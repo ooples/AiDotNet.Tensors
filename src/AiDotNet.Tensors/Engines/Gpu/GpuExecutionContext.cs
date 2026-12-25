@@ -8,6 +8,10 @@ namespace AiDotNet.Tensors.Engines.Gpu;
 /// Provides a facade for GPU-resident tensor management with auto-detection.
 /// </summary>
 /// <remarks>
+/// <para>Uploads, empty tensors and zero-filled tensors reserve their device storage before
+/// allocation. Exceeding the context's configured memory allowance throws
+/// <see cref="OutOfMemoryException"/> without dropping live data. A backend that does not
+/// report capacity uses best-effort accounting unless the configured fraction is zero.</para>
 /// <para><b>Usage Pattern:</b></para>
 /// <code>
 /// // Create context for GPU-resident execution
@@ -31,12 +35,22 @@ public sealed class GpuExecutionContext : IDisposable
     private readonly IAsyncGpuBackend? _asyncBackend;
     private readonly IDirectGpuBackend _backend;
     private readonly GpuExecutionContext? _parent;
-    private bool _disposed;
+    private readonly DirectGpuTensorEngine? _owner;
+    private int _disposed;
 
     /// <summary>
     /// Gets the current execution context for this thread, if any.
     /// </summary>
-    public static GpuExecutionContext? Current => _current;
+    public static GpuExecutionContext? Current
+    {
+        get
+        {
+            // A scope can be closed on another thread or before one of its children.
+            while (_current is { } context && Volatile.Read(ref context._disposed) != 0)
+                _current = context._parent;
+            return _current;
+        }
+    }
 
     /// <summary>
     /// Gets the GPU backend associated with this context.
@@ -83,11 +97,12 @@ public sealed class GpuExecutionContext : IDisposable
     /// </summary>
     /// <param name="backend">The GPU backend to use.</param>
     /// <param name="options">Execution options.</param>
-    private GpuExecutionContext(IDirectGpuBackend backend, GpuExecutionOptions? options)
+    private GpuExecutionContext(IDirectGpuBackend backend, GpuExecutionOptions? options, DirectGpuTensorEngine? owner = null)
     {
+        _owner = owner;
         _backend = backend ?? throw new ArgumentNullException(nameof(backend));
         Options = options ?? GpuExecutionOptions.FromEnvironment();
-        _parent = _current;
+        _parent = Current;
 
         // Try to get async backend
         _asyncBackend = backend as IAsyncGpuBackend;
@@ -118,6 +133,15 @@ public sealed class GpuExecutionContext : IDisposable
         return new GpuExecutionContext(backend, options);
     }
 
+    internal static GpuExecutionContext BeginForEngine(DirectGpuTensorEngine owner, IDirectGpuBackend backend,
+        GpuExecutionOptions options) => new GpuExecutionContext(backend, options, owner);
+
+    // Even when two dispatchers borrow the same physical device, the owning dispatcher's context
+    // is private. Explicit backend-only contexts remain usable through their original backend.
+    internal bool IsFor(DirectGpuTensorEngine engine, IDirectGpuBackend backend)
+        => _owner is not null ? ReferenceEquals(_owner, engine)
+            : ReferenceEquals(CrossBackendTensors.Unwrap(_backend), CrossBackendTensors.Unwrap(backend));
+
     /// <summary>
     /// Determines whether GPU should be used for an operation of the given size.
     /// </summary>
@@ -125,6 +149,7 @@ public sealed class GpuExecutionContext : IDisposable
     /// <returns>True if GPU should be used.</returns>
     public bool ShouldUseGpu(int elementCount)
     {
+        ThrowIfDisposed();
         if (Options.ForceCpu)
         {
             return false;
@@ -148,12 +173,11 @@ public sealed class GpuExecutionContext : IDisposable
     public Tensor<T> Upload<T>(Tensor<T> tensor, GpuTensorRole role = GpuTensorRole.General)
     {
         ThrowIfDisposed();
+        if (tensor is null) throw new ArgumentNullException(nameof(tensor));
+        if (tensor.IsDisposed) throw new ObjectDisposedException(nameof(tensor));
         DirectGpuTensorEngine.ThrowIfDoubleHasNoCpuVersion<T>(nameof(Upload));
         var floatData = DirectGpu.DirectGpuEngine.ToFloatArray(tensor.GetDataArray());
-        var buffer = _backend.AllocateBuffer(floatData);
-        Registry.RegisterBuffer(buffer, role);
-        var gpuTensor = Tensor<T>.FromGpuBuffer(_backend, buffer, tensor._shape, role);
-        return gpuTensor;
+        return Allocate<T>(tensor._shape, role, floatData, zero: false);
     }
 
     /// <summary>
@@ -162,12 +186,10 @@ public sealed class GpuExecutionContext : IDisposable
     public Tensor<T> Upload<T>(T[] data, int[] shape, GpuTensorRole role = GpuTensorRole.General)
     {
         ThrowIfDisposed();
+        if (data is null) throw new ArgumentNullException(nameof(data));
         DirectGpuTensorEngine.ThrowIfDoubleHasNoCpuVersion<T>(nameof(Upload));
         var floatData = DirectGpu.DirectGpuEngine.ToFloatArray(data);
-        var buffer = _backend.AllocateBuffer(floatData);
-        Registry.RegisterBuffer(buffer, role);
-        var gpuTensor = Tensor<T>.FromGpuBuffer(_backend, buffer, shape, role);
-        return gpuTensor;
+        return Allocate<T>(shape, role, floatData, zero: false);
     }
 
     /// <summary>
@@ -176,11 +198,7 @@ public sealed class GpuExecutionContext : IDisposable
     public Tensor<T> Empty<T>(int[] shape, GpuTensorRole role = GpuTensorRole.Intermediate)
     {
         ThrowIfDisposed();
-        int size = 1;
-        foreach (var d in shape) size *= d;
-        var buffer = _backend.AllocateBuffer(size);
-        Registry.RegisterBuffer(buffer, role);
-        return Tensor<T>.FromGpuBuffer(_backend, buffer, shape, role);
+        return Allocate<T>(shape, role, null, zero: false);
     }
 
     /// <summary>
@@ -189,11 +207,49 @@ public sealed class GpuExecutionContext : IDisposable
     public Tensor<T> Zeros<T>(int[] shape, GpuTensorRole role = GpuTensorRole.Intermediate)
     {
         ThrowIfDisposed();
+        return Allocate<T>(shape, role, null, zero: true);
+    }
+
+    private Tensor<T> Allocate<T>(int[] shape, GpuTensorRole role, float[]? data, bool zero)
+    {
+        if (shape is null) throw new ArgumentNullException(nameof(shape));
         int size = 1;
-        foreach (var d in shape) size *= d;
-        var buffer = _backend.AllocateBuffer(new float[size]);
-        Registry.RegisterBuffer(buffer, role);
-        return Tensor<T>.FromGpuBuffer(_backend, buffer, shape, role);
+        foreach (int dimension in shape)
+        {
+            if (dimension < 0 || (dimension != 0 && size > int.MaxValue / dimension))
+                throw new ArgumentOutOfRangeException(nameof(shape), "Invalid or overflowing GPU tensor shape.");
+            size *= dimension;
+        }
+        if (data is not null && data.Length != size)
+            throw new ArgumentException("The data length must equal the shape's element count.", nameof(shape));
+
+        IGpuBuffer? buffer = null;
+        Tensor<T>? tensor = null;
+        using var engineOp = _owner?.EnterGpuOp();
+        if (engineOp is { Held: false }) throw new ObjectDisposedException(nameof(DirectGpuTensorEngine));
+        // All four context allocation methods request float storage, independent of the host type.
+        long requested = (long)size * sizeof(float);
+        Registry.Reserve(requested);
+        try
+        {
+            if (zero) data = new float[size];
+            buffer = data is null ? _backend.AllocateBuffer(size) : _backend.AllocateBuffer(data);
+            tensor = Tensor<T>.FromGpuBuffer(_backend, buffer, shape, role);
+            ThrowIfDisposed();
+            Registry.TrackAllocation(tensor, buffer, role, requested);
+            return tensor;
+        }
+        catch
+        {
+            // Once wrapped, the tensor storage is the only owner, including for scoped buffers.
+            try
+            {
+                if (tensor is null) buffer?.Dispose();
+                else tensor.Dispose();
+            }
+            finally { Registry.CancelReservation(requested); }
+            throw;
+        }
     }
 
     /// <summary>
@@ -202,7 +258,11 @@ public sealed class GpuExecutionContext : IDisposable
     public void Synchronize()
     {
         ThrowIfDisposed();
+        SynchronizeCore();
+    }
 
+    private void SynchronizeCore()
+    {
         if (StreamPool != null)
         {
             StreamPool.SynchronizeAll();
@@ -219,15 +279,8 @@ public sealed class GpuExecutionContext : IDisposable
     /// <returns>Memory statistics.</returns>
     public GpuMemoryStats GetMemoryStats()
     {
-        return new GpuMemoryStats
-        {
-            TotalAllocatedBytes = Registry.TotalAllocatedBytes,
-            MaxMemoryBytes = Registry.MaxMemoryBytes,
-            TensorCount = Registry.TensorCount,
-            MemoryUsage = Registry.MemoryUsage,
-            IsUnderPressure = Registry.IsUnderMemoryPressure,
-            TensorsByRole = Registry.GetStatistics()
-        };
+        ThrowIfDisposed();
+        return Registry.Snapshot();
     }
 
     private GpuExecutionMode DetermineExecutionMode()
@@ -258,7 +311,7 @@ public sealed class GpuExecutionContext : IDisposable
 
     private void ThrowIfDisposed()
     {
-        if (_disposed)
+        if (Volatile.Read(ref _disposed) != 0)
         {
             throw new ObjectDisposedException(nameof(GpuExecutionContext));
         }
@@ -267,17 +320,12 @@ public sealed class GpuExecutionContext : IDisposable
     /// <inheritdoc/>
     public void Dispose()
     {
-        if (_disposed)
-        {
-            return;
-        }
-
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
         // Synchronize before disposing
         try
         {
-            Synchronize();
+            SynchronizeCore();
         }
         catch
         {
@@ -285,11 +333,12 @@ public sealed class GpuExecutionContext : IDisposable
         }
 
         // Dispose managed resources
-        StreamPool?.Dispose();
-        Registry.Dispose();
-
-        // Restore parent context
-        _current = _parent;
+        try { StreamPool?.Dispose(); }
+        finally
+        {
+            Registry.Dispose();
+            if (ReferenceEquals(_current, this)) _current = _parent;
+        }
     }
 }
 

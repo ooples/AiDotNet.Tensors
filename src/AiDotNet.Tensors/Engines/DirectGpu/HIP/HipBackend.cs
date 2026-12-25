@@ -1599,7 +1599,8 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
         }
 
         int rounded = _bufferPool.RoundUpToBucketCapacity(requestedSize);
-        if (rounded <= requestedSize)
+        if (rounded <= requestedSize ||
+            !ModelGpuMemory.CanPadRequest((long)(rounded - requestedSize) * elementSizeBytes))
         {
             return requestedSize;
         }
@@ -1615,6 +1616,11 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
 
     public unsafe IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data)
     {
+        if (ModelGpuMemory.For(this) is { } modelMemory)
+        {
+            using var admission = modelMemory.Begin(BufferAllocationDiagnostics.Primitive32Bytes(data));
+            return admission.Complete(AllocateBuffer(data));
+        }
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
         {
             using var request = BufferAllocationDiagnostics.Begin("HIP", BufferAllocationDiagnostics.Primitive32Bytes(data));
@@ -1744,6 +1750,9 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
 
     public IGpuBuffer AllocateBuffer(int size)
     {
+        if (ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)size * sizeof(float), (this, size),
+                static state => state.Item1.AllocateBuffer(state.Item2));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             return BufferAllocationDiagnostics.Observe("HIP", (long)size * sizeof(float), (this, size),
                 static state => state.Item1.AllocateBuffer(state.Item2));
@@ -1796,6 +1805,9 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
     /// </summary>
     public IGpuBuffer AllocateBufferUninitialized(int size)
     {
+        if (ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)size * sizeof(float), (this, size),
+                static state => state.Item1.AllocateBufferUninitialized(state.Item2));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             return BufferAllocationDiagnostics.Observe("HIP", (long)size * sizeof(float), (this, size),
                 static state => state.Item1.AllocateBufferUninitialized(state.Item2));
@@ -3877,6 +3889,9 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
 
     public IGpuBuffer AllocateByteBuffer(int size)
     {
+        if (ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)size * sizeof(byte), (this, size),
+                static state => state.Item1.AllocateByteBuffer(state.Item2));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             return BufferAllocationDiagnostics.Observe("HIP", (long)size * sizeof(byte), (this, size),
                 static state => state.Item1.AllocateByteBuffer(state.Item2));
@@ -6146,6 +6161,9 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
 
     private unsafe IGpuBuffer AllocateIntBufferCore(int[] data)
     {
+        if (data is not null && ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)data.Length * sizeof(float), (this, data),
+                static state => state.Item1.AllocateIntBufferCore(state.Item2));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest && data is not null)
             return BufferAllocationDiagnostics.Observe("HIP", (long)data.Length * sizeof(float), (this, data),
                 static state => state.Item1.AllocateIntBufferCore(state.Item2));
@@ -13118,7 +13136,7 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
 /// <summary>
 /// HIP GPU buffer wrapper implementing IGpuBuffer.
 /// </summary>
-internal sealed class HipGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferViewSource, IRetypableGpuBuffer
+internal sealed class HipGpuBuffer : IGpuBuffer, IModelGpuBuffer, IPoolableGpuBuffer, IGpuBufferViewSource, IRetypableGpuBuffer
 {
     // The DeviceMemoryReclaim epoch of this buffer's current charge (set at each allocation or pool hit).
     internal long ReclaimEpoch = -1;
@@ -13144,6 +13162,7 @@ internal sealed class HipGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferV
     private readonly IGpuBuffer? _viewParent;
     IGpuBuffer? IGpuBufferViewSource.ViewParent => _viewParent;
     private DeviceMemoryHold _memory; // what GpuMemoryStats counts for this memory
+    void IModelGpuBuffer.AttachModelCharge(ModelGpuMemory.Charge charge) => _memory.AttachModelCharge(charge);
     // Device memory another library owns (a DLPack import): never pooled or freed here; releasing the buffer waits for
     // the device's queued work and then runs this once. _isExternal is fixed at construction, so the release path is
     // chosen from it rather than from the callback a concurrent release may already have taken.
@@ -13448,7 +13467,7 @@ internal sealed class HipGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferV
 /// HIP GPU byte buffer wrapper implementing IGpuBuffer.
 /// Used for sparse matrix indices (1 byte per group of 4 elements).
 /// </summary>
-internal sealed class HipGpuByteBuffer : IGpuBuffer, IElementTypedByteBuffer
+internal sealed class HipGpuByteBuffer : IGpuBuffer, IModelGpuBuffer, IElementTypedByteBuffer
 {
     public IntPtr Handle { get; }
     public GpuElementType ElementType { get; private set; } = GpuElementType.Unspecified;
@@ -13465,6 +13484,7 @@ internal sealed class HipGpuByteBuffer : IGpuBuffer, IElementTypedByteBuffer
     private readonly int _byteCount;
     private int _disposed;
     private DeviceMemoryHold _memory; // see HipGpuBuffer
+    void IModelGpuBuffer.AttachModelCharge(ModelGpuMemory.Charge charge) => _memory.AttachModelCharge(charge);
     // The epoch HipMallocReclaiming charged this allocation in, credited back on release (see HipGpuBuffer).
     internal long ReclaimEpoch = -1;
 

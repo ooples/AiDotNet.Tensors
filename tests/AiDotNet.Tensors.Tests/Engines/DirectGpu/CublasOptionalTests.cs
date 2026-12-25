@@ -100,6 +100,110 @@ public sealed class CublasOptionalTests
         return (cublas, fallback);
     }
 
+    // The thread's cuBLAS handle exists, but the only workspace is lent to an op on another thread.
+    [SkippableFact]
+    public void TightModelBudgetUsesTheWorkspaceFreeGemmWhenAnotherOpHoldsTheOnlyWorkspace()
+    {
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable && backend.IsCublasAvailable, "Needs CUDA with cuBLAS.");
+        const int budget = 2 * 1024 * 1024;
+        var tight = new GpuOpGate { ModelMemory = ModelGpuMemory.Create(backend, (double)budget / backend.GlobalMemoryBytes)! };
+        var unlimited = new GpuOpGate();
+        var wait = TimeSpan.FromSeconds(60);
+        using (unlimited.Enter(backend)) Assert.True(backend.CublasBindingForTests.HasScratch);
+        Assert.Equal((1, 1), backend.CublasScratchCountsForTests);
+
+        using var held = new System.Threading.ManualResetEventSlim();
+        using var release = new System.Threading.ManualResetEventSlim();
+        var other = System.Threading.Tasks.Task.Factory.StartNew(() =>
+        {
+            using var op = unlimited.Enter(backend);
+            bool borrowed = backend.CublasBindingForTests.HasScratch;
+            held.Set();
+            return borrowed && release.Wait(wait);
+        }, System.Threading.CancellationToken.None, System.Threading.Tasks.TaskCreationOptions.LongRunning,
+            System.Threading.Tasks.TaskScheduler.Default);
+        try
+        {
+            Assert.True(held.Wait(wait));
+            Assert.Equal((1, 0), backend.CublasScratchCountsForTests);
+            Assert.Equal(new float[] { 50, 122 }, TightGemm());
+            Assert.Equal(CudaGemmDispatchPath.GeneratedFallback, backend.LastGemmDispatchPath);
+            Assert.Equal((1, 0), backend.CublasScratchCountsForTests);
+        }
+        finally { release.Set(); }
+        Assert.True(other.Wait(wait) && other.Result);
+
+        // Returned, the same workspace serves the tight model: it allocates nothing.
+        long fallbacks = backend.FallbackGemmDispatchCount;
+        Assert.Equal(new float[] { 50, 122 }, TightGemm());
+        Assert.Equal(fallbacks, backend.FallbackGemmDispatchCount);
+        Assert.Equal((1, 1), backend.CublasScratchCountsForTests);
+
+        float[] TightGemm()
+        {
+            using var op = tight.Enter(backend);
+            using var a = backend.AllocateBuffer(new float[] { 1, 2, 3, 4, 5, 6 });
+            using var b = backend.AllocateBuffer(new float[] { 7, 8, 9 });
+            using var c = backend.AllocateBuffer(new float[] { 1, 3 });
+            backend.Gemm(a, b, c, 2, 1, 3);
+            return backend.DownloadBuffer(c);
+        }
+    }
+
+    [SkippableFact]
+    public void PreparingACaptureDoesNotRefuseAModelWithoutRoomForAWorkspace()
+    {
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "Needs CUDA.");
+        const int budget = 2 * 1024 * 1024;
+        var memory = ModelGpuMemory.Create(backend, (double)budget / backend.GlobalMemoryBytes)!;
+        var gate = new GpuOpGate { ModelMemory = memory };
+        // A refusal inside the op would be thrown again as the op ends.
+        using (gate.Enter(backend)) CudaBackend.PrepareForExternalCapture(backend);
+        Assert.Equal(0, backend.CublasScratchCountsForTests.Total);
+        Assert.Equal(0L, memory.AllocatedBytes + memory.ReservedBytes);
+
+        // Another model is not kept from having one.
+        using (new GpuOpGate().Enter(backend)) CudaBackend.PrepareForExternalCapture(backend);
+        Assert.True(backend.CublasScratchCountsForTests.Total > 0);
+    }
+
+    [SkippableFact]
+    public void TightModelBudgetUsesWorkspaceFreeFp32GemmAndStillRejectsOversizedInput()
+    {
+        // Do not probe IsCublasAvailable first. That would allocate a handle before the model
+        // budget applies, hiding the first-use failure that this test guards against.
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "Needs CUDA.");
+        const int budget = 2 * 1024 * 1024;
+        Assert.True(backend.GlobalMemoryBytes > budget);
+        var memory = ModelGpuMemory.Create(backend, (double)budget / backend.GlobalMemoryBytes)!;
+        var gate = new GpuOpGate { ModelMemory = memory };
+        using (gate.Enter(backend))
+        {
+            using var a = backend.AllocateBuffer(new float[] { 1, 2, 3, 4, 5, 6 });
+            using var b = backend.AllocateBuffer(new float[] { 7, 8, 9 });
+            long before = backend.FallbackGemmDispatchCount;
+            for (int i = 0; i < 2; i++)
+            {
+                using var c = backend.AllocateBuffer(new float[] { 1, 3 });
+                long live = memory.AllocatedBytes;
+                backend.Gemm(a, b, c, 2, 1, 3, alpha: 2, beta: -1);
+                Assert.Equal(new float[] { 99, 241 }, backend.DownloadBuffer(c));
+                Assert.Equal(live, memory.AllocatedBytes);
+            }
+            Assert.Equal(before + 2, backend.FallbackGemmDispatchCount);
+        }
+        Assert.Equal(0L, memory.AllocatedBytes);
+        Assert.Throws<OutOfMemoryException>(() =>
+        {
+            using var op = gate.Enter(backend);
+            using var unexpected = backend.AllocateBuffer(budget);
+        });
+        Assert.Equal(0L, memory.ReservedBytes);
+    }
+
     [SkippableFact]
     public void Fp32Entries_ReproduceCublas_WithoutIt()
     {

@@ -581,7 +581,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         }
 
         int rounded = _bufferPool.RoundUpToBucketCapacity(requestedSize);
-        if (rounded <= requestedSize)
+        if (rounded <= requestedSize ||
+            !ModelGpuMemory.CanPadRequest((long)(rounded - requestedSize) * elementSizeBytes))
         {
             return requestedSize;
         }
@@ -2274,6 +2275,11 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data)
     {
+        if (ModelGpuMemory.For(this) is { } modelMemory)
+        {
+            using var admission = modelMemory.Begin(BufferAllocationDiagnostics.Primitive32Bytes(data));
+            return admission.Complete(AllocateBuffer(data));
+        }
         CountHostTransferIfCapturing();
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
         {
@@ -2782,6 +2788,9 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public IGpuBuffer AllocateBuffer(int size)
     {
+        if (ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)size * sizeof(float), (this, size),
+                static state => state.Item1.AllocateBuffer(state.Item2));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             return BufferAllocationDiagnostics.Observe("CUDA", (long)size * sizeof(float), (this, size),
                 static state => state.Item1.AllocateBuffer(state.Item2));
@@ -2895,6 +2904,9 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// <inheritdoc/>
     public IGpuBuffer AllocateBufferUninitialized(int size)
     {
+        if (ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)size * sizeof(float), (this, size),
+                static state => state.Item1.AllocateBufferUninitialized(state.Item2));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             return BufferAllocationDiagnostics.Observe("CUDA", (long)size * sizeof(float), (this, size),
                 static state => state.Item1.AllocateBufferUninitialized(state.Item2));
@@ -2956,6 +2968,9 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public IGpuBuffer AllocateByteBuffer(int size)
     {
+        if (ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)size * sizeof(byte), (this, size),
+                static state => state.Item1.AllocateByteBuffer(state.Item2));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             return BufferAllocationDiagnostics.Observe("CUDA", (long)size * sizeof(byte), (this, size),
                 static state => state.Item1.AllocateByteBuffer(state.Item2));
@@ -3304,7 +3319,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         return DownloadBytes(buffer, byteCount);
     }
 
-    public void UploadByteBuffer(IGpuBuffer buffer, byte[] data)
+    public unsafe void UploadByteBuffer(IGpuBuffer buffer, byte[] data)
     {
         // Counted once, by DownloadBytes / UploadBytes, which direct callers reach as well.
         if (data is null)
@@ -3312,6 +3327,29 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (data.LongLength > buffer.SizeInBytes)
             throw new ArgumentException($"Host data ({data.Length} bytes) exceeds buffer capacity ({buffer.SizeInBytes} bytes).", nameof(data));
         GpuLaunchProbe.OnUpload(data, sizeof(byte), GpuBackendType.Cuda);
+
+        // Typed half storage can be allocated asynchronously on _stream. Keep
+        // its copy on that same stream instead of relying on null-stream ordering.
+        if (buffer.ElementType == GpuElementType.Float16 && data.Length > 0 &&
+            !_backendStreamCaptureActive && !IsCapturingOnThisThread)
+        {
+            using var context = PushContext();
+            AuditSyncIO("HtoD-half", data.Length);
+            fixed (byte* source = data)
+            {
+                if (!TryStageUploadBytes(buffer.Handle, source, (ulong)data.Length))
+                {
+                    // Without pinned staging the host array must stay pinned until completion.
+                    CuBlasNative.CheckCudaResult(
+                        CudaNativeBindings.cuMemcpyHtoDAsync(buffer.Handle, (IntPtr)source, (ulong)data.Length, _stream),
+                        "cuMemcpyHtoDAsync(half)");
+                    CuBlasNative.CheckCudaResult(
+                        CudaNativeBindings.cuStreamSynchronize(_stream),
+                        "cuStreamSynchronize(half)");
+                }
+            }
+            return;
+        }
 
         UploadBytes(buffer, data);
     }
@@ -3392,6 +3430,22 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             throw new GpuCapabilityUnavailableException("CUDA backend is not available.");
 
         ValidateGemmArgs(A, B, C, M, N, K);
+
+        // Even querying GemmAutocastActive can initialize this thread's cuBLAS handle. For an
+        // FP32 operation whose model cannot fit the optional workspace and counters, choose
+        // the existing workspace-free CUDA kernel before that first allocation. The generated
+        // kernel cannot be compiled during capture; the capture path already omits the workspace.
+        if (GemmAutocastState == 0 && CublasScratchExceedsModelBudget())
+        {
+            using var context = PushContext();
+            if (!IsStreamCapturing())
+            {
+                System.Threading.Volatile.Write(ref _lastGemmDispatchPath, (int)CudaGemmDispatchPath.GeneratedFallback);
+                FallbackGemm(PtxGemmPrecision.Fp32, CublasOperation.None, CublasOperation.None, N, M, K, alpha,
+                    B.Handle, N, A.Handle, K, beta, C.Handle, N, 1, 0, 0, 0, GemmLaunchStream);
+                return;
+            }
+        }
 
         if (GemmAutocastActive)
         {
@@ -11170,6 +11224,9 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     private IGpuBuffer AllocateIntBufferCore(int[] data)
     {
+        if (data is not null && ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)data.Length * sizeof(float), (this, data),
+                static state => state.Item1.AllocateIntBufferCore(state.Item2));
         CountHostTransferIfCapturing();
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest && data is not null)
             return BufferAllocationDiagnostics.Observe("CUDA", (long)data.Length * sizeof(float), (this, data),
@@ -22940,7 +22997,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             PendingFinalizerFrees.Enqueue((finalizerPtr, context, contextGeneration, asyncFreeStream));
     }
 
-    internal sealed class CudaGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IRetypableGpuBuffer
+    internal sealed class CudaGpuBuffer : IGpuBuffer, IModelGpuBuffer, IPoolableGpuBuffer, IRetypableGpuBuffer
     {
         private IntPtr _context;
         private IntPtr _devicePtr;
@@ -22955,6 +23012,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         private int _size;
         private CaptureMemoryPool[]? _capturePins; // live captures whose graphs use this buffer (CaptureMemoryPool)
         private DeviceMemoryHold _memory; // what GpuMemoryStats counts for this memory
+        void IModelGpuBuffer.AttachModelCharge(ModelGpuMemory.Charge charge) => _memory.AttachModelCharge(charge);
         private long _reclaimCharge;
         private long _reclaimEpoch = -1;
 
@@ -23034,6 +23092,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         private bool TryEndIdleLoan()
         {
             if (_idleLoan is not { } loan) return false;
+            _memory.OnReturned();
             if (loan.TryMarkReturned())
             {
                 Interlocked.Exchange(ref _devicePtr, IntPtr.Zero);
@@ -23061,6 +23120,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         private bool TryEndArenaLease()
         {
             if (_arenaBlock is not { } block) return false;
+            _memory.OnReturned();
             if (Interlocked.Exchange(ref _devicePtr, IntPtr.Zero) != IntPtr.Zero)
                 CudaStepArena.OnSlotDead(block, _arenaSlot);
             _context = IntPtr.Zero;
@@ -23294,12 +23354,14 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             // enqueue nothing, so the pointer is never freed twice (the double-free that crashed the host).
             if (_arenaBlock is { } block)
             {
+                _memory.OnReturned();
                 // Only marks the slot dead (safe on the finalizer thread): the arena owns the memory.
                 if (Interlocked.Exchange(ref _devicePtr, IntPtr.Zero) != IntPtr.Zero) CudaStepArena.OnSlotDead(block, _arenaSlot);
                 return;
             }
             if (_idleLoan is { } idleLoan)
             {
+                _memory.OnReturned();
                 // Only hands the range back (a lock, no driver call). A moved loan's memory is freed by its own finalizer.
                 if (idleLoan.TryMarkReturned()) idleLoan.Lender.ReturnIdleLoan(idleLoan);
                 return;
@@ -23311,7 +23373,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         }
     }
 
-    internal sealed class CudaGpuByteBuffer : IGpuBuffer, IElementTypedByteBuffer
+    internal sealed class CudaGpuByteBuffer : IGpuBuffer, IModelGpuBuffer, IElementTypedByteBuffer
     {
         private IntPtr _context;
         private IntPtr _devicePtr;
@@ -23342,6 +23404,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
         private CaptureMemoryPool[]? _capturePins; // live captures whose graphs use this buffer (CaptureMemoryPool)
         private DeviceMemoryHold _memory; // see CudaGpuBuffer
+        void IModelGpuBuffer.AttachModelCharge(ModelGpuMemory.Charge charge) => _memory.AttachModelCharge(charge);
         private long _reclaimCharge;
         private long _reclaimEpoch = -1;
 

@@ -69,10 +69,23 @@ internal sealed class OperatorReorderingPass : ICpuOptimizationPass
 
                 for (int k = targetPos; k < i; k++)
                 {
-                    var kInputs = cur[k].Inputs;
+                    // A view shares the effects of a write through any other
+                    // wrapper. Do not cross a write to an input or to our output.
+                    var other = cur[k];
+                    if (other.OutputBuffer.SharesStorageWith(stepOutput)) { canMove = false; break; }
+                    for (int j = 0; j < stepInputs.Length; j++)
+                    {
+                        if (stepInputs[j].SharesStorageWith(other.OutputBuffer))
+                        {
+                            canMove = false;
+                            break;
+                        }
+                    }
+                    if (!canMove) break;
+                    var kInputs = other.Inputs;
                     for (int j = 0; j < kInputs.Length; j++)
                     {
-                        if (ReferenceEquals(kInputs[j], stepOutput))
+                        if (kInputs[j].SharesStorageWith(stepOutput))
                         {
                             canMove = false;
                             break;

@@ -57,6 +57,8 @@ internal sealed class GpuOpGate
                 seen = found;
             }
         }
+        // The device-memory budget of the model whose op holds the lease.
+        internal ModelGpuMemory? ModelMemory;
 #pragma warning disable CS0169, IDE0051
         private long _q0, _q1, _q2, _q3, _q4, _q5, _q6;
 #pragma warning restore CS0169, IDE0051
@@ -143,7 +145,11 @@ internal sealed class GpuOpGate
     [ThreadStatic] private static IDirectGpuBackend? t_opBackend;
     [ThreadStatic] private static Counter? t_opCounter;
     // A cross-backend policy rejection raised inside the op running on this thread, until that op ends.
-    [ThreadStatic] private static CrossBackendTensorException? t_pendingRejection;
+    [ThreadStatic] private static Exception? t_pendingRejection;
+
+    internal ModelGpuMemory? ModelMemory { get; set; }
+    internal static ModelGpuMemory? CurrentModelMemory => CurrentOpBackend is null ? null : t_opCounter?.ModelMemory;
+    internal static bool IsPolicyRejection(Exception exception) => ReferenceEquals(t_pendingRejection, exception);
 
     // Drops the calling thread's op entry when its lease was returned from another thread (its counter shows no
     // lease held), with any rejection that op left pending.
@@ -160,7 +166,7 @@ internal sealed class GpuOpGate
     /// outermost op rethrows it on exit even if an inner catch answered it with a CPU fallback. Outside an op there is
     /// no catch between the throw and the caller, and nothing is recorded.
     /// </summary>
-    internal static void NotePolicyRejection(CrossBackendTensorException rejection)
+    internal static void NotePolicyRejection(Exception rejection)
     {
         if (CurrentOpBackend is not null) t_pendingRejection = rejection;
     }
@@ -244,6 +250,7 @@ internal sealed class GpuOpGate
         // thread and starts with nothing pending: a rejection the other op left behind never reached its rethrow.
         ClearStaleOpEntry();
         // Full fence: the increment is visible before the state is read, the order the drain relies on.
+        counter.ModelMemory = ModelMemory;
         long held = Interlocked.Increment(ref counter.State);
         if (Volatile.Read(ref _state) != Open)
         {

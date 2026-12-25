@@ -192,11 +192,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
             _data.SetBeforeWriteGuard(this);
             // A traced value not yet computed: the raw vector would be uninitialized memory. Realize it as every
             // other host read does (and, in an inference trace, record that the forward escaped the graph).
-            if (LazySource is ILazyNode node && !node.IsRealized)
-            {
-                if (GraphMode.IsInferenceTrace) GraphMode.Current?.MarkHostEscape(node);
-                node.Realize(node.RecordingEngine);
-            }
+            RealizeHostRead();
             return _data;
         }
     }
@@ -3240,6 +3236,11 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     internal void RealizeLazySource()
     {
         using var keepThis = new KeepAliveScope(this);   // holds this while its storage is in use
+        RealizeHostRead();
+    }
+
+    private void RealizeHostRead()
+    {
         if (LazySource is ILazyNode node && !node.IsRealized)
         {
             // A host read of a traced value inside an inference trace: whatever the forward does with it next runs
@@ -3247,6 +3248,9 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
             if (GraphMode.IsInferenceTrace) GraphMode.Current?.MarkHostEscape(node);
             node.Realize(node.RecordingEngine);
         }
+        // A write through a sibling changes the same bytes without changing
+        // this wrapper's LazySource. During execution recording is suspended.
+        GraphMode.Current?.RealizeAliasedWrite(_storage);
     }
 
     /// <summary>

@@ -537,6 +537,11 @@ public sealed partial class MetalBackend : IDirectGpuBackend, IFusedAdvancedKern
     /// </summary>
     public IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data)
     {
+        if (data is not null && ModelGpuMemory.For(this) is { } modelMemory)
+        {
+            using var admission = modelMemory.Begin(BufferAllocationDiagnostics.Primitive32Bytes(data));
+            return admission.Complete(AllocateBuffer(data));
+        }
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest && data is not null)
         {
             using var request = BufferAllocationDiagnostics.Begin("Metal", (long)data.Length * sizeof(float));
@@ -576,6 +581,9 @@ public sealed partial class MetalBackend : IDirectGpuBackend, IFusedAdvancedKern
 
     internal IGpuBuffer AllocateBufferCore(int size, bool zeroInitialize)
     {
+        if (ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)size * sizeof(float), (this, size, zeroInitialize),
+                static state => state.Item1.AllocateBufferCore(state.Item2, state.Item3));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             return BufferAllocationDiagnostics.Observe("Metal", (long)size * sizeof(float), (this, size, zeroInitialize),
                 static state => state.Item1.AllocateBufferCore(state.Item2, state.Item3));
@@ -765,6 +773,9 @@ public sealed partial class MetalBackend : IDirectGpuBackend, IFusedAdvancedKern
 
     private IGpuBuffer AllocateByteBufferCore(int size)
     {
+        if (ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)size * sizeof(byte), (this, size),
+                static state => state.Item1.AllocateByteBufferCore(state.Item2));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             return BufferAllocationDiagnostics.Observe("Metal", (long)size * sizeof(byte), (this, size),
                 static state => state.Item1.AllocateByteBufferCore(state.Item2));
@@ -796,6 +807,9 @@ public sealed partial class MetalBackend : IDirectGpuBackend, IFusedAdvancedKern
 
     private IGpuBuffer AllocateIntBufferCore(int size)
     {
+        if (ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)size * sizeof(float), (this, size),
+                static state => state.Item1.AllocateIntBufferCore(state.Item2));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             return BufferAllocationDiagnostics.Observe("Metal", (long)size * sizeof(float), (this, size),
                 static state => state.Item1.AllocateIntBufferCore(state.Item2));
@@ -851,6 +865,9 @@ public sealed partial class MetalBackend : IDirectGpuBackend, IFusedAdvancedKern
 
     private IGpuBuffer AllocateIntBufferCore(int[] data)
     {
+        if (data is not null && ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)data.Length * sizeof(float), (this, data),
+                static state => state.Item1.AllocateIntBufferCore(state.Item2));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest && data is not null)
             return BufferAllocationDiagnostics.Observe("Metal", (long)data.Length * sizeof(float), (this, data),
                 static state => state.Item1.AllocateIntBufferCore(state.Item2));

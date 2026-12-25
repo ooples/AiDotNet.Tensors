@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Linq;
+using System.Threading;
 
 namespace AiDotNet.Tensors.Engines.Optimization
 {
@@ -72,6 +73,45 @@ namespace AiDotNet.Tensors.Engines.Optimization
         /// Gets the singleton instance of the profiler
         /// </summary>
         public static PerformanceProfiler Instance => _instance.Value;
+
+        // Keep the public process profiler untouched. A model owns its counters, and only
+        // operations in its execution context can see them, including async continuations.
+        private static readonly AsyncLocal<ModelScope?> _model = new();
+        internal static PerformanceProfiler Current => _model.Value?.Target ?? Instance;
+
+        internal static PerformanceProfiler CreateForModel() => new PerformanceProfiler { Enabled = true };
+
+        internal static IDisposable? UseForModel(PerformanceProfiler? profiler)
+        {
+            var parent = _model.Value;
+            // The normal unprofiled path needs no allocation or execution-context write.
+            if (profiler is null && parent?.Target is null) return null;
+            var scope = new ModelScope(parent, profiler);
+            _model.Value = scope;
+            return scope;
+        }
+
+        private sealed class ModelScope : IDisposable
+        {
+            private readonly ModelScope? _parent;
+            private PerformanceProfiler? _target;
+
+            internal ModelScope(ModelScope? parent, PerformanceProfiler? target)
+            {
+                _parent = parent;
+                _target = target;
+            }
+
+            internal PerformanceProfiler? Target => Volatile.Read(ref _target);
+
+            public void Dispose()
+            {
+                // An execution context copied into detached work can outlive this operation.
+                // Revoke its access to this profile too, without clobbering a nested scope.
+                Interlocked.Exchange(ref _target, null);
+                if (ReferenceEquals(_model.Value, this)) _model.Value = _parent;
+            }
+        }
 
         /// <summary>
         /// Enable or disable profiling (disabled by default for production)

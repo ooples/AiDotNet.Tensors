@@ -145,6 +145,19 @@ public sealed partial class CudaBackend
         tc.Scratch = null;
     }
 
+    /// <summary>Whether an eager GEMM of the calling thread needs a new workspace that its model's budget cannot hold. One
+    /// this thread has borrowed, or one no thread is using, costs the model nothing.</summary>
+    private bool CublasScratchExceedsModelBudget()
+    {
+        if (ModelHasRoomForCublasScratch()) return false;
+        if (_threadCublas is { IsValueCreated: true } local && local.Value is { Scratch: not null }) return false;
+        lock (_cublasScratchLock) return _idleCublasScratch.Count == 0;
+    }
+
+    private bool ModelHasRoomForCublasScratch()
+        => ModelGpuMemory.For(this) is not { } memory
+           || memory.CanFit((long)(CublasWorkspaceFloats + SkinnyCounterSlots) * sizeof(float));
+
     private static void ReturnWhenOpEnds(ThreadCublas tc)
     {
         tc.NextBorrower = t_scratchBorrowers;
@@ -211,6 +224,9 @@ public sealed partial class CudaBackend
         // The device refused one a moment ago: cuBLAS's own allocator serves meanwhile. Asking again at every GEMM would
         // run the allocator's out-of-memory recovery each time.
         if (System.Diagnostics.Stopwatch.GetTimestamp() < Interlocked.Read(ref _cublasScratchRetryAt)) return null;
+        // Optional memory: a model whose budget has no room for it works without, rather than having its op (or the
+        // capture it is preparing) refused.
+        if (!ModelHasRoomForCublasScratch()) return null;
         // cuBLAS keeps the address: never a loan of idle step memory.
         using var noLoans = NoIdleLoans();
         IGpuBuffer? workspace = null;

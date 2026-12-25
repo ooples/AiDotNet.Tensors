@@ -315,10 +315,12 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     private protected override DirectGpuTensorEngine? InPlaceSnapshotEngine => this;
 
     private readonly DirectGpuEngine? _directGpu;
+    private readonly GpuExecutionOptions? _modelOptions;
 
     // Leases every op takes while it uses the backend, so Dispose (and AiDotNetEngine.ReleaseGpu) frees native
     // resources only after ops on other threads are done with them. See GpuOpGate.
     private readonly GpuOpGate _opGate = new();
+    internal ModelGpuMemory? ModelMemory => _opGate.ModelMemory;
     // The results this engine handed out whose tensors own their buffers (weakly): its release downloads the live ones.
     private readonly DeviceResultRegistry _ownedResults = new();
     internal int LiveOwnedResultsForTest => _ownedResults.CountLive();
@@ -1021,7 +1023,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     /// <summary>True when this engine's backend can capture and replay device graphs (CUDA graphs today).</summary>
     public bool SupportsInferenceGraphCapture
-        => TryGetBackendForQuery(out var backend) && backend is IGpuGraphCapture capture && capture.SupportsGraphCapture;
+        => AllowsResidentGraphCapture && TryGetBackendForQuery(out var backend)
+            && backend is IGpuGraphCapture capture && capture.SupportsGraphCapture;
 
     // The resident in-place routes keep device addresses stable for graph replay; they run where graph capture does.
     private static bool HasResidentReplayRoutes(IDirectGpuBackend backend) => backend is IGpuGraphCapture { SupportsGraphCapture: true };
@@ -1034,7 +1037,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         using var __gpuOp = EnterGpuOp();
         // Reject API misuse here rather than letting a null delegate surface as a backend-side failure.
         if (forward is null) throw new System.ArgumentNullException(nameof(forward));
-        return GetBackend() is IGpuGraphCapture capture ? CaptureGraphWithIndexBindings(capture, forward) : System.IntPtr.Zero;
+        return ResidentGraphBackend is { } capture
+            ? CaptureGraphWithIndexBindings(capture, forward)
+            : System.IntPtr.Zero;
     }
 
     /// <summary>Replays a graph captured by <see cref="CaptureGpuGraph"/> as a single cuGraphLaunch. Refresh
@@ -1562,21 +1567,58 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     // the per-tensor download callback. The engine-local pending map was removed
     // in the #226 cleanup — see HostSync for the full contract.
 
-    public DirectGpuTensorEngine()
+    public DirectGpuTensorEngine() : this(null, true, null) { }
+
+    public DirectGpuTensorEngine(DirectGpuEngine directGpu) : this(directGpu, false, null) { }
+
+    // A facade result owns its dispatcher and may borrow a specific device. Copy the settings once,
+    // before opening any backend. The dispatcher follows the model through async work; neither its
+    // configuration nor the lifetime of its native streams can be tied to the initiating thread.
+    internal static DirectGpuTensorEngine CreateForModel(DirectGpuEngine? device, GpuExecutionOptions? options)
+        => new DirectGpuTensorEngine(device, device is null, options);
+
+    private DirectGpuTensorEngine(DirectGpuEngine? device, bool ownsDevice, GpuExecutionOptions? options)
     {
-        _directGpu = new DirectGpuEngine();
-        _ownsDirectGpu = true;
+        _modelOptions = options?.Clone();
+        _modelOptions?.Validate();
+        _directGpu = ownsDevice ? new DirectGpuEngine() : device;
+        _ownsDirectGpu = ownsDevice;
+        if (_modelOptions is not null && _directGpu?.Backend is { } backend)
+            _opGate.ModelMemory = ModelGpuMemory.Create(backend, _modelOptions.MaxMemoryUsage);
         RegisterAsBackendOwner();
         Helpers.PooledArrayRecycling.Register(this);
     }
 
-    public DirectGpuTensorEngine(DirectGpuEngine directGpu)
+    // A scope may change its options. Never expose the dispatcher's private copy to a scope or a caller.
+    internal GpuExecutionOptions ResolveExecutionOptions(GpuExecutionOptions? supplied = null)
+        => supplied ?? _modelOptions?.Clone() ?? GpuExecutionOptions.FromEnvironment();
+
+    // A recording belongs to one dispatcher. Different models can borrow the same device,
+    // and the recorder must never pick up another model's kernels or deferred buffers.
+    private DeferredScope? ActiveRecording => DeferredScope.Current is { IsRecording: true } scope
+        && _directGpu?.Backend is { } backend && scope.IsFor(this, backend) ? scope : null;
+
+    private GpuExecutionContext? ActiveContext
     {
-        _directGpu = directGpu;
-        _ownsDirectGpu = false;
-        RegisterAsBackendOwner();
-        Helpers.PooledArrayRecycling.Register(this);
+        get
+        {
+            var context = GpuExecutionContext.Current;
+            if (context is null || _directGpu?.Backend is not { } backend) return null;
+            return context.IsFor(this, backend) ? context : null;
+        }
     }
+
+    internal bool AllowsResidentSteps => _modelOptions?.EnableGpuResidency != false;
+
+    // Resident graph replay requires stable device allocations and retained compiled state.
+    internal bool AllowsResidentGraphCapture => _modelOptions is null
+        || (_modelOptions.EnableGraphCompilation && _modelOptions.CacheCompiledGraphs
+            && AllowsResidentSteps && _modelOptions.ExecutionMode != GpuExecutionMode.Eager);
+
+    // Compiled plans dispatch to the backend directly. Check the same policy before any warmup,
+    // capture or replay, retaining the caller's op lease and the usual backend for graph teardown.
+    internal IGpuGraphCapture? ResidentGraphBackend => AllowsResidentGraphCapture
+        && GetBackend() is IGpuGraphCapture { SupportsGraphCapture: true } capture ? capture : null;
 
     /// <summary>
     /// A pooled array is being recycled: its tensor is gone, so a device copy cached under it would be served to
@@ -1819,20 +1861,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             return false;
         }
 
-        // Check if there's an active DeferredScope - use its RecordingBackend for deferred execution
-        var deferredScope = Gpu.DeferredScope.Current;
-        if (deferredScope != null && deferredScope.IsRecording)
+        if (ActiveRecording is { } recording)
         {
-            // Only a scope recording THIS engine's backend. The op lease made this engine's backend the thread's op
-            // backend, which is what tensors are resolved against: dispatching through another engine's recording
-            // backend would hand that backend's kernels buffers resolved for this one. Such an op is not part of that
-            // scope's graph; it runs on its own backend, below.
-            var recording = deferredScope.RecordingBackend;
-            if (_directGpu?.Backend is not { } own || CrossBackendTensors.SameAddressSpace(recording, own))
-            {
-                backend = recording;
-                return true;
-            }
+            backend = recording.RecordingBackend;
+            return true;
         }
 
         // No deferred scope - use regular backend
@@ -1919,7 +1951,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             return null;
         }
 
-        return GpuExecutionContext.Begin(backend, options);
+        return GpuExecutionContext.BeginForEngine(this, backend, ResolveExecutionOptions(options));
     }
 
     /// <summary>
@@ -1948,12 +1980,12 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             return null;
         }
 
-        var effectiveOptions = options ?? GpuExecutionOptions.FromEnvironment();
+        var effectiveOptions = ResolveExecutionOptions(options);
         // GraphCompiler creates the pool whose streams are embedded in optimized nodes and
         // transfers ownership of that pool to the compiled graph. Supplying a second pool here
         // made DeferredScope execute/synchronize a different set of streams from the ones the
         // graph actually used, allowing resident producer/consumer chains to race completion.
-        return new DeferredScope(asyncBackend, effectiveOptions);
+        return new DeferredScope(this, asyncBackend, effectiveOptions);
     }
 
     /// <summary>
@@ -1999,7 +2031,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         {
             var ownedPool = new GpuStreamPool(
                 asyncBackend,
-                GpuExecutionOptions.FromEnvironment());
+                ResolveExecutionOptions());
             return new GpuStreamScheduler(ownedPool, streamType, ownsPool: true);
         }
 
@@ -2036,7 +2068,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         var asyncBackend = GetAsyncBackend();
         if (asyncBackend is null) return null;
         if (!asyncBackend.SupportsMultiStream) return null;
-        return new GpuStreamPool(asyncBackend, options ?? GpuExecutionOptions.FromEnvironment());
+        return new GpuStreamPool(asyncBackend, ResolveExecutionOptions(options));
     }
 
     /// <summary>
@@ -2064,15 +2096,11 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             return false;
         }
 
-        // Use context options if available
-        var context = GpuExecutionContext.Current;
-        if (context != null)
-        {
-            return context.ShouldUseGpu(elementCount);
-        }
-
-        // Default threshold
-        return elementCount >= 4096;
+        // A nested model on the same thread can have a different device and threshold.
+        var context = ActiveContext;
+        if (context is not null) return context.ShouldUseGpu(elementCount);
+        if (_modelOptions is null) return elementCount >= 4096;
+        return !_modelOptions.ForceCpu && (_modelOptions.ForceGpu || elementCount >= _modelOptions.MinGpuElements);
     }
 
     /// <summary>
@@ -2084,7 +2112,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident tensor, or null if no context is active.</returns>
     public Tensor<T>? UploadToContext<T>(Tensor<T> tensor, GpuTensorRole role = GpuTensorRole.General)
     {
-        var context = GpuExecutionContext.Current;
+        var context = ActiveContext;
         return context?.Upload(tensor, role);
     }
 
@@ -2098,7 +2126,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident tensor, or null if no context is active.</returns>
     public Tensor<T>? UploadToContext<T>(T[] data, int[] shape, GpuTensorRole role = GpuTensorRole.General)
     {
-        var context = GpuExecutionContext.Current;
+        var context = ActiveContext;
         return context?.Upload(data, shape, role);
     }
 
@@ -2111,7 +2139,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident tensor with uninitialized data, or null if no context is active.</returns>
     public Tensor<T>? EmptyInContext<T>(int[] shape, GpuTensorRole role = GpuTensorRole.Intermediate)
     {
-        var context = GpuExecutionContext.Current;
+        var context = ActiveContext;
         return context?.Empty<T>(shape, role);
     }
 
@@ -2124,7 +2152,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <returns>A GPU-resident tensor filled with zeros, or null if no context is active.</returns>
     public Tensor<T>? ZerosInContext<T>(int[] shape, GpuTensorRole role = GpuTensorRole.Intermediate)
     {
-        var context = GpuExecutionContext.Current;
+        var context = ActiveContext;
         return context?.Zeros<T>(shape, role);
     }
 
@@ -3202,8 +3230,30 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     /// <summary>Test-only: the fully-initialized GPU backend (kernels compiled). Not part of the public API.</summary>
     internal IDirectGpuBackend? TestBackend => _directGpu?.Backend;
 
-    private OwnedBuffer GetOrAllocateBuffer<T>(IDirectGpuBackend backend, [ReadOnlyOperand] T[] data)
+    // The host values already have the binary16 layout. Keep the backend's typed
+    // allocation (including the model budget) and transfer only the logical prefix.
+    internal static IGpuBuffer UploadMatrixHalf(IDirectGpuBackend backend, ReadOnlySpan<Half> data)
     {
+        var buffer = backend.AllocateBuffer(data.Length, GpuElementType.Float16);
+        try
+        {
+            backend.UploadBuffer<Half>(buffer, data);
+            return buffer;
+        }
+        catch
+        {
+            buffer.Dispose();
+            throw;
+        }
+    }
+
+    private OwnedBuffer GetOrAllocateBuffer<T>(IDirectGpuBackend backend, [ReadOnlyOperand] T[] data)
+        => GetOrAllocateBuffer(backend, data, 0, out _);
+
+    private OwnedBuffer GetOrAllocateBuffer<T>(IDirectGpuBackend backend, [ReadOnlyOperand] T[] data,
+        int halfMatrixElements, out bool packedHalf)
+    {
+        packedHalf = false;
         ThrowIfNarrowingDouble<T>();
         // First check persistent tensor cache (for weights/biases)
         var cached = TryGetCachedBuffer(data);
@@ -3249,6 +3299,16 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (Helpers.HostSync.IsPending(data))
         {
             MaterializeIfDeferred(data);
+        }
+
+        if (halfMatrixElements > 0 && data is Half[] halves &&
+            backend is IGpuHalfFusedKernels { SupportsHgemm: true } &&
+            backend.SupportsElementType(GpuElementType.Float16) &&
+            backend is not IGpuGraphCapture { CaptureActiveOnThisThread: true })
+        {
+            var buffer = UploadMatrixHalf(backend, halves.AsSpan(0, halfMatrixElements));
+            packedHalf = true;
+            return new OwnedBuffer(buffer, ownsBuffer: true);
         }
 
         float[] floatData = data is float[] f ? f : DirectGpuEngine.ConvertToFloat<T>(data);
@@ -4599,7 +4659,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     internal static IGpuBuffer AllocateReclaiming(IDirectGpuBackend backend, Func<IDirectGpuBackend, IGpuBuffer> allocate)
     {
         try { return allocate(backend); }
-        catch (Exception ex) when (backend is not IDeviceMemoryPressure { ReclaimsOnAllocationFailure: true } && ex is not ObjectDisposedException)
+        catch (Exception ex) when (!GpuOpGate.IsPolicyRejection(ex) &&
+            backend is not IDeviceMemoryPressure { ReclaimsOnAllocationFailure: true } && ex is not ObjectDisposedException)
         {
             GC.Collect();
             GC.WaitForPendingFinalizers();
@@ -9419,75 +9480,56 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             // GPU-input + host-resident-A pattern.
             var aBacking = a.GetBackingArrayUnsafe() ?? ReadOnlyKernelArray.Of(a.AsMemory());
             var bBacking = b.GetBackingArrayUnsafe() ?? ReadOnlyKernelArray.Of(b.AsMemory());
-            using var bufA = GetOrAllocateBuffer(backend, aBacking);
-            using var bufB = GetOrAllocateBuffer(backend, bBacking);
+            // The half upload is only an alternative to a cold host upload. Persistent
+            // weights, cached activations and deferred values still resolve first.
+            int halfK = typeof(T) == typeof(Half) ? K : 0;
+            using var bufA = GetOrAllocateBuffer(backend, aBacking, checked(M * halfK), out bool packedA);
+            using var bufB = GetOrAllocateBuffer(backend, bBacking, checked(halfK * N), out bool packedB);
 
             var bufOut = AllocateOutputBuffer(backend, outLen);
-            // The buffer is owned (ownsBuffer:true) and will be transferred to
-            // the activation cache by FinishGpuOp at the end of the try block.
-            // Any exception thrown by ConvertToFp16 / GemmFp16In32fOut /
-            // backend.Gemm BEFORE the FinishGpuOp call leaks the underlying
-            // device allocation — the outer catch only swallows the throw and
-            // falls back to CPU. Track ownership transfer explicitly so the
-            // finally can dispose the buffer if the GPU path bailed before
-            // FinishGpuOp consumed it.
             bool finishedOwnershipTransfer = false;
-            try {
-            bool fp16PathRan = false;
-            if (typeof(T) == typeof(Half)
-                && backend is Engines.Gpu.IGpuHalfFusedKernels halfBackend
-                && halfBackend.SupportsHgemm)
+            try
             {
-                // Issue #560: FP16 vendor-library fast path. cublasGemmEx with
-                // FP16 inputs and an FP32 accumulator is the standard
-                // mixed-precision matmul (matches the AMP forward pass): the
-                // vendor library chooses the available FP16 execution units, and the FP32
-                // accumulator preserves
-                // long-chain precision, and the FP32 output flows back into
-                // the activation cache so downstream FP32 ops can consume it
-                // directly. The two FP32→FP16 conversions are O(MK+KN) —
-                // negligible against the O(MKN) GEMM.
-                //
-                // A backend can support FP16 storage conversion without supporting this typed GEMM
-                // combination. Try the FP16 path first; on a clean capability/runtime failure fall
-                // through to SGEMM on the same
-                // (already-uploaded) FP32 inputs. This is the right behavior
-                // for "Half user on hardware that can't accelerate Half" —
-                // they get the FP32 speed of the GPU instead of dropping to
-                // a multi-second CPU scalar loop.
-                try
+                bool fp16PathRan = false;
+                if (typeof(T) == typeof(Half)
+                    && backend is Engines.Gpu.IGpuHalfFusedKernels halfBackend
+                    && halfBackend.SupportsHgemm)
                 {
-                    using var aFp16 = AllocateOutputBuffer(backend, M * K);
-                    using var bFp16 = AllocateOutputBuffer(backend, K * N);
-                    backend.ConvertToFp16(bufA.Buffer, aFp16.Buffer, M * K);
-                    backend.ConvertToFp16(bufB.Buffer, bFp16.Buffer, K * N);
-                    halfBackend.GemmFp16In32fOut(aFp16.Buffer, bFp16.Buffer, bufOut.Buffer, M, N, K);
-                    fp16PathRan = true;
+                    try
+                    {
+                        using var aFp16 = packedA ? default : AllocateOutputBuffer(backend, M * K);
+                        using var bFp16 = packedB ? default : AllocateOutputBuffer(backend, K * N);
+                        if (!packedA) backend.ConvertToFp16(bufA.Buffer, aFp16.Buffer, M * K);
+                        if (!packedB) backend.ConvertToFp16(bufB.Buffer, bFp16.Buffer, K * N);
+                        halfBackend.GemmFp16In32fOut(
+                            packedA ? bufA.Buffer : aFp16.Buffer,
+                            packedB ? bufB.Buffer : bFp16.Buffer,
+                            bufOut.Buffer, M, N, K);
+                        fp16PathRan = true;
+                    }
+                    catch (Exception ex) when ((ex is NotSupportedException or InvalidOperationException)
+                        && !GpuOpGate.IsPolicyRejection(ex))
+                    {
+                        // Typed GEMM unavailable at runtime. Retry on the GPU in FP32.
+                    }
                 }
-                catch (InvalidOperationException)
-                {
-                    // Typed FP16 GEMM unavailable at runtime — SGEMM fallback below.
-                }
-                catch (NotSupportedException)
-                {
-                    // Same as above; some backends surface a different exception type.
-                }
-            }
 
-            if (!fp16PathRan)
-            {
-                backend.Gemm(bufA.Buffer, bufB.Buffer, bufOut.Buffer, M, N, K);
-            }
+                if (!fp16PathRan)
+                {
+                    // Never pass packed bits to SGEMM. Release those temporary buffers
+                    // before requesting their widened replacements under a model budget.
+                    if (packedA) bufA.Dispose();
+                    if (packedB) bufB.Dispose();
+                    using var retryA = packedA ? GetOrAllocateBuffer(backend, aBacking) : default;
+                    using var retryB = packedB ? GetOrAllocateBuffer(backend, bBacking) : default;
+                    backend.Gemm(packedA ? retryA.Buffer : bufA.Buffer,
+                        packedB ? retryB.Buffer : bufB.Buffer, bufOut.Buffer, M, N, K);
+                }
 
-            // Defer the download: the result T[] is registered with
-            // HostSync so a chained next-MatMul that consumes
-            // this Matrix finds the buffer in the activation cache (no
-            // download, no re-upload), and host reads materialize lazily on
-            // first access. Matrix<T>.FromMemory wraps the deferred array
-            // zero-copy.
-            var resultData = FinishGpuOp<T>(backend, bufOut, outLen);
-            finishedOwnershipTransfer = true;
-            return Matrix<T>.FromMemory(resultData, M, N);
+                // Keep the FP32 result resident and defer its host conversion until read.
+                var resultData = FinishGpuOp<T>(backend, bufOut, outLen);
+                finishedOwnershipTransfer = true;
+                return Matrix<T>.FromMemory(resultData, M, N);
             }
             finally
             {
@@ -10982,7 +11024,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     private bool TryRunUnaryInPlaceResident<T>(Tensor<T> tensor, Action<IDirectGpuBackend, IGpuBuffer, int> op)
     {
         using var __gpuOp = EnterGpuOp();
-        bool isRecording = Gpu.DeferredScope.Current?.IsRecording == true;
+        bool isRecording = ActiveRecording is not null;
         if (!isRecording && !tensor.IsGpuResident && !tensor.HasPendingGpuData && !IsDeviceAuthoritative(tensor)) return false;
         if (AutocastUsesTypedElementwise || typeof(T) != typeof(float)) return false;
         if (!TryGetBackend(out var backend)) return false;
@@ -29634,7 +29676,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             for (int i = 0; i < indices.Shape._dims.Length; i++)
                 outShape[i] = indices.Shape._dims[i];
             outShape[^1] = embeddingDim;
-            bool isDeferredRecording = Gpu.DeferredScope.Current?.IsRecording == true;
+            bool isDeferredRecording = ActiveRecording is not null;
 
             using var bufTable = GetWeightBufferPreferResident(backend, embeddingTable, PersistentTensorRole.Embeddings);
             using var bufIdx = GetOrAllocateInt32IndexBuffer(backend, contiguousIndices);
@@ -29811,8 +29853,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     // A taped loss inside a deferred scope that does not execute while recording: its kernels would run now while
     // its mean scaling stays queued, so a later op on the tape could read the unscaled sum. Such a call takes the
     // base path, as every taped loss did before the GPU tape paths.
-    private static bool TapedInLazyDeferredScope<T>()
-        => IsTapeActive<T>() && Gpu.DeferredScope.Current is { IsRecording: true } scope
+    private bool TapedInLazyDeferredScope<T>()
+        => IsTapeActive<T>() && ActiveRecording is { } scope
             && !scope.Options.ExecuteEagerlyWhileRecording;
 
     public override Tensor<T> TensorBCEWithLogitsLoss<T>(Tensor<T> logits, Tensor<T> targets)
