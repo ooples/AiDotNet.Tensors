@@ -45,6 +45,56 @@ public sealed class PersistentCacheOwnershipTests
         Assert.All(backend.Allocations, buffer => Assert.Equal(1, buffer.DisposeCount));
     }
 
+    /// <summary>
+    /// The weight cache serves every model on the engine. An op of another thread that took a weight's buffer and has not
+    /// launched yet must still find it alive when one model's weight update empties the cache; it then ran on address 0,
+    /// which loses the device for the whole process (CUDA error 700).
+    /// </summary>
+    [Theory]
+    [InlineData("invalidate all")]
+    [InlineData("drop all")]
+    [InlineData("replace")]
+    public async Task ReleasedWeightBuffer_StaysAliveForAnOpAlreadyRunningOnAnotherThread(string release)
+    {
+        var backend = new TrackingBackend();
+        using var direct = new DirectGpuEngine(backend);
+        using var engine = new DirectGpuTensorEngine(direct);
+        using var tensor = new Tensor<float>(new float[] { 1, 2, 3 }, new[] { 3 });
+        engine.RegisterResidentParamBuffer(tensor);
+        MockGpuBuffer original = Assert.IsType<MockGpuBuffer>(tensor.TryGetGpuBuffer());
+
+        void Release()
+        {
+            if (release == "invalidate all") engine.InvalidateAllWeightCaches();
+            else if (release == "drop all") engine.DropAllWeightCaches();
+            else
+            {
+                engine.InvalidatePersistentTensor(tensor);
+                engine.RegisterResidentParamBuffer(tensor);
+            }
+        }
+
+        using var running = new System.Threading.ManualResetEventSlim();
+        using var end = new System.Threading.ManualResetEventSlim();
+        var op = Task.Run(() =>
+        {
+            using var lease = engine.EnterGpuOp();
+            running.Set();
+            Assert.True(end.Wait(TimeSpan.FromSeconds(30)));
+        });
+        try
+        {
+            Assert.True(running.Wait(TimeSpan.FromSeconds(30)));
+            Release();
+            Assert.Equal(0, original.DisposeCount);
+        }
+        finally { end.Set(); }
+        await op;
+
+        Release();   // no op can use it any more
+        Assert.Equal(1, original.DisposeCount);
+    }
+
     [Fact]
     public async Task ConcurrentInvalidations_RetireEveryReplacedAllocationExactlyOnce()
     {

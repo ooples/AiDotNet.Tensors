@@ -69,7 +69,7 @@ public partial class DirectGpuTensorEngine
     }
 
     /// <summary>Queues <paramref name="buffer"/> as a retired weight buffer, released by the engine's disposal (tests).</summary>
-    internal void AddRetiredWeightBufferForTests(IGpuBuffer buffer) => _retiredWeightBuffers.Add(buffer);
+    internal void AddRetiredWeightBufferForTests(IGpuBuffer buffer) => RetireWeightBuffer(buffer);
 
     /// <summary>Device copies of host masks this engine holds (tests).</summary>
     internal int LiveHostMaskDeviceCopiesForTests

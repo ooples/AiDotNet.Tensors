@@ -1,5 +1,6 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading;
@@ -345,6 +346,35 @@ internal sealed class GpuOpGate
             }
         }
         return true;
+    }
+
+    /// <summary>
+    /// The ops running now, on every thread (the calling one included). A caller that unbound something before the call
+    /// may free it once they <see cref="RunningOps.Ended"/>: an op able to have read it was already running.
+    /// </summary>
+    internal RunningOps CurrentlyRunning()
+    {
+        // Full fence: what the caller unbound is visible before any counter is read (Enter's increment is the other half).
+        Interlocked.MemoryBarrier();
+        List<(Counter Counter, int Completions)>? running = null;
+        foreach (var counter in _counters.Values)
+        {
+            long state = Volatile.Read(ref counter.State);
+            if (Counter.DepthOf(state) != 0) (running ??= new()).Add((counter, Counter.CompletionsOf(state)));
+        }
+        return new RunningOps(running?.ToArray());
+    }
+
+    /// <summary>The ops that were running at one moment (<see cref="CurrentlyRunning"/>).</summary>
+    internal readonly struct RunningOps
+    {
+        private readonly (Counter Counter, int Completions)[]? _ops;
+
+        internal RunningOps((Counter Counter, int Completions)[]? ops) => _ops = ops;
+
+        /// <summary>Whether each of them has ended.</summary>
+        internal bool Ended => _ops is null
+            || Array.TrueForAll(_ops, op => Counter.CompletionsOf(Volatile.Read(ref op.Counter.State)) != op.Completions);
     }
 
     /// <summary>Reopens a gate whose drain timed out, so the engine it guards can be used (and released) again.</summary>

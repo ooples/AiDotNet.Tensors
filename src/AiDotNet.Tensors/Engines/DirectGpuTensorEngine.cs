@@ -569,8 +569,46 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     // disposing a superseded buffer inline is a use-after-free (CodeRabbit #822): a stale read could launch
     // GPU work on a freed allocation. Instead we evict the entry (no NEW reader can obtain it) and retire the
     // buffer here; it is disposed only by a later drain that first issues a device backend.Synchronize() — a
-    // quiescence barrier after which no in-flight kernel references it. Guarded by _persistentBufferLock.
-    private readonly List<IGpuBuffer> _retiredWeightBuffers = new();
+    // quiescence barrier after which no in-flight kernel references it. That barrier says nothing about an op that has
+    // the buffer but has not launched yet, so each is kept with the ops that were running when it left the cache and
+    // freed once those have ended. Guarded by _persistentBufferLock.
+    private readonly List<(IGpuBuffer Buffer, GpuOpGate.RunningOps Users)> _retiredWeightBuffers = new();
+
+    // Callers hold _persistentBufferLock and have removed the buffer from its cache.
+    private void RetireWeightBuffer(IGpuBuffer buffer) => _retiredWeightBuffers.Add((buffer, _opGate.CurrentlyRunning()));
+
+    // Callers hold _persistentBufferLock. The retired buffers no running op can still use; the others stay retired.
+    private List<IGpuBuffer> TakeUnusedRetiredWeightBuffers()
+    {
+        var unused = new List<IGpuBuffer>();
+        _retiredWeightBuffers.RemoveAll(retired =>
+        {
+            if (!retired.Users.Ended) return false;
+            unused.Add(retired.Buffer);
+            return true;
+        });
+        return unused;
+    }
+
+    // Callers hold _persistentBufferLock, outside graph capture.
+    private void DrainRetiredWeightBuffers(IDirectGpuBackend backend)
+    {
+        if (_retiredWeightBuffers.Count == 0) return;
+        if (!CacheMayFreeReleasedBuffers)
+        {
+            _retiredWeightBuffers.Clear();   // left to their finalizers (see CacheMayFreeReleasedBuffers)
+            return;
+        }
+        var unused = TakeUnusedRetiredWeightBuffers();
+        if (unused.Count == 0) return;
+        if (backend is IQueuedBufferRelease queued)
+        {
+            foreach (var retired in unused) queued.ReleaseAfterQueuedWork(retired);
+            return;
+        }
+        backend.Synchronize();
+        foreach (var retired in unused) retired.Dispose();
+    }
 
     // Whether a weight buffer the cache lets go of may be freed NOW, or must be left to its finalizer. Freeing assumes
     // the cache is its only owner once a synchronize has drained in-flight kernels; on an engine trained from several
@@ -1253,7 +1291,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             }
             else if (_fp16WeightCache.TryRemove(key, out var stale))
             {
-                _retiredWeightBuffers.Add(stale.Half);
+                RetireWeightBuffer(stale.Half);
             }
         }
     }
@@ -3792,7 +3830,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             // All persistent-cache publishers hold this lock. Retire exactly the
             // observed entry instead of removing and then overwriting a second slot.
             if (!ReferenceEquals(existing.Buffer, buffer))
-                _retiredWeightBuffers.Add(existing.Buffer);
+                RetireWeightBuffer(existing.Buffer);
 
             _persistentBufferCache[data] = replacement;
             _tensorVersions[data] = nextVersion;
@@ -4458,25 +4496,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         lock (_persistentBufferLock)
         {
             // Deferred reclamation: dispose buffers retired by EARLIER stale re-uploads. They were already
-            // evicted from the cache (no new reader can obtain them); the synchronize is a quiescence barrier
-            // draining any in-flight kernel that fetched them lock-free before eviction, so freeing them now is
-            // safe. Skipped under capture (sync illegal) — they persist to the next non-capturing drain.
-            if (!capturing && _retiredWeightBuffers.Count > 0 && !CacheMayFreeReleasedBuffers)
-                _retiredWeightBuffers.Clear();   // left to their finalizers (see CacheMayFreeReleasedBuffers)
-            if (!capturing && _retiredWeightBuffers.Count > 0)
-            {
-                if (backend is IQueuedBufferRelease queued)
-                {
-                    foreach (var retired in _retiredWeightBuffers)
-                        queued.ReleaseAfterQueuedWork(retired);
-                }
-                else
-                {
-                    backend.Synchronize();
-                    foreach (var retired in _retiredWeightBuffers) retired.Dispose();
-                }
-                _retiredWeightBuffers.Clear();
-            }
+            // evicted from the cache (no new reader can obtain them), the ops running then have ended, and the
+            // synchronize drains the kernels those launched, so freeing them now is safe. Skipped under capture (sync illegal) — they persist to the next non-capturing drain.
+            if (!capturing) DrainRetiredWeightBuffers(backend);
 
             // Persistent-cache lookup WITH the shared version gate.
             if (_persistentBufferCache.TryGetValue(data, out var existing))
@@ -4515,7 +4537,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 // TryGetCachedBuffer reader may still hold it, so freeing it inline is a use-after-free. It is
                 // reclaimed by a later drain past a synchronize barrier (above). Re-upload the current data below.
                 _persistentBufferCache.TryRemove(data, out _);
-                _retiredWeightBuffers.Add(existing.Buffer);
+                RetireWeightBuffer(existing.Buffer);
             }
 
             // Not cached (or just invalidated) - upload and cache for future use.
@@ -4893,7 +4915,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             // past a synchronize, and caches the upload. A reentrant registration racing the insert hands back an
             // owned buffer; keep it alive with the cache rather than free it under the caller.
             var owned = GetOrCacheWeightBuffer(be, flat, PersistentTensorRole.Weights, hostVersion);
-            if (owned.OwnsBuffer) _retiredWeightBuffers.Add(owned.Buffer);
+            if (owned.OwnsBuffer) RetireWeightBuffer(owned.Buffer);
             return owned.Buffer;
         }
     }
@@ -5652,22 +5674,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             static _ => new ConcurrentDictionary<(int Offset, int Length), VersionedSliceEntry>());
         lock (_persistentBufferLock)
         {
-            if (!capturing && _retiredWeightBuffers.Count > 0 && !CacheMayFreeReleasedBuffers)
-                _retiredWeightBuffers.Clear();
-            if (!capturing && _retiredWeightBuffers.Count > 0)
-            {
-                if (backend is IQueuedBufferRelease queued)
-                {
-                    foreach (var retired in _retiredWeightBuffers)
-                        queued.ReleaseAfterQueuedWork(retired);
-                }
-                else
-                {
-                    backend.Synchronize();
-                    foreach (var retired in _retiredWeightBuffers) retired.Dispose();
-                }
-                _retiredWeightBuffers.Clear();
-            }
+            if (!capturing) DrainRetiredWeightBuffers(backend);
 
             if (sliceMap.TryGetValue((offset, length), out var existingSlice))
             {
@@ -5681,7 +5688,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 }
 
                 sliceMap.TryRemove((offset, length), out _);
-                _retiredWeightBuffers.Add(existingSlice.Buffer);
+                RetireWeightBuffer(existingSlice.Buffer);
             }
 
             // Host-current here (a device-pending flat array was served above).
@@ -11905,7 +11912,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             if (nowBound is not null && _persistentBufferCache.TryGetValue(token.Key, out var entry)
                 && !ReferenceEquals(entry.Buffer, nowBound) && _persistentBufferCache.TryRemove(token.Key, out _))
             {
-                _retiredWeightBuffers.Add(entry.Buffer);   // freed by the next drain, past a synchronize
+                RetireWeightBuffer(entry.Buffer);   // freed by the next drain, past a synchronize
                 _tensorVersions.TryRemove(token.Key, out _);
                 _persistentWeightHostVersion.TryRemove(token.Key, out _);
             }
@@ -11938,7 +11945,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 && _persistentBufferCache.TryGetValue(held.Key, out var old) && !ReferenceEquals(old.Buffer, now)
                 && _persistentBufferCache.TryRemove(held.Key, out _))
             {
-                _retiredWeightBuffers.Add(old.Buffer);   // freed by the next drain, past a synchronize
+                RetireWeightBuffer(old.Buffer);   // freed by the next drain, past a synchronize
                 _tensorVersions.TryRemove(held.Key, out _);
                 _persistentWeightHostVersion.TryRemove(held.Key, out _);
             }
@@ -12059,6 +12066,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             // cache of it. Freeing it would lose the update (the pending download would then read a freed buffer).
             // Keep those entries and their version stamps; drop everything else.
             List<KeyValuePair<object, GpuBufferCacheEntry>>? kept = null;
+            List<IGpuBuffer>? released = null;
             foreach (var pair in _persistentBufferCache)
             {
                 // A buffer a configured device optimizer updates in place is the parameter's binding for that optimizer
@@ -12068,7 +12076,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                     || IsDeviceOptimizerWeightLocked(pair.Key))
                     (kept ??= new List<KeyValuePair<object, GpuBufferCacheEntry>>()).Add(pair);
                 else if (CacheMayFreeReleasedBuffers)
-                    pair.Value.Dispose();
+                    (released ??= new List<IGpuBuffer>()).Add(pair.Value.Buffer);
                 // else: dropped, freed by its finalizer once unreferenced (see CacheMayFreeReleasedBuffers)
             }
             List<KeyValuePair<object, int>>? keptStamps = null;
@@ -12087,11 +12095,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 foreach (var pair in kept) _persistentBufferCache[pair.Key] = pair.Value;
                 foreach (var stamp in keptStamps!) _persistentWeightHostVersion[stamp.Key] = stamp.Value;
             }
-            // Reclaim any buffers still awaiting deferred disposal: the whole cache is being torn down, so
-            // there is no reader to race and they would otherwise leak (on a shared engine their finalizers do).
-            if (CacheMayFreeReleasedBuffers)
-                foreach (var retired in _retiredWeightBuffers) retired.Dispose();
-            _retiredWeightBuffers.Clear();
+            // The cache serves every model on this engine: an op of another thread may have taken one of these buffers and
+            // not launched yet (it then ran on address 0, a sticky CUDA 700). Free what no running op can use, now; the
+            // rest goes at a later drain.
+            ReleaseWeightBuffersNoOpUses(released);
         }
     }
 
@@ -12106,15 +12113,12 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             return;
 
         List<KeyValuePair<object, GpuBufferCacheEntry>> toDispose;
-        List<IGpuBuffer> retiredToDispose;
         lock (_persistentBufferLock)
         {
             toDispose = new List<KeyValuePair<object, GpuBufferCacheEntry>>(_persistentBufferCache);
             _persistentBufferCache.Clear();
             _tensorVersions.Clear();
             _persistentWeightHostVersion.Clear();
-            retiredToDispose = new List<IGpuBuffer>(_retiredWeightBuffers);
-            _retiredWeightBuffers.Clear();
         }
 
         // The FP16 conv weights are converted from the persistent FP32 buffers released here, so they go with them.
@@ -12124,19 +12128,26 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             .OfType<IGpuBuffer>()
             .ToList();
 
-        foreach (var pair in toDispose)
+        foreach (var pair in toDispose) Helpers.HostSync.Remove(pair.Key);
+        lock (_persistentBufferLock)
+            ReleaseWeightBuffersNoOpUses(toDispose.Select(pair => pair.Value.Buffer).Concat(fp16ToDispose));
+    }
+
+    // Callers hold _persistentBufferLock and have removed the buffers from their caches. Frees them, and those retired
+    // earlier, except what a running op may still use: that stays retired.
+    private void ReleaseWeightBuffersNoOpUses(IEnumerable<IGpuBuffer>? buffers)
+    {
+        if (!CacheMayFreeReleasedBuffers)
         {
-            Helpers.HostSync.Remove(pair.Key);
-            if (CacheMayFreeReleasedBuffers)
-                pair.Value.Dispose();
+            _retiredWeightBuffers.Clear();
+            return;
         }
-        if (CacheMayFreeReleasedBuffers)
+        if (buffers is not null)
         {
-            foreach (var retired in retiredToDispose)
-                retired.Dispose();
-            foreach (var half in fp16ToDispose)
-                half.Dispose();
+            var running = _opGate.CurrentlyRunning();
+            _retiredWeightBuffers.AddRange(buffers.Select(buffer => (buffer, running)));
         }
+        foreach (var unused in TakeUnusedRetiredWeightBuffers()) unused.Dispose();
     }
 
     /// <summary>
@@ -18114,7 +18125,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                     // increment. Even if replacement disposal also fails, the old
                     // snapshot must not remain eligible for cache hits.
                     if (_persistentBufferCache.TryRemove(key, out var failedEntry))
-                        _retiredWeightBuffers.Add(failedEntry.Buffer);
+                        RetireWeightBuffer(failedEntry.Buffer);
                     _tensorVersions.TryRemove(key, out _);
                     _persistentWeightHostVersion.TryRemove(key, out _);
                 }
@@ -34214,7 +34225,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             Stage(() =>
             {
                 // Reclaim buffers awaiting deferred disposal (engine teardown — no reader to race).
-                foreach (var retired in _retiredWeightBuffers) retired.Dispose();
+                foreach (var retired in _retiredWeightBuffers) retired.Buffer.Dispose();
                 _retiredWeightBuffers.Clear();
             });
             Stage(() =>
