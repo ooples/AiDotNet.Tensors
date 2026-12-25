@@ -67,6 +67,9 @@ public sealed partial class CudaBackend
         get { lock (_cublasScratchLock) return (_allCublasScratch.Count, _idleCublasScratch.Count); }
     }
 
+    /// <summary>The cuBLAS handles that still refer to this backend (tests).</summary>
+    internal int CublasHandlesWithOwnerForTests => System.Linq.Enumerable.Count(_allThreadCublas, tc => tc.Owner is not null);
+
     // The handles that hold scratch borrowed on this thread, linked through ThreadCublas.NextBorrower.
     [ThreadStatic] private static ThreadCublas? t_scratchBorrowers;
 
@@ -150,7 +153,8 @@ public sealed partial class CudaBackend
     }
 
     // Before a handle works without scratch: it is still attached to the workspace of an earlier op, which another
-    // thread may be using by now. cublasSetStream puts it back on cuBLAS's own pool.
+    // thread may be using by now. cublasSetStream puts it back on cuBLAS's own pool. It has to be this native call: cuBLAS
+    // is a native library, and only it can change what its handle is attached to.
     private static void DetachCublasWorkspace(ThreadCublas tc)
     {
         if (tc.Attached is null) return;
@@ -189,17 +193,32 @@ public sealed partial class CudaBackend
         return true;
     }
 
+    private const int CublasScratchRetrySeconds = 10;
+    private long _cublasScratchRetryAt = long.MinValue;
+    private int _cublasScratchAttempts;
+
+    /// <summary>Makes every new workspace allocation fail, as on a full device (tests).</summary>
+    internal bool FailCublasScratchForTests { get; set; }
+
+    /// <summary>How often a workspace allocation was attempted (tests).</summary>
+    internal int CublasScratchAttemptsForTests => Volatile.Read(ref _cublasScratchAttempts);
+
     // Null where cuBLAS is to keep its internal allocator: by option (AIDOTNET_CUBLAS_WORKSPACE=0), or because a capture
     // is recording, when an allocation would be pinned to it.
     private CublasScratch? TryCreateCublasScratch()
     {
         if (!AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CublasWorkspace || IsStreamCapturing()) return null;
+        // The device refused one a moment ago: cuBLAS's own allocator serves meanwhile. Asking again at every GEMM would
+        // run the allocator's out-of-memory recovery each time.
+        if (System.Diagnostics.Stopwatch.GetTimestamp() < Interlocked.Read(ref _cublasScratchRetryAt)) return null;
         // cuBLAS keeps the address: never a loan of idle step memory.
         using var noLoans = NoIdleLoans();
         IGpuBuffer? workspace = null;
         CublasScratch scratch;
         try
         {
+            Interlocked.Increment(ref _cublasScratchAttempts);
+            if (FailCublasScratchForTests) throw new InvalidOperationException("Refused by a test.");
             workspace = AllocateBuffer(CublasWorkspaceFloats);
             // Zeroed: skinny_gemm_tn requires every counter at zero between launches (its last block resets one). The
             // sized allocation zero-fills on the device; uploading a zero array was a host-to-device transfer counted
@@ -209,6 +228,8 @@ public sealed partial class CudaBackend
         catch (InvalidOperationException ex)
         {
             workspace?.Dispose();
+            Interlocked.Exchange(ref _cublasScratchRetryAt,
+                System.Diagnostics.Stopwatch.GetTimestamp() + CublasScratchRetrySeconds * System.Diagnostics.Stopwatch.Frequency);
             System.Diagnostics.Trace.TraceWarning($"[CUDA] No cuBLAS workspace could be allocated: {ex.Message}");
             return null;
         }

@@ -160,4 +160,58 @@ public class GpuOpGateTests
         using (gate.Enter())
             Assert.False(gate.WaitForRunningOps(Long));   // it would wait for its own op
     }
+
+    // An async op returns its lease from another thread: the thread that took it can be in its next op before that return is
+    // over, and its end must not pass for the next op's.
+    [Theory]
+    [InlineData(300)]
+    [InlineData(5_000)]
+    [InlineData(20_000)]
+    public void A_late_return_of_an_earlier_lease_does_not_pass_for_the_running_ops_end(int rounds)
+    {
+        var gate = new GpuOpGate();
+        GpuOpGate.Lease earlier = default;
+        int ended = -1;
+        // One barrier for the three points of a round. The last one keeps the owner from taking the next round's lease
+        // while this round's wait is still to begin: that wait would rightly include the lease, and never end.
+        using var step = new Barrier(3);
+        void Meet()
+        {
+            if (!step.SignalAndWait(Long)) throw new TimeoutException("The threads of the test lost each other.");
+        }
+        var owner = Task.Factory.StartNew(() =>
+        {
+            for (int round = 0; round < rounds; round++)
+            {
+                earlier = gate.Enter();
+                Meet();
+                while (gate.HeldByCurrentThread) { }   // until the other thread returned it
+                var running = gate.Enter();
+                Meet();
+                Thread.SpinWait(50);
+                Volatile.Write(ref ended, round);
+                running.Dispose();
+                Meet();
+            }
+        }, TaskCreationOptions.LongRunning);
+        var returner = Task.Factory.StartNew(() =>
+        {
+            for (int round = 0; round < rounds; round++)
+            {
+                Meet();
+                earlier.Dispose();
+                Meet();
+                Meet();
+            }
+        }, TaskCreationOptions.LongRunning);
+        for (int round = 0; round < rounds; round++)
+        {
+            Meet();
+            Meet();
+            Assert.True(gate.WaitForRunningOps(Long), $"Round {round}: the wait did not end.");
+            Assert.True(Volatile.Read(ref ended) >= round, $"Round {round}: the wait ended before the op did.");
+            Meet();
+        }
+        Assert.True(Task.WaitAll(new[] { owner, returner }, Long));
+    }
 }

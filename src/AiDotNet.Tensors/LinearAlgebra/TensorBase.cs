@@ -84,7 +84,8 @@ internal enum StreamingReleaseOutcome
 /// Represents a base class for multi-dimensional arrays of numeric values used in machine learning and AI computations.
 /// </summary>
 /// <typeparam name="T">The numeric type of the tensor elements (e.g., float, double, int).</typeparam>
-public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorStorageLeaseSource, IBackingArraySource, ISignatureTensor
+public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorStorageLeaseSource, IBackingArraySource, ISignatureTensor,
+    Engines.DirectGpu.IDeviceBufferHolder
 {
     Type ISignatureTensor.ElementType => typeof(T);
     int[] ISignatureTensor.SignatureShape => _shape;
@@ -1385,6 +1386,20 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
                 _viewGpuBufferIsStorageOrder = false;
             }
         }
+    }
+
+    // Only a partial view's own binding: a tensor covering its vector is held through the vector's shared state.
+    Engines.DirectGpu.IGpuBuffer? Engines.DirectGpu.IDeviceBufferHolder.HeldBuffer => _viewGpuBuffer;
+
+    /// <summary>
+    /// Records that this tensor's bound buffer belongs to someone else, so its owner does not free it under this tensor
+    /// (<see cref="Engines.DirectGpu.BufferBorrowers"/>). Called after the binding is set.
+    /// </summary>
+    internal void NoteBorrowedBuffer(long lender, bool planInternal = false)
+    {
+        if (_gpuBuffer is not { } buffer || _gpuBackend is not { } backend) return;
+        Engines.DirectGpu.BufferBorrowers.Add(buffer,
+            CoversWholeVector ? _data.DeviceState : (Engines.DirectGpu.IDeviceBufferHolder)this, _data, backend, lender, planInternal);
     }
 
     // Forgets a lent buffer the storage no longer holds. Never freed here: the view did not own it, and its owner

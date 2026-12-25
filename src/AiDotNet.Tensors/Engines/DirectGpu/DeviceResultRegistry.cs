@@ -146,9 +146,11 @@ internal sealed class DeviceResultRegistry
     /// answers false the buffers, which nothing references any more, are left to their finalizers. Null frees at once.
     /// An op of another engine that was writing a result in place binds its buffer again as it ends: that result keeps
     /// the buffer, which holds its newest values. <paramref name="free"/> releases a buffer of the given backend once the
-    /// work queued on it can no longer use it; null disposes the buffer.
+    /// work queued on it can no longer use it; null disposes the buffer. Tensors borrowing a result's buffer move to the
+    /// host too: those lent by <paramref name="lender"/>, or all of them when it is null; a buffer another one is still
+    /// bound to stays, and goes with that tensor.
     /// </summary>
-    public int EvacuateAll(Func<bool>? mayFree = null, Action<IDirectGpuBackend, IGpuBuffer>? free = null)
+    public int EvacuateAll(Func<bool>? mayFree = null, Action<IDirectGpuBackend, IGpuBuffer>? free = null, long? lender = null)
     {
         int moved = 0;
         var unbound = new System.Collections.Generic.List<(IDeviceResultStorage Storage, IDirectGpuBackend Backend, IGpuBuffer Buffer)>();
@@ -181,12 +183,21 @@ internal sealed class DeviceResultRegistry
                 shard.RecheckAt = MinCompactAt;
             }
         }
-        if (unbound.Count == 0 || (mayFree is not null && !mayFree())) return moved;
+        if (unbound.Count == 0) return moved;
+        foreach (var (_, _, buffer) in unbound) BufferBorrowers.MoveToHost(buffer, lender);
+        if (mayFree is not null && !mayFree()) return moved;
         foreach (var (storage, backend, buffer) in unbound)
         {
-            if (storage.IsBoundTo(buffer)) continue;
-            if (free is null) buffer.Dispose();
-            else free(backend, buffer);
+            if (storage.IsBoundTo(buffer) || BufferBorrowers.Any(buffer)) continue;
+            try
+            {
+                if (free is null) buffer.Dispose();
+                else free(backend, buffer);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException or NotSupportedException)
+            {
+                Trace.TraceWarning($"[DirectGpu] A device result's buffer could not be freed when the engine was released: {ex.Message}");
+            }
         }
         return moved;
     }

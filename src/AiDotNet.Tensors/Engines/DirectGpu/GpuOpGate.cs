@@ -30,9 +30,30 @@ internal sealed class GpuOpGate
 #pragma warning disable CS0169, IDE0051 // padding only
         private long _p0, _p1, _p2, _p3, _p4, _p5, _p6;
 #pragma warning restore CS0169, IDE0051
-        internal int Depth;
-        // How often Depth returned to zero (WaitForRunningOps): written by whichever thread returns the last lease.
-        internal long Completed;
+        // Low 32 bits: leases held. High 32 bits: how often that count returned to zero (WaitForRunningOps). One word, so
+        // no reader sees a count without the completions that belong to it: kept apart, a new op could begin between the
+        // two writes that ended the previous one, and the late second write then passed for the new op's end.
+        internal long State;
+
+        internal int Depth => DepthOf(Volatile.Read(ref State));
+
+        internal static int DepthOf(long state) => unchecked((int)state);
+        internal static int CompletionsOf(long state) => unchecked((int)(state >> 32));
+
+        // Takes back one lease; true when it was the last. A lease can be returned from another thread, hence a
+        // compare-and-swap, uncontended otherwise.
+        internal bool Return()
+        {
+            long seen = Volatile.Read(ref State);
+            while (true)
+            {
+                bool last = DepthOf(seen) == 1;
+                long next = unchecked(last ? seen - 1 + (1L << 32) : seen - 1);
+                long found = Interlocked.CompareExchange(ref State, next, seen);
+                if (found == seen) return last;
+                seen = found;
+            }
+        }
 #pragma warning disable CS0169, IDE0051
         private long _q0, _q1, _q2, _q3, _q4, _q5, _q6;
 #pragma warning restore CS0169, IDE0051
@@ -84,15 +105,10 @@ internal sealed class GpuOpGate
                 t_opCounter = _previousCounter;
                 outermost = _previousBackend is null;
             }
-            // Beside Depth on the same uncontended line. A lease can be returned from another thread, hence interlocked.
-            if (Interlocked.Decrement(ref _counter.Depth) == 0)
+            if (_counter.Return() && t_onOpEnd is { } ended)
             {
-                Interlocked.Increment(ref _counter.Completed);
-                if (t_onOpEnd is { } ended)
-                {
-                    t_onOpEnd = null;
-                    ended();
-                }
+                t_onOpEnd = null;
+                ended();
             }
             // A policy rejection raised inside this op and swallowed by an op's "any GPU failure -> CPU fallback" catch
             // is rethrown here, as the outermost op on the thread ends: the caller sees it instead of a CPU result.
@@ -130,7 +146,7 @@ internal sealed class GpuOpGate
     // lease held), with any rejection that op left pending.
     private static void ClearStaleOpEntry()
     {
-        if (t_opCounter is not { } installed || Volatile.Read(ref installed.Depth) != 0) return;
+        if (t_opCounter is not { } installed || installed.Depth != 0) return;
         t_opBackend = null;
         t_opCounter = null;
         t_pendingRejection = null;
@@ -151,7 +167,7 @@ internal sealed class GpuOpGate
     /// returned from another thread (an async op) no longer counts: its counter shows no lease held.
     /// </summary>
     internal static IDirectGpuBackend? CurrentOpBackend
-        => t_opBackend is { } backend && t_opCounter is { } counter && Volatile.Read(ref counter.Depth) > 0
+        => t_opBackend is { } backend && t_opCounter is { } counter && counter.Depth > 0
             ? backend : null;
 
     /// <summary>Clears the calling thread's op backend until disposed: work done on a tensor's OWNING backend from
@@ -222,10 +238,10 @@ internal sealed class GpuOpGate
         // thread and starts with nothing pending: a rejection the other op left behind never reached its rethrow.
         ClearStaleOpEntry();
         // Full fence: the increment is visible before the state is read, the order the drain relies on.
-        Interlocked.Increment(ref counter.Depth);
+        Interlocked.Increment(ref counter.State);
         if (Volatile.Read(ref _state) != Open)
         {
-            Interlocked.Decrement(ref counter.Depth);
+            counter.Return();
             return default;
         }
         return new Lease(counter, backend);
@@ -252,7 +268,7 @@ internal sealed class GpuOpGate
                 if (!_counters.IsValueCreated) return false;
                 counter = _counters.Value;
             }
-            return counter is not null && Volatile.Read(ref counter.Depth) > 0;
+            return counter is not null && counter.Depth > 0;
         }
     }
 
@@ -266,7 +282,7 @@ internal sealed class GpuOpGate
         // Full fence: the closed state is visible before any counter is read (the other half of the handshake).
         Interlocked.Exchange(ref _state, Closed);
         Counter? own = _counters.IsValueCreated ? _counters.Value : null;
-        int ownDepth = own is null ? 0 : Volatile.Read(ref own.Depth);
+        int ownDepth = own?.Depth ?? 0;
         var clock = Stopwatch.StartNew();
         var spin = new SpinWait();
         while (true)
@@ -274,7 +290,7 @@ internal sealed class GpuOpGate
             bool busy = false;
             foreach (var counter in _counters.Values)
             {
-                int depth = Volatile.Read(ref counter.Depth) - (ReferenceEquals(counter, own) ? ownDepth : 0);
+                int depth = counter.Depth - (ReferenceEquals(counter, own) ? ownDepth : 0);
                 if (depth > 0) { busy = true; break; }
             }
             if (!busy) return true;
@@ -295,13 +311,26 @@ internal sealed class GpuOpGate
         Interlocked.MemoryBarrier();
         if (HeldByCurrentThread) return false;
         var clock = Stopwatch.StartNew();
+        Interlocked.Increment(ref _waiters);
+        try { return WaitForRunningOps(clock, timeout); }
+        finally { Interlocked.Decrement(ref _waiters); }
+    }
+
+    private int _waiters;
+
+    /// <summary>How many threads are in <see cref="WaitForRunningOps(TimeSpan)"/> now (tests).</summary>
+    internal int WaitersForTests => Volatile.Read(ref _waiters);
+
+    private bool WaitForRunningOps(Stopwatch clock, TimeSpan timeout)
+    {
         foreach (var counter in _counters.Values)
         {
-            // Completed counts returns to zero, so a thread issuing ops back to back is not waited for past the one
-            // that was running.
-            long completed = Volatile.Read(ref counter.Completed);
+            // A thread issuing ops back to back is not waited for past the one that was running: its count returned to
+            // zero since, which the completions read together with the leases tell.
+            long began = Volatile.Read(ref counter.State);
+            if (Counter.DepthOf(began) == 0) continue;
             var spin = new SpinWait();
-            while (Volatile.Read(ref counter.Depth) > 0 && Volatile.Read(ref counter.Completed) == completed)
+            while (Counter.CompletionsOf(Volatile.Read(ref counter.State)) == Counter.CompletionsOf(began))
             {
                 if (clock.Elapsed >= timeout) return false;
                 spin.SpinOnce();

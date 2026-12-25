@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using AiDotNet.Tensors.Engines.DirectGpu;
@@ -129,11 +130,29 @@ public class DeviceResultRegistryTests
     private sealed class FakeBuffer : IGpuBuffer
     {
         internal int Disposals;
+        internal bool Throw;
         public int Size => 1;
         public long SizeInBytes => 4;
         public GpuElementType ElementType => GpuElementType.Float32;
         public IntPtr Handle => new(1);
-        public void Dispose() => Disposals++;
+        public void Dispose()
+        {
+            Disposals++;
+            if (Throw) throw new InvalidOperationException("free failed");
+        }
+    }
+
+    // The others are unbound by then: nothing would free them before the garbage collector did.
+    [Fact]
+    public void A_failed_free_does_not_stop_the_others()
+    {
+        var registry = new DeviceResultRegistry();
+        var backend = Backend();
+        var storages = new[] { new FakeBuffer { Throw = true }, new FakeBuffer() }.Select(buffer => new FakeStorage { Buffer = buffer }).ToArray();
+        foreach (var storage in storages) registry.Add(storage, backend);
+
+        Assert.Equal(2, registry.EvacuateAll());
+        Assert.All(storages, storage => Assert.Equal(1, ((FakeBuffer)storage.Buffer!).Disposals));
     }
 
     // On a shared backend the buffers are freed only once other engines' running ops are done, and that is asked after

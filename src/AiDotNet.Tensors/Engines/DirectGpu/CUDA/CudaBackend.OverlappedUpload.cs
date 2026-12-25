@@ -1,6 +1,7 @@
 using AiDotNet.Tensors.Helpers;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 
@@ -156,12 +157,17 @@ public sealed partial class CudaBackend : IOverlappedUploadBackend
         {
             if (_uploadTargets.Count == 0 && _releasedUploadTargets.Count == 0 && _uploadStream == IntPtr.Zero) return;
             using var _ = PushContext();
-            try { FreeReleasedUploadTargets(); } catch { }
-            foreach (var target in _uploadTargets.Values)
+            foreach (var target in _uploadTargets.Values.Concat(_releasedUploadTargets))
             {
-                try { ReleaseUploadTarget(target); } catch { }
+                try { ReleaseUploadTarget(target); }
+                catch (Exception ex) when (ex is InvalidOperationException or DllNotFoundException or EntryPointNotFoundException)
+                {
+                    // The others must still go.
+                    System.Diagnostics.Trace.TraceWarning($"[CUDA] An upload's staging could not be freed: {ex.Message}");
+                }
             }
             _uploadTargets.Clear();
+            _releasedUploadTargets.Clear();
             if (_uploadStream != IntPtr.Zero)
             {
                 try { CudaNativeBindings.cuStreamDestroy(_uploadStream); } catch { }

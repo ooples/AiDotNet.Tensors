@@ -323,6 +323,20 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     private readonly DeviceResultRegistry _ownedResults = new();
     internal int LiveOwnedResultsForTest => _ownedResults.CountLive();
 
+    /// <summary>How many releases are waiting for this engine's running ops (tests).</summary>
+    internal int OpWaitersForTests => _opGate.WaitersForTests;
+
+    /// <summary>Names this engine as the lender of a buffer (<see cref="BufferBorrowers"/>).</summary>
+    internal long LenderId { get; } = System.Threading.Interlocked.Increment(ref s_lastLenderId);
+    private static long s_lastLenderId;
+
+    // A result that shares another tensor's buffer: this engine's release accounts for it.
+    private Tensor<T> Lent<T>(Tensor<T> borrower)
+    {
+        borrower.NoteBorrowedBuffer(LenderId);
+        return borrower;
+    }
+
     /// <summary>Has this engine's release move <paramref name="tensor"/>'s device value, whose buffer the tensor owns, to
     /// the host.</summary>
     internal void TrackOwnedResult<T>(Tensor<T> tensor, IDirectGpuBackend backend) => _ownedResults.Add(tensor.DataVector, backend);
@@ -1524,6 +1538,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             cb.Copy(src, _stableCaptureOutput, need); // async on the compute stream — captured into the graph
         var stableT = new Tensor<T>(output.Shape._dims);
         BindResidentBuffer(stableT, _stableCaptureOutput, cb); // FP32 (down-converted if the output was FP16)
+        stableT.NoteBorrowedBuffer(LenderId);
         return stableT;
     }
 
@@ -1672,9 +1687,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 peers.AddRange(engines.Select(reference => reference.TryGetTarget(out var engine) ? engine : null)
                     .OfType<DirectGpuTensorEngine>().Where(engine => !ReferenceEquals(engine, this)));
         }
-        // Asked of every peer before waiting for any: two threads that each release an engine from inside another one's op
-        // would otherwise wait for each other until the timeout.
-        if (peers.Any(peer => peer._opGate.HeldByCurrentThread)) return false;
+        // A thread inside any engine's op never waits: two threads that each release an engine from inside another one's op
+        // would wait for each other until the timeout.
+        if (GpuOpGate.CurrentOpBackend is not null || peers.Any(peer => peer._opGate.HeldByCurrentThread)) return false;
         var clock = System.Diagnostics.Stopwatch.StartNew();
         foreach (var peer in peers)
         {
@@ -1683,6 +1698,23 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         }
         return true;
     }
+
+    /// <summary>
+    /// Waits until every op now running on this device, this engine's included, has ended: after it, no op can still be
+    /// reading a buffer that was unbound before the call. False on timeout, and at once from inside an op; the caller then
+    /// leaves the buffers to their finalizers.
+    /// </summary>
+    internal bool WaitForDeviceOps(TimeSpan timeout)
+    {
+        if (GpuOpGate.CurrentOpBackend is not null) return false;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        if (!_opGate.WaitForRunningOps(timeout)) return false;
+        var left = timeout - clock.Elapsed;
+        return WaitForPeerOps(left > TimeSpan.Zero ? left : TimeSpan.Zero);
+    }
+
+    /// <summary>The device this engine runs on, unwrapped, also once the engine is closed.</summary>
+    internal IDirectGpuBackend? Device => _directGpu?.Backend is { } own ? CrossBackendTensors.Unwrap(own) : null;
 
     /// <summary>The newest live engine that placed data on <paramref name="backend"/>, or null.</summary>
     internal static DirectGpuTensorEngine? EngineOwning(IDirectGpuBackend? backend)
@@ -6196,9 +6228,12 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // activation-cache entry under destArr — aliasing one buffer under two keys would double-free on
         // eviction. The _gpuBuffer pointer + the IsCachedGpuBufferLive liveness check is the single source of
         // truth; if src's buffer is later evicted, the consumer cleanly falls back to a re-upload.
+        bool newlyBorrowed = !ReferenceEquals(dest._gpuBuffer, srcBuf);
         dest._gpuBuffer = srcBuf;
         dest._gpuBackend = backend;
         dest._gpuBufferVersion = dest.GpuCacheVersion;
+        // Once per binding: a step that aliases the same buffer again records nothing.
+        if (newlyBorrowed) dest.NoteBorrowedBuffer(LenderId, planInternal: true);
 
         // Host reads of dest (the loss scalar, a debug checksum, a host op) download from the borrowed buffer.
         var hostKey = destArr ?? (object)destVector;
@@ -8410,6 +8445,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             var varT = new Tensor<T>(new T[outerSize], new[] { outerSize });
             BindResidentBuffer(meanT, stats.mean, backend);
             BindResidentBuffer(varT, stats.var, backend);
+            meanT.NoteBorrowedBuffer(LenderId);
+            varT.NoteBorrowedBuffer(LenderId);
             mean = meanT; variance = varT;
             return true;
         }
@@ -19285,7 +19322,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (axes.Length == 0)
         {
             // No reduction needed - return input with new shape
-            return Tensor<T>.FromGpuBuffer(backend, input.Buffer, input.Shape._dims, GpuTensorRole.Intermediate, ownsBuffer: false);
+            return Lent(Tensor<T>.FromGpuBuffer(backend, input.Buffer, input.Shape._dims, GpuTensorRole.Intermediate, ownsBuffer: false));
         }
 
         // Calculate output shape and sizes
@@ -19379,7 +19416,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (axes.Length == 0)
         {
             gpuIndices = null;
-            return Tensor<T>.FromGpuBuffer(backend, input.Buffer, input.Shape._dims, GpuTensorRole.Intermediate, ownsBuffer: false);
+            return Lent(Tensor<T>.FromGpuBuffer(backend, input.Buffer, input.Shape._dims, GpuTensorRole.Intermediate, ownsBuffer: false));
         }
 
         // Calculate output shape and sizes
@@ -19459,7 +19496,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (axes.Length == 0)
         {
             // No reduction was done - return gradient as-is
-            return Tensor<T>.FromGpuBuffer(backend, gradOutput.Buffer, inputShape, GpuTensorRole.Gradient, ownsBuffer: false);
+            return Lent(Tensor<T>.FromGpuBuffer(backend, gradOutput.Buffer, inputShape, GpuTensorRole.Gradient, ownsBuffer: false));
         }
 
         // Calculate sizes
@@ -24672,7 +24709,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (newSize != input.Length)
             throw new ArgumentException($"Reshape total size mismatch: {input.Length} vs {newSize}");
 
-        return Tensor<T>.FromGpuBuffer(backend, input.Buffer, newShape, input.Role, ownsBuffer: false);
+        return Lent(Tensor<T>.FromGpuBuffer(backend, input.Buffer, newShape, input.Role, ownsBuffer: false));
     }
 
     #endregion
@@ -34127,9 +34164,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             // are freed only once the ops running when they were unbound have ended.
             Stage(ReleaseIndexReplayBindings);
             Stage(() => _ownedResults.EvacuateAll(_ownsDirectGpu ? null : () => WaitForPeerOps(drainTimeout),
-                (owner, buffer) => DisposeBufferAfterQueuedUse(CrossBackendTensors.Unwrap(owner), buffer)));
+                (owner, buffer) => DisposeBufferAfterQueuedUse(CrossBackendTensors.Unwrap(owner), buffer),
+                _ownsDirectGpu ? null : LenderId));
             Stage(() => { _compiledWorkspaceBroker?.Release(); _compiledWorkspaceBroker = null; });
-            Stage(ReleaseOperatorScratch);
+            Stage(() => ReleaseOperatorScratch(drainTimeout));
 
             Stage(ReleaseGraphAttentionGraphs);
             Stage(ReleaseLookupIndexUploads);
@@ -34228,7 +34266,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
     // The constants and per-output scratch single operators keep for the engine's life. A buffer a captured graph still
     // replays into is held back by that capture until the graph is destroyed (CaptureMemoryPool).
-    private void ReleaseOperatorScratch()
+    private void ReleaseOperatorScratch(TimeSpan peerTimeout)
     {
         var release = new List<IGpuBuffer?>();
         void Take<TKey, TValue>(System.Collections.Concurrent.ConcurrentDictionary<TKey, TValue> cache, Action<TValue> add)
@@ -34257,10 +34295,22 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         release.AddRange(_persistentSliceCache.SelectMany(slices => slices.Value.Values).Select(slice => slice.Buffer));
         _persistentSliceCache.Clear();
 #endif
-        if (_directGpu?.Backend is not { } own) return;
-        var backend = CrossBackendTensors.Unwrap(own);
-        // An op that has returned can still be queued on the device.
-        foreach (var buffer in release.OfType<IGpuBuffer>()) DisposeBufferAfterQueuedUse(backend, buffer);
+        if (Device is not { } backend) return;
+        var buffers = release.OfType<IGpuBuffer>().ToList();
+        if (buffers.Count == 0) return;
+        // A caller can still hold an output bound to one of these (the captured forward's, LayerNorm's mean and
+        // variance), and pass it to another engine of this device: its values move to the host first, and the buffer goes
+        // once no running op can have picked it up. Otherwise the finalizers free it.
+        foreach (var buffer in buffers) BufferBorrowers.MoveToHost(buffer, _ownsDirectGpu ? null : LenderId);
+        if (!_ownsDirectGpu && !WaitForPeerOps(peerTimeout)) return;
+        foreach (var buffer in buffers.Where(buffer => !BufferBorrowers.Any(buffer)))
+        {
+            try { DisposeBufferAfterQueuedUse(backend, buffer); }   // an op that has returned can still be queued on the device
+            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException or NotSupportedException)
+            {
+                System.Diagnostics.Trace.TraceWarning($"[DirectGpu] An operator's scratch buffer could not be freed: {ex.Message}");
+            }
+        }
     }
 
     // Whether this engine's backend is CUDA and the circuit breaker has found its context corrupted.

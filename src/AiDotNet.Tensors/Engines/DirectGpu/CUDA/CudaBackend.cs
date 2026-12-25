@@ -21571,6 +21571,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                 tc.Scratch = null;
                 tc.CaptureScratch = null;
                 tc.Attached = null;
+                tc.Owner = null;   // a thread's borrower chain can outlive the backend; it skips a handle without one
             }
             // The workspaces are the backend's allocations, not cuBLAS's.
             DisposeCublasScratch();

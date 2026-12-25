@@ -3907,6 +3907,8 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
         }
         tensor._ownsGpuBuffer = false;
 
+        if (!ownsBuffer) tensor.NoteBorrowedBuffer(lender: 0);
+
         // Register deferred GPU-to-CPU download keyed by the Vector (not the backing array,
         // which doesn't exist yet for GPU-resident tensors). VectorBase.AsSpan() calls
         // TryMaterialize(this) on first CPU access, which triggers this callback.

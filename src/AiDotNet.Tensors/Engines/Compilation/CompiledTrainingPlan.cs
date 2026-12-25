@@ -640,6 +640,10 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         }
     }
 
+    /// <summary>The device buffers the pooled gradients are bound to.</summary>
+    internal IReadOnlyCollection<Engines.DirectGpu.IGpuBuffer> PooledGradientBuffers
+        => (IReadOnlyCollection<Engines.DirectGpu.IGpuBuffer>?)_pooledGradDeviceBuffers?.Values ?? Array.Empty<Engines.DirectGpu.IGpuBuffer>();
+
     /// <summary>Set once every stage of <see cref="Dispose"/> has run, whether or not one of them threw (tests).</summary>
     internal bool TeardownCompletedForTests { get; private set; }
 
@@ -743,45 +747,20 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
 
     /// <summary>
     /// Frees the device buffers the step's intermediates lived in: the plan's scratch slots and the pooled gradients'
-    /// buffers. They used to stay allocated until a garbage collection finalized the plan. The values a caller can still
-    /// read, the loss and the declared outputs, are landed on the host first where no captured graph's retirement
-    /// (<see cref="RollBackCaptureResidency"/>) did it; parameter gradients were landed or handed over in the first stage.
+    /// buffers (<see cref="Engines.StepScratchRelease"/>). They used to stay allocated until a garbage collection finalized
+    /// the plan. The loss, the declared outputs and the gradients outlive it.
     /// </summary>
     private void ReleaseStepScratch()
     {
         if (_scratchPool is null && _pooledGradDeviceBuffers is null) return;
-        // The plan drives the engine's backend directly here: lease it so a concurrent Dispose waits.
-        using var __gpuOp = (_engine.As<Engines.DirectGpuTensorEngine>())?.EnterGpuOp() ?? default;
-        var backend = _engine.TryGet<Engines.DirectGpuTensorEngine>(out var engine) ? engine.GetBackend() : null;
-        if (backend is not null and not Engines.DirectGpu.IGpuGraphCapture { ContextIsLive: false })
-        {
-            foreach (var output in _retainedOutputs.Concat(new[] { _lossOutput }).OfType<Tensor<T>>()
-                         .Where(output => output._gpuBuffer is not null && !ReleasedByCaller(output)))
-            {
-                try
-                {
-                    if (output.GetBackingArrayForCacheLookupUnsafe() is { } array) Helpers.HostSync.TryMaterialize(array);
-                    Helpers.HostSync.TryMaterialize(output.DataVector);
-                }
-                catch (InvalidOperationException ex)
-                {
-                    System.Diagnostics.Trace.TraceWarning(
-                        "An output of a compiled training step could not be copied to the host when the plan was released: " + ex.Message);
-                }
-            }
-        }
-
-        // A step that has returned can still be queued on the device.
-        var queued = backend is null ? null : Engines.CrossBackendTensors.Unwrap(backend) as Engines.DirectGpu.IQueuedBufferRelease;
-        _scratchPool?.Release(queued);
+        var pool = _scratchPool;
+        var gradients = PooledGradientBuffers;
         _scratchPool = null;
-        if (_pooledGradDeviceBuffers is { } pooled)
-            foreach (var buffer in pooled.Values)
-            {
-                if (queued is null) buffer.Dispose();
-                else queued.ReleaseAfterQueuedWork(buffer);
-            }
         _pooledGradDeviceBuffers = null;
+        Engines.StepScratchRelease.Run(_engine.As<Engines.DirectGpuTensorEngine>(), pool, gradients,
+            () => _retainedOutputs.Concat(new[] { _lossOutput }).OfType<Tensor<T>>().Concat(ResultGradients())
+                .Where(tensor => !ReleasedByCaller(tensor)),
+            Engines.StepScratchRelease.DefaultWait);
     }
 
     private void DisposeRemainingStepState()

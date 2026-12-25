@@ -9,6 +9,7 @@ using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Engines.DevicePrimitives;
 using AiDotNet.Tensors.Engines.DirectGpu;
 using AiDotNet.Tensors.Engines.DirectGpu.CUDA;
+using AiDotNet.Tensors.Engines.Gpu;
 using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
 
@@ -248,14 +249,16 @@ public class SharedDeviceMemoryOwnershipTests
             overlapped.ReleaseOverlappedUploads(destination.Handle);
             backend.Fill(other, 1f, n);
         });
+        Assert.True(graph != IntPtr.Zero, ((IGpuGraphCapture)backend).LastCaptureFailure);
         try
         {
+            Assert.Equal(1, backend.OverlappedUploadTargetsForTests);   // put off, not freed under the capture
             overlapped.ReleaseOverlappedUploads(other.Handle);
             Assert.Equal(0, backend.OverlappedUploadTargetsForTests);
         }
         finally
         {
-            if (graph != IntPtr.Zero) backend.DestroyCapturedGraph(graph);
+            backend.DestroyCapturedGraph(graph);
         }
     }
 
@@ -272,7 +275,7 @@ public class SharedDeviceMemoryOwnershipTests
         backend.Gemm(a, b, c, n, n, n);
         var expected = backend.DownloadBuffer(c);
         var graph = backend.CaptureGraph(() => backend.Gemm(a, b, c, n, n, n));
-        Skip.If(graph == IntPtr.Zero, "The product was not capturable here.");
+        Assert.True(graph != IntPtr.Zero, ((IGpuGraphCapture)backend).LastCaptureFailure);
         try
         {
             Assert.Equal(2, backend.CublasScratchCountsForTests.Total);   // the eager one and the captures'
@@ -288,6 +291,345 @@ public class SharedDeviceMemoryOwnershipTests
         {
             backend.DestroyCapturedGraph(graph);
         }
+    }
+
+    private const float Marker = -98765f;
+
+    // Freed device memory usually still holds the right numbers: whatever is free by now gets others.
+    private static List<IGpuBuffer> OverwriteFreedMemory(CudaBackend backend, int size)
+    {
+        var marked = new List<IGpuBuffer>();
+        for (int i = 0; i < 16; i++)
+        {
+            var buffer = backend.AllocateBuffer(size);
+            backend.Fill(buffer, Marker, size);
+            marked.Add(buffer);
+        }
+        backend.Synchronize();
+        return marked;
+    }
+
+    private static void AssertClose(float[] expected, float[] actual)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        for (int i = 0; i < expected.Length; i++) Assert.Equal(expected[i], actual[i], 4);
+    }
+
+    // Runs release while an op of the peer engine, which picked source up before, is still to read it: the op goes on once
+    // the release either waits for it or is over.
+    private static void ReleaseUnderAPeersRead(CudaBackend backend, DirectGpuTensorEngine peer, IGpuBuffer source, Action release)
+    {
+        var expected = backend.DownloadBuffer(source);
+        float[]? read = null;
+        bool waited = false, released = false;
+        using var running = new ManualResetEventSlim();
+        var op = new Thread(() =>
+        {
+            using (peer.EnterGpuOp())
+            {
+                running.Set();
+                SpinWait.SpinUntil(() => peer.OpWaitersForTests > 0 || Volatile.Read(ref released), TimeSpan.FromSeconds(60));
+                waited = !Volatile.Read(ref released);
+                var marked = OverwriteFreedMemory(backend, source.Size);
+                read = source.Handle == IntPtr.Zero ? Array.Empty<float>() : backend.DownloadBuffer(source);
+                foreach (var buffer in marked) buffer.Dispose();
+            }
+        });
+        op.Start();
+        running.Wait();
+        release();
+        Volatile.Write(ref released, true);
+        op.Join();
+        AssertClose(expected, read!);
+        Assert.True(waited, "The release did not wait for the op.");
+    }
+
+    private static CompiledTrainingPlan<float> TrainedPlan(DirectGpuTensorEngine engine)
+    {
+        IEngine ops = engine;
+        var parameters = new[] { Filled(32, 24, 1), Filled(24, 24, 2), Filled(24, 24, 3), Filled(24, 16, 4) };
+        CompiledTrainingPlan<float> plan;
+        using (AiDotNetEngine.UseInCurrentContext(engine))
+        {
+            using (var scope = GraphMode.EnableTraining(parameters))
+            {
+                var y = Filled(8, 32, 5);
+                foreach (var weights in parameters) y = ops.Tanh(ops.TensorMatMul(y, weights));
+                plan = (CompiledTrainingPlan<float>)scope.CompileTraining(parameters, ops.ReduceSum(ops.TensorMultiply(y, y), null));
+            }
+            plan.ConfigureOptimizer(OptimizerType.Adam, learningRate: 0.001f);
+            for (int step = 0; step < 4; step++) plan.Step().ToArray();
+        }
+        return plan;
+    }
+
+    [SkippableFact]
+    public void A_peers_op_still_reads_a_pooled_gradient_when_its_plan_is_released()
+    {
+        using var backend = OpenDevice();
+        using var device = new DirectGpuEngine(backend);
+        using var peer = new DirectGpuTensorEngine(device);
+        using var engine = new DirectGpuTensorEngine(device);
+        var plan = TrainedPlan(engine);
+        var gradient = plan.PooledGradientBuffers.First();
+        ReleaseUnderAPeersRead(backend, peer, gradient, plan.Dispose);
+        Assert.Equal(IntPtr.Zero, gradient.Handle);   // freed once the op was over
+    }
+
+    [SkippableFact]
+    public void The_loss_and_the_gradients_keep_their_values_when_their_plan_is_released()
+    {
+        using var backend = OpenDevice();
+        using var device = new DirectGpuEngine(backend);
+        using var engine = new DirectGpuTensorEngine(device);
+        var reference = TrainedPlan(engine);
+        var plan = TrainedPlan(engine);   // the same steps, so the same values
+        Tensor<float> loss, expectedLoss;
+        using (AiDotNetEngine.UseInCurrentContext(engine))
+        {
+            expectedLoss = reference.Step();
+            loss = plan.Step();
+        }
+        var gradients = plan.Gradients.ToArray();
+        plan.Dispose();
+        var marked = OverwriteFreedMemory(backend, 24 * 32);
+        AssertClose(expectedLoss.ToArray(), loss.ToArray());
+        for (int p = 0; p < gradients.Length; p++) AssertClose(reference.Gradients[p].ToArray(), gradients[p].ToArray());
+        foreach (var buffer in marked) buffer.Dispose();
+        reference.Dispose();
+    }
+
+    [SkippableFact]
+    public void A_peers_op_still_reads_the_captured_output_when_its_engine_is_released()
+    {
+        using var backend = OpenDevice();
+        Skip.IfNot(((IGpuGraphCapture)backend).SupportsGraphCapture, "Needs graph capture.");
+        using var device = new DirectGpuEngine(backend);
+        using var peer = new DirectGpuTensorEngine(device);
+        var engine = new DirectGpuTensorEngine(device);
+        var output = StableOutput(engine);
+        var bound = output._gpuBuffer!;
+        ReleaseUnderAPeersRead(backend, peer, bound, engine.Dispose);
+        Assert.Equal(IntPtr.Zero, bound.Handle);
+        AssertClose(new CpuEngine().TensorAdd(Filled(24, 32, 1), Filled(24, 32, 2)).ToArray(), output.ToArray());
+    }
+
+    private static Tensor<float> StableOutput(DirectGpuTensorEngine engine)
+    {
+        var sum = ((IEngine)engine).TensorAdd(Filled(24, 32, 1), Filled(24, 32, 2));
+        engine.PrepareStableCaptureOutput(sum);
+        var output = engine.WriteOutputToStableCapture(sum);
+        Assert.NotSame(sum, output);
+        return output;
+    }
+
+    // Nobody read them before the engine went: their values are only in its scratch.
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Outputs_bound_to_an_engines_scratch_keep_their_values_when_it_is_released(bool ownsDevice)
+    {
+        CudaBackend backend;
+        DirectGpuTensorEngine engine;
+        if (ownsDevice)
+        {
+            OpenDevice().Dispose();
+            engine = new DirectGpuTensorEngine();
+            Skip.IfNot(engine.GetBackend() is CudaBackend, "Needs CUDA as the default device.");
+            backend = (CudaBackend)engine.GetBackend()!;
+        }
+        else
+        {
+            backend = OpenDevice();
+            engine = new DirectGpuTensorEngine(new DirectGpuEngine(backend));
+        }
+        Skip.IfNot(((IGpuGraphCapture)backend).SupportsGraphCapture, "Needs graph capture.");
+        var output = StableOutput(engine);
+        var input = Filled(6, 40, 7);
+        var normalized = new Tensor<float>(new float[6 * 40], new[] { 6, 40 });
+        Tensor<float>? mean, variance;
+        engine.SuspendActivationEviction();
+        try
+        {
+            using (engine.EnterCompiledCapturePath())
+                Assert.True(engine.TryLayerNormResidentInto(normalized, input, new Tensor<float>(Enumerable.Repeat(1f, 40).ToArray(), new[] { 40 }),
+                    new Tensor<float>(new float[40], new[] { 40 }), 1e-5, out mean, out variance));
+        }
+        finally { engine.ResumeActivationEviction(); }
+
+        engine.Dispose();
+        var marked = ownsDevice ? new List<IGpuBuffer>() : OverwriteFreedMemory(backend, 24 * 32);
+        if (!ownsDevice) marked.AddRange(OverwriteFreedMemory(backend, 6));
+        AssertClose(new CpuEngine().TensorAdd(Filled(24, 32, 1), Filled(24, 32, 2)).ToArray(), output.ToArray());
+        var values = input.ToArray();
+        var rows = Enumerable.Range(0, 6).Select(row => values.Skip(row * 40).Take(40).ToArray()).ToArray();
+        AssertClose(rows.Select(row => row.Average()).ToArray(), mean!.ToArray());
+        AssertClose(rows.Select(row => row.Average(v => (v - row.Average()) * (v - row.Average()))).ToArray(), variance!.ToArray());
+        foreach (var buffer in marked) buffer.Dispose();
+        if (!ownsDevice) backend.Dispose();
+    }
+
+    // Unbinding a result does not unbind the tensors that share its buffer.
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Tensors_that_borrow_a_results_buffer_keep_their_values_when_its_engine_is_released(bool lentByAnotherEngine)
+    {
+        using var backend = OpenDevice();
+        using var device = new DirectGpuEngine(backend);
+        using var peer = new DirectGpuTensorEngine(device);
+        var account = ((IDeviceMemoryAccounted)backend).MemoryAccount;
+        var engine = new DirectGpuTensorEngine(device);
+        var a = Filled(24, 32, 1);
+        var b = Filled(24, 32, 2);
+        var expected = new CpuEngine().TensorAdd(a, b).ToArray();
+        var result = Tensor<float>.FromGpuBuffer(backend, backend.AllocateBuffer(expected), new[] { 24, 32 });
+        engine.TrackOwnedResult(result, backend);
+        var buffer = result.Buffer;
+        var borrower = (lentByAnotherEngine ? peer : engine).ReshapeGpu(result, new[] { 32, 24 });
+        var second = (lentByAnotherEngine ? peer : engine).ReshapeGpu(borrower, new[] { 768 });
+
+        engine.Dispose();
+        var marked = OverwriteFreedMemory(backend, 768);
+        AssertClose(expected.Select(v => v + v).ToArray(), ((IEngine)peer).TensorAdd(borrower, borrower).ToArray());
+        AssertClose(expected, borrower.ToArray());
+        AssertClose(expected, second.ToArray());
+        AssertClose(expected, result.ToArray());
+        // The engine moves the borrowers it made itself; one another engine made, and may be using, keeps the buffer.
+        Assert.Equal(lentByAnotherEngine, buffer.Handle != IntPtr.Zero);
+        Assert.True(account.AllocatedBytes > 0);
+        foreach (var other in marked) other.Dispose();
+        GC.KeepAlive(borrower);
+    }
+
+    // Each waits for the other's running ops, and neither may be holding an op of its own while it does.
+    [SkippableFact]
+    public void Two_engines_and_their_plans_can_be_released_at_the_same_time()
+    {
+        using var backend = OpenDevice();
+        using var device = new DirectGpuEngine(backend);
+        var account = ((IDeviceMemoryAccounted)backend).MemoryAccount;
+        var levels = new List<long>();
+        var expected = new CpuEngine().TensorMatMul(Filled(24, 32, 3), Filled(32, 16, 4)).ToArray();
+        for (int round = 0; round < 8; round++)
+        {
+            var engines = new[] { new DirectGpuTensorEngine(device), new DirectGpuTensorEngine(device) };
+            var plans = engines.Select(TrainedPlan).ToArray();
+            var results = engines.Select(engine => ((IEngine)engine).TensorMatMul(Filled(24, 32, 3), Filled(32, 16, 4))).ToArray();
+            var took = new TimeSpan[2];
+            var failures = new Exception?[2];
+            using var together = new Barrier(2);
+            var threads = Enumerable.Range(0, 2).Select(i => new Thread(() =>
+            {
+                try
+                {
+                    together.SignalAndWait();
+                    var clock = System.Diagnostics.Stopwatch.StartNew();
+                    plans[i].Dispose();
+                    together.SignalAndWait();
+                    engines[i].Dispose();
+                    took[i] = clock.Elapsed;
+                }
+                catch (Exception ex) { failures[i] = ex; }
+            })).ToArray();
+            foreach (var thread in threads) thread.Start();
+            foreach (var thread in threads) thread.Join();
+            Assert.All(failures, Assert.Null);
+            Assert.All(took, time => Assert.True(time < TimeSpan.FromSeconds(4), $"A release took {time}."));
+            levels.Add(account.AllocatedBytes);
+            var marked = OverwriteFreedMemory(backend, 24 * 16);
+            foreach (var result in results) AssertClose(expected, result.ToArray());
+            foreach (var buffer in marked) buffer.Dispose();
+        }
+        Assert.All(levels.Skip(1), level => Assert.True(level == levels[1], string.Join(", ", levels)));
+    }
+
+    // Each would wait for the op the other is in: neither waits, and the step's buffers go with their finalizers.
+    [SkippableFact]
+    public void Two_plans_released_inside_their_engines_ops_do_not_wait_for_each_other()
+    {
+        using var backend = OpenDevice();
+        using var device = new DirectGpuEngine(backend);
+        var engines = new[] { new DirectGpuTensorEngine(device), new DirectGpuTensorEngine(device) };
+        var plans = engines.Select(TrainedPlan).ToArray();
+        var took = new TimeSpan[2];
+        using var together = new Barrier(2);
+        var threads = Enumerable.Range(0, 2).Select(i => new Thread(() =>
+        {
+            using (engines[i].EnterGpuOp())
+            {
+                together.SignalAndWait();
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                plans[i].Dispose();
+                took[i] = clock.Elapsed;
+                together.SignalAndWait();
+            }
+        })).ToArray();
+        foreach (var thread in threads) thread.Start();
+        foreach (var thread in threads) thread.Join();
+        foreach (var engine in engines) engine.Dispose();
+        Assert.All(took, time => Assert.True(time < TimeSpan.FromSeconds(4), $"A release took {time}."));
+    }
+
+    [SkippableFact]
+    public void A_refused_cublas_workspace_is_not_asked_for_again_at_every_product()
+    {
+        using var backend = OpenDevice();
+        Skip.IfNot(backend.IsCublasAvailable, "Needs cuBLAS.");
+        backend.FailCublasScratchForTests = true;
+        int before = backend.CublasScratchAttemptsForTests;
+        // This thread holds a workspace since the check above; another one needs its own.
+        OnNewThread(() =>
+        {
+            for (int i = 0; i < 5; i++) Assert.Equal((false, false), backend.CublasBindingForTests);
+        });
+        Assert.Equal(1, backend.CublasScratchAttemptsForTests - before);
+    }
+
+    // A thread that used the backend keeps its handle's record: it must not keep the whole backend with it.
+    [SkippableFact]
+    public void A_disposed_backend_is_not_referenced_by_its_cublas_handles()
+    {
+        var backend = OpenDevice();
+        Skip.IfNot(backend.IsCublasAvailable, "Needs cuBLAS.");
+        using (var a = backend.AllocateBuffer(Filled(64, 64, 1).ToArray()))
+        using (var c = backend.AllocateBuffer(64 * 64))
+            backend.Gemm(a, a, c, 64, 64, 64);
+        Assert.True(backend.CublasHandlesWithOwnerForTests > 0);
+        backend.Dispose();
+        Assert.Equal(0, backend.CublasHandlesWithOwnerForTests);
+    }
+
+    // Two captures preparing at once would each create the captures' scratch, and one would be lost.
+    [SkippableFact]
+    public void An_outside_capture_prepares_the_backend_only_once_no_other_capture_is_open()
+    {
+        using var backend = OpenDevice();
+        Skip.IfNot(backend.IsCublasAvailable && ((IGpuGraphCapture)backend).SupportsGraphCapture, "Needs cuBLAS and graph capture.");
+        int before = backend.CublasScratchCountsForTests.Total;
+        var gate = CudaBackend.ExternalCaptureGate(backend)!;
+        Exception? failure = null;
+        var capture = new Thread(() =>
+        {
+            try
+            {
+                backend.EnsureContextCurrent();   // a scope works on its caller's current context
+                using var scope = new CudaGraphScope(backend, backend.DefaultStream.Handle);
+                scope.BeginCapture();
+                scope.EndCapture();
+            }
+            catch (Exception ex) { failure = ex; }
+        });
+        lock (gate)
+        {
+            capture.Start();
+            Assert.True(SpinWait.SpinUntil(() => (capture.ThreadState & ThreadState.WaitSleepJoin) != 0 || !capture.IsAlive
+                || backend.CublasScratchCountsForTests.Total > before, TimeSpan.FromSeconds(30)));
+            Assert.Equal(before, backend.CublasScratchCountsForTests.Total);
+        }
+        capture.Join();
+        Assert.Null(failure);
+        Assert.True(backend.CublasScratchCountsForTests.Total > before);
     }
 
     // The backend can serve many models in turn: staging kept per destination for its whole life grew with each one.
