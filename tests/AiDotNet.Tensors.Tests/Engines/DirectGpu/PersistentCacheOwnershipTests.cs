@@ -95,6 +95,37 @@ public sealed class PersistentCacheOwnershipTests
         Assert.Equal(1, original.DisposeCount);
     }
 
+    /// <summary>
+    /// The cache is emptied by one model while an optimizer step of another updates a weight in its cached buffer: the
+    /// buffer then holds the only current values, so it must stay, and the update must reach the host.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WeightUpdatedInABufferTheCacheLetGo_KeepsTheUpdate(bool flatStorage)
+    {
+        var backend = new TrackingBackend();
+        using var direct = new DirectGpuEngine(backend);
+        using var engine = new DirectGpuTensorEngine(direct);
+        var values = new float[] { 1, 2, 3, 4 };
+        using var whole = new Tensor<float>(values, new[] { 4 });
+        engine.RegisterResidentParamBuffer(whole);
+        MockGpuBuffer original = Assert.IsType<MockGpuBuffer>(whole.TryGetGpuBuffer());
+        using var weight = flatStorage ? whole.Slice(0, 2, 4) : whole;
+        float[] expected = flatStorage ? new float[] { 7, 8 } : new float[] { 5, 6, 7, 8 };
+
+        using (engine.EnterGpuOp())
+        {
+            await Task.Run(engine.InvalidateAllWeightCaches).ConfigureAwait(true);
+            new float[] { 5, 6, 7, 8 }.CopyTo(original.Data, 0);   // the step's kernel
+            engine.CommitParameterUpdatedOnDevice(weight, original, backend, null);
+        }
+        engine.InvalidateAllWeightCaches();   // as every model does after its step
+
+        Assert.Equal(0, original.DisposeCount);
+        Assert.Equal(expected, weight.ToArray());
+    }
+
     [Fact]
     public async Task ConcurrentInvalidations_RetireEveryReplacedAllocationExactlyOnce()
     {

@@ -572,12 +572,17 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     // quiescence barrier after which no in-flight kernel references it. That barrier says nothing about an op that has
     // the buffer but has not launched yet, so each is kept with the ops that were running when it left the cache and
     // freed once those have ended. Guarded by _persistentBufferLock.
-    private readonly List<(IGpuBuffer Buffer, GpuOpGate.RunningOps Users)> _retiredWeightBuffers = new();
+    private readonly List<RetiredWeightBuffer> _retiredWeightBuffers = new();
+
+    // Key and Role: the cache entry the buffer was, for an op that updates the weight in it (KeepUpdatedWeightBuffer).
+    private sealed record RetiredWeightBuffer(IGpuBuffer Buffer, GpuOpGate.RunningOps Users, object? Key, PersistentTensorRole Role);
 
     // Callers hold _persistentBufferLock and have removed the buffer from its cache.
-    private void RetireWeightBuffer(IGpuBuffer buffer) => _retiredWeightBuffers.Add((buffer, _opGate.CurrentlyRunning()));
+    private void RetireWeightBuffer(IGpuBuffer buffer) =>
+        _retiredWeightBuffers.Add(new RetiredWeightBuffer(buffer, _opGate.CurrentlyRunning(), null, default));
 
-    // Callers hold _persistentBufferLock. The retired buffers no running op can still use; the others stay retired.
+    // Callers hold _persistentBufferLock. Lets go of the retired buffers no running op can still use, and returns those to
+    // free: none where the cache may not free (they are left to their finalizers, see CacheMayFreeReleasedBuffers).
     private List<IGpuBuffer> TakeUnusedRetiredWeightBuffers()
     {
         var unused = new List<IGpuBuffer>();
@@ -587,6 +592,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             unused.Add(retired.Buffer);
             return true;
         });
+        if (!CacheMayFreeReleasedBuffers) unused.Clear();
         return unused;
     }
 
@@ -594,11 +600,6 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     private void DrainRetiredWeightBuffers(IDirectGpuBackend backend)
     {
         if (_retiredWeightBuffers.Count == 0) return;
-        if (!CacheMayFreeReleasedBuffers)
-        {
-            _retiredWeightBuffers.Clear();   // left to their finalizers (see CacheMayFreeReleasedBuffers)
-            return;
-        }
         var unused = TakeUnusedRetiredWeightBuffers();
         if (unused.Count == 0) return;
         if (backend is IQueuedBufferRelease queued)
@@ -608,6 +609,25 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         }
         backend.Synchronize();
         foreach (var retired in unused) retired.Dispose();
+    }
+
+    /// <summary>
+    /// Puts the device buffer the running op updated the weight <paramref name="key"/> in back into the cache, when
+    /// another thread emptied the cache meanwhile: the buffer now holds the weight's only current values. Called once the
+    /// weight's host download is pending, which keeps the entry from then on.
+    /// </summary>
+    private void KeepUpdatedWeightBuffer(object key, IGpuBuffer buffer, int hostVersion)
+    {
+        lock (_persistentBufferLock)
+        {
+            int at = _retiredWeightBuffers.FindIndex(retired => ReferenceEquals(retired.Buffer, buffer));
+            if (at < 0) return;
+            var role = _retiredWeightBuffers[at].Role;
+            _retiredWeightBuffers.RemoveAt(at);
+            if (_persistentBufferCache.TryGetValue(key, out var uploaded)) RetireWeightBuffer(uploaded.Buffer);
+            _persistentBufferCache[key] = new GpuBufferCacheEntry(buffer, role);
+            _persistentWeightHostVersion[key] = hostVersion;
+        }
     }
 
     // Whether a weight buffer the cache lets go of may be freed NOW, or must be left to its finalizer. Freeing assumes
@@ -5439,6 +5459,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                     // pending download clears), a lookup at the same version must reuse this buffer, not re-upload.
                     _persistentWeightHostVersion[flat] = param.GpuCacheVersion;
                 }
+                else
+                {
+                    flatBuffer = _retiredWeightBuffers.FindLast(retired => ReferenceEquals(retired.Key, flat))?.Buffer;
+                }
             }
             if (flatBuffer is null) return;
             var capFlat = flatBuffer; var capFlatBackend = backend;
@@ -5454,6 +5478,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 float[] f = capFlatBackend.DownloadBuffer(capFlat);
                 System.Array.Copy(f, dst, System.Math.Min(f.Length, dst.Length));
             });
+            KeepUpdatedWeightBuffer(flat, flatBuffer, param.GpuCacheVersion);
             return;
         }
         var arr = param.GetBackingArrayForCacheLookupUnsafe();
@@ -5498,6 +5523,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 System.Array.Copy(f, dst, System.Math.Min(f.Length, dst.Length));
             });
         }
+        KeepUpdatedWeightBuffer(arr, buffer, param.GpuCacheVersion);
     }
 
     /// <summary>
@@ -12066,7 +12092,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             // cache of it. Freeing it would lose the update (the pending download would then read a freed buffer).
             // Keep those entries and their version stamps; drop everything else.
             List<KeyValuePair<object, GpuBufferCacheEntry>>? kept = null;
-            List<IGpuBuffer>? released = null;
+            List<KeyValuePair<object, GpuBufferCacheEntry>>? released = null;
             foreach (var pair in _persistentBufferCache)
             {
                 // A buffer a configured device optimizer updates in place is the parameter's binding for that optimizer
@@ -12075,9 +12101,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 if (Helpers.HostSync.IsPending(pair.Key) || pair.Value.Role == PersistentTensorRole.Constant
                     || IsDeviceOptimizerWeightLocked(pair.Key))
                     (kept ??= new List<KeyValuePair<object, GpuBufferCacheEntry>>()).Add(pair);
-                else if (CacheMayFreeReleasedBuffers)
-                    (released ??= new List<IGpuBuffer>()).Add(pair.Value.Buffer);
-                // else: dropped, freed by its finalizer once unreferenced (see CacheMayFreeReleasedBuffers)
+                else
+                    (released ??= new List<KeyValuePair<object, GpuBufferCacheEntry>>()).Add(pair);
             }
             List<KeyValuePair<object, int>>? keptStamps = null;
             if (kept is not null)
@@ -12130,23 +12155,18 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
         foreach (var pair in toDispose) Helpers.HostSync.Remove(pair.Key);
         lock (_persistentBufferLock)
-            ReleaseWeightBuffersNoOpUses(toDispose.Select(pair => pair.Value.Buffer).Concat(fp16ToDispose));
+            ReleaseWeightBuffersNoOpUses(toDispose, fp16ToDispose);
     }
 
     // Callers hold _persistentBufferLock and have removed the buffers from their caches. Frees them, and those retired
     // earlier, except what a running op may still use: that stays retired.
-    private void ReleaseWeightBuffersNoOpUses(IEnumerable<IGpuBuffer>? buffers)
+    private void ReleaseWeightBuffersNoOpUses(List<KeyValuePair<object, GpuBufferCacheEntry>>? entries, List<IGpuBuffer>? others = null)
     {
-        if (!CacheMayFreeReleasedBuffers)
-        {
-            _retiredWeightBuffers.Clear();
-            return;
-        }
-        if (buffers is not null)
-        {
-            var running = _opGate.CurrentlyRunning();
-            _retiredWeightBuffers.AddRange(buffers.Select(buffer => (buffer, running)));
-        }
+        var running = _opGate.CurrentlyRunning();
+        if (entries is not null)
+            _retiredWeightBuffers.AddRange(entries.Select(pair => new RetiredWeightBuffer(pair.Value.Buffer, running, pair.Key, pair.Value.Role)));
+        if (others is not null)
+            _retiredWeightBuffers.AddRange(others.Select(buffer => new RetiredWeightBuffer(buffer, running, null, default)));
         foreach (var unused in TakeUnusedRetiredWeightBuffers()) unused.Dispose();
     }
 
