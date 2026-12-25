@@ -100,7 +100,10 @@ internal sealed partial class StepScratchPool
 
     internal static bool IsPooled(IGpuBuffer buffer) => s_pooled.TryGetValue(buffer, out _);
 
-    internal void Track(IGpuBuffer buffer)
+    internal void Track(IGpuBuffer buffer) => MarkPooled(buffer);
+
+    /// <summary>Makes a cache entry over <paramref name="buffer"/> a borrower, until <see cref="Untrack"/>.</summary>
+    internal static void MarkPooled(IGpuBuffer buffer)
     {
         // Ownership lives in Slots/free lists. The marker only prevents tensor/cache owners from disposing scratch.
         // Moving backing between a plan and the broker must not allocate a new weak-table entry or retain its old pool.

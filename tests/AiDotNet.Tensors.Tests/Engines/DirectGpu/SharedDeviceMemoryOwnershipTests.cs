@@ -376,6 +376,84 @@ public class SharedDeviceMemoryOwnershipTests
         Assert.Equal(IntPtr.Zero, gradient.Handle);   // freed once the op was over
     }
 
+    // The batch and the target live in buffers of the plan, whichever way its graph ended.
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_plans_input_buffers_are_freed_with_it_and_the_input_keeps_its_values(bool retireGraphFirst)
+    {
+        using var backend = OpenDevice();
+        using var device = new DirectGpuEngine(backend);
+        using var engine = new DirectGpuTensorEngine(device);
+        IEngine ops = engine;
+        var weights = new[] { Filled(32, 16, 1) };
+        var batch = Filled(8, 32, 5);
+        var expected = batch.ToArray();
+        CompiledTrainingPlan<float> plan;
+        var buffers = new List<IGpuBuffer>();
+        using (AiDotNetEngine.UseInCurrentContext(engine))
+        {
+            using (var scope = GraphMode.EnableTraining(weights))
+            {
+                var y = ops.Tanh(ops.TensorMatMul(batch, weights[0]));
+                plan = (CompiledTrainingPlan<float>)scope.CompileTraining(weights, ops.ReduceSum(ops.TensorMultiply(y, y), null));
+            }
+            for (int round = 0; round < 2; round++)
+            {
+                plan.ConfigureOptimizer(OptimizerType.Adam, learningRate: 0.001f);   // retires a captured graph
+                for (int step = 0; step < 4; step++) plan.Step().ToArray();
+                buffers.Add(batch._gpuBuffer!);
+            }
+            if (retireGraphFirst) plan.ConfigureOptimizer(OptimizerType.Adam, learningRate: 0.001f);
+        }
+        Assert.All(buffers, Assert.NotNull);
+        plan.Dispose();
+        Assert.All(buffers, buffer => Assert.Equal(IntPtr.Zero, buffer.Handle));
+        var marked = OverwriteFreedMemory(backend, 8 * 32);
+        Assert.Equal(expected, batch.ToArray());
+        AssertClose(expected.Select(v => v + v).ToArray(), ops.TensorAdd(batch, batch).ToArray());
+        foreach (var buffer in marked) buffer.Dispose();
+    }
+
+    // Nobody can hold gradients the plan never handed out: neither a device copy nor a download is spent on them.
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Only_gradients_a_caller_was_given_are_kept_when_the_plan_and_its_engine_are_released(bool read)
+    {
+        using var backend = OpenDevice();
+        using var device = new DirectGpuEngine(backend);
+        var engine = new DirectGpuTensorEngine(device);
+        var plan = TrainedPlan(engine);
+        var expected = read ? plan.Gradients.Select(gradient => gradient.ToArray()).ToArray() : null;
+        using (AiDotNetEngine.UseInCurrentContext(engine)) plan.Step().ToArray();   // on the device again
+        var given = read ? plan.Gradients : null;
+        long bytes = plan.Parameters.Sum(parameter => 4L * parameter.Length);
+
+        var buffers = plan.Parameters.Select(parameter => parameter.Grad!._gpuBuffer!).ToArray();
+        Assert.All(buffers, buffer => Assert.NotEqual(IntPtr.Zero, buffer.Handle));
+
+        long before = GpuLaunchProbe.ReadbackBytes;
+        plan.Dispose();
+        long planReadback = GpuLaunchProbe.ReadbackBytes - before;
+        // On the device as long as a caller can want them there, and never left to a garbage collection.
+        Assert.All(buffers, buffer => Assert.Equal(read, buffer.Handle != IntPtr.Zero));
+        engine.Dispose();
+        Assert.All(buffers, buffer => Assert.Equal(IntPtr.Zero, buffer.Handle));
+        long engineReadback = GpuLaunchProbe.ReadbackBytes - before - planReadback;
+
+        Assert.True(planReadback < 64, $"Releasing the plan read back {planReadback} bytes.");
+        // The parameters the optimizer updated come home either way.
+        Assert.Equal(read ? 2 * bytes : bytes, engineReadback);
+        if (!read) Assert.Throws<ObjectDisposedException>(() => plan.Gradients);
+        else
+        {
+            Assert.All(given!, gradient => Assert.Contains(gradient.ToArray(), value => value != 0f));
+            Assert.Equal(expected!.Select(values => values.Length), given!.Select(gradient => gradient.Length));
+            Assert.Equal(given!, plan.Gradients);   // still readable: they were handed out
+        }
+    }
+
     [SkippableFact]
     public void The_loss_and_the_gradients_keep_their_values_when_their_plan_is_released()
     {

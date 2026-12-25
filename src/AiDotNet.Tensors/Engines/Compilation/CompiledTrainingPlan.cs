@@ -702,12 +702,12 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             try { release(); }
             catch (Exception ex) { (failures ??= new List<Exception>()).Add(ex); }
         }
-        Stage("land gradients", LandGradientsOnHost);
+        Stage("land gradients", () => { DropUnreadGradients(); LandGradientsOnHost(); });
         // Land captured counters/parameter ages while the old moment storage is still owned.
         Stage("reclaim idle memory", ReclaimIdleStepMemory);
         // The captured graphs read the checkpoint and loss-scale buffers and the pinned host arrays: retire them first,
         // so no graph is left referencing freed memory.
-        Stage("invalidate graphs", InvalidateCapturedStepGraph);
+        Stage("invalidate graphs", () => { try { TakeOwnGradientBuffers(); } finally { InvalidateCapturedStepGraph(); } });
         Stage("checkpoint buffers", DisposeCheckpointBuffers);
         Stage("loss scale", () => { _lossScaleDevice?.Dispose(); _lossScaleDevice = null; });
         if (StepTiming.Enabled)
@@ -752,16 +752,66 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     /// </summary>
     private void ReleaseStepScratch()
     {
-        if (_scratchPool is null && _pooledGradDeviceBuffers is null) return;
+        var inputs = TakeInputBuffers(out var inputBuffers);
+        if (_scratchPool is null && _pooledGradDeviceBuffers is null && _ownGradientBuffers.Count == 0 && inputBuffers.Count == 0) return;
         var pool = _scratchPool;
-        var gradients = PooledGradientBuffers;
+        foreach (var buffer in _ownGradientBuffers) StepScratchPool.Untrack(buffer);
+        var gradients = PooledGradientBuffers.Concat(_ownGradientBuffers).Concat(inputBuffers).ToArray();
+        _ownGradientBuffers.Clear();
         _scratchPool = null;
         _pooledGradDeviceBuffers = null;
         Engines.StepScratchRelease.Run(_engine.As<Engines.DirectGpuTensorEngine>(), pool, gradients,
-            () => _retainedOutputs.Concat(new[] { _lossOutput }).OfType<Tensor<T>>().Concat(ResultGradients())
+            () => _retainedOutputs.Concat(new[] { _lossOutput }).OfType<Tensor<T>>().Concat(ResultGradients()).Concat(inputs)
                 .Where(tensor => !ReleasedByCaller(tensor)),
             Engines.StepScratchRelease.DefaultWait);
     }
+
+    // The buffers the step body gave the plan's inputs (the batch, the target), and the inputs still bound to theirs.
+    private List<Tensor<T>> TakeInputBuffers(out List<Engines.DirectGpu.IGpuBuffer> buffers)
+    {
+        var engine = _engine.As<Engines.DirectGpuTensorEngine>();
+        var bound = _ownedLeafBuffers.Keys.Where(leaf => IsOwnedLeafBinding(leaf) && leaf._gpuBuffer!.Handle != IntPtr.Zero).ToList();
+        // The host holds an input's value, unless a device copy rewrote it since: a download a view armed is not newer.
+        foreach (var leaf in bound.Where(leaf => engine?.ResidentInputHoldsDeviceWrite(leaf) != true))
+            if (leaf.GetBackingArrayForCacheLookupUnsafe() is { } array) Helpers.HostSync.Remove(array);
+        buffers = bound.Select(leaf => leaf._gpuBuffer!).ToList();
+        foreach (var retired in _retiredLeafBuffers)
+            if (retired.TryGetTarget(out var buffer) && buffer.Handle != IntPtr.Zero) buffers.Add(buffer);
+        _retiredLeafBuffers.Clear();
+        _ownedLeafBuffers.Clear();
+        return bound;
+    }
+
+    // What BindPooledGradientsResident does not cover: each other gradient (a parameter's above all) and the loss seed has a
+    // device buffer of its own, allocated by the step body.
+    private readonly List<Engines.DirectGpu.IGpuBuffer> _ownGradientBuffers = new();
+
+    /// <summary>
+    /// Takes the gradients' own device buffers from their tensors, for <see cref="ReleaseStepScratch"/> to free: nothing
+    /// else did, so a parameter-sized block stayed allocated until a garbage collection. Reading a gradient nobody was given
+    /// then fails instead of returning an older step's values. Until they are freed, a cache entry over one only borrows it.
+    /// </summary>
+    private void TakeOwnGradientBuffers()
+    {
+        if (!_engine.TryGet<Engines.DirectGpuTensorEngine>(out var engine)) return;
+        using var __gpuOp = engine.EnterGpuOp();
+        var kept = ResultGradients();
+        var keptArrays = new HashSet<object>(kept.Select(gradient => gradient.GetBackingArrayForCacheLookupUnsafe()).OfType<object>(),
+            ReferenceEqualityComparer<object>.Instance);
+        var pooled = new HashSet<Engines.DirectGpu.IGpuBuffer>(PooledGradientBuffers, ReferenceEqualityComparer<Engines.DirectGpu.IGpuBuffer>.Instance);
+        bool IsOwn(Tensor<T> gradient) => gradient._gpuBuffer is { } buffer && _gradientsHandedOff?.Contains(gradient) != true
+            && IsOwnGradientBuffer(buffer) && !pooled.Contains(buffer);
+        var own = _preAllocatedGrads.Concat(_gradients).Append(_lossGradSeed).Where(gradient => gradient is not null && IsOwn(gradient)).ToArray();
+        _ownGradientBuffers.AddRange(own.Select(gradient => gradient._gpuBuffer!).Distinct(ReferenceEqualityComparer<Engines.DirectGpu.IGpuBuffer>.Instance));
+        foreach (var buffer in _ownGradientBuffers) StepScratchPool.MarkPooled(buffer);
+        foreach (var gradient in own.Where(gradient => !kept.Contains(gradient)
+            && (gradient.GetBackingArrayForCacheLookupUnsafe() is not { } array || !keptArrays.Contains(array))))
+            engine.DetachCompiledWorkspaceTensor(gradient);
+    }
+
+    // Allocated by this plan for one gradient, and still that: not step scratch, a view, or freed.
+    private bool IsOwnGradientBuffer(Engines.DirectGpu.IGpuBuffer buffer) => buffer.Handle != IntPtr.Zero
+        && !StepScratchPool.IsPooled(buffer) && _privateGradientAllocations.TryGetValue(buffer, out _);
 
     private void DisposeRemainingStepState()
     {
@@ -933,8 +983,16 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         // stale target (measured: the loss matched MSE(pred(x_t), y_(t-1)) exactly).
         // Another plan's (or optimizer's) device-authoritative parameter read here as a leaf is that owner's binding,
         // not this plan's: unbinding it dropped the owner's current weights.
-        foreach (var leaf in GraphExternalLeaves())
-            if (!_foreignParameterLeaves.ContainsKey(leaf)) Unbind(leaf);
+        foreach (var leaf in GraphExternalLeaves().Where(leaf => !_foreignParameterLeaves.ContainsKey(leaf)))
+        {
+            // The buffer is this plan's: a cache entry over it is a borrower, and the plan's release frees it.
+            var own = IsOwnedLeafBinding(leaf) ? leaf._gpuBuffer : null;
+            if (own is not null) StepScratchPool.MarkPooled(own);
+            Unbind(leaf);
+            if (own is null) continue;
+            StepScratchPool.Untrack(own);
+            _retiredLeafBuffers.Add(new WeakReference<Engines.DirectGpu.IGpuBuffer>(own));
+        }
         _ownedLeafBuffers.Clear();
         _ownedLeafInputBackends?.Clear();
         _foreignParameterLeaves.Clear();
@@ -1920,8 +1978,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     private HashSet<object>? _gradientArraysHandedOff;
 
     /// <summary>
-    /// Keeps a parameter gradient's last value on the device past the plan, as PyTorch keeps <c>.grad</c>: one
-    /// device copy into a buffer the gradient now owns (freed with it), its host download still pending. Landing it
+    /// Keeps a parameter gradient's last value on the device past the plan, as PyTorch keeps <c>.grad</c>: at most one
+    /// device copy, into a buffer the gradient now owns (freed with it), its host download still pending. Landing it
     /// instead downloaded every parameter gradient whenever a plan retired - 96 MB, ~220 ms, at the end of each
     /// N-BEATS GPU Train - though a finished training run seldom reads them (AiDotNet#1804). False when the gradient
     /// is not a device-mirrored tensor this can keep (the caller lands it then).
@@ -1937,18 +1995,22 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         var backing = gradient.GetBackingArrayForCacheLookupUnsafe();
         if (backing is null || !ReferenceEquals(gradient._gpuMaterializerKey, backing) || !Helpers.HostSync.IsPending(backing))
             return false;
-        Engines.DirectGpu.IGpuBuffer? copy = null;
-        try
+        // A buffer of its own simply becomes the gradient's; only one in the plan's shared memory has to be copied out.
+        if (!IsOwnGradientBuffer(source) || PooledGradientBuffers.Contains(source))
         {
-            copy = backend.AllocateBuffer(gradient.Length);
-            backend.Copy(source, copy, gradient.Length);
+            Engines.DirectGpu.IGpuBuffer? copy = null;
+            try
+            {
+                copy = backend.AllocateBuffer(gradient.Length);
+                backend.Copy(source, copy, gradient.Length);
+            }
+            catch (Exception ex) when (ex is NotSupportedException or InvalidOperationException or OutOfMemoryException)
+            {
+                copy?.Dispose();   // the gradient lands on the host instead; nothing else owns this buffer
+                return false;
+            }
+            gradient._gpuBuffer = copy;
         }
-        catch (Exception ex) when (ex is NotSupportedException or InvalidOperationException or OutOfMemoryException)
-        {
-            copy?.Dispose();   // the gradient lands on the host instead; nothing else owns this buffer
-            return false;
-        }
-        gradient._gpuBuffer = copy;
         gradient._ownsGpuBuffer = true;
         // Freed with the gradient, and at the latest with the engine that placed it.
         _engine.As<Engines.DirectGpuTensorEngine>()?.TrackOwnedResult(gradient, backend);
@@ -2197,6 +2259,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     {
         get
         {
+            if (Interlocked.CompareExchange(ref _gradientAccess, GradientsHandedOut, GradientsUnread) == GradientsDropped)
+                throw new ObjectDisposedException(nameof(CompiledTrainingPlan<T>),
+                    "The plan was disposed before its gradients were first read. Read Gradients before disposing the plan: the tensors keep their values after it.");
             // Always a copy: handing out _gradients itself let a caller rebind an entry the step then read.
             var resolved = (Tensor<T>[])_gradients.Clone();
             if (_liveGradientMap is not { } live)
@@ -2210,23 +2275,47 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
 
     private Dictionary<Tensor<T>, Tensor<T>>? _liveGradientMap;
 
+    // Whether a caller was ever given the parameters' gradient tensors (Gradients is the only way out of the plan). Once
+    // one was, it may still hold them, so releasing the plan keeps their values.
+    private const int GradientsUnread = 0, GradientsHandedOut = 1, GradientsDropped = 2;
+    private int _gradientAccess;
+
+    /// <summary>
+    /// A released GPU plan whose parameter gradients nobody asked for frees them with its other intermediates: keeping
+    /// them cost a device copy per parameter here and a download of all of them when the engine went, at the end of every
+    /// training run. On the CPU keeping them costs nothing.
+    /// </summary>
+    private void DropUnreadGradients()
+    {
+        if (!_engine.Is<Engines.DirectGpuTensorEngine>()) return;
+        var gradients = ResultGradients();
+        if (Interlocked.CompareExchange(ref _gradientAccess, GradientsDropped, GradientsUnread) != GradientsUnread) return;
+        var kept = ResultGradients();
+        // A parameter outlives the plan, and a later backward would write into the gradient it still names.
+        foreach (var parameter in _parameters.Where(p => p.Grad is { } gradient && gradients.Contains(gradient) && !kept.Contains(gradient)))
+            parameter.Grad = null;
+    }
+
     // The external leaves whose gradients AIDOTNET_COMPILED_INPUT_GRADS asked for. Their .Grad is read after the
     // step like a parameter's, so retiring the plan must keep it. The compile-time set is thread-static and cleared
     // when Compile returns, so the plan keeps its own copy.
     private Tensor<T>[] _requestedInputGradientLeaves = Array.Empty<Tensor<T>>();
 
     /// <summary>
-    /// The gradients a reader can still ask for once the plan retires: every parameter's (<see cref="Gradients"/>)
+    /// The gradients a reader can still ask for once the plan retires: every parameter's (<see cref="Gradients"/>, unless
+    /// <see cref="DropUnreadGradients"/> dropped them)
     /// and every requested input leaf's, as the live gradient map and the leaf's <c>.Grad</c> hold them. Everything
     /// else the plan pre-allocated is an intermediate the next backward recomputes.
     /// </summary>
     private HashSet<Tensor<T>> ResultGradients()
     {
         var results = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
-        foreach (var gradient in _gradients)
-            if (gradient is not null) results.Add(gradient);
+        bool dropped = Volatile.Read(ref _gradientAccess) == GradientsDropped;
+        if (!dropped)
+            foreach (var gradient in _gradients)
+                if (gradient is not null) results.Add(gradient);
         var live = _liveGradientMap;
-        if (live is not null)
+        if (live is not null && !dropped)
             foreach (var parameter in _parameters)
                 if (live.TryGetValue(parameter, out var current)) results.Add(current);
         foreach (var leaf in _requestedInputGradientLeaves)
@@ -5375,6 +5464,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     private readonly Dictionary<Tensor<T>, Engines.DirectGpu.IGpuBuffer> _ownedLeafBuffers =
         new(ReferenceEqualityComparer<Tensor<T>>.Instance);
 
+    // Those a retired graph left behind. Weak: a garbage collection may free them before the plan goes, as it always did.
+    private readonly List<WeakReference<Engines.DirectGpu.IGpuBuffer>> _retiredLeafBuffers = new();
+
     // External leaves another owner keeps current on the device (DirectGpuTensorEngine.IsBoundDeviceAuthoritative) -
     // a GAN generator's plan reading the discriminator's weights and BatchNorm running statistics, which the
     // discriminator's plan updates on the device. Each maps to the owner's buffer the capture bound. The plan reads that
@@ -6413,7 +6505,12 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             foreach (var state in InPlaceStateTensors())
             {
                 if (Array.Exists(_parameters, p => ReferenceEquals(p, state))) continue;
-                if (state._gpuBuffer is null) de.EnsureResidentInput(state);
+                if (state._gpuBuffer is null)
+                {
+                    // Outlives the plan with the model it belongs to; the engine's release brings it home and frees it.
+                    de.EnsureResidentInput(state);
+                    if (state._gpuBuffer is not null) de.TrackOwnedResult(state, backend);
+                }
                 // From here the plan updates it on the device only: another plan reading it (a GAN generator's step
                 // reading the discriminator's running statistics in eval mode) must read this buffer, not the host
                 // copy, which no longer follows.
@@ -6509,10 +6606,11 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             // and the backward training from a zero loss gradient (a silent-wrong-numbers failure mode).
             if (typeof(T) == typeof(float))
             {
-                var seedResident = residentEngine.EnsureResidentBuffer(_lossGradSeed)
+                var seedResident = residentEngine.EnsureResidentBufferWithAllocationInfo(_lossGradSeed, out bool seedAllocated)
                     ?? throw new InvalidOperationException(
                         "Could not make the loss-gradient seed GPU-resident for the captured backward; the captured "
                         + "reseed (CopyBufferDtoD) would be skipped and the backward would start from a zero loss gradient.");
+                if (seedAllocated) RecordPrivateGradientAllocation(seedResident);
                 FillLossGradientSeedOnDevice(backend, seedResident, _lossGradSeed.Length);
             }
         }
