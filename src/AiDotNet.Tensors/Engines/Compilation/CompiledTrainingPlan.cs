@@ -772,11 +772,12 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         var engine = _engine.As<Engines.DirectGpuTensorEngine>();
         var bound = _ownedLeafBuffers.Keys.Where(leaf => IsOwnedLeafBinding(leaf) && leaf._gpuBuffer!.Handle != IntPtr.Zero).ToList();
         // The host holds an input's value, unless a device copy rewrote it since: a download a view armed is not newer.
-        foreach (var leaf in bound.Where(leaf => engine?.ResidentInputHoldsDeviceWrite(leaf) != true))
-            if (leaf.GetBackingArrayForCacheLookupUnsafe() is { } array) Helpers.HostSync.Remove(array);
+        foreach (var array in bound.Where(leaf => engine?.ResidentInputHoldsDeviceWrite(leaf) != true)
+                     .Select(leaf => leaf.GetBackingArrayForCacheLookupUnsafe()).OfType<T[]>())
+            Helpers.HostSync.Remove(array);
         buffers = bound.Select(leaf => leaf._gpuBuffer!).ToList();
-        foreach (var retired in _retiredLeafBuffers)
-            if (retired.TryGetTarget(out var buffer) && buffer.Handle != IntPtr.Zero) buffers.Add(buffer);
+        buffers.AddRange(_retiredLeafBuffers.Select(retired => retired.TryGetTarget(out var buffer) ? buffer : null)
+            .OfType<Engines.DirectGpu.IGpuBuffer>().Where(buffer => buffer.Handle != IntPtr.Zero));
         _retiredLeafBuffers.Clear();
         _ownedLeafBuffers.Clear();
         return bound;
@@ -801,7 +802,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         var pooled = new HashSet<Engines.DirectGpu.IGpuBuffer>(PooledGradientBuffers, ReferenceEqualityComparer<Engines.DirectGpu.IGpuBuffer>.Instance);
         bool IsOwn(Tensor<T> gradient) => gradient._gpuBuffer is { } buffer && _gradientsHandedOff?.Contains(gradient) != true
             && IsOwnGradientBuffer(buffer) && !pooled.Contains(buffer);
-        var own = _preAllocatedGrads.Concat(_gradients).Append(_lossGradSeed).Where(gradient => gradient is not null && IsOwn(gradient)).ToArray();
+        var own = _preAllocatedGrads.Concat(_gradients).Concat(new[] { _lossGradSeed }).Where(gradient => gradient is not null && IsOwn(gradient)).ToArray();
         _ownGradientBuffers.AddRange(own.Select(gradient => gradient._gpuBuffer!).Distinct(ReferenceEqualityComparer<Engines.DirectGpu.IGpuBuffer>.Instance));
         foreach (var buffer in _ownGradientBuffers) StepScratchPool.MarkPooled(buffer);
         foreach (var gradient in own.Where(gradient => !kept.Contains(gradient)
@@ -2311,9 +2312,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     {
         var results = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
         bool dropped = Volatile.Read(ref _gradientAccess) == GradientsDropped;
-        if (!dropped)
-            foreach (var gradient in _gradients)
-                if (gradient is not null) results.Add(gradient);
+        if (!dropped) results.UnionWith(_gradients.Where(gradient => gradient is not null));
         var live = _liveGradientMap;
         if (live is not null && !dropped)
             foreach (var parameter in _parameters)
