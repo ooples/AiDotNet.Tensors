@@ -147,6 +147,44 @@ internal sealed class ElementwiseChainFusionPattern : IFusionPattern
         return true;
     }
 
+    [ThreadStatic] private static float[][]? s_outScratch;
+    [ThreadStatic] private static float[][]? s_inScratch1;
+    [ThreadStatic] private static float[][]? s_inScratch2;
+    [ThreadStatic] private static float[][]? s_inScratch3;
+    [ThreadStatic] private static float[][]? s_inScratch4;
+
+    // Reading an input can run its deferred initializer, which can execute another fused kernel on this thread. The scratch
+    // therefore leaves its slot while in use, so that a nested call allocates its own.
+    private static float[][] TakeScratch(ref float[][]? slot, int length)
+    {
+        var scratch = slot ?? new float[length][];
+        slot = null;
+        return scratch;
+    }
+
+    private static float[][] TakeInScratch(int length)
+    {
+        switch (length)
+        {
+            case 1: return TakeScratch(ref s_inScratch1, 1);
+            case 2: return TakeScratch(ref s_inScratch2, 2);
+            case 3: return TakeScratch(ref s_inScratch3, 3);
+            case 4: return TakeScratch(ref s_inScratch4, 4);
+            default: return new float[length][];
+        }
+    }
+
+    private static void ReturnInScratch(float[][] scratch)
+    {
+        switch (scratch.Length)
+        {
+            case 1: s_inScratch1 = scratch; break;
+            case 2: s_inScratch2 = scratch; break;
+            case 3: s_inScratch3 = scratch; break;
+            case 4: s_inScratch4 = scratch; break;
+        }
+    }
+
     internal static bool TryExecuteCpuCodegenKernel(
         CodegenKernel kernel,
         Tensor<float>[] inputs,
@@ -156,16 +194,31 @@ internal sealed class ElementwiseChainFusionPattern : IFusionPattern
         if (outArr is null || outOffset != 0)
             return false;
 
-        var inArrays = new float[inputs.Length][];
-        for (int i = 0; i < inputs.Length; i++)
+        var inArrays = TakeInScratch(inputs.Length);
+        var outArrays = TakeScratch(ref s_outScratch, 1);
+        int populated = 0;
+        try
         {
-            var arr = inputs[i].GetCpuBackingForStridedRead(out int inOffset);
-            if (arr is null || inOffset != 0 || !inputs[i].IsContiguous)
-                return false;
-            inArrays[i] = arr;
-        }
+            for (int i = 0; i < inputs.Length; i++)
+            {
+                var arr = inputs[i].GetCpuBackingForStridedRead(out int inOffset);
+                if (arr is null || inOffset != 0 || !inputs[i].IsContiguous)
+                    return false;
+                inArrays[i] = arr;
+                populated = i + 1;
+            }
 
-        kernel.Execute(inArrays, new[] { outArr });
+            outArrays[0] = outArr;
+            kernel.Execute(inArrays, outArrays);
+        }
+        finally
+        {
+            if (populated > 0)
+                Array.Clear(inArrays, 0, populated);
+            outArrays[0] = Array.Empty<float>();
+            ReturnInScratch(inArrays);
+            s_outScratch = outArrays;
+        }
         output.IncrementVersion();
         return true;
     }

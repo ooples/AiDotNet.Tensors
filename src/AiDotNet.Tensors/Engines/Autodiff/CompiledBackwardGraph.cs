@@ -1,4 +1,5 @@
-﻿using AiDotNet.Tensors.Helpers;
+﻿using System.Buffers;
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines.Autodiff;
@@ -41,6 +42,18 @@ public sealed class CompiledBackwardGraph<T>
     /// Optional source filter — if non-null, only these tensors get gradients.
     /// </summary>
     private readonly Tensor<T>[]? _sources;
+
+    /// <summary>
+    /// Precomputed reference-equality set of <see cref="_sources"/> so Execute
+    /// does not rebuild a HashSet on every backward pass.
+    /// </summary>
+    private readonly HashSet<Tensor<T>>? _sourceSet;
+
+    /// <summary>
+    /// Reusable scratch set for intermediate cleanup in Execute; always cleared
+    /// before Execute returns so it never pins tensors across iterations.
+    /// </summary>
+    private readonly HashSet<Tensor<T>> _intermediatesScratch;
 
     /// <summary>
     /// The tape entries this graph operates on.
@@ -86,7 +99,14 @@ public sealed class CompiledBackwardGraph<T>
         _entries = entries;
         _entryCount = entries.Count;
         _loss = loss;
-        _sources = sources;
+        _sources = sources is not null ? (Tensor<T>[])sources.Clone() : null;
+        if (_sources is not null)
+        {
+            _sourceSet = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
+            for (int s = 0; s < _sources.Length; s++)
+                _sourceSet.Add(_sources[s]);
+        }
+        _intermediatesScratch = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
         _engine = engine;
         _accumulationPrecision = accumulationPrecision;
         _retainGrad = retainGrad;
@@ -95,16 +115,17 @@ public sealed class CompiledBackwardGraph<T>
         var reachable = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
         reachable.Add(loss);
 
-        var indices = new List<int>();
+        var indices = new List<int>(entries.Count);
         for (int i = entries.Count - 1; i >= 0; i--)
         {
-            if (reachable.Contains(entries[i].Output))
+            ref var e = ref entries[i];
+            if (reachable.Contains(e.Output))
             {
                 indices.Add(i);
-                var e = entries[i];
                 if (e.InputsOverflow is not null)
                 {
-                    foreach (var input in e.InputsOverflow) reachable.Add(input);
+                    var overflow = e.InputsOverflow;
+                    for (int k = 0; k < overflow.Length; k++) reachable.Add(overflow[k]);
                 }
                 else
                 {
@@ -165,19 +186,28 @@ public sealed class CompiledBackwardGraph<T>
 
         // Assign grad indices for O(1) lookup (same as GradientTape.ComputeGradients)
         int gradIndexCount = 0;
-        foreach (int i in _reachableEntryIndices)
+        var reachableIndices = _reachableEntryIndices;
+        for (int ri = 0; ri < reachableIndices.Length; ri++)
         {
-            ref var e = ref _entries[i];
+            ref var e = ref _entries[reachableIndices[ri]];
             if (e.Output._gradIndex < 0) e.Output._gradIndex = gradIndexCount++;
             if (e.Input0 != null && e.Input0._gradIndex < 0) e.Input0._gradIndex = gradIndexCount++;
             if (e.InputCount >= 2 && e.Input1 != null && e.Input1._gradIndex < 0) e.Input1._gradIndex = gradIndexCount++;
             if (e.InputCount >= 3 && e.Input2 != null && e.Input2._gradIndex < 0) e.Input2._gradIndex = gradIndexCount++;
             if (e.InputsOverflow != null)
-                foreach (var inp in e.InputsOverflow)
-                    if (inp._gradIndex < 0) inp._gradIndex = gradIndexCount++;
+            {
+                var overflow = e.InputsOverflow;
+                for (int k = 0; k < overflow.Length; k++)
+                    if (overflow[k]._gradIndex < 0) overflow[k]._gradIndex = gradIndexCount++;
+            }
         }
 
-        var indexedGrads = new object?[gradIndexCount];
+        object?[]? rentedIndexedGrads = gradIndexCount > 0
+            ? ArrayPool<object?>.Shared.Rent(gradIndexCount)
+            : null;
+        if (rentedIndexedGrads is not null)
+            Array.Clear(rentedIndexedGrads, 0, gradIndexCount);
+        var indexedGrads = rentedIndexedGrads ?? Array.Empty<object?>();
         DifferentiableOps.SetIndexedGrads(indexedGrads);
 
         var grads = new Dictionary<Tensor<T>, Tensor<T>>(
@@ -198,8 +228,7 @@ public sealed class CompiledBackwardGraph<T>
         else
         {
             var onesData = new T[loss.Length];
-            var one = numOps.One;
-            for (int j = 0; j < onesData.Length; j++) onesData[j] = one;
+            onesData.AsSpan().Fill(numOps.One);
             seedGrad = new Tensor<T>(onesData, loss._shape);
         }
         grads[loss] = seedGrad;
@@ -267,6 +296,11 @@ public sealed class CompiledBackwardGraph<T>
         finally
         {
             DifferentiableOps.ClearIndexedGrads();
+            if (rentedIndexedGrads is not null)
+            {
+                Array.Clear(rentedIndexedGrads, 0, gradIndexCount);
+                ArrayPool<object?>.Shared.Return(rentedIndexedGrads, clearArray: false);
+            }
             // Issue #433 phase-2: clear the thread-local input buffers — they
             // hold strong references to the LAST entry's inputs and would
             // otherwise pin those tensors (forward intermediates) across the
@@ -299,12 +333,7 @@ public sealed class CompiledBackwardGraph<T>
             // intermediates (which are the same Tensor instances as later iters'
             // intermediates after tensor-arena pool reuse) reachable from any
             // consumer that holds even one downstream tensor.
-            HashSet<Tensor<T>>? sourceSet = null;
-            if (_sources is not null)
-            {
-                sourceSet = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
-                foreach (var s in _sources) sourceSet.Add(s);
-            }
+            var sourceSet = _sourceSet;
 
             // Pool-return gating: createGraph=true keeps the recorded backward
             // ops alive past this cleanup; skipping pool-return on that path
@@ -319,95 +348,106 @@ public sealed class CompiledBackwardGraph<T>
             // when a consumer cached one of these intermediates externally).
             // Inputs that are NOT in this set are leaves (parameters, raw
             // inputs) and the consumer relies on their .Grad being populated.
-            var intermediates = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
-            foreach (int j in _reachableEntryIndices)
+            var intermediates = _intermediatesScratch;
+            intermediates.Clear();
+            try
             {
-                var o = _entries[j].Output;
-                if (o is not null) intermediates.Add(o);
-            }
+                for (int ri = 0; ri < reachableIndices.Length; ri++)
+                {
+                    var o = _entries[reachableIndices[ri]].Output;
+                    if (o is not null) intermediates.Add(o);
+                }
 
-            foreach (int i in _reachableEntryIndices)
-            {
-                ref var e = ref _entries[i];
-                e.Output._gradIndex = -1;
-                e.Output._pinnedByTape = false;
-                if (e.Input0 != null)
+                for (int ri = 0; ri < reachableIndices.Length; ri++)
                 {
-                    e.Input0._gradIndex = -1;
-                    e.Input0._pinnedByTape = false;
-                }
-                if (e.InputCount >= 2 && e.Input1 != null)
-                {
-                    e.Input1._gradIndex = -1;
-                    e.Input1._pinnedByTape = false;
-                }
-                if (e.InputCount >= 3 && e.Input2 != null)
-                {
-                    e.Input2._gradIndex = -1;
-                    e.Input2._pinnedByTape = false;
-                }
-                if (e.InputsOverflow != null)
-                {
-                    foreach (var inp in e.InputsOverflow)
+                    ref var e = ref _entries[reachableIndices[ri]];
+                    e.Output._gradIndex = -1;
+                    e.Output._pinnedByTape = false;
+                    if (e.Input0 != null)
                     {
-                        inp._gradIndex = -1;
-                        inp._pinnedByTape = false;
+                        e.Input0._gradIndex = -1;
+                        e.Input0._pinnedByTape = false;
+                    }
+                    if (e.InputCount >= 2 && e.Input1 != null)
+                    {
+                        e.Input1._gradIndex = -1;
+                        e.Input1._pinnedByTape = false;
+                    }
+                    if (e.InputCount >= 3 && e.Input2 != null)
+                    {
+                        e.Input2._gradIndex = -1;
+                        e.Input2._pinnedByTape = false;
+                    }
+                    if (e.InputsOverflow != null)
+                    {
+                        var overflow = e.InputsOverflow;
+                        for (int k = 0; k < overflow.Length; k++)
+                        {
+                            overflow[k]._gradIndex = -1;
+                            overflow[k]._pinnedByTape = false;
+                        }
+                    }
+                    // .GradFn / .Grad cleanup on this entry's output (every output is an
+                    // intermediate — graph leaves never appear as outputs in the entries
+                    // array). Inputs are NOT cleared because they may be graph leaves
+                    // (parameters), and the consumer relies on `param.Grad` being
+                    // populated after a sources=null Execute.
+                    //
+                    // Matches the parity rule used by
+                    // GradientTape.CleanupTapeEntryGrad (line 635) and
+                    // ComputeGradientsViaGraphCore (line 719): a tensor explicitly
+                    // marked with RetainGrad() must keep its .Grad even though it
+                    // is a graph intermediate.
+                    bool keepGrad =
+                        (sourceSet is not null && sourceSet.Contains(e.Output))
+                        || (_retainGrad is not null && _retainGrad.Contains(e.Output));
+                    // Issue #283: capture the GradNode before nulling so it can
+                    // be pool-returned. Parity with ComputeGradientsViaGraphCore's
+                    // GradNodePool<T>.Return call at line 1157 — the recording-
+                    // path returns GradNodes after backward; the compiled-replay
+                    // path was dropping them, which accumulated ~13 fresh
+                    // allocations per iter (the cost of NOT pooling 96-byte
+                    // structs over 200 iters is the bulk of the heap delta the
+                    // leak test sees).
+                    var node = e.Output.GradFn;
+                    e.Output.GradFn = null;
+                    if (!keepGrad) e.Output.Grad = null;
+                    if (canPoolNodes && node is not null)
+                    {
+                        GradNodePool<T>.Return(node);
+                    }
+
+                    // Issue #283 parity: clear .GradFn/.Grad on EVERY input that
+                    // is an intermediate owned by this plan. Without this, the
+                    // back-pointer chain (xNorm → q-MatMul-node → xNorm) would
+                    // pin forward intermediates whenever a consumer holds onto
+                    // even one downstream tensor — the reopened-AiDotNet#1227
+                    // pattern. The non-compiled path does this at line 1094-1133
+                    // of ComputeGradientsViaGraphCore; pre-fix the compiled-replay
+                    // path skipped it entirely.
+                    CleanupInput(e.Input0, intermediates, sourceSet, canPoolNodes);
+                    if (e.InputCount >= 2) CleanupInput(e.Input1, intermediates, sourceSet, canPoolNodes);
+                    if (e.InputCount >= 3) CleanupInput(e.Input2, intermediates, sourceSet, canPoolNodes);
+                    if (e.InputsOverflow is not null)
+                    {
+                        var overflow = e.InputsOverflow;
+                        for (int k = 0; k < overflow.Length; k++)
+                            CleanupInput(overflow[k], intermediates, sourceSet, canPoolNodes);
                     }
                 }
-                // .GradFn / .Grad cleanup on this entry's output (every output is an
-                // intermediate — graph leaves never appear as outputs in the entries
-                // array). Inputs are NOT cleared because they may be graph leaves
-                // (parameters), and the consumer relies on `param.Grad` being
-                // populated after a sources=null Execute.
-                //
-                // Matches the parity rule used by
-                // GradientTape.CleanupTapeEntryGrad (line 635) and
-                // ComputeGradientsViaGraphCore (line 719): a tensor explicitly
-                // marked with RetainGrad() must keep its .Grad even though it
-                // is a graph intermediate.
-                bool keepGrad =
-                    (sourceSet?.Contains(e.Output) == true)
-                    || (_retainGrad is not null && _retainGrad.Contains(e.Output));
-                // Issue #283: capture the GradNode before nulling so it can
-                // be pool-returned. Parity with ComputeGradientsViaGraphCore's
-                // GradNodePool<T>.Return call at line 1157 — the recording-
-                // path returns GradNodes after backward; the compiled-replay
-                // path was dropping them, which accumulated ~13 fresh
-                // allocations per iter (the cost of NOT pooling 96-byte
-                // structs over 200 iters is the bulk of the heap delta the
-                // leak test sees).
-                var node = e.Output.GradFn;
-                e.Output.GradFn = null;
-                if (!keepGrad) e.Output.Grad = null;
-                if (canPoolNodes && node is not null)
-                {
-                    GradNodePool<T>.Return(node);
-                }
-
-                // Issue #283 parity: clear .GradFn/.Grad on EVERY input that
-                // is an intermediate owned by this plan. Without this, the
-                // back-pointer chain (xNorm → q-MatMul-node → xNorm) would
-                // pin forward intermediates whenever a consumer holds onto
-                // even one downstream tensor — the reopened-AiDotNet#1227
-                // pattern. The non-compiled path does this at line 1094-1133
-                // of ComputeGradientsViaGraphCore; pre-fix the compiled-replay
-                // path skipped it entirely.
-                CleanupInput(e.Input0, intermediates, sourceSet, canPoolNodes);
-                if (e.InputCount >= 2) CleanupInput(e.Input1, intermediates, sourceSet, canPoolNodes);
-                if (e.InputCount >= 3) CleanupInput(e.Input2, intermediates, sourceSet, canPoolNodes);
-                if (e.InputsOverflow is not null)
-                {
-                    foreach (var inp in e.InputsOverflow)
-                        CleanupInput(inp, intermediates, sourceSet, canPoolNodes);
-                }
+            }
+            finally
+            {
+                intermediates.Clear();
             }
         }
 
         if (_sources is not null)
         {
-            var filtered = new Dictionary<Tensor<T>, Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
-            foreach (var source in _sources)
+            var filtered = new Dictionary<Tensor<T>, Tensor<T>>(_sources.Length, ReferenceEqualityComparer<Tensor<T>>.Instance);
+            for (int s = 0; s < _sources.Length; s++)
             {
+                var source = _sources[s];
                 if (grads.TryGetValue(source, out var grad))
                     filtered[source] = grad;
             }

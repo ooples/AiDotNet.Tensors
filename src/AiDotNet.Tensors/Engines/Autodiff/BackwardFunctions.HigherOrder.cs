@@ -174,7 +174,12 @@ internal static partial class BackwardFunctions<T>
     private static bool EntryReaches(ref TapeEntry<T> entry, HashSet<Tensor<T>> relevant)
     {
         if (entry.InputsOverflow is not null)
-            return entry.InputsOverflow.Where(input => input is not null).Any(relevant.Contains);
+        {
+            var overflow = entry.InputsOverflow;
+            for (int i = 0; i < overflow.Length; i++)
+                if (overflow[i] is { } inp && relevant.Contains(inp)) return true;
+            return false;
+        }
         if (IsIn(entry.Input0, relevant)) return true;
         if (entry.InputCount >= 2 && IsIn(entry.Input1, relevant)) return true;
         return entry.InputCount >= 3 && IsIn(entry.Input2, relevant);
@@ -192,8 +197,15 @@ internal static partial class BackwardFunctions<T>
         // Only the inputs the running pass needs (issue #1855): an input no requested source reaches (a frozen weight,
         // a constant) gets no gradient, so neither its accumulation nor the part of the walk leading only to it runs.
         var sources = new List<Tensor<T>>(inputs.Length);
-        foreach (var input in inputs.Where(i => i is not null && DifferentiableOps.IsGradientRequired(i)))
-            if (!sources.Exists(s => ReferenceEquals(s, input))) sources.Add(input);
+        for (int ii = 0; ii < inputs.Length; ii++)
+        {
+            var input = inputs[ii];
+            if (input is null || !DifferentiableOps.IsGradientRequired(input)) continue;
+            bool exists = false;
+            for (int si = 0; si < sources.Count; si++)
+                if (ReferenceEquals(sources[si], input)) { exists = true; break; }
+            if (!exists) sources.Add(input);
+        }
         if (sources.Count == 0) return true;
 
         var entries = tape.Entries;

@@ -1,6 +1,11 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+#if NET8_0_OR_GREATER
+using System.Runtime.Intrinsics;
+#endif
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -286,9 +291,16 @@ public abstract class OptimizerBase : IOptimizer
 
         var effective = ReferenceEquals(source, _gradientScratch) ? source : RentGradientScratch(length);
         float sign = negate ? -1f : 1f;
-        int sourceOffset = offset;
-        ForEachChunk(length, (start, count) =>
-            SignedAddScaled(source, sourceOffset + start, parameter, start, effective, start, count, sign, coupledWeightDecay));
+        if (length <= ElementwiseChunk)
+        {
+            SignedAddScaled(source, offset, parameter, 0, effective, 0, length, sign, coupledWeightDecay);
+        }
+        else
+        {
+            int sourceOffset = offset;
+            ForEachChunk(length, (start, count) =>
+                SignedAddScaled(source, sourceOffset + start, parameter, start, effective, start, count, sign, coupledWeightDecay));
+        }
         return new GradientBuffer(effective, 0, length);
     }
 
@@ -297,6 +309,23 @@ public abstract class OptimizerBase : IOptimizer
         float[] destination, int destinationOffset, int count, float sign, float decay)
     {
         int i = 0;
+#if NET8_0_OR_GREATER
+        if (Vector256.IsHardwareAccelerated && count >= Vector256<float>.Count)
+        {
+            ref float gRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(gradient), gradientOffset);
+            ref float pRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(parameter), parameterOffset);
+            ref float dRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(destination), destinationOffset);
+            var signVec = Vector256.Create(sign);
+            var decayVec = Vector256.Create(decay);
+            int simdEnd = count - Vector256<float>.Count;
+            for (; i <= simdEnd; i += Vector256<float>.Count)
+            {
+                var g = Vector256.LoadUnsafe(ref gRef, (nuint)i) * signVec;
+                var p = Vector256.LoadUnsafe(ref pRef, (nuint)i) * decayVec;
+                Vector256.StoreUnsafe(g + p, ref dRef, (nuint)i);
+            }
+        }
+#else
         int width = System.Numerics.Vector<float>.Count;
         if (System.Numerics.Vector.IsHardwareAccelerated)
         {
@@ -309,6 +338,7 @@ public abstract class OptimizerBase : IOptimizer
                 (g + p).CopyTo(destination, destinationOffset + i);
             }
         }
+#endif
         for (; i < count; i++)
             destination[destinationOffset + i] = sign * gradient[gradientOffset + i] + decay * parameter[parameterOffset + i];
     }

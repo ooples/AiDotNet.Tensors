@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines.Autodiff;
@@ -142,8 +144,8 @@ internal sealed class MixedPrecisionTape : IDisposable
         var scaled = RunSweep(loss, scaler.Scale);
 
         // Move everything into FP32 (optimizer master space) BEFORE unscaling.
-        var fp32 = new Dictionary<Tensor<float>, Tensor<float>>(scaled.Fp32, ReferenceEqualityComparer<Tensor<float>>.Instance);
-        var fp16Params = new Dictionary<Tensor<Half>, Tensor<float>>(ReferenceEqualityComparer<Tensor<Half>>.Instance);
+        var fp32 = scaled.Fp32;
+        var fp16Params = new Dictionary<Tensor<Half>, Tensor<float>>(scaled.Fp16.Count, ReferenceEqualityComparer<Tensor<Half>>.Instance);
         foreach (var kv in scaled.Fp16)
             fp16Params[kv.Key] = MixedPrecisionCast.CastToFp16Backward(kv.Value); // FP16 grad -> FP32 (lossless up-cast)
 
@@ -156,10 +158,36 @@ internal sealed class MixedPrecisionTape : IDisposable
         {
             using var spanLease = kv.Value.LeaseWritable();
             var span = spanLease.Span;
-            for (int i = 0; i < span.Length; i++)
+            int len = span.Length;
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (len >= System.Numerics.Vector<float>.Count)
             {
-                span[i] *= invScale;
-                if (float.IsNaN(span[i]) || float.IsInfinity(span[i])) infNan = true;
+                ref float dstRef = ref MemoryMarshal.GetReference(span);
+                int width = System.Numerics.Vector<float>.Count;
+                var vScale = new System.Numerics.Vector<float>(invScale);
+                var vZero = System.Numerics.Vector<float>.Zero;
+                for (; i <= len - width; i += width)
+                {
+                    var v = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(
+                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, i))) * vScale;
+                    Unsafe.WriteUnaligned(
+                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, i)), v);
+                    if (!infNan)
+                    {
+                        // (v - v) == 0 iff every lane is finite (NaN - NaN = NaN, Inf - Inf = NaN).
+                        var diff = v - v;
+                        if (!System.Numerics.Vector.EqualsAll(diff, vZero))
+                            infNan = true;
+                    }
+                }
+            }
+#endif
+            for (; i < len; i++)
+            {
+                float val = span[i] * invScale;
+                span[i] = val;
+                if (float.IsNaN(val) || float.IsInfinity(val)) infNan = true;
             }
         }
         return new ScaledMixedGrads(fp32, fp16Params, infNan);
@@ -169,16 +197,23 @@ internal sealed class MixedPrecisionTape : IDisposable
     {
         // Seed at the loss (FP32) = seedValue * dL/dL. seedValue folds in the loss scale (1 when unscaled).
         var onesData = new float[loss.Length];
-        for (int i = 0; i < onesData.Length; i++) onesData[i] = seedValue;
+        onesData.AsSpan().Fill(seedValue);
         var lossSeed = new Tensor<float>(onesData, loss._shape);
 
-        // Boundary seeds carried across sweeps.
+        // Boundary seeds carried across sweeps (double-buffered to avoid per-round allocations).
         // bridgedToFp32: grad bridged FROM FP16 INTO the FP32 tape at each down-cast's FP32 input.
         var bridgedToFp32 = new Dictionary<Tensor<float>, Tensor<float>>(
-            ReferenceEqualityComparer<Tensor<float>>.Instance);
+            _downCasts.Count, ReferenceEqualityComparer<Tensor<float>>.Instance);
+        var nextToFp32 = new Dictionary<Tensor<float>, Tensor<float>>(
+            _downCasts.Count, ReferenceEqualityComparer<Tensor<float>>.Instance);
         // bridgedToFp16: grad bridged FROM FP32 INTO the FP16 tape at each up-cast's FP16 input.
         var bridgedToFp16 = new Dictionary<Tensor<Half>, Tensor<Half>>(
-            ReferenceEqualityComparer<Tensor<Half>>.Instance);
+            _upCasts.Count, ReferenceEqualityComparer<Tensor<Half>>.Instance);
+        var nextToFp16 = new Dictionary<Tensor<Half>, Tensor<Half>>(
+            _upCasts.Count, ReferenceEqualityComparer<Tensor<Half>>.Instance);
+
+        var seeds32 = new List<KeyValuePair<Tensor<float>, Tensor<float>>>(1 + _downCasts.Count);
+        var seeds16 = new List<KeyValuePair<Tensor<Half>, Tensor<Half>>>(_upCasts.Count);
 
         Dictionary<Tensor<float>, Tensor<float>> fp32Grads = new(ReferenceEqualityComparer<Tensor<float>>.Instance);
         Dictionary<Tensor<Half>, Tensor<Half>> fp16Grads = new(ReferenceEqualityComparer<Tensor<Half>>.Instance);
@@ -189,10 +224,8 @@ internal sealed class MixedPrecisionTape : IDisposable
         for (int round = 0; round < maxRounds; round++)
         {
             // ── FP32 backward: ones at loss + everything bridged up from FP16 so far. ──
-            var seeds32 = new List<KeyValuePair<Tensor<float>, Tensor<float>>>(1 + bridgedToFp32.Count)
-            {
-                new(loss, lossSeed)
-            };
+            seeds32.Clear();
+            seeds32.Add(new KeyValuePair<Tensor<float>, Tensor<float>>(loss, lossSeed));
             foreach (var kv in bridgedToFp32) seeds32.Add(kv);
 
             if (_fp32.EntryCount > 0)
@@ -200,22 +233,24 @@ internal sealed class MixedPrecisionTape : IDisposable
 
             // Bridge FP32 -> FP16 at up-cast outputs: grad at the FP32 cast output, cast DOWN to FP16,
             // accumulated at the FP16 cast input (several up-casts may share one FP16 input).
-            var nextToFp16 = new Dictionary<Tensor<Half>, Tensor<Half>>(
-                ReferenceEqualityComparer<Tensor<Half>>.Instance);
-            foreach (var (halfIn, floatOut) in _upCasts)
+            nextToFp16.Clear();
+            for (int u = 0; u < _upCasts.Count; u++)
             {
+                var (halfIn, floatOut) = _upCasts[u];
                 if (!fp32Grads.TryGetValue(floatOut, out var gOut)) continue;
                 var bridged = MixedPrecisionCast.CastToFp32Backward(gOut); // FP32 grad -> FP16 grad
                 nextToFp16[halfIn] = nextToFp16.TryGetValue(halfIn, out var ex)
                     ? _engine.TensorAdd(ex, bridged)
                     : bridged;
             }
+            var tmp16 = bridgedToFp16;
             bridgedToFp16 = nextToFp16;
+            nextToFp16 = tmp16;
 
             // ── FP16 backward: seeded at the up-cast FP16 inputs. ──
             if (_fp16.EntryCount > 0 && bridgedToFp16.Count > 0)
             {
-                var seeds16 = new List<KeyValuePair<Tensor<Half>, Tensor<Half>>>(bridgedToFp16.Count);
+                seeds16.Clear();
                 foreach (var kv in bridgedToFp16) seeds16.Add(kv);
                 // `loss` arg is unused on the seeded slow path (guards bypass it); pass a recorded
                 // FP16 tensor as a harmless placeholder.
@@ -225,17 +260,19 @@ internal sealed class MixedPrecisionTape : IDisposable
 
             // Bridge FP16 -> FP32 at down-cast outputs: grad at the FP16 cast output, cast UP to FP32,
             // accumulated at the FP32 cast input.
-            var nextToFp32 = new Dictionary<Tensor<float>, Tensor<float>>(
-                ReferenceEqualityComparer<Tensor<float>>.Instance);
-            foreach (var (floatIn, halfOut) in _downCasts)
+            nextToFp32.Clear();
+            for (int d = 0; d < _downCasts.Count; d++)
             {
+                var (floatIn, halfOut) = _downCasts[d];
                 if (!fp16Grads.TryGetValue(halfOut, out var gHalf)) continue;
                 var bridged = MixedPrecisionCast.CastToFp16Backward(gHalf); // FP16 grad -> FP32 grad
                 nextToFp32[floatIn] = nextToFp32.TryGetValue(floatIn, out var ex)
                     ? _engine.TensorAdd(ex, bridged)
                     : bridged;
             }
+            var tmp32 = bridgedToFp32;
             bridgedToFp32 = nextToFp32;
+            nextToFp32 = tmp32;
 
             // Convergence: once the set of seeded boundaries stops growing, one more round has already
             // refreshed values from fully-seeded downstream, so the result is exact.

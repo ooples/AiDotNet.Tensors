@@ -157,7 +157,54 @@ internal sealed partial class CompiledTrainingPlan<T>
             upstream = upstream.ToArray();
             CpuStorageAllocationDiagnostics.Record<double>("numeric.compiled_leaky_alias_snapshot", upstream.Length);
         }
-        for (int i = 0; i < destination.Length; i++)
+        int length = destination.Length;
+        if (length < ParallelLeakyChunk)
+        {
+            LeakyGradientRangeDouble(input, upstream, destination, slope, add);
+            return;
+        }
+        unsafe
+        {
+            fixed (double* pi = input, pu = upstream, pd = destination)
+            {
+                nint ip = (nint)pi, up = (nint)pu, dp = (nint)pd;
+                int chunks = (length + ParallelLeakyChunk - 1) / ParallelLeakyChunk;
+                CpuParallelSettings.ParallelForOrSerial(0, chunks, length, chunk =>
+                {
+                    int start = chunk * ParallelLeakyChunk;
+                    int count = Math.Min(ParallelLeakyChunk, length - start);
+                    LeakyGradientRangeDouble(new ReadOnlySpan<double>((double*)ip + start, count),
+                        new ReadOnlySpan<double>((double*)up + start, count),
+                        new Span<double>((double*)dp + start, count), slope, add);
+                }, deterministicSafe: true);
+            }
+        }
+    }
+
+    private static void LeakyGradientRangeDouble(ReadOnlySpan<double> input, ReadOnlySpan<double> upstream,
+        Span<double> destination, double slope, bool add)
+    {
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (System.Runtime.Intrinsics.Vector256.IsHardwareAccelerated)
+        {
+            ref double ri = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(input);
+            ref double ru = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(upstream);
+            ref double rd = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(destination);
+            var vSlope = System.Runtime.Intrinsics.Vector256.Create(slope);
+            var vZero = System.Runtime.Intrinsics.Vector256<double>.Zero;
+            for (; i <= destination.Length - 4; i += 4)
+            {
+                var x = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref ri, (nuint)i);
+                var g = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref ru, (nuint)i);
+                var value = System.Runtime.Intrinsics.Vector256.ConditionalSelect(
+                    System.Runtime.Intrinsics.Vector256.GreaterThan(x, vZero), g, g * vSlope);
+                if (add) value += System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref rd, (nuint)i);
+                System.Runtime.Intrinsics.Vector256.StoreUnsafe(value, ref rd, (nuint)i);
+            }
+        }
+#endif
+        for (; i < destination.Length; i++)
         {
             double value = input[i] > 0.0 ? upstream[i] : upstream[i] * slope;
             destination[i] = add ? destination[i] + value : value;

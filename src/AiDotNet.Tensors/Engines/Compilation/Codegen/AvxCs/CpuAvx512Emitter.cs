@@ -9,8 +9,8 @@
 
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Compilation.Codegen.Ir;
 #if NET8_0_OR_GREATER
 using System.Runtime.Intrinsics;
@@ -153,7 +153,7 @@ public sealed class CpuAvx512Emitter : IKernelEmitter
         int count = elementCount;
 
         // Runs over [start, end): CompiledAvx512Kernel splits the elements across the CPU pool.
-        unsafe void Kernel(float[][] inputs, float[][] outputs, int start, int end)
+        void Kernel(float[][] inputs, float[][] outputs, int start, int end)
         {
             // Counts are captured at emission, even if the caller later edits Graph.
             if (inputs.Length != inputCount || outputs.Length != outputCount)
@@ -161,21 +161,22 @@ public sealed class CpuAvx512Emitter : IKernelEmitter
 
             // On the stack for any graph of ordinary size: this runs once per chunk.
             Span<Vector512<float>> v = n <= MaxStackNodes ? stackalloc Vector512<float>[n] : new Vector512<float>[n];
+            var signMaskF = Vector512.Create(0x80000000u);
+            var zeroF = Vector512<float>.Zero;
 
             int simdEnd = start + ((end - start) & ~15);
             for (int i = start; i < simdEnd; i += 16)
             {
+                nuint offset = (nuint)i;
                 for (int k = 0; k < n; k++)
                 {
                     switch (nodeKind[k])
                     {
                         case CodegenOpKind.LoadInput:
-                            fixed (float* p = inputs[nodeBindIdx[k]])
-                                v[k] = Avx512F.LoadVector512(p + i);
+                            v[k] = Vector512.LoadUnsafe(ref MemoryMarshal.GetArrayDataReference(inputs[nodeBindIdx[k]]), offset);
                             break;
                         case CodegenOpKind.StoreOutput:
-                            fixed (float* p = outputs[nodeBindIdx[k]])
-                                Avx512F.Store(p + i, v[nodeIn0[k]]);
+                            Vector512.StoreUnsafe(v[nodeIn0[k]], ref MemoryMarshal.GetArrayDataReference(outputs[nodeBindIdx[k]]), offset);
                             break;
                         case CodegenOpKind.Add:
                             v[k] = Avx512F.Add(v[nodeIn0[k]], v[nodeIn1[k]]);
@@ -187,7 +188,7 @@ public sealed class CpuAvx512Emitter : IKernelEmitter
                             v[k] = Avx512F.Multiply(v[nodeIn0[k]], v[nodeIn1[k]]);
                             break;
                         case CodegenOpKind.Negate:
-                            v[k] = Avx512F.Xor(v[nodeIn0[k]].AsUInt32(), Vector512.Create(0x80000000u)).AsSingle();
+                            v[k] = Avx512F.Xor(v[nodeIn0[k]].AsUInt32(), signMaskF).AsSingle();
                             break;
                         case CodegenOpKind.Sqrt:
                             v[k] = Avx512F.Sqrt(v[nodeIn0[k]]);
@@ -195,29 +196,32 @@ public sealed class CpuAvx512Emitter : IKernelEmitter
                         case CodegenOpKind.ReLU:
                             // NaN-preserving: see CpuFusedOperations.cs comment.
                             // (NOT (v < 0)) AND v keeps NaN bit pattern intact.
-                            var lt = Avx512F.CompareLessThan(v[nodeIn0[k]], Vector512<float>.Zero);
+                            var lt = Avx512F.CompareLessThan(v[nodeIn0[k]], zeroF);
                             v[k] = Avx512F.AndNot(lt.AsUInt32(), v[nodeIn0[k]].AsUInt32()).AsSingle();
                             break;
                     }
                 }
             }
 
-            // Scalar tail for the trailing < 16 elements.
-            Span<float> s = n <= MaxStackNodes ? stackalloc float[n] : new float[n];
-            for (int i = simdEnd; i < end; i++)
+            if (simdEnd < end)
             {
-                for (int k = 0; k < n; k++)
+                // Scalar tail for the trailing < 16 elements.
+                Span<float> s = n <= MaxStackNodes ? stackalloc float[n] : new float[n];
+                for (int i = simdEnd; i < end; i++)
                 {
-                    switch (nodeKind[k])
+                    for (int k = 0; k < n; k++)
                     {
-                        case CodegenOpKind.LoadInput: s[k] = inputs[nodeBindIdx[k]][i]; break;
-                        case CodegenOpKind.StoreOutput: outputs[nodeBindIdx[k]][i] = s[nodeIn0[k]]; break;
-                        case CodegenOpKind.Add: s[k] = s[nodeIn0[k]] + s[nodeIn1[k]]; break;
-                        case CodegenOpKind.Sub: s[k] = s[nodeIn0[k]] - s[nodeIn1[k]]; break;
-                        case CodegenOpKind.Mul: s[k] = s[nodeIn0[k]] * s[nodeIn1[k]]; break;
-                        case CodegenOpKind.Negate: s[k] = -s[nodeIn0[k]]; break;
-                        case CodegenOpKind.Sqrt: s[k] = MathF.Sqrt(s[nodeIn0[k]]); break;
-                        case CodegenOpKind.ReLU: s[k] = s[nodeIn0[k]] < 0f ? 0f : s[nodeIn0[k]]; break;
+                        switch (nodeKind[k])
+                        {
+                            case CodegenOpKind.LoadInput: s[k] = inputs[nodeBindIdx[k]][i]; break;
+                            case CodegenOpKind.StoreOutput: outputs[nodeBindIdx[k]][i] = s[nodeIn0[k]]; break;
+                            case CodegenOpKind.Add: s[k] = s[nodeIn0[k]] + s[nodeIn1[k]]; break;
+                            case CodegenOpKind.Sub: s[k] = s[nodeIn0[k]] - s[nodeIn1[k]]; break;
+                            case CodegenOpKind.Mul: s[k] = s[nodeIn0[k]] * s[nodeIn1[k]]; break;
+                            case CodegenOpKind.Negate: s[k] = -s[nodeIn0[k]]; break;
+                            case CodegenOpKind.Sqrt: s[k] = MathF.Sqrt(s[nodeIn0[k]]); break;
+                            case CodegenOpKind.ReLU: s[k] = s[nodeIn0[k]] < 0f ? 0f : s[nodeIn0[k]]; break;
+                        }
                     }
                 }
             }
@@ -255,7 +259,7 @@ public sealed class CpuAvx512Emitter : IKernelEmitter
         int outputCount = graph.OutputNodes.Count;
         int count = elementCount;
 
-        unsafe void Kernel(double[][] inputs, double[][] outputs, int start, int end)
+        void Kernel(double[][] inputs, double[][] outputs, int start, int end)
         {
             // Counts are captured at emission, even if the caller later edits Graph.
             if (inputs.Length != inputCount || outputs.Length != outputCount)
@@ -263,48 +267,53 @@ public sealed class CpuAvx512Emitter : IKernelEmitter
 
             // On the stack for any graph of ordinary size: this runs once per chunk.
             Span<Vector512<double>> v = n <= MaxStackNodes ? stackalloc Vector512<double>[n] : new Vector512<double>[n];
+            var signMaskD = Vector512.Create(0x8000000000000000UL);
+            var zeroD = Vector512<double>.Zero;
+
             int simdEnd = start + ((end - start) & ~7);
             for (int i = start; i < simdEnd; i += 8)
             {
+                nuint offset = (nuint)i;
                 for (int k = 0; k < n; k++)
                 {
                     switch (nodeKind[k])
                     {
                         case CodegenOpKind.LoadInput:
-                            fixed (double* p = inputs[nodeBindIdx[k]])
-                                v[k] = Avx512F.LoadVector512(p + i);
+                            v[k] = Vector512.LoadUnsafe(ref MemoryMarshal.GetArrayDataReference(inputs[nodeBindIdx[k]]), offset);
                             break;
                         case CodegenOpKind.StoreOutput:
-                            fixed (double* p = outputs[nodeBindIdx[k]])
-                                Avx512F.Store(p + i, v[nodeIn0[k]]);
+                            Vector512.StoreUnsafe(v[nodeIn0[k]], ref MemoryMarshal.GetArrayDataReference(outputs[nodeBindIdx[k]]), offset);
                             break;
                         case CodegenOpKind.Add: v[k] = Avx512F.Add(v[nodeIn0[k]], v[nodeIn1[k]]); break;
                         case CodegenOpKind.Sub: v[k] = Avx512F.Subtract(v[nodeIn0[k]], v[nodeIn1[k]]); break;
                         case CodegenOpKind.Mul: v[k] = Avx512F.Multiply(v[nodeIn0[k]], v[nodeIn1[k]]); break;
-                        case CodegenOpKind.Negate: v[k] = Avx512F.Xor(v[nodeIn0[k]].AsUInt64(), Vector512.Create(0x8000000000000000UL)).AsDouble(); break;
+                        case CodegenOpKind.Negate: v[k] = Avx512F.Xor(v[nodeIn0[k]].AsUInt64(), signMaskD).AsDouble(); break;
                         case CodegenOpKind.Sqrt: v[k] = Avx512F.Sqrt(v[nodeIn0[k]]); break;
                         case CodegenOpKind.ReLU:
-                            var lt = Avx512F.CompareLessThan(v[nodeIn0[k]], Vector512<double>.Zero);
+                            var lt = Avx512F.CompareLessThan(v[nodeIn0[k]], zeroD);
                             v[k] = Avx512F.AndNot(lt.AsUInt64(), v[nodeIn0[k]].AsUInt64()).AsDouble();
                             break;
                     }
                 }
             }
-            Span<double> s = n <= MaxStackNodes ? stackalloc double[n] : new double[n];
-            for (int i = simdEnd; i < end; i++)
+            if (simdEnd < end)
             {
-                for (int k = 0; k < n; k++)
+                Span<double> s = n <= MaxStackNodes ? stackalloc double[n] : new double[n];
+                for (int i = simdEnd; i < end; i++)
                 {
-                    switch (nodeKind[k])
+                    for (int k = 0; k < n; k++)
                     {
-                        case CodegenOpKind.LoadInput: s[k] = inputs[nodeBindIdx[k]][i]; break;
-                        case CodegenOpKind.StoreOutput: outputs[nodeBindIdx[k]][i] = s[nodeIn0[k]]; break;
-                        case CodegenOpKind.Add: s[k] = s[nodeIn0[k]] + s[nodeIn1[k]]; break;
-                        case CodegenOpKind.Sub: s[k] = s[nodeIn0[k]] - s[nodeIn1[k]]; break;
-                        case CodegenOpKind.Mul: s[k] = s[nodeIn0[k]] * s[nodeIn1[k]]; break;
-                        case CodegenOpKind.Negate: s[k] = -s[nodeIn0[k]]; break;
-                        case CodegenOpKind.Sqrt: s[k] = Math.Sqrt(s[nodeIn0[k]]); break;
-                        case CodegenOpKind.ReLU: s[k] = s[nodeIn0[k]] < 0.0 ? 0.0 : s[nodeIn0[k]]; break;
+                        switch (nodeKind[k])
+                        {
+                            case CodegenOpKind.LoadInput: s[k] = inputs[nodeBindIdx[k]][i]; break;
+                            case CodegenOpKind.StoreOutput: outputs[nodeBindIdx[k]][i] = s[nodeIn0[k]]; break;
+                            case CodegenOpKind.Add: s[k] = s[nodeIn0[k]] + s[nodeIn1[k]]; break;
+                            case CodegenOpKind.Sub: s[k] = s[nodeIn0[k]] - s[nodeIn1[k]]; break;
+                            case CodegenOpKind.Mul: s[k] = s[nodeIn0[k]] * s[nodeIn1[k]]; break;
+                            case CodegenOpKind.Negate: s[k] = -s[nodeIn0[k]]; break;
+                            case CodegenOpKind.Sqrt: s[k] = Math.Sqrt(s[nodeIn0[k]]); break;
+                            case CodegenOpKind.ReLU: s[k] = s[nodeIn0[k]] < 0.0 ? 0.0 : s[nodeIn0[k]]; break;
+                        }
                     }
                 }
             }
@@ -326,8 +335,17 @@ public sealed class CpuAvx512Emitter : IKernelEmitter
         for (int i = 0; i < graph.Count; i++)
         {
             var n = graph[i];
-            sb.Append($"  v{i}: {n.Op}");
-            if (n.Inputs.Length > 0) sb.Append(" inputs={" + string.Join(",", n.Inputs.Select(x => $"v{x}")) + "}");
+            sb.Append("  v").Append(i).Append(": ").Append(n.Op);
+            if (n.Inputs.Length > 0)
+            {
+                sb.Append(" inputs={");
+                for (int j = 0; j < n.Inputs.Length; j++)
+                {
+                    if (j > 0) sb.Append(',');
+                    sb.Append('v').Append(n.Inputs[j]);
+                }
+                sb.Append('}');
+            }
             sb.AppendLine();
         }
         return sb.ToString();

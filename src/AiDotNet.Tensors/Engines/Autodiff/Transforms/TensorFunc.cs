@@ -110,8 +110,14 @@ public static class TensorFunc<T>
         bool createGraph = false)
     {
         if (fn is null) throw new ArgumentNullException(nameof(fn));
-        var lifted = Grad(args => fn(args[0]), 0, createGraph);
-        return x => lifted(new[] { x });
+        return x =>
+        {
+            if (x is null) throw new ArgumentNullException(nameof(x));
+            using var tape = new GradientTape<T>();
+            var output = fn(x);
+            var grads = tape.ComputeGradients(output, new[] { x }, createGraph);
+            return grads.TryGetValue(x, out var grad) ? grad : ZeroLike(x);
+        };
     }
 
     /// <summary>
@@ -169,8 +175,15 @@ public static class TensorFunc<T>
         bool createGraph = false)
     {
         if (fn is null) throw new ArgumentNullException(nameof(fn));
-        var lifted = GradAndValue(args => fn(args[0]), 0, createGraph);
-        return x => lifted(new[] { x });
+        return x =>
+        {
+            if (x is null) throw new ArgumentNullException(nameof(x));
+            using var tape = new GradientTape<T>();
+            var output = fn(x);
+            var grads = tape.ComputeGradients(output, new[] { x }, createGraph);
+            var grad = grads.TryGetValue(x, out var g) ? g : ZeroLike(x);
+            return (grad, output);
+        };
     }
 
     // ─── Forward-mode AD (Jvp) ────────────────────────────────────────
@@ -249,7 +262,8 @@ public static class TensorFunc<T>
         Tensor<T> tangent)
     {
         if (dualFn is null) throw new ArgumentNullException(nameof(dualFn));
-        return Jvp(duals => dualFn(duals[0]), new[] { primal }, new[] { tangent });
+        var result = dualFn(new Dual<T>(primal, tangent));
+        return (result.Primal, result.Tangent);
     }
 
     // ─── Reverse-mode (Vjp) ───────────────────────────────────────────
@@ -358,38 +372,50 @@ public static class TensorFunc<T>
             }
             int n = x.Length;
 
-            var rows = new Tensor<T>[m];
+            var data = new T[m * n];
             var ops = MathHelper.GetNumericOperations<T>();
             var zero = ops.Zero;
             var one = ops.One;
+            var targets = new[] { x };
+            var selector = new Tensor<T>(probeShape);
+            if (!IsDefaultZero(zero))
+            {
+                selector.AsWritableSpan().Fill(zero);
+            }
+            var engine = AiDotNetEngine.Current;
 
             for (int i = 0; i < m; i++)
             {
-                using var tape = new GradientTape<T>();
-                var output = fn(x);
-                // Seed a unit cotangent at output position i by multiplying
-                // by a selector that's 1 at position i and 0 elsewhere.
-                // ComputeGradients seeds ones-of-loss-shape; zeros in the
-                // selector contribute nothing to the gradient, leaving only
-                // position i's contribution — equivalent to seeding e_i.
-                // Using the tape multiply (not a plain ctor) keeps the
-                // result connected to the computation graph so the backward
-                // walk has an entry to traverse even when fn is the identity.
-                var selectorData = new T[m];
-                for (int k = 0; k < m; k++) selectorData[k] = (k == i) ? one : zero;
-                var selector = new Tensor<T>(selectorData, probeShape);
-                var masked = AiDotNetEngine.Current.TensorMultiply(output, selector);
-                var grads = tape.ComputeGradients(masked, new[] { x });
-                rows[i] = grads.TryGetValue(x, out var g) ? g : ZeroLike(x);
+                selector.AsWritableSpan()[i] = one;
+                Tensor<T>? g;
+                using (var tape = new GradientTape<T>())
+                {
+                    var output = fn(x);
+                    // Seed a unit cotangent at output position i by multiplying
+                    // by a selector that's 1 at position i and 0 elsewhere.
+                    // ComputeGradients seeds ones-of-loss-shape; zeros in the
+                    // selector contribute nothing to the gradient, leaving only
+                    // position i's contribution — equivalent to seeding e_i.
+                    // Using the tape multiply (not a plain ctor) keeps the
+                    // result connected to the computation graph so the backward
+                    // walk has an entry to traverse even when fn is the identity.
+                    var masked = engine.TensorMultiply(output, selector);
+                    var grads = tape.ComputeGradients(masked, targets);
+                    grads.TryGetValue(x, out g);
+                }
+                selector.AsWritableSpan()[i] = zero;
+
+                if (g is not null)
+                {
+                    g.AsSpan().Slice(0, n).CopyTo(data.AsSpan(i * n, n));
+                }
+                else if (!IsDefaultZero(zero))
+                {
+                    int rowOffset = i * n;
+                    for (int j = 0; j < n; j++) data[rowOffset + j] = zero;
+                }
             }
 
-            // Stack rows into an [m, n] matrix.
-            var data = new T[m * n];
-            for (int i = 0; i < m; i++)
-            {
-                var row = rows[i].AsSpan();
-                for (int j = 0; j < n; j++) data[i * n + j] = row[j];
-            }
             return new Tensor<T>(data, new[] { m, n });
         };
     }
@@ -425,31 +451,37 @@ public static class TensorFunc<T>
             var zero = ops.Zero;
             var one = ops.One;
 
-            // Probe output shape.
-            var zeroData = new T[n];
-            for (int k = 0; k < n; k++) zeroData[k] = zero;
-            var zeroTangent = new Tensor<T>(zeroData, (int[])x._shape.Clone());
-            var probeDual = new Dual<T>(x, zeroTangent);
-            var probeOut = dualFn(probeDual);
-            int m = probeOut.Primal.Length;
-
-            var cols = new Tensor<T>[n];
-            for (int j = 0; j < n; j++)
+            var tangent = new Tensor<T>((int[])x._shape.Clone());
+            if (!IsDefaultZero(zero))
             {
-                var tangentData = new T[n];
-                for (int k = 0; k < n; k++) tangentData[k] = (k == j) ? one : zero;
-                var tangent = new Tensor<T>(tangentData, (int[])x._shape.Clone());
-                var result = dualFn(new Dual<T>(x, tangent));
-                cols[j] = result.Tangent;
+                tangent.AsWritableSpan().Fill(zero);
             }
 
-            // Stack columns into [m, n] Jacobian.
+            if (n == 0)
+            {
+                var probeOut = dualFn(new Dual<T>(x, tangent));
+                return new Tensor<T>(Array.Empty<T>(), new[] { probeOut.Primal.Length, 0 });
+            }
+
+            // Run j = 0 directly to obtain both the output size m and the first column,
+            // avoiding an extra probe invocation of dualFn and O(n) tangent allocations.
+            tangent.AsWritableSpan()[0] = one;
+            var firstResult = dualFn(new Dual<T>(x, tangent));
+            int m = firstResult.Primal.Length;
             var data = new T[m * n];
-            for (int j = 0; j < n; j++)
+            var firstCol = firstResult.Tangent.AsSpan();
+            for (int i = 0; i < m; i++) data[i * n] = firstCol[i];
+            tangent.AsWritableSpan()[0] = zero;
+
+            for (int j = 1; j < n; j++)
             {
-                var col = cols[j].AsSpan();
+                tangent.AsWritableSpan()[j] = one;
+                var result = dualFn(new Dual<T>(x, tangent));
+                var col = result.Tangent.AsSpan();
                 for (int i = 0; i < m; i++) data[i * n + j] = col[i];
+                tangent.AsWritableSpan()[j] = zero;
             }
+
             return new Tensor<T>(data, new[] { m, n });
         };
     }
@@ -602,13 +634,9 @@ public static class TensorFunc<T>
             // gradients for the input — a user-visible composition
             // break for a torch.func-style transform.
             var engine = AiDotNetEngine.Current;
-            var slices = new Tensor<T>[batchSize];
-            for (int b = 0; b < batchSize; b++)
-                slices[b] = engine.TensorSliceAxis(input, normIn, b);
-
-            // Apply fn to each slice.
             var outs = new Tensor<T>[batchSize];
-            for (int b = 0; b < batchSize; b++) outs[b] = fn(slices[b]);
+            for (int b = 0; b < batchSize; b++)
+                outs[b] = fn(engine.TensorSliceAxis(input, normIn, b));
 
             // Validate outDim before delegating to TensorStack so the
             // failure message stays in Vmap's argument-validation
@@ -796,12 +824,21 @@ public static class TensorFunc<T>
         return engine.Reshape(one_by_one, new[] { 1 });
     }
 
+    private static bool IsDefaultZero(T zero)
+    {
+        T? def = default;
+        return def is { } nonNullDef && EqualityComparer<T>.Default.Equals(zero, nonNullDef);
+    }
+
     private static Tensor<T> ZeroLike(Tensor<T> template)
     {
         var ops = MathHelper.GetNumericOperations<T>();
         var zero = ops.Zero;
         var data = new T[template.Length];
-        for (int i = 0; i < data.Length; i++) data[i] = zero;
+        if (!IsDefaultZero(zero))
+        {
+            for (int i = 0; i < data.Length; i++) data[i] = zero;
+        }
         return new Tensor<T>(data, (int[])template._shape.Clone());
     }
 

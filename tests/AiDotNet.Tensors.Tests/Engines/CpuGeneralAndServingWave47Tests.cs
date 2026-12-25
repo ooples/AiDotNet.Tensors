@@ -348,6 +348,7 @@ public class CpuGeneralAndServingWave47Tests
     [Fact]
     public void TensorBoardSummaryWriter_Crc32CAndHistogram_Parity()
     {
+        using var scope = AiDotNet.Tensors.Licensing.PersistenceGuard.InternalOperation();
         // Known CRC32C test vector: ASCII "123456789" -> 0xE3069283u
         byte[] vec = System.Text.Encoding.ASCII.GetBytes("123456789");
         Assert.Equal(0xE3069283u, TensorBoardSummaryWriter.Crc32C(vec));

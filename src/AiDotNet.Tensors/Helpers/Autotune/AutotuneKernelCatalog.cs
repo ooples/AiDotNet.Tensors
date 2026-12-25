@@ -41,16 +41,31 @@ internal static class AutotuneKernelCatalog
     }
 
     /// <summary>Snapshot of every registered entry. Order is unspecified.</summary>
-    public static IReadOnlyList<AutotuneCatalogEntry> Entries => _entries.Values.ToArray();
+    public static IReadOnlyList<AutotuneCatalogEntry> Entries
+    {
+        get
+        {
+            var snapshot = _entries.Values;
+            var list = new List<AutotuneCatalogEntry>(snapshot.Count);
+            foreach (var entry in snapshot)
+                list.Add(entry);
+            return list;
+        }
+    }
 
     /// <summary>Entries whose <see cref="KernelId.Category"/> matches
     /// <paramref name="category"/> (ordinal, case-sensitive).</summary>
     public static IReadOnlyList<AutotuneCatalogEntry> EntriesForCategory(string category)
     {
         if (category is null) throw new ArgumentNullException(nameof(category));
-        return _entries.Values
-            .Where(e => string.Equals(e.Id.Category, category, StringComparison.Ordinal))
-            .ToArray();
+        var snapshot = _entries.Values;
+        var list = new List<AutotuneCatalogEntry>();
+        foreach (var entry in snapshot)
+        {
+            if (string.Equals(entry.Id.Category, category, StringComparison.Ordinal))
+                list.Add(entry);
+        }
+        return list;
     }
 
     /// <summary>Test-hook: erases every registered entry. Tests that need a

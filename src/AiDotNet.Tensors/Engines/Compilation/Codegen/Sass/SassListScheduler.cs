@@ -15,7 +15,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Linq;
 
 namespace AiDotNet.Tensors.Engines.Compilation.Codegen.Sass;
 
@@ -31,13 +30,19 @@ public static class SassListScheduler
     public static SassInstruction[]? Reorder(IReadOnlyList<SassInstruction> code, out int[] origin)
     {
         if (code is null) throw new ArgumentNullException(nameof(code));
-        origin = Enumerable.Range(0, code.Count).ToArray();
-        var effects = new SassEffects[code.Count];
-        for (int i = 0; i < code.Count; i++)
+        int count = code.Count;
+        origin = new int[count];
+        for (int i = 0; i < count; i++) origin[i] = i;
+        var effects = new SassEffects[count];
+        for (int i = 0; i < count; i++)
             if (SassOpcodeTable.Decode(code[i]) is { } e) effects[i] = e;
             else return null;
         var targets = SassScheduler.BranchTargets(code);
-        var result = code.ToArray();
+        var result = new SassInstruction[count];
+        if (code is SassInstruction[] srcArr)
+            Array.Copy(srcArr, result, count);
+        else
+            for (int i = 0; i < count; i++) result[i] = code[i];
         int start = 0;
         while (start < code.Count)
         {
@@ -68,14 +73,18 @@ public static class SassListScheduler
         {
             int i = start + k;
             var e = effects[i];
-            reads[k] = new HashSet<int>(Keys(code[i], e.Reads));
-            writes[k] = new HashSet<int>(Keys(code[i], e.Writes));
-            foreach (int p in e.PredicateReads) Add(reads[k], code[i], p, e.UniformPredicates);
-            foreach (int p in e.UniformPredicateReads) Add(reads[k], code[i], p, true);
-            foreach (int p in e.PredicateWrites) Add(writes[k], code[i], p, e.UniformPredicates);
+            var rSet = new HashSet<int>();
+            var wSet = new HashSet<int>();
+            AddKeys(rSet, code[i], e.Reads);
+            AddKeys(wSet, code[i], e.Writes);
+            reads[k] = rSet;
+            writes[k] = wSet;
+            foreach (int p in e.PredicateReads) Add(rSet, code[i], p, e.UniformPredicates);
+            foreach (int p in e.UniformPredicateReads) Add(rSet, code[i], p, true);
+            foreach (int p in e.PredicateWrites) Add(wSet, code[i], p, e.UniformPredicates);
             if (code[i].GuardPredicate != SassInstruction.TruePredicate)
-                reads[k].Add((e.UniformPredicates ? UniformPredicateKey : PredicateKey) + code[i].GuardPredicate);
-            if (e.ReadsAllPredicates) for (int p = 0; p < 7; p++) reads[k].Add(PredicateKey + p);
+                rSet.Add((e.UniformPredicates ? UniformPredicateKey : PredicateKey) + code[i].GuardPredicate);
+            if (e.ReadsAllPredicates) for (int p = 0; p < 7; p++) rSet.Add(PredicateKey + p);
             memory[k] = e.Latency == SassLatency.Variable;
         }
         var successors = new List<(int To, int Latency)>[n];
@@ -151,20 +160,21 @@ public static class SassListScheduler
         _ => e.Latency == SassLatency.Variable ? 20 : 5,
     };
 
-    private static IEnumerable<int> Keys(SassInstruction instruction, IReadOnlyList<SassRegisterOperand> operands)
+    private static void AddKeys(HashSet<int> set, SassInstruction instruction, IReadOnlyList<SassRegisterOperand> operands)
     {
-        foreach (var operand in operands)
+        for (int o = 0; o < operands.Count; o++)
         {
+            var operand = operands[o];
             if (operand.Uniform)
             {
                 int u = instruction.UniformRegister(operand.Field);
                 if (u == SassInstruction.ZeroUniformRegister) continue;
-                for (int k = 0; k < operand.Width; k++) yield return UniformRegisterKey + u + k;
+                for (int k = 0; k < operand.Width; k++) set.Add(UniformRegisterKey + u + k);
                 continue;
             }
             int r = instruction.Register(operand.Field);
             if (r == SassInstruction.ZeroRegister) continue;
-            for (int k = 0; k < operand.Width; k++) yield return r + k;
+            for (int k = 0; k < operand.Width; k++) set.Add(r + k);
         }
     }
 

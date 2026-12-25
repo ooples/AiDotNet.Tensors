@@ -12,6 +12,10 @@ public class MultivectorOperations<T> : INumericOperations<Multivector<T>>
 {
     private readonly INumericOperations<T> _ops;
     private readonly CliffordAlgebra _algebra;
+    private readonly Multivector<T> _zero;
+    private readonly Multivector<T> _one;
+    private Multivector<T>? _minValue;
+    private Multivector<T>? _maxValue;
 
     public MultivectorOperations()
         : this(CliffordAlgebra.Default)
@@ -22,6 +26,8 @@ public class MultivectorOperations<T> : INumericOperations<Multivector<T>>
     {
         _algebra = algebra ?? throw new ArgumentNullException(nameof(algebra));
         _ops = MathHelper.GetNumericOperations<T>();
+        _zero = new Multivector<T>(_algebra);
+        _one = Multivector<T>.CreateScalar(_algebra, _ops.One);
     }
 
     public Multivector<T> Add(Multivector<T> a, Multivector<T> b)
@@ -58,9 +64,9 @@ public class MultivectorOperations<T> : INumericOperations<Multivector<T>>
         return a.Negate();
     }
 
-    public Multivector<T> Zero => new Multivector<T>(_algebra);
+    public Multivector<T> Zero => _zero;
 
-    public Multivector<T> One => Multivector<T>.CreateScalar(_algebra, _ops.One);
+    public Multivector<T> One => _one;
 
     public Multivector<T> Sqrt(Multivector<T> value)
     {
@@ -78,7 +84,7 @@ public class MultivectorOperations<T> : INumericOperations<Multivector<T>>
     public int ToInt32(Multivector<T> value)
     {
         EnsureCompatible(value);
-        double magnitude = Convert.ToDouble(value.Magnitude);
+        double magnitude = _ops.ToDouble(value.Magnitude);
         return (int)Math.Round(magnitude);
     }
 
@@ -222,9 +228,14 @@ public class MultivectorOperations<T> : INumericOperations<Multivector<T>>
     {
         get
         {
-            var coeffs = new T[_algebra.BasisCount];
-            for (int i = 0; i < coeffs.Length; i++) { coeffs[i] = _ops.MinValue; }
-            return new Multivector<T>(_algebra, coeffs);
+            if (_minValue is null)
+            {
+                var coeffs = new T[_algebra.BasisCount];
+                T minVal = _ops.MinValue;
+                for (int i = 0; i < coeffs.Length; i++) { coeffs[i] = minVal; }
+                _minValue = new Multivector<T>(_algebra, coeffs);
+            }
+            return _minValue;
         }
     }
 
@@ -232,9 +243,14 @@ public class MultivectorOperations<T> : INumericOperations<Multivector<T>>
     {
         get
         {
-            var coeffs = new T[_algebra.BasisCount];
-            for (int i = 0; i < coeffs.Length; i++) { coeffs[i] = _ops.MaxValue; }
-            return new Multivector<T>(_algebra, coeffs);
+            if (_maxValue is null)
+            {
+                var coeffs = new T[_algebra.BasisCount];
+                T maxVal = _ops.MaxValue;
+                for (int i = 0; i < coeffs.Length; i++) { coeffs[i] = maxVal; }
+                _maxValue = new Multivector<T>(_algebra, coeffs);
+            }
+            return _maxValue;
         }
     }
 

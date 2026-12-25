@@ -13,8 +13,9 @@ namespace AiDotNet.Tensors.Topology;
 public sealed class SimplicialComplex
 {
     private readonly Dictionary<int, HashSet<Simplex>> _simplicesByDimension = new();
+    private int _maxDimension = -1;
 
-    public int MaxDimension => _simplicesByDimension.Count == 0 ? -1 : _simplicesByDimension.Keys.Max();
+    public int MaxDimension => _maxDimension;
 
     public void AddSimplex(Simplex simplex, bool includeFaces = true)
     {
@@ -34,10 +35,21 @@ public sealed class SimplicialComplex
 
     public IReadOnlyList<Simplex> GetSimplices(int dimension)
     {
-        if (!_simplicesByDimension.TryGetValue(dimension, out var set))
+        if (!_simplicesByDimension.TryGetValue(dimension, out var set) || set.Count == 0)
             return Array.Empty<Simplex>();
 
-        return set.OrderBy(s => string.Join(",", s.Vertices)).ToList();
+        int count = set.Count;
+        var keys = new string[count];
+        var items = new Simplex[count];
+        int idx = 0;
+        foreach (var s in set)
+        {
+            keys[idx] = string.Join(",", s.Vertices);
+            items[idx] = s;
+            idx++;
+        }
+        Array.Sort(keys, items, StringComparer.Ordinal);
+        return items;
     }
 
     public Matrix<T> BoundaryOperator<T>(int k)
@@ -50,7 +62,7 @@ public sealed class SimplicialComplex
         if (kSimplices.Count == 0 || kMinusOneSimplices.Count == 0)
             return boundary;
 
-        var rowMap = new Dictionary<Simplex, int>();
+        var rowMap = new Dictionary<Simplex, int>(kMinusOneSimplices.Count);
         for (int i = 0; i < kMinusOneSimplices.Count; i++)
             rowMap[kMinusOneSimplices[i]] = i;
 
@@ -142,10 +154,13 @@ public sealed class SimplicialComplex
 
     private void AddSimplexInternal(Simplex simplex)
     {
-        if (!_simplicesByDimension.TryGetValue(simplex.Dimension, out var set))
+        int dim = simplex.Dimension;
+        if (!_simplicesByDimension.TryGetValue(dim, out var set))
         {
             set = new HashSet<Simplex>();
-            _simplicesByDimension[simplex.Dimension] = set;
+            _simplicesByDimension[dim] = set;
+            if (dim > _maxDimension)
+                _maxDimension = dim;
         }
 
         set.Add(simplex);

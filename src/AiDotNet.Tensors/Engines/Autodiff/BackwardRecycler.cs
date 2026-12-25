@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -120,8 +119,12 @@ internal sealed class BackwardRecycler<T>
         var recycler = new BackwardRecycler<T>(arena, StressOverride ?? s_stress, arena.TakeForwardActivationLog());
         if (!arena.OpenIssueLog(recycler._issued)) return null;
         recycler._keep.Add(loss);
-        foreach (var source in sources.Where(s => s is not null))
-            recycler._keep.Add(source);
+        for (int i = 0; i < sources.Count; i++)
+        {
+            var source = sources[i];
+            if (source is not null)
+                recycler._keep.Add(source);
+        }
         if (retained is not null)
             foreach (var tensor in retained) recycler._keep.Add(tensor);
         if (recycler._kept is { } kept)
@@ -311,12 +314,21 @@ internal sealed class BackwardRecycler<T>
     {
         foreach (var array in poisoned)
         {
-            bool intact = array switch
+            bool intact = true;
+            if (array is float[] f)
             {
-                float[] f => Array.TrueForAll(f, float.IsNaN),
-                double[] d => Array.TrueForAll(d, double.IsNaN),
-                _ => true,
-            };
+                for (int i = 0; i < f.Length; i++)
+                {
+                    if (!float.IsNaN(f[i])) { intact = false; break; }
+                }
+            }
+            else if (array is double[] d)
+            {
+                for (int i = 0; i < d.Length; i++)
+                {
+                    if (!double.IsNaN(d[i])) { intact = false; break; }
+                }
+            }
             if (!intact)
                 throw new InvalidOperationException(
                     $"BackwardRecycler stress: a {array.Length}-element {(array.GetType().GetElementType() ?? array.GetType()).Name} buffer was "

@@ -403,36 +403,35 @@ public static class CodegenRowFusion
         if (program is null) throw new ArgumentNullException(nameof(program));
         reason = "";
         if (program.Passes.Count == 0) { reason = "no passes"; return null; }
-        foreach (var pass in program.Passes)
+
+        // Single validation + first-reducing-pass discovery loop (was 5 separate passes).
+        CodegenKernelSpec? reducing = null;
+        for (int p = 0; p < program.Passes.Count; p++)
+        {
+            var pass = program.Passes[p];
             if (pass.Reduce == CodegenReduceKind.Product)
             {
                 reason = pass.Name + " is a product reduction, which the row kernel does not combine";
                 return null;
             }
-        foreach (var pass in program.Passes)
             if (pass.ReductionRange is not null)
             {
                 reason = pass.Name + " has a data-dependent reduction extent, which only the plain lowering emits";
                 return null;
             }
-        foreach (var pass in program.Passes)
             if (pass.HasDoubles)
             {
                 reason = pass.Name + " computes in fp64, which only the fp64 lowering emits";
                 return null;
             }
-        foreach (var pass in program.Passes)
             if (pass.HasIntegerValues)
             {
                 reason = pass.Name + " reads or writes integer values, which only the affine lowering converts";
                 return null;
             }
-
-        // The row/column split comes from the first REDUCING pass: its parallel axes are the
-        // row. A program with no reduction is pointwise; its last axis is the column.
-        CodegenKernelSpec? reducing = null;
-        foreach (var pass in program.Passes)
-            if (pass.Reduce != CodegenReduceKind.None) { reducing = pass; break; }
+            if (reducing is null && pass.Reduce != CodegenReduceKind.None)
+                reducing = pass;
+        }
         // The row/column shape is the reducing pass's: a program may OPEN with a row pass.
         var shape = (reducing ?? program.Passes[0]).Space.Axes;
         int rowAxes = reducing is null ? shape.Count - 1 : reducing.Space.ParallelAxes.Length;
@@ -445,16 +444,17 @@ public static class CodegenRowFusion
         Array.Copy(extents, 0, rowExtents, 0, rowAxes);
         Array.Copy(extents, rowAxes, columnExtents, 0, columnExtents.Length);
 
-        var bindings = new Dictionary<string, CodegenRowBinding>(StringComparer.Ordinal);
+        int passCount = program.Passes.Count;
+        var bindings = new Dictionary<string, CodegenRowBinding>(passCount * 2, StringComparer.Ordinal);
         var produced = new HashSet<string>(StringComparer.Ordinal);
         // Intermediates written per element: held in registers by the threads that wrote them, never re-read from
         // memory, so no later pass may read one -- not even as a per-row value. A width-1 row makes an elementwise
         // pass's output and a per-row read of it the same addresses, and the per-row read is a non-coherent load of
         // what this kernel only just stored (the scatter mean's recip read back by its output pass, #1441).
         var producedPerElement = new HashSet<string>(StringComparer.Ordinal);
-        var rowPasses = new HashSet<string>(StringComparer.Ordinal);
-        var columnPasses = new List<string>();
-        var rewrittenPasses = new Dictionary<string, CodegenKernelSpec>(StringComparer.Ordinal);
+        HashSet<string>? rowPasses = null;
+        List<string>? columnPasses = null;
+        Dictionary<string, CodegenKernelSpec>? rewrittenPasses = null;
         foreach (var pass in program.Passes)
         {
             var axes = pass.Space.Axes;
@@ -490,7 +490,7 @@ public static class CodegenRowFusion
                 }
                 bindings[rowOut.Key] = rowOut;
                 produced.Add(pass.Output.Name);
-                rowPasses.Add(pass.Name);
+                (rowPasses ??= new HashSet<string>(StringComparer.Ordinal)).Add(pass.Name);
                 continue;
             }
 
@@ -528,8 +528,8 @@ public static class CodegenRowFusion
                 }
                 bindings[columnOut.Key] = columnOut;
                 produced.Add(pass.Output.Name);
-                columnPasses.Add(pass.Name);
-                rewrittenPasses[pass.Name] = rewritten;
+                (columnPasses ??= new List<string>()).Add(pass.Name);
+                (rewrittenPasses ??= new Dictionary<string, CodegenKernelSpec>(StringComparer.Ordinal))[pass.Name] = rewritten;
                 continue;
             }
 
@@ -556,7 +556,7 @@ public static class CodegenRowFusion
 
             foreach (var input in pass.Inputs)
             {
-                if (rewrittenPasses.ContainsKey(ProducerOf(program, input.Name) ?? ""))
+                if (rewrittenPasses is not null && rewrittenPasses.ContainsKey(ProducerOf(program, input.Name) ?? ""))
                 {
                     reason = pass.Name + " reads '" + input.Name + "', which is final only after the combine";
                     return null;
@@ -579,13 +579,15 @@ public static class CodegenRowFusion
 
             // The reduction's epilogue acts on a per-row value, so it can only read
             // per-row operands; a column-dependent one would have no single value.
-            if (reduces)
-                foreach (int? operand in new[] { pass.BiasInput, pass.ScaleInput, pass.PostScaleInput, pass.PostBiasInput })
-                    if (operand is { } at && bindings[KeyOf(pass.Inputs[at])].Kind != CodegenRowOperandKind.Row)
-                    {
-                        reason = pass.Name + "'s epilogue reads a non-row operand";
-                        return null;
-                    }
+            if (reduces && (
+                (pass.BiasInput is { } bi && bindings[KeyOf(pass.Inputs[bi])].Kind != CodegenRowOperandKind.Row) ||
+                (pass.ScaleInput is { } si && bindings[KeyOf(pass.Inputs[si])].Kind != CodegenRowOperandKind.Row) ||
+                (pass.PostScaleInput is { } psi && bindings[KeyOf(pass.Inputs[psi])].Kind != CodegenRowOperandKind.Row) ||
+                (pass.PostBiasInput is { } pbi && bindings[KeyOf(pass.Inputs[pbi])].Kind != CodegenRowOperandKind.Row)))
+            {
+                reason = pass.Name + "'s epilogue reads a non-row operand";
+                return null;
+            }
 
             var output = Classify(pass.Output, rowAxes, extents);
             var expected = reduces ? CodegenRowOperandKind.Row : CodegenRowOperandKind.Matrix;
@@ -599,24 +601,27 @@ public static class CodegenRowFusion
             if (!reduces) producedPerElement.Add(pass.Output.Name);
         }
 
-        var parameters = new List<string>();
+        var parameters = new List<string>(passCount * 2);
         foreach (var source in program.Sources()) parameters.Add(source.Name);
         foreach (var pass in program.Passes)
-            parameters.Add(rewrittenPasses.ContainsKey(pass.Name)
+            parameters.Add(rewrittenPasses is not null && rewrittenPasses.ContainsKey(pass.Name)
                 ? CodegenRowFusionPlan.PartialName(pass.Output.Name) : pass.Output.Name);
         // The emitter reads the column passes in the program's axis order.
         var fusedProgram = program;
-        if (rewrittenPasses.Count != 0)
+        if (rewrittenPasses is not null && rewrittenPasses.Count != 0)
         {
-            var passes = new List<CodegenKernelSpec>(program.Passes.Count);
-            foreach (var pass in program.Passes)
-                passes.Add(rewrittenPasses.TryGetValue(pass.Name, out var rewritten) ? rewritten : pass);
+            var passes = new CodegenKernelSpec[passCount];
+            for (int p = 0; p < passCount; p++)
+            {
+                var pass = program.Passes[p];
+                passes[p] = rewrittenPasses.TryGetValue(pass.Name, out var rewritten) ? rewritten : pass;
+            }
             fusedProgram = new CodegenProgram(passes, program.TempElements, program.Description);
         }
         var plan = new CodegenRowFusionPlan(fusedProgram, rowExtents, columnExtents, parameters, bindings)
         {
-            RowPasses = rowPasses,
-            ColumnPasses = columnPasses,
+            RowPasses = rowPasses is not null ? (IReadOnlyCollection<string>)rowPasses : Array.Empty<string>(),
+            ColumnPasses = columnPasses is not null ? (IReadOnlyList<string>)columnPasses : Array.Empty<string>(),
         };
         if (plan.Layout(1) is null)
         {
@@ -624,7 +629,7 @@ public static class CodegenRowFusion
             return null;
         }
         // Column passes accumulate per held element; a streamed row has nothing to hold them in.
-        if (columnPasses.Count != 0 && (plan.Layout(1) is not { Held: true } || plan.Layout(4) is not { Held: true }))
+        if (columnPasses is not null && columnPasses.Count != 0 && (plan.Layout(1) is not { Held: true } || plan.Layout(4) is not { Held: true }))
         {
             reason = "column passes need the row held in registers";
             return null;

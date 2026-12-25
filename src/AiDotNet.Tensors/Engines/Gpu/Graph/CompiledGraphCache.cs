@@ -59,11 +59,12 @@ public sealed class CompiledGraphCache : IDisposable
             }
 
             var graph = buildFunc();
+            var now = DateTime.UtcNow;
             _cache[key] = new CachedGraph
             {
                 Graph = graph,
-                CreatedAt = DateTime.UtcNow,
-                LastAccess = DateTime.UtcNow,
+                CreatedAt = now,
+                LastAccess = now,
                 HitCount = 0
             };
 
@@ -112,11 +113,12 @@ public sealed class CompiledGraphCache : IDisposable
                 EvictLeastUsed();
             }
 
+            var now = DateTime.UtcNow;
             _cache[key] = new CachedGraph
             {
                 Graph = graph,
-                CreatedAt = DateTime.UtcNow,
-                LastAccess = DateTime.UtcNow,
+                CreatedAt = now,
+                LastAccess = now,
                 HitCount = 0
             };
         }
@@ -157,16 +159,24 @@ public sealed class CompiledGraphCache : IDisposable
 
     private void EvictLeastUsed()
     {
-        // Find least recently used entry with lowest hit count
-        var lru = _cache
-            .OrderBy(kv => kv.Value.HitCount)
-            .ThenBy(kv => kv.Value.LastAccess)
-            .FirstOrDefault();
-
-        if (lru.Key != null)
+        // Find least recently used entry with lowest hit count in O(N) with zero allocations
+        string? victimKey = null;
+        CachedGraph? victim = null;
+        foreach (var kv in _cache)
         {
-            lru.Value.Graph.Dispose();
-            _cache.Remove(lru.Key);
+            if (victim is null
+                || kv.Value.HitCount < victim.HitCount
+                || (kv.Value.HitCount == victim.HitCount && kv.Value.LastAccess < victim.LastAccess))
+            {
+                victimKey = kv.Key;
+                victim = kv.Value;
+            }
+        }
+
+        if (victimKey is not null && victim is not null)
+        {
+            victim.Graph.Dispose();
+            _cache.Remove(victimKey);
         }
     }
 

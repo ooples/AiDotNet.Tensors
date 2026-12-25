@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -26,28 +28,29 @@ internal sealed class ConvBnFusionPass : ICpuOptimizationPass
 
     public CompiledStep<T>[]? TryOptimize<T>(CompiledStep<T>[] steps, IEngine engine)
     {
-        if (!IsEnabled || typeof(T) != typeof(float)) return null;
+        if (!IsEnabled || typeof(T) != typeof(float) || steps.Length < 2) return null;
 
-        var result = new List<CompiledStep<T>>(steps.Length);
-        bool anyFused = false;
+        List<CompiledStep<T>>? result = null;
 
         for (int i = 0; i < steps.Length; i++)
         {
             // Pattern: Conv2D[i] -> BatchNorm[i+1] -> optional ReLU[i+2]
-            if (i + 1 < steps.Length && TryMatchConvBn(steps, i, out var fused, out int consumed))
+            if (i + 1 < steps.Length && TryMatchConvBn(steps, i, out var fused, out int consumed) && fused is not null)
             {
-                if (fused is not null)
+                if (result is null)
                 {
-                    result.Add(fused);
-                    i += consumed - 1; // Skip consumed steps (loop increments i)
-                    anyFused = true;
-                    continue;
+                    result = new List<CompiledStep<T>>(steps.Length - consumed + 1);
+                    for (int k = 0; k < i; k++) result.Add(steps[k]);
                 }
+                result.Add(fused);
+                i += consumed - 1; // Skip consumed steps (loop increments i)
+                continue;
             }
-            result.Add(steps[i]);
+            if (result is not null)
+                result.Add(steps[i]);
         }
 
-        return anyFused ? result.ToArray() : null;
+        return result?.ToArray();
     }
 
     private static bool TryMatchConvBn<T>(
@@ -125,27 +128,39 @@ internal sealed class ConvBnFusionPass : ICpuOptimizationPass
         var weightsData = (float[])(object)ReadOnlyKernelArray.Of(weightsDataLease.Memory);
         float[]? biasData = convBias is not null ? (float[])(object)ReadOnlyKernelArray.Of(convBias.ReadFlattened()) : null;
 
-        // Compute scale factors: scale[oc] = gamma[oc] / sqrt(var[oc] + eps)
-        var scale = new float[outChannels];
-        for (int oc = 0; oc < outChannels; oc++)
-            scale[oc] = gammaData[oc] / MathF.Sqrt(varData[oc] + (float)epsilon);
-
-        // Fuse into weights: W_fused[oc, ...] = scale[oc] * W[oc, ...]
+        // Fuse scale = gamma[oc] / sqrt(var[oc] + eps) directly into weights and bias in one pass (no scale[] alloc).
         int weightsPerChannel = convWeights.Length / outChannels;
         var fusedWeightsData = new float[convWeights.Length];
-        for (int oc = 0; oc < outChannels; oc++)
-        {
-            int offset = oc * weightsPerChannel;
-            for (int j = 0; j < weightsPerChannel; j++)
-                fusedWeightsData[offset + j] = scale[oc] * weightsData[offset + j];
-        }
-
-        // Fuse into bias: b_fused[oc] = scale[oc] * (b[oc] - mean[oc]) + beta[oc]
         var fusedBiasData = new float[outChannels];
+        float epsF = (float)epsilon;
+#if NET5_0_OR_GREATER
+        int vWidth = System.Numerics.Vector<float>.Count;
+        ref float srcWRef = ref MemoryMarshal.GetReference((ReadOnlySpan<float>)weightsData);
+        ref float dstWRef = ref MemoryMarshal.GetReference(fusedWeightsData.AsSpan());
+#endif
         for (int oc = 0; oc < outChannels; oc++)
         {
+            float s = gammaData[oc] / MathF.Sqrt(varData[oc] + epsF);
+            int offset = oc * weightsPerChannel;
+            int j = 0;
+#if NET5_0_OR_GREATER
+            if (weightsPerChannel >= vWidth)
+            {
+                var vs = new System.Numerics.Vector<float>(s);
+                for (; j <= weightsPerChannel - vWidth; j += vWidth)
+                {
+                    var vw = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(
+                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref srcWRef, offset + j)));
+                    Unsafe.WriteUnaligned(
+                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstWRef, offset + j)), vw * vs);
+                }
+            }
+#endif
+            for (; j < weightsPerChannel; j++)
+                fusedWeightsData[offset + j] = s * weightsData[offset + j];
+
             float b = biasData is not null ? biasData[oc] : 0f;
-            fusedBiasData[oc] = scale[oc] * (b - meanData[oc]) + betaData[oc];
+            fusedBiasData[oc] = s * (b - meanData[oc]) + betaData[oc];
         }
 
         // Create fused weight and bias tensors

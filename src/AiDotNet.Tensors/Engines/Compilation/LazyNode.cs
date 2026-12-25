@@ -31,7 +31,10 @@ internal sealed class LazyNode<T> : ILazyNode, IInPlaceReadOrdering, ISignableLa
             !WritesInPlace && !retained.Contains(Output) && !retained.Contains(((ITensorStorageLeaseSource)Output).StorageIdentity));
         foreach (var input in GetInputsArray()) ForwardOnlyHeterogeneousReplay.DetachTensor(input, released, handles);
         if (SavedState is { } saved)
-            foreach (var tensor in saved.OfType<Tensor<T>>()) ForwardOnlyHeterogeneousReplay.DetachTensor(tensor, released, handles);
+        {
+            for (int i = 0; i < saved.Length; i++)
+                if (saved[i] is Tensor<T> tensor) ForwardOnlyHeterogeneousReplay.DetachTensor(tensor, released, handles);
+        }
     }
 
     Type ISignableLazyNode.OutputElementType => typeof(T);
@@ -389,33 +392,41 @@ internal sealed class LazyNode<T> : ILazyNode, IInPlaceReadOrdering, ISignableLa
 
     private ILazyNode[] GetInputNodes(bool includeOrdering)
     {
-        var nodes = new List<ILazyNode>();
-        // External prerequisite first (when present) — see _externalPrerequisite
-        // docstring. Filter out self-references so DCE / topo-sort / fusion do
-        // not see a phantom self-edge for in-place ops where Input0 == Output.
-        if (_externalPrerequisite is ILazyNode pre && !ReferenceEquals(pre, this))
-            nodes.Add(pre);
-        // In-place op (Input0 IS the mutated target/output): its prior producer is
-        // _externalPrerequisite (added above). Input0.LazySource resolves to the
-        // LATEST in-place writer of the target tensor; for the FIRST op in an
-        // in-place chain that is a LATER node — a false back-edge that turns the
-        // chain into a topo-sort cycle (e.g. M1↔A1 for runningVar *= m; += v), so
-        // Kahn's reordering pass schedules NEITHER and silently DROPS the whole
-        // in-place chain from the compiled plan. The dropped EMA never executes,
-        // leaving the persistent running-stat tensor stale (BatchNorm clone bug).
         bool input0IsInPlaceTarget = ReferenceEquals(Input0, Output);
-        if (!input0IsInPlaceTarget && ProducerOf(Input0) is { } n0 && !ReferenceEquals(n0, this)) nodes.Add(n0);
-        if (ProducerOf(Input1) is { } n1 && !ReferenceEquals(n1, this)) nodes.Add(n1);
-        if (ProducerOf(Input2) is { } n2 && !ReferenceEquals(n2, this)) nodes.Add(n2);
-        if (InputsOverflow != null)
-            foreach (var inp in InputsOverflow)
-                if (ProducerOf(inp) is { } n && !ReferenceEquals(n, this)) nodes.Add(n);
-        if (includeOrdering && OrderPrerequisites is { } prerequisites)
+        ILazyNode? pre = _externalPrerequisite is ILazyNode p && !ReferenceEquals(p, this) ? p : null;
+        ILazyNode? n0 = !input0IsInPlaceTarget && ProducerOf(Input0) is { } p0 && !ReferenceEquals(p0, this) ? p0 : null;
+        ILazyNode? n1 = ProducerOf(Input1) is { } p1 && !ReferenceEquals(p1, this) ? p1 : null;
+        ILazyNode? n2 = ProducerOf(Input2) is { } p2 && !ReferenceEquals(p2, this) ? p2 : null;
+
+        // Fast path for the common case (no overflow inputs and no ordering prerequisites): zero List allocation.
+        if (InputsOverflow is null && (!includeOrdering || OrderPrerequisites is null))
         {
+            int count = (pre is not null ? 1 : 0)
+                      + (n0 is not null ? 1 : 0)
+                      + (n1 is not null ? 1 : 0)
+                      + (n2 is not null ? 1 : 0);
+            if (count == 0) return Array.Empty<ILazyNode>();
+            var arr = new ILazyNode[count];
+            int idx = 0;
+            if (pre is not null) arr[idx++] = pre;
+            if (n0 is not null) arr[idx++] = n0;
+            if (n1 is not null) arr[idx++] = n1;
+            if (n2 is not null) arr[idx] = n2;
+            return arr;
+        }
+
+        var nodes = new List<ILazyNode>(4);
+        if (pre is not null) nodes.Add(pre);
+        if (n0 is not null) nodes.Add(n0);
+        if (n1 is not null) nodes.Add(n1);
+        if (n2 is not null) nodes.Add(n2);
+        if (InputsOverflow != null)
+            for (int i = 0; i < InputsOverflow.Length; i++)
+                if (ProducerOf(InputsOverflow[i]) is { } n && !ReferenceEquals(n, this)) nodes.Add(n);
+        if (includeOrdering && OrderPrerequisites is { } prerequisites)
             for (int i = 0; i < prerequisites.Length; i++)
                 if (prerequisites[i] is { } prior && !ReferenceEquals(prior, this)) nodes.Add(prior);
-        }
-        return nodes.ToArray();
+        return nodes.Count == 0 ? Array.Empty<ILazyNode>() : nodes.ToArray();
     }
 
     public bool SavePersistentWrite(HashSet<object> saved, List<Action> restores)

@@ -3,7 +3,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Linq;
 using System.Text;
 
 namespace AiDotNet.Tensors.Helpers;
@@ -58,7 +57,16 @@ internal sealed class ShapeInstrumenter : IDisposable
     }
 
     /// <summary>Total GEMM calls observed since construction.</summary>
-    public long TotalCalls => _counts.Values.Sum();
+    public long TotalCalls
+    {
+        get
+        {
+            long total = 0;
+            foreach (var kvp in _counts)
+                total += kvp.Value;
+            return total;
+        }
+    }
 
     /// <summary>Number of unique (M,N,K,transA,transB) tuples observed.</summary>
     public int UniqueShapes => _counts.Count;
@@ -69,12 +77,22 @@ internal sealed class ShapeInstrumenter : IDisposable
     /// </summary>
     public IReadOnlyList<ShapeEntry> GetCatalog()
     {
-        return _counts
-            .Select(kvp => new ShapeEntry(kvp.Key.M, kvp.Key.N, kvp.Key.K, kvp.Key.TransA, kvp.Key.TransB, kvp.Value))
-            .OrderByDescending(e => e.Calls)
-            .ThenByDescending(e => (long)e.M * e.N * e.K)
-            .ToList();
+        var list = new List<ShapeEntry>(_counts.Count);
+        foreach (var kvp in _counts)
+            list.Add(new ShapeEntry(kvp.Key.M, kvp.Key.N, kvp.Key.K, kvp.Key.TransA, kvp.Key.TransB, kvp.Value));
+        list.Sort(static (a, b) =>
+        {
+            int cmp = b.Calls.CompareTo(a.Calls);
+            if (cmp != 0) return cmp;
+            long volA = (long)a.M * a.N * a.K;
+            long volB = (long)b.M * b.N * b.K;
+            return volB.CompareTo(volA);
+        });
+        return list;
     }
+
+    private const int EstimatedCharsPerCatalogRow = 72;
+    private const int EstimatedCatalogHeaderChars = 180;
 
     /// <summary>
     /// Renders the catalog as a fixed-width markdown table suitable for
@@ -83,13 +101,17 @@ internal sealed class ShapeInstrumenter : IDisposable
     public string FormatCatalog()
     {
         var entries = GetCatalog();
-        var sb = new StringBuilder();
-        sb.AppendLine($"Unique shapes: {entries.Count} | Total calls: {TotalCalls}");
+        long totalCalls = 0;
+        for (int i = 0; i < entries.Count; i++)
+            totalCalls += entries[i].Calls;
+        var sb = new StringBuilder(entries.Count * EstimatedCharsPerCatalogRow + EstimatedCatalogHeaderChars);
+        sb.AppendLine($"Unique shapes: {entries.Count} | Total calls: {totalCalls}");
         sb.AppendLine();
         sb.AppendLine("| Calls |     M |     N |     K | tA | tB |       FLOPs |");
         sb.AppendLine("|------:|------:|------:|------:|:--:|:--:|------------:|");
-        foreach (var e in entries)
+        for (int i = 0; i < entries.Count; i++)
         {
+            var e = entries[i];
             double flops = 2.0 * e.M * e.N * e.K * e.Calls;
             sb.AppendLine($"| {e.Calls,5} | {e.M,5} | {e.N,5} | {e.K,5} |  {(e.TransA ? "T" : "N")} |  {(e.TransB ? "T" : "N")} | {flops,11:N0} |");
         }

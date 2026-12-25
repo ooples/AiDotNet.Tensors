@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -105,9 +106,20 @@ public partial class CpuEngine
         if (generator is null) throw new ArgumentNullException(nameof(generator));
         if (sampler is null) throw new ArgumentNullException(nameof(sampler));
         int count = (int)ElementCountOf(shape ?? throw new ArgumentNullException(nameof(shape)));
-        var values = DrawFromSampler(generator, sampler, count);
         var result = new Tensor<T>((int[])shape.Clone());
-        StoreDoubles(values, result.GetDataArrayForWrite());
+        var dest = result.GetDataArrayForWrite();
+        if (dest is double[] d)
+        {
+            for (int i = 0; i < count; i++) d[i] = sampler(generator);
+            return result;
+        }
+        if (dest is float[] f)
+        {
+            for (int i = 0; i < count; i++) f[i] = (float)sampler(generator);
+            return result;
+        }
+        var values = DrawFromSampler(generator, sampler, count);
+        StoreDoubles(values, dest);
         return result;
     }
 
@@ -158,10 +170,65 @@ public partial class CpuEngine
         ValidateClampBounds(low, high);
         var result = new Tensor<T>((int[])shape.Clone());
         if (count == 0) return result;
-        var pairs = DrawBoxMullerUniforms(generator, variant, count);
-        StoreDoubles(TransformBoxMullerPairs(pairs, variant.Branch, variant.ScaleOrder, mean, stdDev, low, high),
-            result.GetDataArrayForWrite());
-        return result;
+        var dest = result.GetDataArrayForWrite();
+        var pairs = ArrayPool<double>.Shared.Rent(2 * count);
+        try
+        {
+            for (int i = 0; i < count; i++)
+            {
+                DrawBoxMullerPair(generator, variant, out double u1, out double u2);
+                pairs[2 * i] = u1;
+                pairs[2 * i + 1] = u2;
+            }
+            if (dest is double[] d)
+            {
+                CpuParallelSettings.ParallelForOrSerial(0, (count + DataOpChunk - 1) / DataOpChunk, (long)count * 16, chunk =>
+                {
+                    int from = chunk * DataOpChunk, to = Math.Min(count, from + DataOpChunk);
+                    for (int i = from; i < to; i++)
+                    {
+                        double scaled = variant.ScaleOrder == BoxMullerScaleOrder.ScaleFirst
+                            ? ScaledFirstBoxMullerNormal(pairs[2 * i], pairs[2 * i + 1], variant.Branch, stdDev)
+                            : stdDev * BoxMullerNormal(pairs[2 * i], pairs[2 * i + 1], variant.Branch);
+                        d[i] = ClampNormal(mean + scaled, low, high);
+                    }
+                }, deterministicSafe: true);
+                return result;
+            }
+            if (dest is float[] f)
+            {
+                CpuParallelSettings.ParallelForOrSerial(0, (count + DataOpChunk - 1) / DataOpChunk, (long)count * 16, chunk =>
+                {
+                    int from = chunk * DataOpChunk, to = Math.Min(count, from + DataOpChunk);
+                    for (int i = from; i < to; i++)
+                    {
+                        double scaled = variant.ScaleOrder == BoxMullerScaleOrder.ScaleFirst
+                            ? ScaledFirstBoxMullerNormal(pairs[2 * i], pairs[2 * i + 1], variant.Branch, stdDev)
+                            : stdDev * BoxMullerNormal(pairs[2 * i], pairs[2 * i + 1], variant.Branch);
+                        f[i] = (float)ClampNormal(mean + scaled, low, high);
+                    }
+                }, deterministicSafe: true);
+                return result;
+            }
+            var values = new double[count];
+            CpuParallelSettings.ParallelForOrSerial(0, (count + DataOpChunk - 1) / DataOpChunk, (long)count * 16, chunk =>
+            {
+                int from = chunk * DataOpChunk, to = Math.Min(count, from + DataOpChunk);
+                for (int i = from; i < to; i++)
+                {
+                    double scaled = variant.ScaleOrder == BoxMullerScaleOrder.ScaleFirst
+                        ? ScaledFirstBoxMullerNormal(pairs[2 * i], pairs[2 * i + 1], variant.Branch, stdDev)
+                        : stdDev * BoxMullerNormal(pairs[2 * i], pairs[2 * i + 1], variant.Branch);
+                    values[i] = ClampNormal(mean + scaled, low, high);
+                }
+            }, deterministicSafe: true);
+            StoreDoubles(values, dest);
+            return result;
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(pairs);
+        }
     }
 
     /// <summary><c>clamp(mean + stdDev * z, low, high)</c> for each drawn pair (interleaved u1, u2), in parallel; under
@@ -307,10 +374,28 @@ public partial class CpuEngine
         if (generator is null) throw new ArgumentNullException(nameof(generator));
         if (probabilities is null) throw new ArgumentNullException(nameof(probabilities));
         ValidateComparison(successWhen);
+        var result = new Tensor<T>((int[])probabilities._shape.Clone());
+        var dest = result.GetDataArrayForWrite();
+        if (probabilities.IsContiguous)
+        {
+            if (dest is float[] f && probabilities is Tensor<float> pf)
+            {
+                var pSpan = pf.AsSpan();
+                for (int i = 0; i < f.Length; i++)
+                    f[i] = Exceeds(generator.NextDouble(), pSpan[i], successWhen) ? 1f : 0f;
+                return result;
+            }
+            if (dest is double[] d && probabilities is Tensor<double> pd)
+            {
+                var pSpan = pd.AsSpan();
+                for (int i = 0; i < d.Length; i++)
+                    d[i] = Exceeds(generator.NextDouble(), pSpan[i], successWhen) ? 1.0 : 0.0;
+                return result;
+            }
+        }
         var thresholds = RoIAlignPlan.ToDoubles(probabilities);
         var draws = DrawUniforms(generator, thresholds.Length);
-        var result = new Tensor<T>((int[])probabilities._shape.Clone());
-        StoreDoubles(CompareDraws(draws, thresholds, 0.0, successWhen, 1.0, 0.0), result.GetDataArrayForWrite());
+        StoreDoubles(CompareDraws(draws, thresholds, 0.0, successWhen, 1.0, 0.0), dest);
         return result;
     }
 
@@ -358,9 +443,23 @@ public partial class CpuEngine
         if (generator is null) throw new ArgumentNullException(nameof(generator));
         int count = (int)ElementCountOf(shape ?? throw new ArgumentNullException(nameof(shape)));
         ValidateComparison(comparison);
-        var draws = DrawUniforms(generator, count);
         var result = new Tensor<T>((int[])shape.Clone());
-        StoreDoubles(CompareDraws(draws, null, threshold, comparison, onSuccess, otherwise), result.GetDataArrayForWrite());
+        var dest = result.GetDataArrayForWrite();
+        if (dest is float[] f)
+        {
+            float s = (float)onSuccess, o = (float)otherwise;
+            for (int i = 0; i < count; i++)
+                f[i] = Exceeds(generator.NextDouble(), threshold, comparison) ? s : o;
+            return result;
+        }
+        if (dest is double[] d)
+        {
+            for (int i = 0; i < count; i++)
+                d[i] = Exceeds(generator.NextDouble(), threshold, comparison) ? onSuccess : otherwise;
+            return result;
+        }
+        var draws = DrawUniforms(generator, count);
+        StoreDoubles(CompareDraws(draws, null, threshold, comparison, onSuccess, otherwise), dest);
         return result;
     }
 

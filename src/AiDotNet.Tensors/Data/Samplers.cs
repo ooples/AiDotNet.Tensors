@@ -1,6 +1,7 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 
 namespace AiDotNet.Tensors.Data.Samplers;
@@ -100,15 +101,23 @@ public sealed class RandomSampler : ISampler
         }
         else
         {
-            // Fisher-Yates over [0, Count).
-            var perm = new int[Count];
-            for (int i = 0; i < Count; i++) perm[i] = i;
-            for (int i = Count - 1; i > 0; i--)
+            // Fisher-Yates over [0, Count) using a pooled scratch array.
+            if (Count == 0) yield break;
+            var perm = ArrayPool<int>.Shared.Rent(Count);
+            try
             {
-                int j = rng.Next(i + 1);
-                (perm[i], perm[j]) = (perm[j], perm[i]);
+                for (int i = 0; i < Count; i++) perm[i] = i;
+                for (int i = Count - 1; i > 0; i--)
+                {
+                    int j = rng.Next(i + 1);
+                    (perm[i], perm[j]) = (perm[j], perm[i]);
+                }
+                for (int i = 0; i < Count; i++) yield return perm[i];
             }
-            foreach (var idx in perm) yield return idx;
+            finally
+            {
+                ArrayPool<int>.Shared.Return(perm);
+            }
         }
     }
 
@@ -228,14 +237,24 @@ public sealed class SubsetRandomSampler : ISampler
         var rng = _hasSeed
             ? AiDotNet.Tensors.Helpers.RandomHelper.CreateSeededRandom(unchecked((int)(_seedBase * 0x9E3779B1u + (uint)_epoch)))
             : AiDotNet.Tensors.Helpers.RandomHelper.CreateSecureRandom();
-        // Yield from a copy so multiple iterations don't share a permutation.
-        var perm = (int[])_indices.Clone();
-        for (int i = perm.Length - 1; i > 0; i--)
+        // Yield from a pooled copy so multiple iterations don't share a permutation.
+        int len = _indices.Length;
+        if (len == 0) yield break;
+        var perm = ArrayPool<int>.Shared.Rent(len);
+        try
         {
-            int j = rng.Next(i + 1);
-            (perm[i], perm[j]) = (perm[j], perm[i]);
+            Array.Copy(_indices, perm, len);
+            for (int i = len - 1; i > 0; i--)
+            {
+                int j = rng.Next(i + 1);
+                (perm[i], perm[j]) = (perm[j], perm[i]);
+            }
+            for (int i = 0; i < len; i++) yield return perm[i];
         }
-        foreach (var idx in perm) yield return idx;
+        finally
+        {
+            ArrayPool<int>.Shared.Return(perm);
+        }
     }
 
     /// <inheritdoc/>
@@ -351,52 +370,40 @@ public sealed class DistributedSampler : ISampler
     /// <inheritdoc/>
     public IEnumerable<int> GetIndices()
     {
-        // Build the global index sequence (shuffled if requested) using the
-        // SAME seed on every rank — ranks then deterministically slice their
-        // share without communicating.
-        var indices = new int[_datasetCount];
-        for (int i = 0; i < _datasetCount; i++) indices[i] = i;
-        if (_shuffle)
+        int totalSize = _dropLast
+            ? (_datasetCount / _worldSize) * _worldSize
+            : Count * _worldSize;
+        if (totalSize == 0 || _datasetCount == 0) yield break;
+
+        if (!_shuffle)
         {
+            // Fast path: unshuffled distributed slice needs zero array allocations.
+            for (int i = _rank; i < totalSize; i += _worldSize)
+                yield return i < _datasetCount ? i : (i - _datasetCount) % _datasetCount;
+            yield break;
+        }
+
+        // Build the global shuffled index sequence using the SAME seed on every rank —
+        // ranks then deterministically slice their share without communicating.
+        var indices = ArrayPool<int>.Shared.Rent(_datasetCount);
+        try
+        {
+            for (int i = 0; i < _datasetCount; i++) indices[i] = i;
             var rng = AiDotNet.Tensors.Helpers.RandomHelper.CreateSeededRandom(unchecked((int)(_seedBase * 0x9E3779B1u + (uint)_epoch)));
-            for (int i = indices.Length - 1; i > 0; i--)
+            for (int i = _datasetCount - 1; i > 0; i--)
             {
                 int j = rng.Next(i + 1);
                 (indices[i], indices[j]) = (indices[j], indices[i]);
             }
-        }
 
-        int totalSize;
-        if (_dropLast)
-        {
-            totalSize = (_datasetCount / _worldSize) * _worldSize;
+            // Stride-by-worldSize pattern with cyclic padding (no padded copy array needed).
+            for (int i = _rank; i < totalSize; i += _worldSize)
+                yield return indices[i < _datasetCount ? i : (i - _datasetCount) % _datasetCount];
         }
-        else
+        finally
         {
-            totalSize = Count * _worldSize;
-            // Pad by replicating cyclically from the start. Avoids the
-            // "rank 0 sees an extra sample, others stall" deadlock at
-            // the all-reduce boundary. Cyclic indexing is required
-            // because padCount can exceed _datasetCount when the
-            // dataset is smaller than worldSize (e.g. datasetCount=1
-            // with worldSize=4 needs 3 pad slots filled from a 1-item
-            // source). A single Array.Copy of `padCount` elements
-            // would index past the source on those small-dataset cases.
-            if (totalSize > _datasetCount)
-            {
-                var padded = new int[totalSize];
-                Array.Copy(indices, padded, _datasetCount);
-                int padCount = totalSize - _datasetCount;
-                for (int i = 0; i < padCount; i++)
-                    padded[_datasetCount + i] = indices[i % _datasetCount];
-                indices = padded;
-            }
+            ArrayPool<int>.Shared.Return(indices);
         }
-
-        // Stride-by-worldSize stride pattern: rank R sees indices at
-        // R, R+W, R+2W, ..., totalSize-W+R. Equivalent to PyTorch's slice.
-        for (int i = _rank; i < totalSize; i += _worldSize)
-            yield return indices[i];
     }
 
     /// <inheritdoc/>

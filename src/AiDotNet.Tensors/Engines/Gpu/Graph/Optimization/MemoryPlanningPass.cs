@@ -106,22 +106,32 @@ public sealed class MemoryPlanningPass : IGraphOptimizationPass
         var reuseMap = new Dictionary<IGpuBuffer, IGpuBuffer>();
 
         // Sort by size (largest first) to maximize reuse
-        var sortedBuffers = liveness.Values
-            .Where(l => !l.IsExternal && l.Role != GpuTensorRole.Weight && l.Role != GpuTensorRole.Bias)
-            .OrderByDescending(l => l.Size)
-            .ToList();
-
-        var availableBuffers = new List<BufferLiveness>();
-
-        foreach (var buffer in sortedBuffers)
+        var sortedBuffers = new List<BufferLiveness>(liveness.Count);
+        foreach (var l in liveness.Values)
         {
+            if (!l.IsExternal && l.Role != GpuTensorRole.Weight && l.Role != GpuTensorRole.Bias)
+                sortedBuffers.Add(l);
+        }
+        sortedBuffers.Sort(static (a, b) => b.Size.CompareTo(a.Size));
+
+        var availableBuffers = new List<BufferLiveness>(sortedBuffers.Count);
+
+        for (int bi = 0; bi < sortedBuffers.Count; bi++)
+        {
+            var buffer = sortedBuffers[bi];
             // Find a reusable buffer that is:
             // 1. Not live when this buffer is first used
             // 2. Large enough to hold this buffer's data
-            var reusable = availableBuffers
-                .FirstOrDefault(a =>
-                    a.LastUseIndex < buffer.FirstUseIndex &&
-                    a.Size >= buffer.Size);
+            BufferLiveness? reusable = null;
+            for (int ai = 0; ai < availableBuffers.Count; ai++)
+            {
+                var candidate = availableBuffers[ai];
+                if (candidate.LastUseIndex < buffer.FirstUseIndex && candidate.Size >= buffer.Size)
+                {
+                    reusable = candidate;
+                    break;
+                }
+            }
 
             if (reusable != null)
             {

@@ -1,7 +1,9 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Engines.Compilation.Codegen.Ir;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -26,8 +28,8 @@ internal static class ElementwiseChainProgram
     {
         program = new int[chain.Count * Stride];
         externalInputs = new List<Tensor<float>>(4);
-        var produced = new Dictionary<Tensor<float>, int>(Autodiff.ReferenceEqualityComparer<Tensor<float>>.Instance);
-        var ports = new Dictionary<Tensor<float>, int>(Autodiff.ReferenceEqualityComparer<Tensor<float>>.Instance);
+        var produced = new Dictionary<Tensor<float>, int>(chain.Count, Autodiff.ReferenceEqualityComparer<Tensor<float>>.Instance);
+        var ports = new Dictionary<Tensor<float>, int>(4, Autodiff.ReferenceEqualityComparer<Tensor<float>>.Instance);
 
         int Source(Tensor<float> t, List<Tensor<float>> ext)
         {
@@ -186,33 +188,63 @@ internal static class ElementwiseChainProgram
     internal static Tensor<T> Replay<T>(IEngine engine, int[] program, IReadOnlyList<Tensor<T>> inputs)
     {
         int ops = program.Length / Stride;
-        var results = new Tensor<T>[ops];
-        Tensor<T> Get(int source) => source < 0 ? results[-(source + 1)] : inputs[source];
-        for (int i = 0; i < ops; i++)
+        var results = ArrayPool<Tensor<T>>.Shared.Rent(ops);
+        try
         {
-            var type = (LazyNodeType)program[i * Stride];
-            var a = Get(program[i * Stride + 1]);
-            float scalar = BitsToSingle(program[i * Stride + 3]);
-            results[i] = type switch
+            for (int i = 0; i < ops; i++)
             {
-                LazyNodeType.Negate => engine.TensorNegate(a),
-                LazyNodeType.ReLU => engine.ReLU(a),
-                LazyNodeType.GELU => engine.GELU(a),
-                LazyNodeType.Sigmoid => engine.Sigmoid(a),
-                LazyNodeType.Tanh => engine.Tanh(a),
-                LazyNodeType.Swish => engine.Swish(a),
-                LazyNodeType.ELU => engine.ELU(a, scalar),
-                LazyNodeType.AddScalar => engine.TensorAddScalar(a, Scalar<T>(scalar)),
-                LazyNodeType.MultiplyScalar => engine.TensorMultiplyScalar(a, Scalar<T>(scalar)),
-                LazyNodeType.DivideScalar => engine.TensorDivideScalar(a, Scalar<T>(scalar)),
-                LazyNodeType.Add => engine.TensorAdd(a, Get(program[i * Stride + 2])),
-                LazyNodeType.Subtract => engine.TensorSubtract(a, Get(program[i * Stride + 2])),
-                LazyNodeType.Multiply => engine.TensorMultiply(a, Get(program[i * Stride + 2])),
-                LazyNodeType.Divide => engine.TensorDivide(a, Get(program[i * Stride + 2])),
-                _ => throw new System.IO.InvalidDataException($"FusedElementwiseChain op {type} is not a chain op."),
-            };
+                int baseIdx = i * Stride;
+                var type = (LazyNodeType)program[baseIdx];
+                int s0 = program[baseIdx + 1];
+                var a = s0 < 0 ? results[-(s0 + 1)] : inputs[s0];
+                float scalar = BitsToSingle(program[baseIdx + 3]);
+                switch (type)
+                {
+                    case LazyNodeType.Negate: results[i] = engine.TensorNegate(a); break;
+                    case LazyNodeType.ReLU: results[i] = engine.ReLU(a); break;
+                    case LazyNodeType.GELU: results[i] = engine.GELU(a); break;
+                    case LazyNodeType.Sigmoid: results[i] = engine.Sigmoid(a); break;
+                    case LazyNodeType.Tanh: results[i] = engine.Tanh(a); break;
+                    case LazyNodeType.Swish: results[i] = engine.Swish(a); break;
+                    case LazyNodeType.ELU: results[i] = engine.ELU(a, scalar); break;
+                    case LazyNodeType.AddScalar: results[i] = engine.TensorAddScalar(a, Scalar<T>(scalar)); break;
+                    case LazyNodeType.MultiplyScalar: results[i] = engine.TensorMultiplyScalar(a, Scalar<T>(scalar)); break;
+                    case LazyNodeType.DivideScalar: results[i] = engine.TensorDivideScalar(a, Scalar<T>(scalar)); break;
+                    case LazyNodeType.Add:
+                    {
+                        int s1 = program[baseIdx + 2];
+                        results[i] = engine.TensorAdd(a, s1 < 0 ? results[-(s1 + 1)] : inputs[s1]);
+                        break;
+                    }
+                    case LazyNodeType.Subtract:
+                    {
+                        int s1 = program[baseIdx + 2];
+                        results[i] = engine.TensorSubtract(a, s1 < 0 ? results[-(s1 + 1)] : inputs[s1]);
+                        break;
+                    }
+                    case LazyNodeType.Multiply:
+                    {
+                        int s1 = program[baseIdx + 2];
+                        results[i] = engine.TensorMultiply(a, s1 < 0 ? results[-(s1 + 1)] : inputs[s1]);
+                        break;
+                    }
+                    case LazyNodeType.Divide:
+                    {
+                        int s1 = program[baseIdx + 2];
+                        results[i] = engine.TensorDivide(a, s1 < 0 ? results[-(s1 + 1)] : inputs[s1]);
+                        break;
+                    }
+                    default:
+                        throw new System.IO.InvalidDataException($"FusedElementwiseChain op {type} is not a chain op.");
+                }
+            }
+            return results[ops - 1];
         }
-        return results[ops - 1];
+        finally
+        {
+            Array.Clear(results, 0, ops);
+            ArrayPool<Tensor<T>>.Shared.Return(results, clearArray: false);
+        }
     }
 
     /// <summary>The scalar operand op <paramref name="op"/> saved (ELU alpha, or the add/multiply/divide scalar).</summary>
@@ -232,7 +264,7 @@ internal static class ElementwiseChainProgram
     private static int SingleToBits(float value) => BitConverter.SingleToInt32Bits(value);
     private static float BitsToSingle(int bits) => BitConverter.Int32BitsToSingle(bits);
 #else
-    private static int SingleToBits(float value) => BitConverter.ToInt32(BitConverter.GetBytes(value), 0);
-    private static float BitsToSingle(int bits) => BitConverter.ToSingle(BitConverter.GetBytes(bits), 0);
+    private static int SingleToBits(float value) => Unsafe.As<float, int>(ref value);
+    private static float BitsToSingle(int bits) => Unsafe.As<int, float>(ref bits);
 #endif
 }

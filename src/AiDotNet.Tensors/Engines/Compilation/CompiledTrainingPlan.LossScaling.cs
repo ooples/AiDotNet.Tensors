@@ -1,7 +1,11 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 using System;
 using System.Collections.Generic;
-using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+#if NET8_0_OR_GREATER
+using System.Runtime.Intrinsics;
+#endif
 using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines.Compilation;
@@ -222,8 +226,18 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlanLos
     private string[]? _lossScalePreparedHandles;
 
     private string[] DescribeGradientBuffers()
-        => ActiveOptimizerGradients().Select(g => g is null || g.Length == 0 ? "-"
-            : $"[{string.Join(",", g._shape)}]@{g.TryGetGpuBuffer()?.Handle.ToInt64():x}").ToArray();
+    {
+        var grads = ActiveOptimizerGradients();
+        var result = new string[grads.Length];
+        for (int i = 0; i < grads.Length; i++)
+        {
+            var g = grads[i];
+            result[i] = g is null || g.Length == 0
+                ? "-"
+                : $"[{string.Join(",", g._shape)}]@{g.TryGetGpuBuffer()?.Handle.ToInt64():x}";
+        }
+        return result;
+    }
 
     private string DescribeMovedGradientBuffers()
     {
@@ -377,7 +391,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlanLos
         // By the memory a gradient covers, as the device path dedupes by buffer: two tensors over exactly the same elements
         // (a tied weight's gradient, a view over a gradient's storage) are unscaled once. Optimizer gradients never
         // partially overlap (aliased views are of intermediate gradients, which this does not visit).
-        var seen = new HashSet<(object Storage, int Offset, int Length)>(new StorageRangeComparer());
+        var seen = new HashSet<(object Storage, int Offset, int Length)>(StorageRangeComparer.Instance);
         foreach (var grad in ActiveOptimizerGradients())
         {
             if (grad is null || grad.Length == 0 || !seen.Add((grad.StorageIdentity, grad.StorageOffset, grad.Length))) continue;
@@ -385,12 +399,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlanLos
             using (var lease = typed.LeaseWritable())
             {
                 var span = lease.Span;
-                for (int i = 0; i < span.Length; i++)
-                {
-                    float v = span[i] * inverse;
-                    span[i] = v;
-                    nonFinite |= float.IsNaN(v) || float.IsInfinity(v);
-                }
+                if (UnscaleAndCheckNonFinite(span, inverse))
+                    nonFinite = true;
             }
             // The host write leaves a device copy stale; the optimizer must not read the scaled values there.
             if (grad._gpuBuffer is not null) grad.IncrementVersion();
@@ -398,8 +408,40 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlanLos
         AdvanceHostLossScale(nonFinite);
     }
 
+    private static bool UnscaleAndCheckNonFinite(Span<float> span, float inverse)
+    {
+        bool nonFinite = false;
+        int i = 0;
+#if NET8_0_OR_GREATER
+        if (Vector256.IsHardwareAccelerated && span.Length >= Vector256<float>.Count)
+        {
+            ref float r = ref MemoryMarshal.GetReference(span);
+            var vInv = Vector256.Create(inverse);
+            var expMask = Vector256.Create(0x7F800000u);
+            var anyNonFinite = Vector256<uint>.Zero;
+            int simdEnd = span.Length - Vector256<float>.Count;
+            for (; i <= simdEnd; i += Vector256<float>.Count)
+            {
+                var v = Vector256.LoadUnsafe(ref r, (nuint)i) * vInv;
+                Vector256.StoreUnsafe(v, ref r, (nuint)i);
+                anyNonFinite |= Vector256.Equals(v.AsUInt32() & expMask, expMask);
+            }
+            if (anyNonFinite != Vector256<uint>.Zero)
+                nonFinite = true;
+        }
+#endif
+        for (; i < span.Length; i++)
+        {
+            float v = span[i] * inverse;
+            span[i] = v;
+            nonFinite |= float.IsNaN(v) || float.IsInfinity(v);
+        }
+        return nonFinite;
+    }
+
     private sealed class StorageRangeComparer : IEqualityComparer<(object Storage, int Offset, int Length)>
     {
+        internal static readonly StorageRangeComparer Instance = new();
         public bool Equals((object Storage, int Offset, int Length) x, (object Storage, int Offset, int Length) y)
             => ReferenceEquals(x.Storage, y.Storage) && x.Offset == y.Offset && x.Length == y.Length;
 

@@ -1,6 +1,8 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 using AiDotNet.Tensors.Helpers;
 using System.Runtime.CompilerServices;
@@ -48,13 +50,18 @@ internal sealed class SightingTracker
                 _map[id] = (e.node, newCount, e.inFlight || measure);
                 return measure;
             }
-            if (_map.Count >= _capacity)
+            LinkedListNode<ShapeId> node;
+            if (_map.Count >= _capacity && _lru.Last is LinkedListNode<ShapeId> oldest)
             {
-                var oldest = _lru.Last!;
                 _lru.RemoveLast();
                 _map.Remove(oldest.Value);
+                oldest.Value = id;
+                node = oldest;
             }
-            var node = new LinkedListNode<ShapeId>(id);
+            else
+            {
+                node = new LinkedListNode<ShapeId>(id);
+            }
             _lru.AddFirst(node);
             _map[id] = (node, 1, false);
             return false;
@@ -158,13 +165,9 @@ internal static class BackgroundAutotuner
             ? stackalloc[] { PackingMode.ForceStreaming, PackingMode.ForcePackBoth }
             : stackalloc[] { PackingMode.ForceStreaming, PackingMode.ForcePackAOnly, PackingMode.ForcePackBoth };
 
-        PackingMode best = PackingMode.ForceStreaming;
-        double bestMs = double.MaxValue;
-        foreach (var mode in candidates)
-        {
-            double ms = id.Fp64 ? TimeFp64(id, mode) : TimeFp32(id, mode);
-            if (ms < bestMs) { bestMs = ms; best = mode; }
-        }
+        PackingMode best = id.Fp64
+            ? SweepFp64(id, candidates)
+            : SweepFp32(id, candidates);
         // Strategy + (heuristic) blocking stored together (G11). Blocking refinement reuses
         // the heuristic defaults for now; the strategy is the measured winner.
         BlasManagedAutotune.StoreStrategy(shape, best, ParallelismAxis.M,
@@ -172,19 +175,111 @@ internal static class BackgroundAutotuner
     }
 
     [MethodImpl(Hot)]
-    private static double TimeFp32(SightingTracker.ShapeId id, PackingMode mode)
+    private static PackingMode SweepFp32(SightingTracker.ShapeId id, ReadOnlySpan<PackingMode> candidates)
     {
         int aRows = id.TransA ? id.K : id.M, aCols = id.TransA ? id.M : id.K;
         int bRows = id.TransB ? id.N : id.K, bCols = id.TransB ? id.K : id.N;
-        var a = new float[aRows * aCols];
-        var b = new float[bRows * bCols];
-        var c = new float[id.M * id.N];
-        var rng = new Random(17);
-        for (int i = 0; i < a.Length; i++) a[i] = (float)(rng.NextDouble() * 2 - 1);
-        for (int i = 0; i < b.Length; i++) b[i] = (float)(rng.NextDouble() * 2 - 1);
-        var opts = new BlasOptions<float> { PackingMode = mode };
-        for (int w = 0; w < 3; w++) BlasManaged.Gemm<float>(a, aCols, id.TransA, b, bCols, id.TransB, c, id.N, id.M, id.N, id.K, opts);
-        return MinOfN<float>(a, aCols, id.TransA, b, bCols, id.TransB, c, id.M, id.N, id.K, in opts);
+        int aLen = aRows * aCols;
+        int bLen = bRows * bCols;
+        int cLen = id.M * id.N;
+        var a = ArrayPool<float>.Shared.Rent(aLen);
+        var b = ArrayPool<float>.Shared.Rent(bLen);
+        var c = ArrayPool<float>.Shared.Rent(cLen);
+        try
+        {
+            uint state = 0x9E3779B9u;
+            FillScratchFloat(a, aLen, ref state);
+            FillScratchFloat(b, bLen, ref state);
+            var aSpan = new ReadOnlySpan<float>(a, 0, aLen);
+            var bSpan = new ReadOnlySpan<float>(b, 0, bLen);
+            var cSpan = new Span<float>(c, 0, cLen);
+
+            PackingMode best = PackingMode.ForceStreaming;
+            long bestTicks = long.MaxValue;
+            for (int ci = 0; ci < candidates.Length; ci++)
+            {
+                var opts = new BlasOptions<float> { PackingMode = candidates[ci] };
+                for (int w = 0; w < 3; w++)
+                    BlasManaged.Gemm<float>(aSpan, aCols, id.TransA, bSpan, bCols, id.TransB, cSpan, id.N, id.M, id.N, id.K, opts);
+                long ticks = MinOfNTicks<float>(aSpan, aCols, id.TransA, bSpan, bCols, id.TransB, cSpan, id.M, id.N, id.K, in opts);
+                if (ticks < bestTicks) { bestTicks = ticks; best = candidates[ci]; }
+            }
+            return best;
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(a);
+            ArrayPool<float>.Shared.Return(b);
+            ArrayPool<float>.Shared.Return(c);
+        }
+    }
+
+    [MethodImpl(Hot)]
+    private static PackingMode SweepFp64(SightingTracker.ShapeId id, ReadOnlySpan<PackingMode> candidates)
+    {
+        int aRows = id.TransA ? id.K : id.M, aCols = id.TransA ? id.M : id.K;
+        int bRows = id.TransB ? id.N : id.K, bCols = id.TransB ? id.K : id.N;
+        int aLen = aRows * aCols;
+        int bLen = bRows * bCols;
+        int cLen = id.M * id.N;
+        var a = ArrayPool<double>.Shared.Rent(aLen);
+        var b = ArrayPool<double>.Shared.Rent(bLen);
+        var c = ArrayPool<double>.Shared.Rent(cLen);
+        try
+        {
+            uint state = 0x9E3779B9u;
+            FillScratchDouble(a, aLen, ref state);
+            FillScratchDouble(b, bLen, ref state);
+            var aSpan = new ReadOnlySpan<double>(a, 0, aLen);
+            var bSpan = new ReadOnlySpan<double>(b, 0, bLen);
+            var cSpan = new Span<double>(c, 0, cLen);
+
+            PackingMode best = PackingMode.ForceStreaming;
+            long bestTicks = long.MaxValue;
+            for (int ci = 0; ci < candidates.Length; ci++)
+            {
+                var opts = new BlasOptions<double> { PackingMode = candidates[ci] };
+                for (int w = 0; w < 3; w++)
+                    BlasManaged.Gemm<double>(aSpan, aCols, id.TransA, bSpan, bCols, id.TransB, cSpan, id.N, id.M, id.N, id.K, opts);
+                long ticks = MinOfNTicks<double>(aSpan, aCols, id.TransA, bSpan, bCols, id.TransB, cSpan, id.M, id.N, id.K, in opts);
+                if (ticks < bestTicks) { bestTicks = ticks; best = candidates[ci]; }
+            }
+            return best;
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(a);
+            ArrayPool<double>.Shared.Return(b);
+            ArrayPool<double>.Shared.Return(c);
+        }
+    }
+
+    private static void FillScratchFloat(float[] dst, int len, ref uint state)
+    {
+        const float Scale = 2f / 16777216f;
+        for (int i = 0; i < len; i++)
+        {
+            uint x = state;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            state = x;
+            dst[i] = (x >> 8) * Scale - 1f;
+        }
+    }
+
+    private static void FillScratchDouble(double[] dst, int len, ref uint state)
+    {
+        const double Scale = 2.0 / 16777216.0;
+        for (int i = 0; i < len; i++)
+        {
+            uint x = state;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            state = x;
+            dst[i] = (x >> 8) * Scale - 1.0;
+        }
     }
 
     /// <summary>
@@ -195,35 +290,18 @@ internal static class BackgroundAutotuner
     /// cost — and is what makes the learned choice match a clean micro-benchmark.
     /// </summary>
     [MethodImpl(Hot)]
-    private static double MinOfN<T>(
-        T[] a, int aCols, bool transA, T[] b, int bCols, bool transB,
-        T[] c, int m, int n, int k, in BlasOptions<T> opts, int reps = 12) where T : unmanaged
+    private static long MinOfNTicks<T>(
+        ReadOnlySpan<T> a, int aCols, bool transA, ReadOnlySpan<T> b, int bCols, bool transB,
+        Span<T> c, int m, int n, int k, in BlasOptions<T> opts, int reps = 12) where T : unmanaged
     {
-        double best = double.MaxValue;
+        long best = long.MaxValue;
         for (int i = 0; i < reps; i++)
         {
-            var sw = System.Diagnostics.Stopwatch.StartNew();
+            long start = Stopwatch.GetTimestamp();
             BlasManaged.Gemm<T>(a, aCols, transA, b, bCols, transB, c, n, m, n, k, opts);
-            sw.Stop();
-            double ms = sw.Elapsed.TotalMilliseconds;
-            if (ms < best) best = ms;
+            long elapsed = Stopwatch.GetTimestamp() - start;
+            if (elapsed < best) best = elapsed;
         }
         return best;
-    }
-
-    [MethodImpl(Hot)]
-    private static double TimeFp64(SightingTracker.ShapeId id, PackingMode mode)
-    {
-        int aRows = id.TransA ? id.K : id.M, aCols = id.TransA ? id.M : id.K;
-        int bRows = id.TransB ? id.N : id.K, bCols = id.TransB ? id.K : id.N;
-        var a = new double[aRows * aCols];
-        var b = new double[bRows * bCols];
-        var c = new double[id.M * id.N];
-        var rng = new Random(17);
-        for (int i = 0; i < a.Length; i++) a[i] = rng.NextDouble() * 2 - 1;
-        for (int i = 0; i < b.Length; i++) b[i] = rng.NextDouble() * 2 - 1;
-        var opts = new BlasOptions<double> { PackingMode = mode };
-        for (int w = 0; w < 3; w++) BlasManaged.Gemm<double>(a, aCols, id.TransA, b, bCols, id.TransB, c, id.N, id.M, id.N, id.K, opts);
-        return MinOfN<double>(a, aCols, id.TransA, b, bCols, id.TransB, c, id.M, id.N, id.K, in opts);
     }
 }

@@ -71,7 +71,8 @@ public sealed class ProfilerSession : IDisposable
         get
         {
             var snap = _flushSnapshot;
-            return snap != null ? snap.ToArray() : _events.ToArray();
+            if (snap != null) return snap.IsEmpty ? Array.Empty<TraceEvent>() : snap.ToArray();
+            return _events.IsEmpty ? Array.Empty<TraceEvent>() : _events.ToArray();
         }
     }
 
@@ -240,7 +241,7 @@ public sealed class ProfilerSession : IDisposable
         lock (_bufferGate)
         {
             var fresh = new ConcurrentQueue<TraceEvent>();
-            foreach (var ev in _metadataPrologue) fresh.Enqueue(ev);
+            for (int i = 0; i < _metadataPrologue.Count; i++) fresh.Enqueue(_metadataPrologue[i]);
             var old = _events;
             _events = fresh;
             _eventCount = _metadataPrologue.Count;
@@ -318,13 +319,17 @@ public sealed class ProfilerSession : IDisposable
 
     private long TicksToMicros(long ticks)
     {
+        // Fast path for sub-second durations (typical profiling events): avoids two 64-bit divisions.
+        if ((ulong)ticks < (ulong)_ticksPerSecond)
+            return (ticks * 1_000_000L) / _ticksPerSecond;
+
         // Stopwatch.Frequency is ticks-per-second; convert to microseconds without
         // floating-point so the trace ts/dur values are byte-stable across runs.
         // Direct (ticks * 1e6) overflows long after ~2.5h on 1 GHz frequencies, so
         // split the conversion into whole-seconds plus sub-second remainder. Both
         // intermediate products stay in range (remainder < _ticksPerSecond).
         long wholeSeconds = ticks / _ticksPerSecond;
-        long remainder = ticks % _ticksPerSecond;
+        long remainder = ticks - (wholeSeconds * _ticksPerSecond);
         return (wholeSeconds * 1_000_000L) + ((remainder * 1_000_000L) / _ticksPerSecond);
     }
 }

@@ -2,7 +2,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using AiDotNet.Tensors.Engines.Autodiff;
@@ -164,13 +163,34 @@ internal static class StreamingRestoreBuffers<T>
     // Drops pooled entries a full collection reclaimed, so they stop counting against the cap. Caller holds s_lock.
     private static void PruneCollected()
     {
+        List<WeakReference<T[]>>? live = null;
         foreach (var kvp in s_pool)
         {
             var stack = kvp.Value;
             if (stack.Count == 0) continue;
-            var live = new List<WeakReference<T[]>>(stack.Count);
-            foreach (var entry in stack.Where(entry => entry.TryGetTarget(out _)))
-                live.Add(entry);
+
+            // Fast path: check if any entry is dead before allocating a rebuild list.
+            bool anyDead = false;
+            foreach (var entry in stack)
+            {
+                if (!entry.TryGetTarget(out _))
+                {
+                    anyDead = true;
+                    break;
+                }
+            }
+            if (!anyDead) continue;
+
+            if (live is null)
+                live = new List<WeakReference<T[]>>(stack.Count);
+            else
+                live.Clear();
+
+            foreach (var entry in stack)
+            {
+                if (entry.TryGetTarget(out _))
+                    live.Add(entry);
+            }
             if (live.Count == stack.Count) continue;
             s_pooledBytes -= (long)(stack.Count - live.Count) * kvp.Key * ElementSize;
             stack.Clear();

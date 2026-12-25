@@ -186,6 +186,9 @@ public sealed class CodegenKernelSpec
     private readonly CodegenTensorBinding[] _inputs;
     private readonly int[] _productInputs;
     private readonly CodegenExtraOutput[] _extraOutputs;
+    private readonly bool _hasDoubles;
+    private readonly bool _hasIntegerValues;
+    private readonly CodegenExtraOutput? _firstArgMax;
 
     /// <summary>Stable kernel name; becomes the emitted entry-point symbol.</summary>
     public string Name { get; }
@@ -206,31 +209,13 @@ public sealed class CodegenKernelSpec
     /// True when any binding is stored as Float64: the spec computes in fp64, which only the plain fp64 lowering
     /// (PtxAffineEmitter.Double) emits; every planner that rebuilds or retiles a spec refuses one.
     /// </summary>
-    public bool HasDoubles
-    {
-        get
-        {
-            if (Output.ElementType == CodegenElementType.Float64) return true;
-            foreach (var input in _inputs) if (input.ElementType == CodegenElementType.Float64) return true;
-            foreach (var extra in _extraOutputs) if (extra.Binding.ElementType == CodegenElementType.Float64) return true;
-            return false;
-        }
-    }
+    public bool HasDoubles => _hasDoubles;
 
     /// <summary>
     /// True when any binding is an int32 tensor of values (<see cref="CodegenTensorBinding.IsIntegerValue"/>). Only the
     /// generic affine lowering converts those; every planner that rebuilds bindings refuses such a spec.
     /// </summary>
-    public bool HasIntegerValues
-    {
-        get
-        {
-            if (Output.IsIntegerValue) return true;
-            foreach (var input in _inputs) if (input.IsIntegerValue) return true;
-            foreach (var extra in _extraOutputs) if (extra.Binding.IsIntegerValue) return true;
-            return false;
-        }
-    }
+    public bool HasIntegerValues => _hasIntegerValues;
 
     /// <summary>Indices into <see cref="Inputs"/> whose loads are multiplied inside the reduction.</summary>
     public IReadOnlyList<int> ProductInputs => _productInputs;
@@ -306,16 +291,7 @@ public sealed class CodegenKernelSpec
     public bool SecondaryIndexAsFloat => FirstArgMax?.IndexAsFloat ?? false;
 
     /// <summary>The first argmax extra, which is what the legacy secondary pair named.</summary>
-    private CodegenExtraOutput? FirstArgMax
-    {
-        get
-        {
-            for (int i = 0; i < _extraOutputs.Length; i++)
-                if (_extraOutputs[i].Kind == CodegenExtraOutputKind.ArgMaxIndex)
-                    return _extraOutputs[i];
-            return null;
-        }
-    }
+    private CodegenExtraOutput? FirstArgMax => _firstArgMax;
 
     /// <summary>Elementwise transform applied to each term inside the reduction.</summary>
     public CodegenPreReduceOp PreReduce { get; }
@@ -546,51 +522,75 @@ public sealed class CodegenKernelSpec
                 "A secondary output needs an index expression and vice versa; one without " +
                 "the other would write an undefined value.", nameof(secondaryOutput));
 
-        var claimed = new HashSet<int> { output.ParameterIndex };
+        if (_extraOutputs.Length > 0)
+        {
+            var claimed = new HashSet<int> { output.ParameterIndex };
+            for (int i = 0; i < _extraOutputs.Length; i++)
+            {
+                var extra = _extraOutputs[i];
+
+                if (!extra.Binding.IsOutput)
+                    throw new ArgumentException(
+                        "Extra output '" + extra.Binding.Name + "' must be marked IsOutput.");
+
+                // TWO OUTPUTS ON ONE PARAMETER IS A SILENT DATA RACE. Both stores would land on
+                // the same buffer with no ordering between them, so the result depends on warp
+                // scheduling -- it produces plausible values and a different answer per run.
+                if (!claimed.Add(extra.Binding.ParameterIndex))
+                    throw new ArgumentException(
+                        "Extra output '" + extra.Binding.Name + "' binds parameter " +
+                        extra.Binding.ParameterIndex + ", which another output already writes. " +
+                        "Two outputs on one buffer race with no ordering between them.");
+
+                int expectedParameter = _inputs.Length + 1 + i;
+                if (extra.Binding.ParameterIndex != expectedParameter)
+                    throw new ArgumentException(
+                        "Extra output '" + extra.Binding.Name + "' is at output position " +
+                        (i + 1) + " but binds parameter " + extra.Binding.ParameterIndex +
+                        "; expected " + expectedParameter + ".");
+
+                if (extra.Kind == CodegenExtraOutputKind.ArgMaxIndex)
+                {
+                    if (extra.IndexExpr is null)
+                        throw new ArgumentException(
+                            "Argmax extra output '" + extra.Binding.Name + "' needs an index " +
+                            "expression; without one it would write an undefined value.");
+
+                    if (reduce != CodegenReduceKind.Max)
+                        throw new ArgumentException(
+                            "Extra output '" + extra.Binding.Name + "' is an ARGMAX position, so " +
+                            "it requires a Max reduction; got " + reduce + ".");
+                }
+                else if (extra.BiasInput.HasValue)
+                {
+                    RefuseIndexOperand(extra.BiasInput.Value, "the bias of extra output '" +
+                        extra.Binding.Name + "'");
+                }
+
+                ValidateIndirection(extra.Binding, "extra output '" + extra.Binding.Name + "'");
+            }
+        }
+
+        // Precompute immutable spec flags once at construction instead of scanning on every property read.
+        bool hasDoubles = output.ElementType == CodegenElementType.Float64;
+        bool hasIntValues = output.IsIntegerValue;
+        for (int i = 0; i < _inputs.Length && (!hasDoubles || !hasIntValues); i++)
+        {
+            if (_inputs[i].ElementType == CodegenElementType.Float64) hasDoubles = true;
+            if (_inputs[i].IsIntegerValue) hasIntValues = true;
+        }
+        CodegenExtraOutput? firstArgMax = null;
         for (int i = 0; i < _extraOutputs.Length; i++)
         {
             var extra = _extraOutputs[i];
-
-            if (!extra.Binding.IsOutput)
-                throw new ArgumentException(
-                    "Extra output '" + extra.Binding.Name + "' must be marked IsOutput.");
-
-            // TWO OUTPUTS ON ONE PARAMETER IS A SILENT DATA RACE. Both stores would land on
-            // the same buffer with no ordering between them, so the result depends on warp
-            // scheduling -- it produces plausible values and a different answer per run.
-            if (!claimed.Add(extra.Binding.ParameterIndex))
-                throw new ArgumentException(
-                    "Extra output '" + extra.Binding.Name + "' binds parameter " +
-                    extra.Binding.ParameterIndex + ", which another output already writes. " +
-                    "Two outputs on one buffer race with no ordering between them.");
-
-            int expectedParameter = _inputs.Length + 1 + i;
-            if (extra.Binding.ParameterIndex != expectedParameter)
-                throw new ArgumentException(
-                    "Extra output '" + extra.Binding.Name + "' is at output position " +
-                    (i + 1) + " but binds parameter " + extra.Binding.ParameterIndex +
-                    "; expected " + expectedParameter + ".");
-
-            if (extra.Kind == CodegenExtraOutputKind.ArgMaxIndex)
-            {
-                if (extra.IndexExpr is null)
-                    throw new ArgumentException(
-                        "Argmax extra output '" + extra.Binding.Name + "' needs an index " +
-                        "expression; without one it would write an undefined value.");
-
-                if (reduce != CodegenReduceKind.Max)
-                    throw new ArgumentException(
-                        "Extra output '" + extra.Binding.Name + "' is an ARGMAX position, so " +
-                        "it requires a Max reduction; got " + reduce + ".");
-            }
-            else if (extra.BiasInput.HasValue)
-            {
-                RefuseIndexOperand(extra.BiasInput.Value, "the bias of extra output '" +
-                    extra.Binding.Name + "'");
-            }
-
-            ValidateIndirection(extra.Binding, "extra output '" + extra.Binding.Name + "'");
+            if (extra.Binding.ElementType == CodegenElementType.Float64) hasDoubles = true;
+            if (extra.Binding.IsIntegerValue) hasIntValues = true;
+            if (firstArgMax is null && extra.Kind == CodegenExtraOutputKind.ArgMaxIndex)
+                firstArgMax = extra;
         }
+        _hasDoubles = hasDoubles;
+        _hasIntegerValues = hasIntValues;
+        _firstArgMax = firstArgMax;
 
         // EVERY INDIRECTION MUST POINT AT A REAL INDEX TENSOR. If it pointed at a float
         // operand the emitter would reinterpret that operand's bit pattern as an integer and

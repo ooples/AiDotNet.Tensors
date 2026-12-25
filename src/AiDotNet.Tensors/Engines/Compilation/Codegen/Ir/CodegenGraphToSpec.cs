@@ -197,39 +197,47 @@ public static class CodegenGraphToSpec
         }
 
         // ---- Bias binds after the product operands, and may broadcast over the output.
-        var ordered = new List<int>(operands);
-        var maps = new List<CodegenAffineExpr[]>(operandMaps);
-        var shapes = new List<int[]>();
-        foreach (int node in operands) shapes.Add(graph[node].Shape);
-
+        int opCount = operands.Count;
+        CodegenAffineExpr[]? biasMap = null;
         if (biasNode.HasValue)
         {
             if (!TryBroadcastMap(graph[biasNode.Value].Shape, outShape, outputMap,
-                    out var biasMap, out string biasReason))
+                    out biasMap, out string biasReason) || biasMap is null)
             {
                 declineReason = "bias " + biasReason;
                 return false;
             }
-            ordered.Add(biasNode.Value);
-            maps.Add(biasMap!);
-            shapes.Add(graph[biasNode.Value].Shape);
         }
 
-        var bindings = new CodegenTensorBinding[ordered.Count];
-        for (int i = 0; i < ordered.Count; i++)
+        int totalCount = biasNode.HasValue ? opCount + 1 : opCount;
+        var ordered = new int[totalCount];
+        var bindings = new CodegenTensorBinding[totalCount];
+        for (int i = 0; i < opCount; i++)
+        {
+            int nodeIdx = operands[i];
+            ordered[i] = nodeIdx;
             bindings[i] = new CodegenTensorBinding(
                 i, "in" + i.ToString(CultureInfo.InvariantCulture),
-                (int[])shapes[i].Clone(), maps[i]);
+                (int[])graph[nodeIdx].Shape.Clone(), operandMaps[i]);
+        }
+        if (biasNode.HasValue && biasMap is not null)
+        {
+            int bNode = biasNode.Value;
+            ordered[opCount] = bNode;
+            bindings[opCount] = new CodegenTensorBinding(
+                opCount, "in" + opCount.ToString(CultureInfo.InvariantCulture),
+                (int[])graph[bNode].Shape.Clone(), biasMap);
+        }
 
         var output = new CodegenTensorBinding(
-            ordered.Count, "out", (int[])outShape.Clone(), outputMap, isOutput: true);
+            totalCount, "out", (int[])outShape.Clone(), outputMap, isOutput: true);
 
-        var productIndices = new int[operands.Count];
-        for (int i = 0; i < operands.Count; i++) productIndices[i] = i;
+        var productIndices = new int[opCount];
+        for (int i = 0; i < opCount; i++) productIndices[i] = i;
 
         spec = new CodegenKernelSpec(
             name, new CodegenIterationSpace(axes), bindings, output, productIndices, reduce,
-            biasInput: biasNode.HasValue ? ordered.Count - 1 : null,
+            biasInput: biasNode.HasValue ? opCount : null,
             activation: activation,
             reduceScale: reduceScale);
         graphNodeOrder = ordered;
@@ -314,33 +322,37 @@ public static class CodegenGraphToSpec
             return false;
         }
 
-        var built = new List<CodegenAxis>();
-        if (batched) built.Add(CodegenAxis.Parallel("b", outShape[0]));
-        built.Add(CodegenAxis.Parallel("m", extentM));
-        built.Add(CodegenAxis.Parallel("n", extentN));
-        built.Add(CodegenAxis.Reduce("k", extentK));
-        axes = built.ToArray();
+        var builtAxes = new CodegenAxis[batched ? 4 : 3];
+        int axIdx = 0;
+        if (batched) builtAxes[axIdx++] = CodegenAxis.Parallel("b", outShape[0]);
+        builtAxes[axIdx++] = CodegenAxis.Parallel("m", extentM);
+        builtAxes[axIdx++] = CodegenAxis.Parallel("n", extentN);
+        builtAxes[axIdx] = CodegenAxis.Reduce("k", extentK);
+        axes = builtAxes;
 
-        var aMap = new List<CodegenAffineExpr>();
-        var bMap = new List<CodegenAffineExpr>();
-        var oMap = new List<CodegenAffineExpr>();
+        var aMap = new CodegenAffineExpr[rank];
+        var bMap = new CodegenAffineExpr[rank];
+        var oMap = new CodegenAffineExpr[rank];
+        int mapIdx = 0;
         if (batched)
         {
-            aMap.Add(CodegenAffineExpr.Axis(b));
-            bMap.Add(CodegenAffineExpr.Axis(b));
-            oMap.Add(CodegenAffineExpr.Axis(b));
+            var bAxis = CodegenAffineExpr.Axis(b);
+            aMap[mapIdx] = bAxis;
+            bMap[mapIdx] = bAxis;
+            oMap[mapIdx] = bAxis;
+            mapIdx++;
         }
-        aMap.Add(CodegenAffineExpr.Axis(transposeA ? k : m));
-        aMap.Add(CodegenAffineExpr.Axis(transposeA ? m : k));
-        bMap.Add(CodegenAffineExpr.Axis(transposeB ? n : k));
-        bMap.Add(CodegenAffineExpr.Axis(transposeB ? k : n));
-        oMap.Add(CodegenAffineExpr.Axis(m));
-        oMap.Add(CodegenAffineExpr.Axis(n));
+        aMap[mapIdx] = CodegenAffineExpr.Axis(transposeA ? k : m);
+        aMap[mapIdx + 1] = CodegenAffineExpr.Axis(transposeA ? m : k);
+        bMap[mapIdx] = CodegenAffineExpr.Axis(transposeB ? n : k);
+        bMap[mapIdx + 1] = CodegenAffineExpr.Axis(transposeB ? k : n);
+        oMap[mapIdx] = CodegenAffineExpr.Axis(m);
+        oMap[mapIdx + 1] = CodegenAffineExpr.Axis(n);
 
         operands.Add(core.Inputs[0]);
         operands.Add(core.Inputs[1]);
-        operandMaps = new[] { aMap.ToArray(), bMap.ToArray() };
-        outputMap = oMap.ToArray();
+        operandMaps = new[] { aMap, bMap };
+        outputMap = oMap;
         return true;
     }
 
@@ -444,16 +456,14 @@ public static class CodegenGraphToSpec
 
         // Axis numbering: n, kOut, oh, ow parallel; then kh, kw and (dense only) c reduce.
         const int N = 0, KOUT = 1, OH = 2, OW = 3, KH = 4, KW = 5, C = 6;
-        var built = new List<CodegenAxis>
-        {
-            CodegenAxis.Parallel("n", n),
-            CodegenAxis.Parallel(depthwise ? "c" : "k", outChannels),
-            CodegenAxis.Parallel("oh", outH),
-            CodegenAxis.Parallel("ow", outW),
-            CodegenAxis.Reduce("kh", tapH),
-            CodegenAxis.Reduce("kw", tapW),
-        };
-        if (!depthwise) built.Add(CodegenAxis.Reduce("c", inChannels));
+        var built = new CodegenAxis[depthwise ? 6 : 7];
+        built[0] = CodegenAxis.Parallel("n", n);
+        built[1] = CodegenAxis.Parallel(depthwise ? "c" : "k", outChannels);
+        built[2] = CodegenAxis.Parallel("oh", outH);
+        built[3] = CodegenAxis.Parallel("ow", outW);
+        built[4] = CodegenAxis.Reduce("kh", tapH);
+        built[5] = CodegenAxis.Reduce("kw", tapW);
+        if (!depthwise) built[6] = CodegenAxis.Reduce("c", inChannels);
 
         CodegenAffineExpr Row() => transposed
             ? CodegenAffineExpr.TransposedWindow(OH, KH, conv.StrideHeight, conv.PadHeight)
@@ -483,7 +493,7 @@ public static class CodegenGraphToSpec
 
         operands.Add(core.Inputs[0]);
         operands.Add(core.Inputs[1]);
-        axes = built.ToArray();
+        axes = built;
         operandMaps = new[] { inputMap, weightMap };
         outputMap = new[]
         {

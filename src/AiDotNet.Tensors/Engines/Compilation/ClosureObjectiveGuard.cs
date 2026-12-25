@@ -154,10 +154,18 @@ internal sealed class ClosureObjectiveGuard<T>
         if (objective is null) throw new ArgumentNullException(nameof(objective));
         if (parameters is null) throw new ArgumentNullException(nameof(parameters));
         probed = null;
-        if (parameters.Length != _parameters.Length || parameters.Where((p, i) => !ReferenceEquals(p, _parameters[i])).Any())
+        if (parameters.Length != _parameters.Length)
         {
             LastReason = "the parameters differ from those owned by the compiled plan";
             return ClosureGuardResult.Mismatched;
+        }
+        for (int i = 0; i < parameters.Length; i++)
+        {
+            if (!ReferenceEquals(parameters[i], _parameters[i]))
+            {
+                LastReason = "the parameters differ from those owned by the compiled plan";
+                return ClosureGuardResult.Mismatched;
+            }
         }
         var result = Probe(objective, parameters, out probed, out var leaves, out string? reason, _shapes);
         if (result != ClosureGuardResult.Matched || probed is null)
@@ -205,7 +213,7 @@ internal sealed class ClosureObjectiveGuard<T>
                 return false;
             }
             if (target.ElementType != source.ElementType
-                || !target.SignatureShape.SequenceEqual(source.SignatureShape)
+                || !target.SignatureShape.AsSpan().SequenceEqual(source.SignatureShape)
                 || !target.SignatureIsContiguous || !source.SignatureIsContiguous)
             {
                 reason = $"leaf {i} can no longer be written (incompatible tensor geometry or element type)";

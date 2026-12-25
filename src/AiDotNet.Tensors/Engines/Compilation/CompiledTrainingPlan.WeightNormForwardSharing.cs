@@ -43,41 +43,56 @@ internal sealed partial class CompiledTrainingPlan<T>
         LazyTensorScope? traceScope = null)
     {
         var unwrapped = engine.Unwrap();
+        var unwrappedType = unwrapped.GetType();
         if (!CompiledTrainingOptions.WeightNormForwardSharing
             || !ReferenceEquals(engine, unwrapped)
-            || (engine.Unwrap().GetType() != typeof(CpuEngine) && engine.Unwrap().GetType() != typeof(DirectGpuTensorEngine))
+            || (unwrappedType != typeof(CpuEngine) && unwrappedType != typeof(DirectGpuTensorEngine))
             || traceScope?.HostReadOp is not null || ForwardStepObserver is not null || SanitizeForwardBuffers)
             return 0;
+        int stepCount = steps.Count;
         int normalizations = 0;
-        foreach (var step in steps)
-            if (step.OpType == OpType.TensorWeightNorm && ++normalizations == 2) break;
+        for (int i = 0; i < stepCount; i++)
+            if (steps[i].OpType == OpType.TensorWeightNorm && ++normalizations == 2) break;
         if (normalizations < 2) return 0;
 
         var tensors = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
         var produced = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
-        var writers = new Dictionary<Tensor<T>, int>(ReferenceEqualityComparer<Tensor<T>>.Instance);
+        var writers = new Dictionary<Tensor<T>, int>(stepCount, ReferenceEqualityComparer<Tensor<T>>.Instance);
         var protectedStorage = new HashSet<object>(ReferenceEqualityComparer<object>.Instance);
         var savedArrays = new HashSet<object>(ReferenceEqualityComparer<object>.Instance);
         var savedVisitor = new WeightNormSavedStorageVisitor(protectedStorage, tensors);
-        foreach (var parameter in parameters) { tensors.Add(parameter); protectedStorage.Add(parameter.StorageIdentity); }
+        Stack<object>? savedPending = null;
+        HashSet<object>? savedSeen = null;
+        for (int i = 0; i < parameters.Length; i++)
+        {
+            var parameter = parameters[i];
+            tensors.Add(parameter);
+            protectedStorage.Add(parameter.StorageIdentity);
+        }
         tensors.Add(loss);
         protectedStorage.Add(loss.StorageIdentity);
         foreach (var output in retained) { tensors.Add(output); protectedStorage.Add(output.StorageIdentity); }
-        foreach (var step in steps)
+        for (int i = 0; i < stepCount; i++)
         {
+            var step = steps[i];
             tensors.Add(step.OutputBuffer);
             produced.Add(step.OutputBuffer);
             writers[step.OutputBuffer] = writers.TryGetValue(step.OutputBuffer, out int count) ? count + 1 : 1;
-            foreach (var input in step.Inputs) tensors.Add(input);
-            SavedStateTensorTraversal.Visit(step.SavedState, ref savedVisitor);
-            CollectWeightNormSavedArrays(step.SavedState, savedArrays);
+            var inputs = step.Inputs;
+            for (int k = 0; k < inputs.Length; k++) tensors.Add(inputs[k]);
+            if (step.SavedState is not null)
+            {
+                SavedStateTensorTraversal.Visit(step.SavedState, ref savedVisitor);
+                CollectWeightNormSavedArrays(step.SavedState, savedArrays, ref savedPending, ref savedSeen);
+            }
         }
         foreach (var tensor in tensors)
             if (!produced.Contains(tensor)) protectedStorage.Add(tensor.StorageIdentity);
 
-        var storageUsers = new Dictionary<object, int>(ReferenceEqualityComparer<object>.Instance);
-        var vectorUsers = new Dictionary<object, int>(ReferenceEqualityComparer<object>.Instance);
-        var arrayUsers = new Dictionary<object, int>(ReferenceEqualityComparer<object>.Instance);
+        int tensorCount = tensors.Count;
+        var storageUsers = new Dictionary<object, int>(tensorCount, ReferenceEqualityComparer<object>.Instance);
+        var vectorUsers = new Dictionary<object, int>(tensorCount, ReferenceEqualityComparer<object>.Instance);
+        var arrayUsers = new Dictionary<object, int>(tensorCount, ReferenceEqualityComparer<object>.Instance);
         foreach (var tensor in tensors)
         {
             Count(storageUsers, tensor.StorageIdentity);
@@ -88,8 +103,9 @@ internal sealed partial class CompiledTrainingPlan<T>
         // Decide eligibility before rebinds change reference counts. External tensor aliases are caught by the exact
         // tensor-owner + known trace-lease refcount; independent wrappers by vector/array identity and LiveStorages.
         var eligible = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
-        foreach (var step in steps)
+        for (int i = 0; i < stepCount; i++)
         {
+            var step = steps[i];
             var output = step.OutputBuffer;
             if (!IsPureWeightNorm(step) || protectedStorage.Contains(output.StorageIdentity)
                 || writers[output] != 1 || storageUsers[output.StorageIdentity] != 1
@@ -103,12 +119,13 @@ internal sealed partial class CompiledTrainingPlan<T>
         var canonical = new Dictionary<WeightNormForwardKey, Tensor<T>>();
         var invalidated = new List<WeightNormForwardKey>();
         int shared = 0;
-        foreach (var step in steps)
+        for (int i = 0; i < stepCount; i++)
         {
+            var step = steps[i];
             if (step.ReplaysHostState) canonical.Clear();
             // A metadata-only view does not write its source. Every actual declared source write starts a fresh
             // group: later duplicates must never overwrite a pre-write normalization still needed by backward.
-            if (!IsWeightNormMetadataView(step))
+            if (canonical.Count > 0 && !IsWeightNormMetadataView(step))
             {
                 invalidated.Clear();
                 foreach (var pair in canonical)
@@ -116,10 +133,11 @@ internal sealed partial class CompiledTrainingPlan<T>
                         || SameWeightNormPhysicalStorage(step.OutputBuffer, pair.Key.Gain)
                         || SameWeightNormPhysicalStorage(step.OutputBuffer, pair.Value))
                         invalidated.Add(pair.Key);
-                foreach (var key in invalidated) canonical.Remove(key);
+                for (int k = 0; k < invalidated.Count; k++) canonical.Remove(invalidated[k]);
             }
             if (!eligible.Contains(step.OutputBuffer)) continue;
-            var keyForStep = new WeightNormForwardKey(step.Inputs[0], step.Inputs[1], (double)step.SavedState![0]);
+            if (step.SavedState is not { Length: > 0 } savedState) continue;
+            var keyForStep = new WeightNormForwardKey(step.Inputs[0], step.Inputs[1], (double)savedState[0]);
             if (!canonical.TryGetValue(keyForStep, out var first)) canonical.Add(keyForStep, step.OutputBuffer);
             else
             {
@@ -144,17 +162,26 @@ internal sealed partial class CompiledTrainingPlan<T>
         && (step.OpName == "TensorReshape" || step.OpName == "Reshape" || step.OpName == "TensorTranspose"
             || step.OpName == "TensorPermute" || step.OpName == "StopGradient");
 
-    private static void CollectWeightNormSavedArrays(object? saved, HashSet<object> arrays)
+    private static void CollectWeightNormSavedArrays(
+        object? saved,
+        HashSet<object> arrays,
+        ref Stack<object>? pending,
+        ref HashSet<object>? seen)
     {
         if (saved is null) return;
-        var pending = new Stack<object>();
-        var seen = new HashSet<object>(ReferenceEqualityComparer<object>.Instance);
+        pending ??= new Stack<object>();
+        seen ??= new HashSet<object>(ReferenceEqualityComparer<object>.Instance);
         pending.Push(saved);
         while (pending.Count != 0)
         {
             var value = pending.Pop();
             if (!seen.Add(value)) continue;
             if (value is T[] values) arrays.Add(values);
+            else if (value is object?[] objArray)
+            {
+                for (int i = 0; i < objArray.Length; i++)
+                    if (objArray[i] is { } item) pending.Push(item);
+            }
             else if (value is Array array && array.GetType().GetElementType() is { IsValueType: false })
             {
                 foreach (var item in array) if (item is not null) pending.Push(item);
