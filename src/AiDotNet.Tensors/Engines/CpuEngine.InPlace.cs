@@ -210,6 +210,16 @@ public partial class CpuEngine
     public virtual void TensorZeroInPlace<T>(Tensor<T> tensor)
     {
         if (tensor is null) throw new ArgumentNullException(nameof(tensor));
+        if (!(GraphMode.IsActive && GraphMode.Current is not null)
+            && !IsRecordingInPlace<T>()
+            && !(IsDeviceEngine && SupportsGpu)
+            && tensor.IsContiguous
+            && !tensor.IsGpuResident)
+        {
+            tensor.AsWritableSpan().Clear();
+            tensor.IncrementVersion();
+            return;
+        }
         ApplyInPlace(tensor, "TensorZeroInPlace", static (e, x) => e.TensorZerosLike(x));
     }
 
@@ -219,6 +229,19 @@ public partial class CpuEngine
         if (tensor is null) throw new ArgumentNullException(nameof(tensor));
         if (source is null) throw new ArgumentNullException(nameof(source));
         if (ReferenceEquals(source, tensor)) return;   // t.copy_(t) changes nothing, and must not record t as its own input
+        if (!(GraphMode.IsActive && GraphMode.Current is not null)
+            && !IsRecordingInPlace<T>()
+            && !(IsDeviceEngine && SupportsGpu)
+            && tensor.IsContiguous
+            && source.IsContiguous
+            && !tensor.IsGpuResident
+            && !source.IsGpuResident
+            && ShapesEqual(source._shape, tensor._shape))
+        {
+            source.AsSpan().CopyTo(tensor.AsWritableSpan());
+            tensor.IncrementVersion();
+            return;
+        }
         // torch broadcasts the source to the tensor written; the gradient flows to the source only.
         ApplyInPlace(tensor, "TensorCopyInPlace",
             (e, x) => ShapesEqual(source._shape, x._shape) ? source : e.TensorBroadcastTo(source, x._shape), source);
@@ -256,27 +279,41 @@ public partial class CpuEngine
             for (int d = 1; d < tensor.Rank; d++)
                 if (tensor._shape[d] != tensor._shape[0])
                     throw new ArgumentException("fill_diagonal_ on more than 2 dimensions needs every dimension the same length.", nameof(tensor));
+        if (!(GraphMode.IsActive && GraphMode.Current is not null)
+            && !IsRecordingInPlace<T>()
+            && !(IsDeviceEngine && SupportsGpu)
+            && tensor.IsContiguous
+            && !tensor.IsGpuResident)
+        {
+            FillDiagonalContiguous(tensor.AsWritableSpan(), tensor._shape, value, wrap);
+            tensor.IncrementVersion();
+            return;
+        }
         ApplyInPlace(tensor, "TensorFillDiagonalInPlace", (e, x) =>
         {
             var r = x.Clone();
-            var data = r.AsWritableSpan();
-            int rank = r.Rank;
-            // Row-major step between consecutive diagonal elements: the sum of the strides.
-            int step = 0, stride = 1;
-            for (int d = rank - 1; d >= 0; d--) { step += stride; stride *= r._shape[d]; }
-            int n = r._shape[0];
-            for (int d = 1; d < rank; d++) n = Math.Min(n, r._shape[d]);
-            if (rank == 2 && wrap)
-            {
-                // torch: a tall matrix continues the diagonal after every (cols + 1) rows, through the whole buffer.
-                for (int i = 0; i < data.Length; i += step) data[i] = value;
-            }
-            else
-            {
-                for (int i = 0; i < n; i++) data[i * step] = value;
-            }
+            FillDiagonalContiguous(r.AsWritableSpan(), r._shape, value, wrap);
             return r;
         });
+    }
+
+    private static void FillDiagonalContiguous<T>(Span<T> data, int[] shape, T value, bool wrap)
+    {
+        int rank = shape.Length;
+        // Row-major step between consecutive diagonal elements: the sum of the strides.
+        int step = 0, stride = 1;
+        for (int d = rank - 1; d >= 0; d--) { step += stride; stride *= shape[d]; }
+        int n = shape[0];
+        for (int d = 1; d < rank; d++) n = Math.Min(n, shape[d]);
+        if (rank == 2 && wrap)
+        {
+            // torch: a tall matrix continues the diagonal after every (cols + 1) rows, through the whole buffer.
+            for (int i = 0; i < data.Length; i += step) data[i] = value;
+        }
+        else
+        {
+            for (int i = 0; i < n; i++) data[i * step] = value;
+        }
     }
 
     /// <inheritdoc/>

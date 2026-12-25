@@ -49,6 +49,8 @@ public sealed class ExecutionGraph : IDisposable
     /// </summary>
     public int MaxParallelism { get; }
 
+    private readonly List<ExecutionNode>[] _orderedLevels;
+
     /// <summary>
     /// Creates a new execution graph from a list of nodes.
     /// </summary>
@@ -59,9 +61,34 @@ public sealed class ExecutionGraph : IDisposable
         _topologicalOrder = ComputeTopologicalOrder();
         _levelNodes = ComputeLevels();
 
-        TotalEstimatedCost = _nodes.Sum(n => n.EstimatedCost);
+        int totalCost = 0;
+        checked
+        {
+            for (int i = 0; i < _nodes.Count; i++) totalCost += _nodes[i].EstimatedCost;
+        }
+        TotalEstimatedCost = totalCost;
         CriticalPathLength = _levelNodes.Count;
-        MaxParallelism = _levelNodes.Count == 0 ? 0 : _levelNodes.Values.Max(level => level.Count);
+
+        int maxPar = 0;
+        if (_levelNodes.Count == 0)
+        {
+            _orderedLevels = Array.Empty<List<ExecutionNode>>();
+        }
+        else
+        {
+            var levelKeys = new int[_levelNodes.Count];
+            int ki = 0;
+            foreach (var kv in _levelNodes)
+            {
+                levelKeys[ki++] = kv.Key;
+                if (kv.Value.Count > maxPar) maxPar = kv.Value.Count;
+            }
+            Array.Sort(levelKeys);
+            _orderedLevels = new List<ExecutionNode>[levelKeys.Length];
+            for (int i = 0; i < levelKeys.Length; i++)
+                _orderedLevels[i] = _levelNodes[levelKeys[i]];
+        }
+        MaxParallelism = maxPar;
     }
 
     /// <summary>
@@ -157,13 +184,14 @@ public sealed class ExecutionGraph : IDisposable
         try
         {
             // Execute level by level
-            foreach (var level in _levelNodes.Keys.OrderBy(k => k))
+            for (int li = 0; li < _orderedLevels.Length; li++)
             {
-                var levelNodesList = _levelNodes[level];
+                var levelNodesList = _orderedLevels[li];
 
                 // Execute nodes at this level - can be parallel across streams
-                foreach (var node in levelNodesList)
+                for (int ni = 0; ni < levelNodesList.Count; ni++)
                 {
+                    var node = levelNodesList[ni];
                     var stream = GetStreamForNode(node, streamPool);
                     node.ExecuteAsync(backend, stream);
                 }
@@ -206,15 +234,16 @@ public sealed class ExecutionGraph : IDisposable
         try
         {
             // Execute level by level with async yielding for cancellation checks
-            foreach (var level in _levelNodes.Keys.OrderBy(k => k))
+            for (int li = 0; li < _orderedLevels.Length; li++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                var levelNodesList = _levelNodes[level];
+                var levelNodesList = _orderedLevels[li];
 
                 // Launch all nodes at this level
-                foreach (var node in levelNodesList)
+                for (int ni = 0; ni < levelNodesList.Count; ni++)
                 {
+                    var node = levelNodesList[ni];
                     var stream = GetStreamForNode(node, streamPool);
                     node.ExecuteAsync(backend, stream);
                 }

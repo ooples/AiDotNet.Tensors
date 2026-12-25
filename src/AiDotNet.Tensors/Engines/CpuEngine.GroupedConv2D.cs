@@ -1,6 +1,8 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.DirectGpu;
 using AiDotNet.Tensors.Helpers;
@@ -23,13 +25,13 @@ public partial class CpuEngine
         using var keepInput = new KeepAliveScope(input);
         using var keepKernel = new KeepAliveScope(kernel);
         using var keepOutput = new KeepAliveScope(output);
-        var owned = new List<Tensor<T>>();
+        List<Tensor<T>>? owned = null;
         try
         {
             output.PrepareForInPlaceWrite();
-            var source = GroupedReadSource(input, output, null, owned);
-            var weights = GroupedReadSource(kernel, output, null, owned);
-            var destination = GroupedDestination(output, owned);
+            var source = GroupedReadSource(input, output, null, ref owned);
+            var weights = GroupedReadSource(kernel, output, null, ref owned);
+            var destination = GroupedDestination(output, ref owned);
             if (typeof(T) == typeof(float))
                 GroupedForwardFloat((Tensor<float>)(object)destination, (Tensor<float>)(object)source,
                     (Tensor<float>)(object)weights, geometry);
@@ -37,7 +39,11 @@ public partial class CpuEngine
             if (!ReferenceEquals(destination, output)) CommitGroupedResult(output, destination);
             else output.IncrementVersion();
         }
-        finally { foreach (var tensor in owned) tensor.Dispose(); }
+        finally
+        {
+            if (owned is not null)
+                for (int i = 0; i < owned.Count; i++) owned[i].Dispose();
+        }
     }
 
     internal virtual void GroupedConv2DBackwardInto<T>(Tensor<T> gradOutput, Tensor<T> input, Tensor<T> kernel,
@@ -58,19 +64,19 @@ public partial class CpuEngine
         using var keepUpstream = new KeepAliveScope(gradOutput);
         using var keepGradInput = new KeepAliveScope(gradInput);
         using var keepGradKernel = new KeepAliveScope(gradKernel);
-        var owned = new List<Tensor<T>>();
+        List<Tensor<T>>? owned = null;
         try
         {
             gradInput?.PrepareForInPlaceWrite();
             gradKernel?.PrepareForInPlaceWrite();
             // Snapshot only actual primal/upstream overlap before either target is written. This also covers
             // distinct Memory wrappers of the same array. Target commits are deliberately dX, then dW.
-            var source = gradKernel is null ? input : GroupedReadSource(input, gradInput, gradKernel, owned);
-            var weights = gradInput is null ? kernel : GroupedReadSource(kernel, gradInput, gradKernel, owned);
-            var upstream = GroupedReadSource(gradOutput, gradInput, gradKernel, owned);
+            var source = gradKernel is null ? input : GroupedReadSource(input, gradInput, gradKernel, ref owned);
+            var weights = gradInput is null ? kernel : GroupedReadSource(kernel, gradInput, gradKernel, ref owned);
+            var upstream = GroupedReadSource(gradOutput, gradInput, gradKernel, ref owned);
             if (gradInput is not null)
             {
-                var destination = GroupedDestination(gradInput, owned);
+                var destination = GroupedDestination(gradInput, ref owned);
                 if (!ReferenceEquals(destination, gradInput) && addInput) CopyGroupedLogical(gradInput, destination);
                 if (typeof(T) == typeof(float))
                     GroupedInputGradientFloat((Tensor<float>)(object)destination, (Tensor<float>)(object)upstream,
@@ -81,7 +87,7 @@ public partial class CpuEngine
             }
             if (gradKernel is not null)
             {
-                var destination = GroupedDestination(gradKernel, owned);
+                var destination = GroupedDestination(gradKernel, ref owned);
                 // Read an accumulating overlapping destination AFTER the complete dX commit.
                 if (!ReferenceEquals(destination, gradKernel) && addKernel) CopyGroupedLogical(gradKernel, destination);
                 if (typeof(T) == typeof(float))
@@ -92,7 +98,11 @@ public partial class CpuEngine
                 else gradKernel.IncrementVersion();
             }
         }
-        finally { foreach (var tensor in owned) tensor.Dispose(); }
+        finally
+        {
+            if (owned is not null)
+                for (int i = 0; i < owned.Count; i++) owned[i].Dispose();
+        }
     }
 
     private static void RequireGroupedSources<T>(Tensor<T> input, Tensor<T> kernel, in GroupedConv2DGeometry geometry)
@@ -122,7 +132,7 @@ public partial class CpuEngine
     }
 
     private static Tensor<T> GroupedReadSource<T>(Tensor<T> source, Tensor<T>? firstWrite, Tensor<T>? secondWrite,
-        List<Tensor<T>> owned)
+        ref List<Tensor<T>>? owned)
     {
         // This internal read accessor materializes deferred storage and synchronizes an existing
         // CPU backing array without exposing a writable/escaped alias or recording another op.
@@ -130,24 +140,24 @@ public partial class CpuEngine
         if (!source.IsContiguous)
         {
             var contiguous = source.Contiguous();
-            owned.Add(contiguous);
+            (owned ??= new List<Tensor<T>>(2)).Add(contiguous);
             source = contiguous;
         }
         if (GroupedStorageOverlap(source, firstWrite) || GroupedStorageOverlap(source, secondWrite))
         {
             var snapshot = new Tensor<T>(source.AsSpanUnmarked().ToArray(), (int[])source._shape.Clone());
-            owned.Add(snapshot);
+            (owned ??= new List<Tensor<T>>(2)).Add(snapshot);
             source = snapshot;
         }
         return source;
     }
 
-    private static Tensor<T> GroupedDestination<T>(Tensor<T> destination, List<Tensor<T>> owned)
+    private static Tensor<T> GroupedDestination<T>(Tensor<T> destination, ref List<Tensor<T>>? owned)
     {
         if (destination.IsSparse) throw new NotSupportedException("Grouped convolution destinations must be dense.");
         if (destination.IsContiguous) return destination;
         var scratch = new Tensor<T>((int[])destination._shape.Clone());
-        owned.Add(scratch);
+        (owned ??= new List<Tensor<T>>(2)).Add(scratch);
         return scratch;
     }
 
@@ -268,18 +278,36 @@ public partial class CpuEngine
             CopyGroupedWaveformPanel(destination, offset, panel, from, count, g, addGradient: true);
             return;
         }
+        int outWidth = g.OutWidth, inHeight = g.InHeight, inWidth = g.InWidth;
+        int strideH = g.StrideH, strideW = g.StrideW, padH = g.PadH, padW = g.PadW;
+        int dilationH = g.DilationH, dilationW = g.DilationW;
+        int channelPlane = inHeight * inWidth;
         int row = 0;
+        ref float dstRef = ref MemoryMarshal.GetReference(destination);
+        ref float panelRef = ref MemoryMarshal.GetReference(panel.AsSpan());
         for (int channel = 0; channel < g.InChannelsPerGroup; channel++)
+        {
+            int chanBase = offset + channel * channelPlane;
             for (int kh = 0; kh < g.KernelH; kh++)
+            {
+                int khOff = kh * dilationH - padH;
                 for (int kw = 0; kw < g.KernelW; kw++, row++)
+                {
+                    int kwOff = kw * dilationW - padW;
+                    int rowBase = row * count;
+                    int oh = from / outWidth;
+                    int ow = from - oh * outWidth;
                     for (int column = 0; column < count; column++)
                     {
-                        int position = from + column;
-                        int ih = position / g.OutWidth * g.StrideH - g.PadH + kh * g.DilationH;
-                        int iw = position % g.OutWidth * g.StrideW - g.PadW + kw * g.DilationW;
-                        if ((uint)ih < (uint)g.InHeight && (uint)iw < (uint)g.InWidth)
-                            destination[offset + (channel * g.InHeight + ih) * g.InWidth + iw] += panel[row * count + column];
+                        int ih = oh * strideH + khOff;
+                        int iw = ow * strideW + kwOff;
+                        if ((uint)ih < (uint)inHeight && (uint)iw < (uint)inWidth)
+                            Unsafe.Add(ref dstRef, chanBase + ih * inWidth + iw) += Unsafe.Add(ref panelRef, rowBase + column);
+                        if (++ow == outWidth) { ow = 0; oh++; }
                     }
+                }
+            }
+        }
     }
 
     [ScalarKernel("Only exceptional strided destinations need logical tensor writes; contiguous grouped outputs are written in place.")]
@@ -358,18 +386,36 @@ public partial class CpuEngine
             CopyGroupedWaveformPanel(input, offset, panel, from, count, g, addGradient: false);
             return;
         }
+        int outWidth = g.OutWidth, inHeight = g.InHeight, inWidth = g.InWidth;
+        int strideH = g.StrideH, strideW = g.StrideW, padH = g.PadH, padW = g.PadW;
+        int dilationH = g.DilationH, dilationW = g.DilationW;
+        int channelPlane = inHeight * inWidth;
         int row = 0;
+        ref float inputRef = ref MemoryMarshal.GetReference(input.AsSpan());
+        ref float panelRef = ref MemoryMarshal.GetReference(panel.AsSpan());
         for (int channel = 0; channel < g.InChannelsPerGroup; channel++)
+        {
+            int chanBase = offset + channel * channelPlane;
             for (int kh = 0; kh < g.KernelH; kh++)
+            {
+                int khOff = kh * dilationH - padH;
                 for (int kw = 0; kw < g.KernelW; kw++, row++)
+                {
+                    int kwOff = kw * dilationW - padW;
+                    int rowBase = row * count;
+                    int oh = from / outWidth;
+                    int ow = from - oh * outWidth;
                     for (int column = 0; column < count; column++)
                     {
-                        int position = from + column;
-                        int ih = position / g.OutWidth * g.StrideH - g.PadH + kh * g.DilationH;
-                        int iw = position % g.OutWidth * g.StrideW - g.PadW + kw * g.DilationW;
-                        panel[row * count + column] = (uint)ih < (uint)g.InHeight && (uint)iw < (uint)g.InWidth
-                            ? input[offset + (channel * g.InHeight + ih) * g.InWidth + iw] : 0f;
+                        int ih = oh * strideH + khOff;
+                        int iw = ow * strideW + kwOff;
+                        Unsafe.Add(ref panelRef, rowBase + column) = (uint)ih < (uint)inHeight && (uint)iw < (uint)inWidth
+                            ? Unsafe.Add(ref inputRef, chanBase + ih * inWidth + iw) : 0f;
+                        if (++ow == outWidth) { ow = 0; oh++; }
                     }
+                }
+            }
+        }
     }
 
     // A waveform panel visits one input row. Clip once per kernel tap, then walk that
@@ -413,15 +459,23 @@ public partial class CpuEngine
 
     private static void AddGroupedFloat(Span<float> destination, ReadOnlySpan<float> source)
     {
-#if NET5_0_OR_GREATER
-        int width = System.Numerics.Vector<float>.Count, index = 0;
-        for (; index <= source.Length - width; index += width)
-            (new System.Numerics.Vector<float>(destination.Slice(index, width))
-                + new System.Numerics.Vector<float>(source.Slice(index, width))).CopyTo(destination.Slice(index, width));
-#else
+        int len = source.Length;
         int index = 0;
+#if NET5_0_OR_GREATER
+        ref float dstRef = ref MemoryMarshal.GetReference(destination);
+        ref float srcRef = ref MemoryMarshal.GetReference(source);
+        int width = System.Numerics.Vector<float>.Count;
+        for (; index <= len - width; index += width)
+        {
+            var d = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, index)));
+            var s = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref srcRef, index)));
+            Unsafe.WriteUnaligned(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dstRef, index)), d + s);
+        }
+        for (; index < len; index++)
+            Unsafe.Add(ref dstRef, index) += Unsafe.Add(ref srcRef, index);
+#else
+        for (; index < len; index++) destination[index] += source[index];
 #endif
-        for (; index < source.Length; index++) destination[index] += source[index];
     }
 
     [ScalarKernel("Non-FP32 grouped convolution uses generic numeric operations over zero-copy spans; FP32 uses bounded offset-aware panels.")]

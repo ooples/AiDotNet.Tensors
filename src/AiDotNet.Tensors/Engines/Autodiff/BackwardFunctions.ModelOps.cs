@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -34,64 +35,102 @@ internal static partial class BackwardFunctions<T>
         var s = (CrfForwardState)savedState[0];
         int batch = s.Batch, seqLen = s.SeqLen, k = s.NumTags;
         var g = RoIAlignPlan.ToDoubles(gradOutput);
-        var emitGrad = new double[batch * seqLen * k];
-        var transGrad = new double[k * k];
-        var startGrad = new double[k];
-        var endGrad = new double[k];
-        var beta = new double[seqLen * k];
-        var terms = new double[k];
-        for (int b = 0; b < batch; b++)
+        bool needEmit = DifferentiableOps.IsGradientRequired(inputs[0]);
+        bool needTrans = DifferentiableOps.IsGradientRequired(inputs[1]);
+        bool needStart = s.HasStart && DifferentiableOps.IsGradientRequired(inputs[2]);
+        bool needEnd = s.HasEnd;
+        var emitGrad = needEmit ? new double[batch * seqLen * k] : null;
+        var transGrad = needTrans ? new double[k * k] : null;
+        var startGrad = needStart ? new double[k] : null;
+        var endGrad = needEnd ? new double[k] : null;
+        var beta = ArrayPool<double>.Shared.Rent(seqLen * k);
+        var terms = ArrayPool<double>.Shared.Rent(k);
+        try
         {
-            int baseOffset = b * seqLen * k;
-            double logZ = s.LogZ[b], scale = g[b];
-            for (int j = 0; j < k; j++) beta[(seqLen - 1) * k + j] = s.End[j];
-            for (int t = seqLen - 2; t >= 0; t--)
+            var transitions = s.Transitions;
+            var emissions = s.Emissions;
+            var alpha = s.Alpha;
+            for (int b = 0; b < batch; b++)
             {
-                for (int i = 0; i < k; i++)
+                int baseOffset = b * seqLen * k;
+                double logZ = s.LogZ[b], scale = g[b];
+                int lastRow = (seqLen - 1) * k;
+                for (int j = 0; j < k; j++) beta[lastRow + j] = s.End[j];
+                for (int t = seqLen - 2; t >= 0; t--)
                 {
-                    for (int j = 0; j < k; j++)
-                        terms[j] = s.Transitions[i * k + j] + s.Emissions[baseOffset + (t + 1) * k + j] + beta[(t + 1) * k + j];
-                    beta[t * k + i] = LogSumExp(terms);
+                    int nextEmitRow = baseOffset + (t + 1) * k;
+                    int nextBetaRow = (t + 1) * k;
+                    int curBetaRow = t * k;
+                    for (int i = 0; i < k; i++)
+                    {
+                        int transRow = i * k;
+                        for (int j = 0; j < k; j++)
+                            terms[j] = transitions[transRow + j] + emissions[nextEmitRow + j] + beta[nextBetaRow + j];
+                        beta[curBetaRow + i] = LogSumExpSpan(new ReadOnlySpan<double>(terms, 0, k));
+                    }
                 }
-            }
 
-            for (int t = 0; t < seqLen; t++)
-            {
-                for (int j = 0; j < k; j++)
+                if (emitGrad is not null || startGrad is not null || endGrad is not null)
                 {
-                    double marginal = Math.Exp(s.Alpha[baseOffset + t * k + j] + beta[t * k + j] - logZ) * scale;
-                    emitGrad[baseOffset + t * k + j] = marginal;
-                    if (t == 0) startGrad[j] += marginal;
-                    if (t == seqLen - 1) endGrad[j] += marginal;
+                    for (int t = 0; t < seqLen; t++)
+                    {
+                        int emitRow = baseOffset + t * k;
+                        int betaRow = t * k;
+                        bool isFirst = t == 0;
+                        bool isLast = t == seqLen - 1;
+                        if (emitGrad is null && (!isFirst || startGrad is null) && (!isLast || endGrad is null))
+                            continue;
+                        for (int j = 0; j < k; j++)
+                        {
+                            double marginal = Math.Exp(alpha[emitRow + j] + beta[betaRow + j] - logZ) * scale;
+                            if (emitGrad is not null) emitGrad[emitRow + j] = marginal;
+                            if (isFirst && startGrad is not null) startGrad[j] += marginal;
+                            if (isLast && endGrad is not null) endGrad[j] += marginal;
+                        }
+                    }
                 }
-            }
 
-            for (int t = 1; t < seqLen; t++)
-            {
-                for (int i = 0; i < k; i++)
+                if (transGrad is not null)
                 {
-                    double from = s.Alpha[baseOffset + (t - 1) * k + i];
-                    for (int j = 0; j < k; j++)
-                        transGrad[i * k + j] += Math.Exp(from + s.Transitions[i * k + j]
-                            + s.Emissions[baseOffset + t * k + j] + beta[t * k + j] - logZ) * scale;
+                    for (int t = 1; t < seqLen; t++)
+                    {
+                        int prevAlphaRow = baseOffset + (t - 1) * k;
+                        int curEmitRow = baseOffset + t * k;
+                        int curBetaRow = t * k;
+                        for (int i = 0; i < k; i++)
+                        {
+                            double from = alpha[prevAlphaRow + i] - logZ;
+                            int transRow = i * k;
+                            for (int j = 0; j < k; j++)
+                                transGrad[transRow + j] += Math.Exp(from + transitions[transRow + j]
+                                    + emissions[curEmitRow + j] + beta[curBetaRow + j]) * scale;
+                        }
+                    }
                 }
             }
         }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(beta);
+            ArrayPool<double>.Shared.Return(terms);
+        }
 
-        if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], RoIAlignPlan.FromDoubles<T>(emitGrad, (int[])inputs[0]._shape.Clone()), engine);
-        if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], RoIAlignPlan.FromDoubles<T>(transGrad, (int[])inputs[1]._shape.Clone()), engine);
+        if (emitGrad is not null) DifferentiableOps.AccumulateGrad(grads, inputs[0], RoIAlignPlan.FromDoubles<T>(emitGrad, (int[])inputs[0]._shape.Clone()), engine);
+        if (transGrad is not null) DifferentiableOps.AccumulateGrad(grads, inputs[1], RoIAlignPlan.FromDoubles<T>(transGrad, (int[])inputs[1]._shape.Clone()), engine);
         int next = 2;
         if (s.HasStart)
         {
-            if (DifferentiableOps.IsGradientRequired(inputs[next])) DifferentiableOps.AccumulateGrad(grads, inputs[next], RoIAlignPlan.FromDoubles<T>(startGrad, (int[])inputs[next]._shape.Clone()), engine);
+            if (startGrad is not null) DifferentiableOps.AccumulateGrad(grads, inputs[next], RoIAlignPlan.FromDoubles<T>(startGrad, (int[])inputs[next]._shape.Clone()), engine);
             next++;
         }
-        if (s.HasEnd)
+        if (endGrad is not null)
             DifferentiableOps.AccumulateGrad(grads, inputs[next], RoIAlignPlan.FromDoubles<T>(endGrad, (int[])inputs[next]._shape.Clone()), engine);
     }
 
     /// <summary>log Σ exp(values), shifted by the maximum so it neither overflows nor underflows.</summary>
-    internal static double LogSumExp(double[] values)
+    internal static double LogSumExp(double[] values) => LogSumExpSpan(new ReadOnlySpan<double>(values));
+
+    private static double LogSumExpSpan(ReadOnlySpan<double> values)
     {
         double max = double.NegativeInfinity;
         for (int i = 0; i < values.Length; i++) if (values[i] > max) max = values[i];
@@ -135,16 +174,70 @@ internal static partial class BackwardFunctions<T>
         var freq = (double[])savedState[0];
         int dim = (int)savedState[1];
         int half = freq.Length;
+        if (inputs[0].IsContiguous && gradOutput.IsContiguous)
+        {
+            if (typeof(T) == typeof(float))
+            {
+                using var tLease = ((Tensor<float>)(object)inputs[0]).Lease();
+                using var gLease = ((Tensor<float>)(object)gradOutput).Lease();
+                var tSpan = tLease.Span;
+                var gSpan = gLease.Span;
+                var dtArr = new float[tSpan.Length];
+                for (int b = 0; b < tSpan.Length; b++)
+                {
+                    double tb = tSpan[b];
+                    int gBase = b * dim;
+                    double sum = 0;
+                    for (int i = 0; i < half; i++)
+                    {
+                        double fi = freq[i];
+                        double angle = tb * fi;
+                        sum += fi * (gSpan[gBase + i] * Math.Cos(angle) - gSpan[gBase + i + half] * Math.Sin(angle));
+                    }
+                    dtArr[b] = (float)sum;
+                }
+                var dtTensor = (Tensor<T>)(object)new Tensor<float>(dtArr, (int[])inputs[0]._shape.Clone());
+                DifferentiableOps.AccumulateGrad(grads, inputs[0], dtTensor, engine);
+                return;
+            }
+            if (typeof(T) == typeof(double))
+            {
+                using var tLease = ((Tensor<double>)(object)inputs[0]).Lease();
+                using var gLease = ((Tensor<double>)(object)gradOutput).Lease();
+                var tSpan = tLease.Span;
+                var gSpan = gLease.Span;
+                var dtArr = new double[tSpan.Length];
+                for (int b = 0; b < tSpan.Length; b++)
+                {
+                    double tb = tSpan[b];
+                    int gBase = b * dim;
+                    double sum = 0;
+                    for (int i = 0; i < half; i++)
+                    {
+                        double fi = freq[i];
+                        double angle = tb * fi;
+                        sum += fi * (gSpan[gBase + i] * Math.Cos(angle) - gSpan[gBase + i + half] * Math.Sin(angle));
+                    }
+                    dtArr[b] = sum;
+                }
+                var dtTensor = (Tensor<T>)(object)new Tensor<double>(dtArr, (int[])inputs[0]._shape.Clone());
+                DifferentiableOps.AccumulateGrad(grads, inputs[0], dtTensor, engine);
+                return;
+            }
+        }
         var t = RoIAlignPlan.ToDoubles(inputs[0]);
         var g = RoIAlignPlan.ToDoubles(gradOutput);
         var dt = new double[t.Length];
         for (int b = 0; b < t.Length; b++)
         {
+            double tb = t[b];
+            int gBase = b * dim;
             double sum = 0;
             for (int i = 0; i < half; i++)
             {
-                double angle = t[b] * freq[i];
-                sum += freq[i] * (g[b * dim + i] * Math.Cos(angle) - g[b * dim + i + half] * Math.Sin(angle));
+                double fi = freq[i];
+                double angle = tb * fi;
+                sum += fi * (g[gBase + i] * Math.Cos(angle) - g[gBase + i + half] * Math.Sin(angle));
             }
             dt[b] = sum;
         }

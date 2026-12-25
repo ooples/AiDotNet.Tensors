@@ -161,7 +161,17 @@ internal sealed partial class CompiledTrainingPlan<T>
             {
                 var gradient = grads.TryGetValue(_parameters[i], out var g) ? g : new Tensor<T>((int[])_parameters[i]._shape.Clone());
                 if (i < planGrads.Length && planGrads[i] is { } target && target.Length == gradient.Length)
-                    target.CopyFromArray(gradient.ToArray());
+                {
+                    if (gradient.IsContiguous && target.IsContiguous)
+                    {
+                        gradient.AsSpan().CopyTo(target.AsWritableSpan());
+                        target.IncrementVersion();
+                    }
+                    else
+                    {
+                        target.CopyFromArray(gradient.ToArray());
+                    }
+                }
                 parameterGrads[i] = gradient;
             }
             ThrowIfStopping(cancellationToken);

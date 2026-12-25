@@ -1,5 +1,7 @@
 // Copyright (c) CrowdTrainer LLC. All rights reserved.
 
+using System;
+using System.Buffers;
 using System.Collections.Generic;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -33,7 +35,7 @@ internal sealed class ReshapeChainFusionPattern : IFusionPattern
             return false;
         }
 
-        var chain = new List<LazyNode<float>> { first };
+        List<LazyNode<float>>? chain = null;
         LazyNode<float> current = first;
         int searchFrom = index + 1;
 
@@ -59,12 +61,14 @@ internal sealed class ReshapeChainFusionPattern : IFusionPattern
             if (next is null)
                 break;
 
+            if (chain is null)
+                chain = new List<LazyNode<float>>(4) { first };
             chain.Add(next);
             current = next;
             searchFrom = nextIdx + 1;
         }
 
-        if (chain.Count < 2)
+        if (chain is null)
             return false;
 
         Tensor<float> rootInput = first.Input0;
@@ -99,11 +103,25 @@ internal sealed class ReshapeChainFusionPattern : IFusionPattern
         List<ILazyNode> nodes,
         HashSet<ILazyNode>? blocked)
     {
-        if (nodes.Count < 2)
+        int nodeCount = nodes.Count;
+        if (nodeCount < 2)
             return nodes;
 
-        var consumerCounts = new Dictionary<ILazyNode, int>(nodes.Count);
-        for (int i = 0; i < nodes.Count; i++)
+        // Fast path: if the graph contains no float Reshape nodes, skip dictionary/list allocation completely.
+        bool hasFloatReshape = false;
+        for (int i = 0; i < nodeCount; i++)
+        {
+            if (nodes[i] is LazyNode<float> rn && rn.OpType == LazyNodeType.Reshape)
+            {
+                hasFloatReshape = true;
+                break;
+            }
+        }
+        if (!hasFloatReshape)
+            return nodes;
+
+        var consumerCounts = new Dictionary<ILazyNode, int>(nodeCount);
+        for (int i = 0; i < nodeCount; i++)
         {
             foreach (var inputNode in nodes[i].GetInputNodes())
             {
@@ -111,68 +129,83 @@ internal sealed class ReshapeChainFusionPattern : IFusionPattern
             }
         }
 
-        var skipIndices = new HashSet<int>();
-        var output = new List<ILazyNode>(nodes.Count);
-
-        for (int i = 0; i < nodes.Count; i++)
+        var skipped = ArrayPool<bool>.Shared.Rent(nodeCount);
+        try
         {
-            if (skipIndices.Contains(i))
-                continue;
+            Array.Clear(skipped, 0, nodeCount);
+            List<ILazyNode>? output = null;
 
-            if (nodes[i] is LazyNode<float> producer
-                && IsDirectBufferProducer(producer.OpType)
-                && !producer.WritesInPlace
-                && (blocked is null || !blocked.Contains(producer))
-                && consumerCounts.TryGetValue(producer, out int prodConsumers)
-                && prodConsumers == 1)
+            for (int i = 0; i < nodeCount; i++)
             {
-                int reshapeIdx = -1;
-                LazyNode<float>? idReshape = null;
-                int searchEnd = System.Math.Min(nodes.Count - 1, i + 6);
-                for (int j = i + 1; j <= searchEnd; j++)
+                if (skipped[i])
+                    continue;
+
+                if (nodes[i] is LazyNode<float> producer
+                    && IsDirectBufferProducer(producer.OpType)
+                    && !producer.WritesInPlace
+                    && (blocked is null || !blocked.Contains(producer))
+                    && consumerCounts.TryGetValue(producer, out int prodConsumers)
+                    && prodConsumers == 1)
                 {
-                    if (skipIndices.Contains(j))
-                        continue;
-                    if (nodes[j] is LazyNode<float> cand
-                        && cand.OpType == LazyNodeType.Reshape
-                        && ReferenceEquals(cand.Input0, producer.Output)
-                        && (blocked is null || !blocked.Contains(cand))
-                        && producer.Output._shape.AsSpan().SequenceEqual(cand.Output._shape))
+                    int reshapeIdx = -1;
+                    LazyNode<float>? idReshape = null;
+                    int searchEnd = System.Math.Min(nodeCount - 1, i + 6);
+                    for (int j = i + 1; j <= searchEnd; j++)
                     {
-                        idReshape = cand;
-                        reshapeIdx = j;
-                        break;
+                        if (skipped[j])
+                            continue;
+                        if (nodes[j] is LazyNode<float> cand
+                            && cand.OpType == LazyNodeType.Reshape
+                            && ReferenceEquals(cand.Input0, producer.Output)
+                            && (blocked is null || !blocked.Contains(cand))
+                            && producer.Output._shape.AsSpan().SequenceEqual(cand.Output._shape))
+                        {
+                            idReshape = cand;
+                            reshapeIdx = j;
+                            break;
+                        }
+                    }
+
+                    if (idReshape is not null && reshapeIdx > i)
+                    {
+                        if (output is null)
+                        {
+                            output = new List<ILazyNode>(nodeCount - 1);
+                            for (int k = 0; k < i; k++)
+                                if (!skipped[k]) output.Add(nodes[k]);
+                        }
+                        producer.Output.LazySource = null;
+                        var retargeted = new LazyNode<float>(
+                            producer.OpType,
+                            producer.OpName,
+                            producer.GetInputsArray(),
+                            idReshape.Output,
+                            producer.Execute,
+                            producer.BackwardFn,
+                            producer.SavedState)
+                        {
+                            RecordingEngine = producer.RecordingEngine,
+                            ReplaysHostState = producer.ReplaysHostState
+                        };
+                        if (producer.DifferentiableInputIndices is { } diffIndices)
+                            retargeted.SetDifferentiableInputIndices(diffIndices);
+                        PatternHelpers.SetLazySource(retargeted);
+                        skipped[reshapeIdx] = true;
+                        output.Add(retargeted);
+                        continue;
                     }
                 }
 
-                if (idReshape is not null && reshapeIdx > i)
-                {
-                    producer.Output.LazySource = null;
-                    var retargeted = new LazyNode<float>(
-                        producer.OpType,
-                        producer.OpName,
-                        producer.GetInputsArray(),
-                        idReshape.Output,
-                        producer.Execute,
-                        producer.BackwardFn,
-                        producer.SavedState)
-                    {
-                        RecordingEngine = producer.RecordingEngine,
-                        ReplaysHostState = producer.ReplaysHostState
-                    };
-                    if (producer.DifferentiableInputIndices is { } diffIndices)
-                        retargeted.SetDifferentiableInputIndices(diffIndices);
-                    PatternHelpers.SetLazySource(retargeted);
-                    skipIndices.Add(reshapeIdx);
-                    output.Add(retargeted);
-                    continue;
-                }
+                if (output is not null)
+                    output.Add(nodes[i]);
             }
 
-            output.Add(nodes[i]);
+            return output ?? nodes;
         }
-
-        return output;
+        finally
+        {
+            ArrayPool<bool>.Shared.Return(skipped);
+        }
     }
 
     private static bool IsDirectBufferProducer(LazyNodeType opType)

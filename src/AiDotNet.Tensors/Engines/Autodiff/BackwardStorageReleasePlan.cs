@@ -1,3 +1,4 @@
+using System.Buffers;
 using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines.Autodiff;
@@ -217,15 +218,22 @@ internal sealed class BackwardStorageReleasePlan<T>
 
     private sealed class Builder
     {
-        private readonly Dictionary<object, StorageUsage> _usage =
-            new(ReferenceEqualityComparer<object>.Instance);
+        private readonly Dictionary<object, StorageUsage> _usage;
 
         // Tensor objects some step produced, and the tensors steps take as inputs. An input no step produced is a
         // leaf (a parameter, a caller's input); a recorded op's output can alias its storage (a reshape view of a
         // weight), and that storage belongs to the leaf, never to the graph, so it is never released. Saved state is
         // not an input: a forward op may save its own intermediate's base tensor next to a view it outputs.
-        private readonly HashSet<Tensor<T>> _outputs = new(ReferenceEqualityComparer<Tensor<T>>.Instance);
-        private readonly List<Tensor<T>> _reads = new();
+        private readonly HashSet<Tensor<T>> _outputs;
+        private readonly List<Tensor<T>> _reads;
+
+        internal Builder(int stepCount)
+        {
+            int cap = stepCount > 0 ? stepCount : 4;
+            _usage = new Dictionary<object, StorageUsage>(cap, ReferenceEqualityComparer<object>.Instance);
+            _outputs = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
+            _reads = new List<Tensor<T>>(cap * 2);
+        }
 
         internal void Observe(Tensor<T>? tensor, int step, bool canRelease, bool savedState = false, bool ownedByOp = false)
         {
@@ -258,58 +266,81 @@ internal sealed class BackwardStorageReleasePlan<T>
             Func<int, System.Reflection.MethodInfo?>? method,
             bool includeMetadata = true)
         {
-            foreach (var read in _reads)
+            for (int i = 0; i < _reads.Count; i++)
+            {
+                var read = _reads[i];
                 if (!_outputs.Contains(read) && _usage.TryGetValue(read.StorageIdentity, out var leafOwned))
                     leafOwned.ReleaseCandidate = null;
-            var counts = new int[stepCount];
-            foreach (var usage in _usage.Values)
-            {
-                if (usage.ReleaseCandidate is not null)
-                    counts[usage.LastUse]++;
             }
 
-            var releases = new ReleaseCandidate[]?[stepCount];
-            for (int i = 0; i < stepCount; i++)
-            {
-                if (counts[i] != 0)
-                    releases[i] = new ReleaseCandidate[counts[i]];
-            }
+            if (stepCount == 0)
+                return new BackwardStorageReleasePlan<T>(Array.Empty<ReleaseCandidate[]?>(), s_emptySignature);
 
-            Array.Clear(counts, 0, counts.Length);
-            if (!includeMetadata || method is null)
+            var counts = ArrayPool<int>.Shared.Rent(stepCount);
+            Array.Clear(counts, 0, stepCount);
+            try
             {
+                int totalCandidates = 0;
+                foreach (var usage in _usage.Values)
+                {
+                    if (usage.ReleaseCandidate is not null)
+                    {
+                        counts[usage.LastUse]++;
+                        totalCandidates++;
+                    }
+                }
+
+                var releases = new ReleaseCandidate[]?[stepCount];
+                if (totalCandidates == 0)
+                    return new BackwardStorageReleasePlan<T>(releases, s_emptySignature);
+
+                for (int i = 0; i < stepCount; i++)
+                {
+                    if (counts[i] != 0)
+                        releases[i] = new ReleaseCandidate[counts[i]];
+                }
+
+                Array.Clear(counts, 0, stepCount);
+                if (!includeMetadata || method is null)
+                {
+                    foreach (var usage in _usage.Values)
+                    {
+                        if (usage.ReleaseCandidate is null) continue;
+                        int step = usage.LastUse;
+                        if (releases[step] is { } slot)
+                            slot[counts[step]++] = new ReleaseCandidate(usage.Identity, usage.ReleaseCandidate,
+                                note: null, key: null, ownedByOp: usage.OwnedByOp);
+                    }
+                    return new BackwardStorageReleasePlan<T>(releases, s_emptySignature);
+                }
+
+                // A producer's structural key: its backward function, output shape and ordinal among same-keyed outputs,
+                // stable across the per-step rebuilds of the same graph. The graph signature combines them all.
+                var ordinals = new Dictionary<ProducerKey, int>(totalCandidates);
+                var keys = new ProducerKey[totalCandidates];
+                int keyIndex = 0;
                 foreach (var usage in _usage.Values)
                 {
                     if (usage.ReleaseCandidate is null) continue;
                     int step = usage.LastUse;
+                    var producer = method(usage.ProducerStep);
+                    var baseKey = new ProducerKey(producer, usage.ReleaseCandidate._shape);
+                    ordinals.TryGetValue(baseKey, out int ordinal);
+                    ordinals[baseKey] = ordinal + 1;
+                    var key = ordinal == 0 ? baseKey : baseKey.WithOrdinal(ordinal);
+                    keys[keyIndex++] = key;
                     if (releases[step] is { } slot)
                         slot[counts[step]++] = new ReleaseCandidate(usage.Identity, usage.ReleaseCandidate,
-                            note: null, key: null, ownedByOp: usage.OwnedByOp);
+                            new LastUseReleaseNote(usage.ReleaseCandidate._shape, producer, usage.ProducerStep, method(step), step, key),
+                            key, ownedByOp: usage.OwnedByOp);
                 }
-                return new BackwardStorageReleasePlan<T>(releases, s_emptySignature);
-            }
 
-            // A producer's structural key: its backward function, output shape and ordinal among same-keyed outputs,
-            // stable across the per-step rebuilds of the same graph. The graph signature combines them all.
-            var ordinals = new Dictionary<ProducerKey, int>();
-            var keys = new List<ProducerKey>();
-            foreach (var usage in _usage.Values)
+                return new BackwardStorageReleasePlan<T>(releases, new GraphSignature(stepCount, keys));
+            }
+            finally
             {
-                if (usage.ReleaseCandidate is null) continue;
-                int step = usage.LastUse;
-                var producer = method(usage.ProducerStep);
-                var baseKey = new ProducerKey(producer, usage.ReleaseCandidate._shape);
-                ordinals.TryGetValue(baseKey, out int ordinal);
-                ordinals[baseKey] = ordinal + 1;
-                var key = ordinal == 0 ? baseKey : baseKey.WithOrdinal(ordinal);
-                keys.Add(key);
-                if (releases[step] is { } slot)
-                    slot[counts[step]++] = new ReleaseCandidate(usage.Identity, usage.ReleaseCandidate,
-                        new LastUseReleaseNote(usage.ReleaseCandidate._shape, producer, usage.ProducerStep, method(step), step, key),
-                        key, ownedByOp: usage.OwnedByOp);
+                ArrayPool<int>.Shared.Return(counts);
             }
-
-            return new BackwardStorageReleasePlan<T>(releases, new GraphSignature(stepCount, keys.ToArray()));
         }
     }
 
@@ -350,7 +381,7 @@ internal sealed class BackwardStorageReleasePlan<T>
 
     internal static BackwardStorageReleasePlan<T> Create(BackwardStep<T>[] steps, int count)
     {
-        var builder = new Builder();
+        var builder = new Builder(count);
         for (int i = 0; i < count; i++)
         {
             ref var step = ref steps[i];
@@ -371,7 +402,7 @@ internal sealed class BackwardStorageReleasePlan<T>
         TapeEntryArena<T> entries,
         int[] executionOrder)
     {
-        var builder = new Builder();
+        var builder = new Builder(executionOrder.Length);
         for (int step = 0; step < executionOrder.Length; step++)
         {
             ref var entry = ref entries[executionOrder[step]];

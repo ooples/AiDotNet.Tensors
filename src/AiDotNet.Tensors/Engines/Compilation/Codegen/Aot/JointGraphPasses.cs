@@ -4,6 +4,7 @@
 // reinsertion.
 
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 
 namespace AiDotNet.Tensors.Engines.Compilation.Codegen.Aot;
@@ -91,7 +92,7 @@ public static class JointGraphPasses
 
         // Greedy: walk candidates from smallest element count up,
         // retaining until the budget is exhausted.
-        var ordered = new List<(int NodeId, long ElementCount)>();
+        var ordered = new List<(int NodeId, long ElementCount)>(candidates.Count);
         foreach (var id in candidates) ordered.Add((id, graph.ElementCountAt(id)));
         ordered.Sort((a, b) => a.ElementCount.CompareTo(b.ElementCount));
 
@@ -179,113 +180,129 @@ public static class JointGraphPasses
         //   2 + i = i-th candidate (mapped via candidateOf array)
         var candidateList = new List<int>(candidates);
         int v = candidateList.Count + 2;
-        // capacity[i, j] — adjacency-matrix flow. n^2 memory but the
-        // candidate count is bounded by the joint graph's forward width
-        // which is typically <= a few hundred per training step.
+        // Flat capacity[i * v + j] — pooled adjacency-matrix flow.
         const long Infinity = long.MaxValue / 4; // headroom so Inf+Inf stays representable
-        var capacity = new long[v, v];
-        var nodeIdToVertex = new Dictionary<int, int>();
-        for (int i = 0; i < candidateList.Count; i++)
-            nodeIdToVertex[candidateList[i]] = i + 2;
+        int matLen = v * v;
+        var capacity = ArrayPool<long>.Shared.Rent(matLen);
+        var parent = ArrayPool<int>.Shared.Rent(v);
+        var visited = ArrayPool<bool>.Shared.Rent(v);
+        var bfsQueue = ArrayPool<int>.Shared.Rent(v);
+        try
+        {
+            Array.Clear(capacity, 0, matLen);
+            var nodeIdToVertex = new Dictionary<int, int>(candidateList.Count);
+            for (int i = 0; i < candidateList.Count; i++)
+                nodeIdToVertex[candidateList[i]] = i + 2;
 
-        // source → candidate with recompute cost; candidate → sink with memory cost.
-        for (int i = 0; i < candidateList.Count; i++)
-        {
-            int nodeId = candidateList[i];
-            int vert = i + 2;
-            long memCost = graph.ElementCountAt(nodeId);
-            long compCost = Math.Max(1, recomputeCost(nodeId));
-            capacity[0, vert] = compCost;
-            capacity[vert, 1] = memCost;
-        }
-        // For every dependency u → v in the candidate set, add v → u
-        // with infinite capacity. Forces the cut to respect topo order.
-        foreach (int v_id in candidateList)
-        {
-            var node = graph.Nodes[v_id];
-            foreach (int u_id in node.Inputs)
+            // source → candidate with recompute cost; candidate → sink with memory cost.
+            for (int i = 0; i < candidateList.Count; i++)
             {
-                if (nodeIdToVertex.TryGetValue(u_id, out int uVert))
+                int nodeId = candidateList[i];
+                int vert = i + 2;
+                long memCost = graph.ElementCountAt(nodeId);
+                long compCost = Math.Max(1, recomputeCost(nodeId));
+                capacity[vert] = compCost;
+                capacity[vert * v + 1] = memCost;
+            }
+            // For every dependency u → v in the candidate set, add v → u
+            // with infinite capacity. Forces the cut to respect topo order.
+            for (int i = 0; i < candidateList.Count; i++)
+            {
+                int v_id = candidateList[i];
+                int vVertRow = (i + 2) * v;
+                var node = graph.Nodes[v_id];
+                var nodeInputs = node.Inputs;
+                for (int k = 0; k < nodeInputs.Length; k++)
                 {
-                    int vVert = nodeIdToVertex[v_id];
-                    capacity[vVert, uVert] = Infinity;
+                    if (nodeIdToVertex.TryGetValue(nodeInputs[k], out int uVert))
+                        capacity[vVertRow + uVert] = Infinity;
                 }
             }
-        }
 
-        // Edmonds-Karp: repeatedly BFS from source for augmenting paths.
-        var parent = new int[v];
-        long maxFlow = 0;
-        while (BfsAugment(capacity, 0, 1, parent, v))
-        {
-            // bottleneck along the path
-            long bottleneck = long.MaxValue;
-            for (int t = 1; t != 0; t = parent[t])
-                bottleneck = Math.Min(bottleneck, capacity[parent[t], t]);
-            for (int t = 1; t != 0; t = parent[t])
+            // Edmonds-Karp: repeatedly BFS from source for augmenting paths.
+            while (BfsAugment(capacity, 0, 1, parent, visited, bfsQueue, v))
             {
-                capacity[parent[t], t] -= bottleneck;
-                capacity[t, parent[t]] += bottleneck;
-            }
-            maxFlow += bottleneck;
-        }
-
-        // BFS from source on residual graph: source-reachable = retain side.
-        var sourceSide = new bool[v];
-        var queue = new Queue<int>();
-        sourceSide[0] = true;
-        queue.Enqueue(0);
-        while (queue.Count > 0)
-        {
-            int x = queue.Dequeue();
-            for (int y = 0; y < v; y++)
-            {
-                if (!sourceSide[y] && capacity[x, y] > 0)
+                // bottleneck along the path
+                long bottleneck = long.MaxValue;
+                for (int t = 1; t != 0; t = parent[t])
                 {
-                    sourceSide[y] = true;
-                    queue.Enqueue(y);
+                    long edgeCap = capacity[parent[t] * v + t];
+                    if (edgeCap < bottleneck) bottleneck = edgeCap;
+                }
+                for (int t = 1; t != 0; t = parent[t])
+                {
+                    int p = parent[t];
+                    capacity[p * v + t] -= bottleneck;
+                    capacity[t * v + p] += bottleneck;
                 }
             }
-        }
 
-        var retained = new HashSet<int>();
-        var recomputed = new HashSet<int>();
-        long retainedElements = 0;
-        for (int i = 0; i < candidateList.Count; i++)
-        {
-            int nodeId = candidateList[i];
-            int vert = i + 2;
-            if (sourceSide[vert])
+            // BFS from source on residual graph: source-reachable = retain side.
+            Array.Clear(visited, 0, v);
+            int qHead = 0, qTail = 0;
+            visited[0] = true;
+            bfsQueue[qTail++] = 0;
+            while (qHead < qTail)
             {
-                retained.Add(nodeId);
-                retainedElements += graph.ElementCountAt(nodeId);
+                int x = bfsQueue[qHead++];
+                int xRow = x * v;
+                for (int y = 0; y < v; y++)
+                {
+                    if (!visited[y] && capacity[xRow + y] > 0)
+                    {
+                        visited[y] = true;
+                        bfsQueue[qTail++] = y;
+                    }
+                }
             }
-            else
+
+            var retained = new HashSet<int>();
+            var recomputed = new HashSet<int>();
+            long retainedElements = 0;
+            for (int i = 0; i < candidateList.Count; i++)
             {
-                recomputed.Add(nodeId);
+                int nodeId = candidateList[i];
+                int vert = i + 2;
+                if (visited[vert])
+                {
+                    retained.Add(nodeId);
+                    retainedElements += graph.ElementCountAt(nodeId);
+                }
+                else
+                {
+                    recomputed.Add(nodeId);
+                }
             }
+            return new PartitionDecision(retained, recomputed, retainedElements);
         }
-        return new PartitionDecision(retained, recomputed, retainedElements);
+        finally
+        {
+            ArrayPool<long>.Shared.Return(capacity);
+            ArrayPool<int>.Shared.Return(parent);
+            ArrayPool<bool>.Shared.Return(visited);
+            ArrayPool<int>.Shared.Return(bfsQueue);
+        }
     }
 
-    private static bool BfsAugment(long[,] capacity, int source, int sink, int[] parent, int v)
+    private static bool BfsAugment(long[] capacity, int source, int sink, int[] parent, bool[] visited, int[] queue, int v)
     {
-        var visited = new bool[v];
-        var queue = new Queue<int>();
-        queue.Enqueue(source);
+        Array.Clear(visited, 0, v);
+        int head = 0, tail = 0;
+        queue[tail++] = source;
         visited[source] = true;
         parent[source] = -1;
-        while (queue.Count > 0)
+        while (head < tail)
         {
-            int u = queue.Dequeue();
+            int u = queue[head++];
+            int uRow = u * v;
             for (int x = 0; x < v; x++)
             {
-                if (!visited[x] && capacity[u, x] > 0)
+                if (!visited[x] && capacity[uRow + x] > 0)
                 {
                     parent[x] = u;
                     visited[x] = true;
                     if (x == sink) return true;
-                    queue.Enqueue(x);
+                    queue[tail++] = x;
                 }
             }
         }
@@ -316,23 +333,38 @@ public static class JointGraphPasses
         if (graph is null) throw new ArgumentNullException(nameof(graph));
         if (retainedActivations is null) throw new ArgumentNullException(nameof(retainedActivations));
 
-        // Build consumer counts.
-        var consumerCount = new int[graph.Count];
-        for (int i = 0; i < graph.Count; i++)
-            foreach (var producer in graph.Nodes[i].Inputs)
-                consumerCount[producer]++;
-
-        var retainedSet = new HashSet<int>(retainedActivations);
-        var candidates = new HashSet<int>();
-        for (int i = 0; i < graph.Count; i++)
+        // Build consumer counts using a pooled scratch array.
+        int graphCount = graph.Count;
+        var consumerCount = ArrayPool<int>.Shared.Rent(graphCount);
+        try
         {
-            var node = graph.Nodes[i];
-            if (node.IsLeaf) continue;
-            if (consumerCount[i] != 1) continue;
-            if (retainedSet.Contains(i)) continue;
-            candidates.Add(i);
+            Array.Clear(consumerCount, 0, graphCount);
+            for (int i = 0; i < graphCount; i++)
+            {
+                var nodeInputs = graph.Nodes[i].Inputs;
+                for (int k = 0; k < nodeInputs.Length; k++)
+                    consumerCount[nodeInputs[k]]++;
+            }
+
+            var retainedSet = retainedActivations is HashSet<int> existingSet
+                && ReferenceEquals(existingSet.Comparer, EqualityComparer<int>.Default)
+                ? existingSet
+                : new HashSet<int>(retainedActivations);
+            var candidates = new HashSet<int>();
+            for (int i = 0; i < graphCount; i++)
+            {
+                var node = graph.Nodes[i];
+                if (node.IsLeaf) continue;
+                if (consumerCount[i] != 1) continue;
+                if (retainedSet.Contains(i)) continue;
+                candidates.Add(i);
+            }
+            return candidates;
         }
-        return candidates;
+        finally
+        {
+            ArrayPool<int>.Shared.Return(consumerCount);
+        }
     }
 }
 

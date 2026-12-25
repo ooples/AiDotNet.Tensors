@@ -106,16 +106,18 @@ internal sealed partial class CompiledTrainingPlan<T> : IInferencePrivateGradien
             if (tensor.GraphBackingArrayIdentity is { } array) _privateProtectedArrays.Add(array);
             ProtectBuffer(tensor._gpuBuffer);
         }
+        var inspectPending = new Stack<object>();
+        var inspectSeen = new HashSet<object>(ReferenceEqualityComparer<object>.Instance);
         bool InspectSaved(object? initial)
         {
             if (initial is null) return true;
-            var pending = new Stack<object>();
-            var seen = new HashSet<object>(ReferenceEqualityComparer<object>.Instance);
-            pending.Push(initial);
-            while (pending.Count != 0)
+            inspectPending.Clear();
+            inspectSeen.Clear();
+            inspectPending.Push(initial);
+            while (inspectPending.Count != 0)
             {
-                var value = pending.Pop();
-                if (!seen.Add(value)) continue;
+                var value = inspectPending.Pop();
+                if (!inspectSeen.Add(value)) continue;
                 if (value is Tensor<T> tensor) { Protect(tensor); Protect(tensor.Grad); continue; }
                 if (value is Tensor<int> ints) { ProtectBuffer(ints._gpuBuffer); continue; }
                 if (value is Tensor<long> longs) { ProtectBuffer(longs._gpuBuffer); continue; }
@@ -123,12 +125,12 @@ internal sealed partial class CompiledTrainingPlan<T> : IInferencePrivateGradien
                 if (value is T[] array) { _privateProtectedArrays.Add(array); continue; }
                 if (value is object[] nested)
                 {
-                    foreach (var item in nested) if (item is not null) pending.Push(item);
+                    foreach (var item in nested) if (item is not null) inspectPending.Push(item);
                     continue;
                 }
                 if (value is ISavedStateTensorContainer container)
                 {
-                    foreach (var item in container.SavedStateValues) if (item is not null) pending.Push(item);
+                    foreach (var item in container.SavedStateValues) if (item is not null) inspectPending.Push(item);
                     continue;
                 }
                 // Unknown owners may hide a native pointer or array shared with a public result.
@@ -228,8 +230,22 @@ internal sealed partial class CompiledTrainingPlan<T> : IInferencePrivateGradien
         _pooledGradZeroAtStart = null;
         _lendSchedule = null;
         if (_pooledGradDeviceBuffers is { } pooled)
-            foreach (var pair in pooled.Where(pair => _workspaceCandidates.Contains(GpuBufferViewRoot.Of(pair.Value))).ToArray())
-                pooled.Remove(pair.Key);
+        {
+            List<object>? toRemove = null;
+            foreach (var pair in pooled)
+            {
+                if (_workspaceCandidates.Contains(GpuBufferViewRoot.Of(pair.Value)))
+                {
+                    toRemove ??= new List<object>();
+                    toRemove.Add(pair.Key);
+                }
+            }
+            if (toRemove is not null)
+            {
+                for (int i = 0; i < toRemove.Count; i++)
+                    pooled.Remove(toRemove[i]);
+            }
+        }
         // Snapshot all aliases before a shared VectorDeviceState binding is cleared by the first detach.
         // Cache invalidation normally disposes an entry's buffer into the backend cache. For this short ownership
         // transfer the plan must keep the root, then issue its one native Release; the existing pooled marker tells

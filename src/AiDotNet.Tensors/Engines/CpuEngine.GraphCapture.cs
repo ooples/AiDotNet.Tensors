@@ -104,7 +104,7 @@ public partial class CpuEngine
         if (inputs is null) throw new ArgumentNullException(nameof(inputs));
         if (inputs.Length == 0)
             throw new ArgumentException("An inference kernel must have at least one tensor input.", nameof(inputs));
-        if (Array.Exists(inputs, static input => input is null))
+        if (HasNullElement(inputs))
             throw new ArgumentException("Inference kernel inputs cannot contain null tensors.", nameof(inputs));
         if (execute is null) throw new ArgumentNullException(nameof(execute));
         var capturedInputs = (Tensor<T>[])inputs.Clone();
@@ -125,6 +125,16 @@ public partial class CpuEngine
                 Tensor<T> result = execute(engine);
                 DirectGpuTensorEngine.CopyResultInto(engine, result, output);
             });
+    }
+
+    private static bool HasNullElement<T>(Tensor<T>[] items)
+    {
+        for (int i = 0; i < items.Length; i++)
+        {
+            if (items[i] is null)
+                return true;
+        }
+        return false;
     }
 
     /// <summary>
@@ -159,7 +169,7 @@ public partial class CpuEngine
         if (inputs is null) throw new ArgumentNullException(nameof(inputs));
         if (inputs.Length == 0)
             throw new ArgumentException("An inference kernel must have at least one tensor input.", nameof(inputs));
-        if (Array.Exists(inputs, static input => input is null))
+        if (HasNullElement(inputs))
             throw new ArgumentException("Inference kernel inputs cannot contain null tensors.", nameof(inputs));
         if (execute is null) throw new ArgumentNullException(nameof(execute));
         var capturedInputs = (Tensor<T>[])inputs.Clone();
@@ -171,7 +181,7 @@ public partial class CpuEngine
             tracedOutputs = execute(this);
         if (tracedOutputs is null || tracedOutputs.Length == 0)
             throw new InvalidOperationException("A multi-output inference kernel returned no tensors.");
-        if (Array.Exists(tracedOutputs, static output => output is null))
+        if (HasNullElement(tracedOutputs))
             throw new InvalidOperationException("A multi-output inference kernel returned a null tensor.");
 
         var captured = new Tensor<T>[tracedOutputs.Length];
@@ -194,8 +204,12 @@ public partial class CpuEngine
                 savedState: savedState);
         }
 
-        foreach (var node in captured.Select(output => output.LazySource).OfType<LazyNode<T>>())
-            node.PrimaryOutput = captured[0];
+        var primary = captured[0];
+        for (int i = 0; i < captured.Length; i++)
+        {
+            if (captured[i].LazySource is LazyNode<T> node)
+                node.PrimaryOutput = primary;
+        }
         return captured;
     }
 
@@ -218,7 +232,7 @@ public partial class CpuEngine
         if (inputs is null) throw new ArgumentNullException(nameof(inputs));
         if (inputs.Length == 0)
             throw new ArgumentException("An inference kernel must have at least one tensor input.", nameof(inputs));
-        if (Array.Exists(inputs, static input => input is null))
+        if (HasNullElement(inputs))
             throw new ArgumentException("Inference kernel inputs cannot contain null tensors.", nameof(inputs));
         if (execute is null) throw new ArgumentNullException(nameof(execute));
         var capturedInputs = (Tensor<T>[])inputs.Clone();

@@ -373,10 +373,13 @@ internal sealed class DeviceMemoryAccount
         long driverCurrent = 0, driverPeak = 0;
         if (_isTotal)
         {
-            foreach (var d in s_devices.Values.Select(device => device.ReadDriver()).Where(d => d.HasValue))
+            foreach (var device in s_devices.Values)
             {
-                driverCurrent += d!.Value.Current;
-                driverPeak += d.Value.Peak;
+                if (device.ReadDriver() is { } dr)
+                {
+                    driverCurrent += dr.Current;
+                    driverPeak += dr.Peak;
+                }
             }
         }
         else if (ReadDriver() is { } d)

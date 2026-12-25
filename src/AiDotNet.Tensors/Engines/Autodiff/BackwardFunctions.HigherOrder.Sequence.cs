@@ -33,6 +33,8 @@ internal static class RecordedOps<T>
     /// <summary>Stacks equal-shape tensors along a new <paramref name="axis"/>.</summary>
     internal static Tensor<T> Stack(IEngine e, IList<Tensor<T>> items, int axis)
     {
+        if (items is Tensor<T>[] arr)
+            return e.TensorStack(arr, axis);
         var array = new Tensor<T>[items.Count];
         items.CopyTo(array, 0);
         return e.TensorStack(array, axis);
@@ -40,16 +42,24 @@ internal static class RecordedOps<T>
 
     private static (Tensor<T>, Tensor<T>) Common(IEngine e, Tensor<T> a, Tensor<T> b)
     {
-        if (a.Rank != b.Rank)
+        int rank = a.Rank;
+        if (rank != b.Rank)
             throw new ArgumentException($"RecordedOps: operands must have equal rank; got [{string.Join(",", a._shape)}] and [{string.Join(",", b._shape)}].");
+        var aShape = a._shape;
+        var bShape = b._shape;
         bool same = true;
-        var shape = new int[a.Rank];
-        for (int d = 0; d < shape.Length; d++)
+        for (int d = 0; d < rank; d++)
         {
-            shape[d] = Math.Max(a._shape[d], b._shape[d]);
-            if (a._shape[d] != b._shape[d]) same = false;
+            if (aShape[d] != bShape[d])
+            {
+                same = false;
+                break;
+            }
         }
         if (same) return (a, b);
+        var shape = new int[rank];
+        for (int d = 0; d < rank; d++)
+            shape[d] = Math.Max(aShape[d], bShape[d]);
         return (Expand(e, a, shape), Expand(e, b, shape));
     }
 
@@ -161,14 +171,46 @@ internal static partial class BackwardFunctions<T>
     [ScalarKernel("Element-wise polar-to-Cartesian of a host spectrogram that seeds a recorded node.")]
     private static Tensor<T> PolarPart(Tensor<T> magnitude, Tensor<T> phase, bool imaginary)
     {
-        var ops = MathHelper.GetNumericOperations<T>();
         var m = magnitude.ReadFlattened().Span;
         var p = phase.ReadFlattened().Span;
-        var result = new T[m.Length];
-        for (int i = 0; i < m.Length; i++)
+        int n = m.Length;
+        var result = new T[n];
+        if (typeof(T) == typeof(float))
         {
-            double angle = ops.ToDouble(p[i]);
-            result[i] = ops.FromDouble(ops.ToDouble(m[i]) * (imaginary ? Math.Sin(angle) : Math.Cos(angle)));
+            ref float mRef = ref System.Runtime.CompilerServices.Unsafe.As<T, float>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(m));
+            ref float pRef = ref System.Runtime.CompilerServices.Unsafe.As<T, float>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(p));
+            var dst = (float[])(object)result;
+            if (imaginary)
+            {
+                for (int i = 0; i < n; i++) dst[i] = (float)(System.Runtime.CompilerServices.Unsafe.Add(ref mRef, i) * Math.Sin(System.Runtime.CompilerServices.Unsafe.Add(ref pRef, i)));
+            }
+            else
+            {
+                for (int i = 0; i < n; i++) dst[i] = (float)(System.Runtime.CompilerServices.Unsafe.Add(ref mRef, i) * Math.Cos(System.Runtime.CompilerServices.Unsafe.Add(ref pRef, i)));
+            }
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            ref double mRef = ref System.Runtime.CompilerServices.Unsafe.As<T, double>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(m));
+            ref double pRef = ref System.Runtime.CompilerServices.Unsafe.As<T, double>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(p));
+            var dst = (double[])(object)result;
+            if (imaginary)
+            {
+                for (int i = 0; i < n; i++) dst[i] = System.Runtime.CompilerServices.Unsafe.Add(ref mRef, i) * Math.Sin(System.Runtime.CompilerServices.Unsafe.Add(ref pRef, i));
+            }
+            else
+            {
+                for (int i = 0; i < n; i++) dst[i] = System.Runtime.CompilerServices.Unsafe.Add(ref mRef, i) * Math.Cos(System.Runtime.CompilerServices.Unsafe.Add(ref pRef, i));
+            }
+        }
+        else
+        {
+            var ops = MathHelper.GetNumericOperations<T>();
+            for (int i = 0; i < n; i++)
+            {
+                double angle = ops.ToDouble(p[i]);
+                result[i] = ops.FromDouble(ops.ToDouble(m[i]) * (imaginary ? Math.Sin(angle) : Math.Cos(angle)));
+            }
         }
         return new Tensor<T>(result, (int[])magnitude._shape.Clone());
     }
@@ -218,7 +260,6 @@ internal static partial class BackwardFunctions<T>
     [ScalarKernel("Branch masks of AmplitudeToDB's clamp and topDb clip, read once from the host values.")]
     private static (Tensor<T> Live, Tensor<T> Clipped, Tensor<T> Peak) AmplitudeToDBMasks(Tensor<T> input, double minAmp, float? topDb)
     {
-        var ops = MathHelper.GetNumericOperations<T>();
         var src = input.ReadFlattened().Span;
         int n = src.Length;
         var live = new T[n];
@@ -226,32 +267,103 @@ internal static partial class BackwardFunctions<T>
         var peak = new T[n];
         int peakIndex = -1;
         double floor = double.NegativeInfinity;
-        if (topDb.HasValue)
+
+        if (typeof(T) == typeof(float))
         {
-            double best = double.NegativeInfinity;
-            for (int i = 0; i < n; i++)
+            ref float srcRef = ref System.Runtime.CompilerServices.Unsafe.As<T, float>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(src));
+            var liveF = (float[])(object)live;
+            var clippedF = (float[])(object)clipped;
+            var peakF = (float[])(object)peak;
+            if (topDb.HasValue)
             {
-                double db = 20.0 * Math.Log10(Math.Max(ops.ToDouble(src[i]), minAmp));
-                if (db > best) { best = db; peakIndex = i; }
-            }
-            floor = best - topDb.Value;
-        }
-        for (int i = 0; i < n; i++)
-        {
-            double x = ops.ToDouble(src[i]);
-            if (topDb.HasValue && ops.ToDouble(ops.FromDouble(20.0 * Math.Log10(Math.Max(x, minAmp)))) < floor)
-            {
-                clipped[i] = ops.One;
-                live[i] = ops.Zero;
+                double best = double.NegativeInfinity;
+                for (int i = 0; i < n; i++)
+                {
+                    double db = 20.0 * Math.Log10(Math.Max((double)System.Runtime.CompilerServices.Unsafe.Add(ref srcRef, i), minAmp));
+                    if (db > best) { best = db; peakIndex = i; }
+                }
+                floor = best - topDb.Value;
+                for (int i = 0; i < n; i++)
+                {
+                    double x = System.Runtime.CompilerServices.Unsafe.Add(ref srcRef, i);
+                    if ((float)(20.0 * Math.Log10(Math.Max(x, minAmp))) < floor)
+                        clippedF[i] = 1f;
+                    else if (x > minAmp)
+                        liveF[i] = 1f;
+                }
+                if (peakIndex >= 0 && System.Runtime.CompilerServices.Unsafe.Add(ref srcRef, peakIndex) > minAmp) peakF[peakIndex] = 1f;
             }
             else
             {
-                clipped[i] = ops.Zero;
-                live[i] = x > minAmp ? ops.One : ops.Zero;
+                for (int i = 0; i < n; i++)
+                {
+                    if (System.Runtime.CompilerServices.Unsafe.Add(ref srcRef, i) > minAmp) liveF[i] = 1f;
+                }
             }
-            peak[i] = ops.Zero;
         }
-        if (peakIndex >= 0 && ops.ToDouble(src[peakIndex]) > minAmp) peak[peakIndex] = ops.One;
+        else if (typeof(T) == typeof(double))
+        {
+            ref double srcRef = ref System.Runtime.CompilerServices.Unsafe.As<T, double>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(src));
+            var liveD = (double[])(object)live;
+            var clippedD = (double[])(object)clipped;
+            var peakD = (double[])(object)peak;
+            if (topDb.HasValue)
+            {
+                double best = double.NegativeInfinity;
+                for (int i = 0; i < n; i++)
+                {
+                    double db = 20.0 * Math.Log10(Math.Max(System.Runtime.CompilerServices.Unsafe.Add(ref srcRef, i), minAmp));
+                    if (db > best) { best = db; peakIndex = i; }
+                }
+                floor = best - topDb.Value;
+                for (int i = 0; i < n; i++)
+                {
+                    double x = System.Runtime.CompilerServices.Unsafe.Add(ref srcRef, i);
+                    if (20.0 * Math.Log10(Math.Max(x, minAmp)) < floor)
+                        clippedD[i] = 1.0;
+                    else if (x > minAmp)
+                        liveD[i] = 1.0;
+                }
+                if (peakIndex >= 0 && System.Runtime.CompilerServices.Unsafe.Add(ref srcRef, peakIndex) > minAmp) peakD[peakIndex] = 1.0;
+            }
+            else
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    if (System.Runtime.CompilerServices.Unsafe.Add(ref srcRef, i) > minAmp) liveD[i] = 1.0;
+                }
+            }
+        }
+        else
+        {
+            var ops = MathHelper.GetNumericOperations<T>();
+            if (topDb.HasValue)
+            {
+                double best = double.NegativeInfinity;
+                for (int i = 0; i < n; i++)
+                {
+                    double db = 20.0 * Math.Log10(Math.Max(ops.ToDouble(src[i]), minAmp));
+                    if (db > best) { best = db; peakIndex = i; }
+                }
+                floor = best - topDb.Value;
+            }
+            for (int i = 0; i < n; i++)
+            {
+                double x = ops.ToDouble(src[i]);
+                if (topDb.HasValue && ops.ToDouble(ops.FromDouble(20.0 * Math.Log10(Math.Max(x, minAmp)))) < floor)
+                {
+                    clipped[i] = ops.One;
+                    live[i] = ops.Zero;
+                }
+                else
+                {
+                    clipped[i] = ops.Zero;
+                    live[i] = x > minAmp ? ops.One : ops.Zero;
+                }
+                peak[i] = ops.Zero;
+            }
+            if (peakIndex >= 0 && ops.ToDouble(src[peakIndex]) > minAmp) peak[peakIndex] = ops.One;
+        }
         var shape = (int[])input._shape.Clone();
         return (new Tensor<T>(live, shape), new Tensor<T>(clipped, (int[])shape.Clone()), new Tensor<T>(peak, (int[])shape.Clone()));
     }

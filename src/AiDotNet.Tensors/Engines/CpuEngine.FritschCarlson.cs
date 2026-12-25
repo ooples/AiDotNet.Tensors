@@ -23,9 +23,90 @@ public partial class CpuEngine
             return scope.RecordBinary(LazyNodeType.Custom, "FritschCarlsonLimit", slopes, secants,
                 (int[])slopes._shape.Clone(), execute);
         }
+        if (slopes.IsContiguous && secants.IsContiguous)
+        {
+            if (typeof(T) == typeof(float))
+            {
+                var outTensor = new Tensor<float>((int[])slopes._shape.Clone());
+                ((Tensor<float>)(object)slopes).AsSpan().CopyTo(outTensor.AsWritableSpan());
+                FritschCarlsonInPlaceFloat(outTensor.GetDataArray(), ((Tensor<float>)(object)secants).AsSpan(), batch, n);
+                return (Tensor<T>)(object)outTensor;
+            }
+            if (typeof(T) == typeof(double))
+            {
+                var outTensor = new Tensor<double>((int[])slopes._shape.Clone());
+                ((Tensor<double>)(object)slopes).AsSpan().CopyTo(outTensor.AsWritableSpan());
+                FritschCarlsonInPlaceDouble(outTensor.GetDataArray(), ((Tensor<double>)(object)secants).AsSpan(), batch, n);
+                return (Tensor<T>)(object)outTensor;
+            }
+        }
         return RoIAlignPlan.FromDoubles<T>(
             FritschCarlsonHost(RoIAlignPlan.ToDoubles(slopes), RoIAlignPlan.ToDoubles(secants), batch, n),
             (int[])slopes._shape.Clone());
+    }
+
+    private static void FritschCarlsonInPlaceFloat(float[] m, ReadOnlySpan<float> secants, int batch, int n)
+    {
+        for (int b = 0; b < batch; b++)
+        {
+            int o = b * n, od = b * (n - 1);
+            for (int i = 0; i < n - 1; i++)
+            {
+                double d = secants[od + i];
+                if (d == 0.0)
+                {
+                    m[o + i] = 0f;
+                    m[o + i + 1] = 0f;
+                    continue;
+                }
+                double m0 = m[o + i], m1 = m[o + i + 1];
+                double ad = d < 0.0 ? -d : d;
+                double a0 = m0 < 0.0 ? -m0 : m0, a1 = m1 < 0.0 ? -m1 : m1;
+                double s = a0 > a1 ? a0 : a1;
+                if (s > 0.0)
+                {
+                    double u0 = m0 / s, u1 = m1 / s;
+                    double k = 3.0 / Math.Sqrt(u0 * u0 + u1 * u1);
+                    if (s / ad > k)
+                    {
+                        m[o + i] = (float)(u0 * k * ad);
+                        m[o + i + 1] = (float)(u1 * k * ad);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void FritschCarlsonInPlaceDouble(double[] m, ReadOnlySpan<double> secants, int batch, int n)
+    {
+        for (int b = 0; b < batch; b++)
+        {
+            int o = b * n, od = b * (n - 1);
+            for (int i = 0; i < n - 1; i++)
+            {
+                double d = secants[od + i];
+                if (d == 0.0)
+                {
+                    m[o + i] = 0.0;
+                    m[o + i + 1] = 0.0;
+                    continue;
+                }
+                double m0 = m[o + i], m1 = m[o + i + 1];
+                double ad = d < 0.0 ? -d : d;
+                double a0 = m0 < 0.0 ? -m0 : m0, a1 = m1 < 0.0 ? -m1 : m1;
+                double s = a0 > a1 ? a0 : a1;
+                if (s > 0.0)
+                {
+                    double u0 = m0 / s, u1 = m1 / s;
+                    double k = 3.0 / Math.Sqrt(u0 * u0 + u1 * u1);
+                    if (s / ad > k)
+                    {
+                        m[o + i] = u0 * k * ad;
+                        m[o + i + 1] = u1 * k * ad;
+                    }
+                }
+            }
+        }
     }
 
     /// <summary>Validates slopes [..., n] and secants [..., n - 1]; returns (number of series, n).</summary>

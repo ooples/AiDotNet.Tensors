@@ -159,14 +159,13 @@ internal static class BuiltInCatalog
         ct.ThrowIfCancellationRequested();
 
         const int iters = 5;
-        var sw = Stopwatch.StartNew();
+        long t0 = Stopwatch.GetTimestamp();
         for (int i = 0; i < iters; i++)
         {
             ct.ThrowIfCancellationRequested();
             SimdGemm.SgemmForAutotune(a, b, c, m, k, n, executionMode);
         }
-        sw.Stop();
-        double secsPerIter = sw.Elapsed.TotalSeconds / iters;
+        double secsPerIter = (Stopwatch.GetTimestamp() - t0) / (double)Stopwatch.Frequency / iters;
         if (secsPerIter <= 0) return Task.FromResult(0.0);
         double flops = 2.0 * m * k * n;
         return Task.FromResult(flops / 1e9 / secsPerIter);
@@ -249,7 +248,7 @@ internal static class BuiltInCatalog
         }
         ct.ThrowIfCancellationRequested();
 
-        var sw = Stopwatch.StartNew();
+        long t0 = Stopwatch.GetTimestamp();
         if (typedVariant == SparseMmVariant.Csr)
         {
             for (int i = 0; i < iters; i++)
@@ -266,8 +265,7 @@ internal static class BuiltInCatalog
                 SimdGemm.Sgemm(aDense, bDense, output, rows, k, cols);
             }
         }
-        sw.Stop();
-        double secsPerIter = sw.Elapsed.TotalSeconds / iters;
+        double secsPerIter = (Stopwatch.GetTimestamp() - t0) / (double)Stopwatch.Frequency / iters;
         if (secsPerIter <= 0) return Task.FromResult(0.0);
         // GFLOPs/s — sparse counts 2·nnz·cols, dense counts 2·rows·k·cols.
         double flops = typedVariant == SparseMmVariant.Csr

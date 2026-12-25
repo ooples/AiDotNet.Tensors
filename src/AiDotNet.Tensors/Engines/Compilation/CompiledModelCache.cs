@@ -55,7 +55,16 @@ public sealed class CompiledModelCache<T> : IDisposable
             return previous.Value;
         }
 
-        internal IEnumerable<TValue> Values => _entries.Values.Select(entry => entry.Value);
+        internal IEnumerable<TValue> Values
+        {
+            get
+            {
+                var list = new List<TValue>(_entries.Count);
+                foreach (var kv in _entries)
+                    list.Add(kv.Value.Value);
+                return list;
+            }
+        }
         // Public on this private type (no API surface): diagnostics and consumers' tests count the cached plans
         // through reflection by the plain property name, as they did when the caches were ConcurrentDictionary fields.
         public int Count => _entries.Count;
@@ -171,10 +180,44 @@ public sealed class CompiledModelCache<T> : IDisposable
     /// <param name="input">This call's input. Read, never written.</param>
     /// <param name="forward">The forward pass, applied to the tensor it is given. It must read its input from that
     /// argument; a forward that reads anything else as its input fails to compile (the plan would replay stale data).</param>
+    [ThreadStatic] private static Tensor<T>[]? s_singleInputScratch;
+
+    private static bool TryRebindSingle(ICompiledPlan<T> plan, Tensor<T> input)
+    {
+        var arr = s_singleInputScratch ??= new Tensor<T>[1];
+        arr[0] = input;
+        try
+        {
+            return TryRebind(plan, arr);
+        }
+        finally
+        {
+            Array.Clear(arr, 0, 1);
+        }
+    }
+
+    private static long ComputeSingleInputShapeKey(int[] shape)
+    {
+        long hash = unchecked((long)0xcbf29ce484222325L);
+        hash ^= typeof(T).GetHashCode();
+        hash *= unchecked((long)0x100000001b3L);
+        hash ^= unchecked((long)0x9E3779B97F4A7C15L);
+        hash *= unchecked((long)0x100000001b3L);
+        for (int i = 0; i < shape.Length; i++)
+        {
+            hash ^= shape[i];
+            hash *= unchecked((long)0x100000001b3L);
+        }
+        return hash;
+    }
+
     public ICompiledPlan<T> GetOrCompileInference(Tensor<T> input, Func<Tensor<T>, Tensor<T>> forward)
     {
         if (input is null) throw new ArgumentNullException(nameof(input));
         if (forward is null) throw new ArgumentNullException(nameof(forward));
+        long key = ComputeSingleInputShapeKey(input._shape);
+        if (_ownedInputPlans.TryGetValue(key, out var cached) && cached.IsValid(input._shape) && TryRebindSingle(cached, input))
+            return cached;
         return GetOrCompileInference(new[] { input }, inputs => forward(inputs[0]));
     }
 

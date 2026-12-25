@@ -27,8 +27,7 @@ public sealed class KernelTuningRegressionEvidence
         if (!Enum.IsDefined(typeof(KernelTuningRegressionReason), reason))
             throw new ArgumentOutOfRangeException(nameof(reason));
         QuarantineEncoding.ValidateLabel(policyVersion, nameof(policyVersion));
-        if (rawEvidenceSha256 is null || rawEvidenceSha256.Length != 64 ||
-            rawEvidenceSha256.Any(c => !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))))
+        if (rawEvidenceSha256 is null || rawEvidenceSha256.Length != 64 || !IsLowerHex(rawEvidenceSha256))
             throw new ArgumentException("Evidence must have a lowercase SHA256 digest.", nameof(rawEvidenceSha256));
         if (!KernelTuningMeasurement.IsFinite(maximumAllowedValue) || maximumAllowedValue < 0)
             throw new ArgumentOutOfRangeException(nameof(maximumAllowedValue));
@@ -55,6 +54,17 @@ public sealed class KernelTuningRegressionEvidence
     public double MaximumAllowedValue { get; }
     /// <summary>Gets the UTC time of observation.</summary>
     public DateTimeOffset ObservedAt { get; }
+
+    private static bool IsLowerHex(string s)
+    {
+        for (int i = 0; i < s.Length; i++)
+        {
+            char c = s[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+                return false;
+        }
+        return true;
+    }
 }
 
 /// <summary>Separates in-memory safety from successful persistence and optional rollback.</summary>
@@ -346,9 +356,18 @@ internal static class QuarantineEncoding
     internal static readonly UTF8Encoding StrictUtf8 = new(false, true);
     internal static void ValidateLabel(string value, string parameterName)
     {
-        if (string.IsNullOrWhiteSpace(value) || value.Length > 256 || value.Any(char.IsControl))
+        if (string.IsNullOrWhiteSpace(value) || value.Length > 256 || HasControlChar(value))
             throw new ArgumentException("A nonempty printable label of at most 256 characters is required.", parameterName);
         try { _ = StrictUtf8.GetByteCount(value); }
         catch (EncoderFallbackException error) { throw new ArgumentException("Labels must be valid Unicode.", parameterName, error); }
+    }
+
+    private static bool HasControlChar(string value)
+    {
+        for (int i = 0; i < value.Length; i++)
+        {
+            if (char.IsControl(value[i])) return true;
+        }
+        return false;
     }
 }

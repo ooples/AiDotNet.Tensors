@@ -2,6 +2,8 @@
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation.GeneratedKernels;
 using AiDotNet.Tensors.Helpers;
@@ -374,6 +376,37 @@ internal sealed class LogSoftmaxCrossEntropyFusionPattern : IFusionPattern
                         var zSpan = z.AsSpan();
                         var dTSpan = dT.AsWritableSpan();
                         float tScale = -upstream * liveOverallScale;
+#if NET5_0_OR_GREATER
+                        ref float zRef = ref MemoryMarshal.GetReference(zSpan);
+                        ref float dTRef = ref MemoryMarshal.GetReference(dTSpan);
+                        int vWidth = System.Numerics.Vector<float>.Count;
+                        var vScale = new System.Numerics.Vector<float>(tScale);
+                        for (int r = 0; r < liveRows; r++)
+                        {
+                            float m = rowMaxState[r];
+                            float lse = rowLseState[r];
+                            int baseIdx = r * liveCols;
+                            int c = 0;
+                            if (liveCols >= vWidth)
+                            {
+                                var vM = new System.Numerics.Vector<float>(m);
+                                var vLse = new System.Numerics.Vector<float>(lse);
+                                for (; c <= liveCols - vWidth; c += vWidth)
+                                {
+                                    var vz = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(
+                                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref zRef, baseIdx + c)));
+                                    var vOut = vScale * ((vz - vM) - vLse);
+                                    Unsafe.WriteUnaligned(
+                                        ref Unsafe.As<float, byte>(ref Unsafe.Add(ref dTRef, baseIdx + c)), vOut);
+                                }
+                            }
+                            for (; c < liveCols; c++)
+                            {
+                                // log-softmax in shifted coordinates, as the forward saved it.
+                                Unsafe.Add(ref dTRef, baseIdx + c) = tScale * ((Unsafe.Add(ref zRef, baseIdx + c) - m) - lse);
+                            }
+                        }
+#else
                         for (int r = 0; r < liveRows; r++)
                         {
                             float m = rowMaxState[r];
@@ -385,6 +418,7 @@ internal sealed class LogSoftmaxCrossEntropyFusionPattern : IFusionPattern
                                 dTSpan[baseIdx + c] = tScale * ((zSpan[baseIdx + c] - m) - lse);
                             }
                         }
+#endif
                         dT.IncrementVersion();
                         DifferentiableOps.AccumulateGrad(grads, t, dT, engine);
                     }
@@ -478,10 +512,12 @@ internal sealed class LogSoftmaxCrossEntropyFusionPattern : IFusionPattern
             && ReducesAllAxes(axes, batchRank);
     }
 
+    private const int MaxStackAllocatedRank = 64;
+
     private static bool ReducesAllAxes(int[] axes, int rank)
     {
         if (axes.Length != rank) return false;
-        var seen = new bool[rank];
+        Span<bool> seen = rank <= MaxStackAllocatedRank ? stackalloc bool[rank] : new bool[rank];
         for (int i = 0; i < axes.Length; i++)
         {
             int a = axes[i];

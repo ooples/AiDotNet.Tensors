@@ -46,14 +46,21 @@ public sealed class DeadCodeEliminationPass : IGraphOptimizationPass
 
         // Mark the last few nodes as needed (they're probably the outputs)
         int skipCount = Math.Max(0, nodes.Count - 3);
-        var lastNodes = nodes.Skip(skipCount);
-        foreach (var node in lastNodes)
+        for (int i = skipCount; i < nodes.Count; i++)
         {
-            MarkNeeded(node, neededNodes);
+            MarkNeeded(nodes[i], neededNodes);
         }
 
-        // Filter out unneeded nodes
-        var result = nodes.Where(n => neededNodes.Contains(n.NodeId)).ToList();
+        // Filter out unneeded nodes without LINQ/closure allocations
+        var result = new List<ExecutionNode>(neededNodes.Count);
+        for (int i = 0; i < nodes.Count; i++)
+        {
+            var node = nodes[i];
+            if (neededNodes.Contains(node.NodeId))
+            {
+                result.Add(node);
+            }
+        }
 
         int eliminated = nodes.Count - result.Count;
         context.Statistics.NodesEliminated += eliminated;

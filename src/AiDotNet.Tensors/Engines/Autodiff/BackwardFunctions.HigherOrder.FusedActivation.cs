@@ -32,12 +32,7 @@ internal static partial class BackwardFunctions<T>
 
     /// <summary>A constant 1/0 tensor of x's shape: 1 where <paramref name="predicate"/> holds for x's value.</summary>
     private static Tensor<T> ConstantMask(Tensor<T> x, Func<double, bool> predicate)
-    {
-        var values = RoIAlignPlan.ToDoubles(x);
-        var mask = new double[values.Length];
-        for (int i = 0; i < mask.Length; i++) mask[i] = predicate(values[i]) ? 1.0 : 0.0;
-        return RoIAlignPlan.FromDoubles<T>(mask, (int[])x._shape.Clone());
-    }
+        => HostMask(x, predicate);
 
     private const double SeluAlpha = 1.6732632423543772, SeluScale = 1.0507009873554805;
 
@@ -71,10 +66,21 @@ internal static partial class BackwardFunctions<T>
         int spatial = x.Rank >= 4 ? x._shape[x.Rank - 2] * x._shape[x.Rank - 1] : 1;
         var to = new int[n];
         var from = new int[n];
-        for (int i = 0; i < n; i++)
+        if (channels == n)
         {
-            to[i] = i;
-            from[i] = channels == n ? i : channels == 1 ? 0 : (i / spatial) % channels;
+            for (int i = 0; i < n; i++) { to[i] = i; from[i] = i; }
+        }
+        else if (channels == 1)
+        {
+            for (int i = 0; i < n; i++) { to[i] = i; }
+        }
+        else if (spatial == 1)
+        {
+            for (int i = 0; i < n; i++) { to[i] = i; from[i] = i % channels; }
+        }
+        else
+        {
+            for (int i = 0; i < n; i++) { to[i] = i; from[i] = (i / spatial) % channels; }
         }
         var routedSlope = SparseMap(alpha, (int[])x._shape.Clone(), to, from, null);
         var nonNegative = ConstantMask(x, v => v >= 0);

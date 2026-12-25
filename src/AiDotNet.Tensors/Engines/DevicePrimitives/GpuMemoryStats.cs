@@ -2,7 +2,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Threading;
 using AiDotNet.Tensors.Engines.DirectGpu;
 
@@ -245,7 +244,13 @@ public static class GpuMemoryStats
     {
         get
         {
-            var names = DeviceMemoryAccount.Devices.Where(device => device.HasActivity).Select(device => device.Device).ToList();
+            var devices = DeviceMemoryAccount.Devices;
+            var names = new List<string>(devices.Length);
+            for (int i = 0; i < devices.Length; i++)
+            {
+                if (devices[i].HasActivity)
+                    names.Add(devices[i].Device);
+            }
             names.Sort(StringComparer.Ordinal);
             return names;
         }
@@ -283,10 +288,10 @@ public static class GpuMemoryStats
     {
         lock (_lock)
         {
-            var result = new Dictionary<string, IReadOnlyDictionary<string, long>>(StringComparer.Ordinal);
+            var result = new Dictionary<string, IReadOnlyDictionary<string, long>>(_byAllocator.Count, StringComparer.Ordinal);
             foreach (var kv in _byAllocator)
             {
-                result[kv.Key] = new Dictionary<string, long>
+                result[kv.Key] = new Dictionary<string, long>(4)
                 {
                     ["allocated_bytes.current"] = kv.Value.CurrentBytes,
                     ["allocated_bytes.peak"]    = kv.Value.PeakBytes,
@@ -320,7 +325,7 @@ public static class GpuMemoryStats
     {
         lock (_lock)
         {
-            return new Dictionary<string, long>
+            return new Dictionary<string, long>(15)
             {
                 ["allocated_bytes.current"] = _currentBytes,
                 ["allocated_bytes.peak"]    = _peakBytes,
@@ -333,7 +338,7 @@ public static class GpuMemoryStats
     /// <summary>The device keys of <see cref="Stats()"/> for <paramref name="backend"/>'s device, named as
     /// <c>torch.cuda.memory_stats(device)</c> names them.</summary>
     public static IReadOnlyDictionary<string, long> Stats(IDirectGpuBackend backend)
-        => new Dictionary<string, long>().WithDevice(Snapshot(backend));
+        => new Dictionary<string, long>(11).WithDevice(Snapshot(backend));
 
     private static Dictionary<string, long> WithDevice(this Dictionary<string, long> stats, GpuMemorySnapshot device)
     {
