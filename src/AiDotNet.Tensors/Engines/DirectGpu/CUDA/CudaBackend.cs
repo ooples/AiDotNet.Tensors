@@ -250,20 +250,21 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         public IntPtr Handle;
         public int ActiveMathMode;
         public IntPtr Stream;
-        // Held for the handle's lifetime: cuBLAS keeps the raw pointer.
-        public IGpuBuffer? Workspace;
-        // skinny_gemm_tn's per-tile arrival counters (zero between launches): its partials use Workspace, in the
-        // same stream order, so the counters live beside it.
-        public IGpuBuffer? SkinnyCounters;
-        // Autocast split-K partials and the ones vector that reduces them (CudaBackend.AutocastGemm), and partials
-        // outgrown while a captured graph may still replay into them.
-        public IGpuBuffer? SplitKPartials;
-        public IGpuBuffer? SplitKOnes;
-        public List<IGpuBuffer>? RetiredSplitKPartials;
+        // The scratch the handle works in (CudaBackend.CublasScratch): borrowed for the running engine op, the captures'
+        // while this thread captures, and the one cublasSetWorkspace last attached.
+        public CublasScratch? Scratch;
+        public CublasScratch? CaptureScratch;
+        public CublasScratch? Attached;
+        public CudaBackend? Owner;
+        public ThreadCublas? NextBorrower;
+        public bool Capturing;
+        public bool WorkspaceRefused;
+        // An external capture on the main stream may have baked Scratch into its graph: this thread keeps it for good.
+        public bool KeepsScratch;
+        public CublasScratch? Current => Capturing ? CaptureScratch : Scratch;
+        public IGpuBuffer? Workspace => Current?.Workspace;
+        public IGpuBuffer? SkinnyCounters => Current?.SkinnyCounters;
     }
-
-    // Per-handle cuBLAS workspace (PyTorch sets one the same way). 8 MiB covers the fp32 GEMM algorithms used here.
-    private const int CublasWorkspaceFloats = 2 * 1024 * 1024;
 
     /// <summary>True when the calling thread's cuBLAS handle has its own workspace, so cuBLAS needs no allocation
     /// inside a stream capture and the strided-batched GEMM can be captured.</summary>
@@ -7077,10 +7078,15 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             return;
         }
 
-        // Set cuBLAS to use the specified stream. Read the handle once: the property re-binds it to _stream.
+        // Set cuBLAS to use the specified stream. Read the handle once: the property re-binds it to _stream. On another
+        // stream it works in cuBLAS's default pool, to which cublasSetStream resets it: the workspace is only free for
+        // the next GEMM once this one is done in the backend stream's order.
         IntPtr cublas = _cublasHandle;
-        CuBlasNative.CheckCublasStatus(CuBlasNative.cublasSetStream(cublas, stream.Handle), "cublasSetStream");
-        ReattachCurrentThreadCublasWorkspace(cublas);
+        if (stream.Handle != _stream)
+        {
+            CuBlasNative.CheckCublasStatus(CuBlasNative.cublasSetStream(cublas, stream.Handle), "cublasSetStream");
+            NoteCurrentThreadCublasStream(cublas, stream.Handle);
+        }
 
         try
         {
@@ -7100,9 +7106,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         }
         finally
         {
-            // Restore the default stream
-            CuBlasNative.cublasSetStream(cublas, _stream);
-            ReattachCurrentThreadCublasWorkspace(cublas);
+            // Back to the backend's stream, with its workspace
+            cublas = _cublasHandle;
         }
     }
 
@@ -7663,39 +7668,22 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             if (tc.Stream != stream)
             {
                 CuBlasNative.CheckCublasStatus(CuBlasNative.cublasSetStream(tc.Handle, stream), "cublasSetStream(follow current stream)");
-                // Fan-out slices run concurrently on different streams, so they must not share the handle's one
-                // workspace: on a lease the handle keeps cuBLAS's default pool (cublasSetStream just reset it to that),
-                // and the workspace comes back when the handle returns to the backend's stream.
-                if (fanout == IntPtr.Zero) ReattachCublasWorkspace(tc);
+                tc.Attached = null;   // cublasSetStream reset the handle to cuBLAS's default pool
                 tc.Stream = stream;
             }
+            // Fan-out slices run concurrently on different streams, so they must not share the handle's one workspace: on
+            // a lease the handle keeps cuBLAS's default pool.
+            if (fanout == IntPtr.Zero) EnsureCublasScratch(tc, capturing: stream != _mainStream);
             return tc.Handle;
         }
     }
 
-    // cublasSetStream unconditionally resets a handle's workspace to cuBLAS's default pool (cuBLAS documentation),
-    // so every stream switch re-attaches the handle-owned workspace. Without it the first switch silently dropped
-    // the workspace, and a GEMM captured afterwards allocated inside the capture, which CurrentCublasHasWorkspace
-    // had promised it would not. If cuBLAS refuses, the workspace is released and the handle reports none, so the
-    // capture paths take their per-slice fallback.
-    private static void ReattachCublasWorkspace(ThreadCublas tc)
+    // For a call site that switched the calling thread's handle to a stream by hand.
+    private void NoteCurrentThreadCublasStream(IntPtr handle, IntPtr stream)
     {
-        if (tc.Workspace is not { } workspace) return;
-        var status = CuBlasNative.cublasSetWorkspace(tc.Handle, workspace.Handle,
-            (UIntPtr)((ulong)CublasWorkspaceFloats * sizeof(float)));
-        if ((int)status != 0)
-        {
-            NoteTunedWorkspaceReleased();   // a held timing graph may read it
-            workspace.Dispose();
-            tc.Workspace = null;
-        }
-    }
-
-    // As ReattachCublasWorkspace, for a call site that switched the calling thread's handle by hand.
-    private void ReattachCurrentThreadCublasWorkspace(IntPtr handle)
-    {
-        if (_threadCublas is { IsValueCreated: true } local && local.Value is { } tc && tc.Handle == handle)
-            ReattachCublasWorkspace(tc);
+        if (_threadCublas is not { IsValueCreated: true } local || local.Value is not { } tc || tc.Handle != handle) return;
+        tc.Stream = stream;
+        tc.Attached = null;
     }
 
     // ThreadLocal factory: build this thread's cuBLAS handle for this engine. Runs on the accessing thread,
@@ -7709,66 +7697,24 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     {
         EnsureContextCurrent();
         CuBlasNative.CheckCublasStatus(CuBlasNative.cublasCreate(out var h), "cublasCreate(per-thread)");
-        IGpuBuffer? workspace = null;
-        IGpuBuffer? skinnyCounters = null;
         try
         {
-            return CreateThreadCublas(h, ref workspace, ref skinnyCounters);
+            CuBlasNative.CheckCublasStatus(CuBlasNative.cublasSetStream(h, _stream), "cublasSetStream(per-thread)");
+            int initMode = ResolveDesiredGemmMathMode();
+            CuBlasNative.CheckCublasStatus(CuBlasNative.cublasSetMathMode(h, initMode), "cublasSetMathMode(per-thread)");
+            // The workspace comes with the handle's first use (EnsureCublasScratch).
+            var created = new ThreadCublas { Handle = h, ActiveMathMode = initMode, Stream = _stream, Owner = this };
+            _allThreadCublas.Enqueue(created);
+            return created;
         }
         catch
         {
-            // Registered only once every allocation succeeded, so nothing else would free these: release them here.
-            skinnyCounters?.Dispose();
-            workspace?.Dispose();
-            // Not on a context the GPU circuit breaker gave up on (a native call there can fail or block): the handle
+            // Registered only once everything succeeded, so nothing else would destroy the handle. Not on a context the GPU circuit breaker gave up on (a native call there can fail or block): the handle
             // then leaks until process exit, as Dispose accepts for such a context.
             if (!AiDotNetEngine.GpuCircuitBroken)
                 lock (CaptureGateFor(_cudaContext)) CuBlasNative.cublasDestroy(h);   // synchronizes the device
             throw;
         }
-    }
-
-    // The rest of CreateThreadCublas, after cublasCreate: every allocation is reported through the refs so the caller
-    // can release it if a later step throws.
-    private ThreadCublas CreateThreadCublas(IntPtr h, ref IGpuBuffer? workspace, ref IGpuBuffer? skinnyCounters)
-    {
-        CuBlasNative.CheckCublasStatus(CuBlasNative.cublasSetStream(h, _stream), "cublasSetStream(per-thread)");
-        int initMode = ResolveDesiredGemmMathMode();
-        CuBlasNative.CheckCublasStatus(CuBlasNative.cublasSetMathMode(h, initMode), "cublasSetMathMode(per-thread)");
-        try
-        {
-            // AIDOTNET_CUBLAS_WORKSPACE=0: kill switch back to cuBLAS's internal allocator (and per-slice capture GEMMs).
-            if (!AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CublasWorkspace) throw new InvalidOperationException("cuBLAS workspace disabled");
-            // A handle first created inside a stream capture gets no workspace: allocating there would pin the
-            // buffer to the capture. It keeps cuBLAS's internal allocator, and its capture GEMMs take the
-            // per-slice path, as with an older cuBLAS.
-            if (IsStreamCapturing()) throw new InvalidOperationException("cuBLAS workspace not allocated during capture");
-            // cuBLAS keeps the workspace address: never a loan of idle step memory.
-            using (NoIdleLoans()) workspace = AllocateBuffer(CublasWorkspaceFloats);
-            var status = CuBlasNative.cublasSetWorkspace(h, workspace.Handle, (UIntPtr)((ulong)CublasWorkspaceFloats * sizeof(float)));
-            if ((int)status != 0)   // CUBLAS_STATUS_SUCCESS
-            {
-                workspace.Dispose();
-                workspace = null;
-            }
-        }
-        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException or InvalidOperationException)
-        {
-            // An older cuBLAS without cublasSetWorkspace: keep the internal allocator (and the per-slice
-            // capture fallback in BatchedGemm).
-            workspace?.Dispose();
-            workspace = null;
-        }
-        // Zeroed: skinny_gemm_tn requires every counter at zero between launches (its last block resets one). The sized
-        // allocation zero-fills on the device; uploading a zero array was a host-to-device transfer counted against
-        // whichever op first used cuBLAS on this thread (a residency scope saw it as that op leaving the device).
-        skinnyCounters = workspace is null ? null : AllocateBuffer(SkinnyCounterSlots);
-        var created = new ThreadCublas
-        {
-            Handle = h, ActiveMathMode = initMode, Stream = _stream, Workspace = workspace, SkinnyCounters = skinnyCounters,
-        };
-        _allThreadCublas.Enqueue(created);
-        return created;
     }
 
     // Every per-thread cuBLAS handle ever created, independent of the ThreadLocal: an abandoned backend is disposed after
@@ -21619,13 +21565,12 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             foreach (var tc in handles)
             {
                 if (tc is null) continue;
-                // The handle's 8 MiB workspace is the backend's allocation, not cuBLAS's: free it with the handle.
-                tc.Workspace?.Dispose();
-                tc.Workspace = null;
-                tc.SkinnyCounters?.Dispose();
-                tc.SkinnyCounters = null;
-                DisposeSplitKBuffers(tc);
+                tc.Scratch = null;
+                tc.CaptureScratch = null;
+                tc.Attached = null;
             }
+            // The workspaces are the backend's allocations, not cuBLAS's.
+            DisposeCublasScratch();
 
             try
             {

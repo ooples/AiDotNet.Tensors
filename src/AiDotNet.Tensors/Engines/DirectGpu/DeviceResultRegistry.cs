@@ -11,15 +11,17 @@ internal interface IDeviceResultStorage
 {
     /// <summary>
     /// When this storage's device copy lives on <paramref name="backend"/>: downloads it if the host copy is stale, then
-    /// frees the device buffer and unbinds it, so the host array is the only copy. Otherwise does nothing.
+    /// unbinds the device buffer, so the host array is the only copy, and returns the buffer for the caller to free.
+    /// Otherwise does nothing and returns null.
     /// </summary>
-    void EvacuateToHost(IDirectGpuBackend backend);
+    IGpuBuffer? EvacuateToHost(IDirectGpuBackend backend);
 }
 
 /// <summary>
 /// The device results a GPU engine handed out (results whose tensors own their buffers), held weakly, so releasing the
-/// engine can download every one still alive before it frees the backend: a result read after the release returns its
-/// values instead of faulting on a freed buffer. A collected result costs nothing here beyond its slot until the next
+/// engine can download every one still alive before it lets go of the backend: a result read after the release returns
+/// its values, and no result keeps device memory past its engine. On a shared backend nothing else would free it before
+/// the garbage collector happened to run. A collected result costs nothing here beyond its slot until the next
 /// compaction.
 /// </summary>
 /// <remarks>
@@ -137,10 +139,13 @@ internal sealed class DeviceResultRegistry
     /// Moves every live result's device copy to the host (see <see cref="IDeviceResultStorage.EvacuateToHost"/>) and
     /// frees every handle. Called by the releasing engine after its ops have drained and before it frees the backend.
     /// A result whose download fails keeps its error for the read that would have needed it; the rest still move.
+    /// <paramref name="mayFree"/> is asked once, after every result was unbound and before any buffer is freed; when it
+    /// answers false the buffers, which nothing references any more, are left to their finalizers. Null frees at once.
     /// </summary>
-    public int EvacuateAll()
+    public int EvacuateAll(Func<bool>? mayFree = null)
     {
         int moved = 0;
+        var unbound = new System.Collections.Generic.List<IGpuBuffer>();
         foreach (var shard in _shards.Values)
         {
             lock (shard)
@@ -151,7 +156,7 @@ internal sealed class DeviceResultRegistry
                     {
                         try
                         {
-                            storage.EvacuateToHost(backend);
+                            if (storage.EvacuateToHost(backend) is { } buffer) unbound.Add(buffer);
                             moved++;
                         }
                         catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException
@@ -170,6 +175,8 @@ internal sealed class DeviceResultRegistry
                 shard.RecheckAt = MinCompactAt;
             }
         }
+        if (unbound.Count > 0 && (mayFree is null || mayFree()))
+            foreach (var buffer in unbound) buffer.Dispose();
         return moved;
     }
 }

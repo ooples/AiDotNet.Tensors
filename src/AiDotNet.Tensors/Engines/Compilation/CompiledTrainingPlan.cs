@@ -668,7 +668,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     {
         "land gradients", "reclaim idle memory", "invalidate graphs", "checkpoint buffers", "loss scale",
         "pinned handles", "exchange staging", "flat exchange buffer", "gradient accumulator", "shared moments",
-        "optimizer buffers", "pooled moments", "step state",
+        "optimizer buffers", "pooled moments", "step state", "upload staging", "step scratch",
     };
 
     // Which plans' finalizers ran, by id, while a test tracks them.
@@ -730,6 +730,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         Stage("optimizer buffers", DisposeGpuOptimizerBuffers);
         Stage("pooled moments", () => { ReturnPooledMoments(_optimizerRuntimeState); _optimizerRuntimeState = null; });
         Stage("step state", DisposeRemainingStepState);
+        Stage("upload staging", ReleaseOverlappedUploads);
+        Stage("step scratch", ReleaseStepScratch);   // last: the graphs and the state above were its readers
         try { (_engine.As<Engines.DirectGpuTensorEngine>())?.ReleaseCompiledStepPlan(_planId); }
         catch (Exception ex) { (failures ??= new List<Exception>()).Add(ex); }
         TeardownCompletedForTests = true;
@@ -737,6 +739,43 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         if (failures is null) { GC.SuppressFinalize(this); return; }
         if (failures.Count == 1) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures[0]).Throw();
         throw new AggregateException("Several stages of releasing a compiled training plan failed.", failures);
+    }
+
+    /// <summary>
+    /// Frees the device buffers the step's intermediates lived in: the plan's scratch slots and the pooled gradients'
+    /// buffers. They used to stay allocated until a garbage collection finalized the plan. The values a caller can still
+    /// read, the loss and the declared outputs, are landed on the host first where no captured graph's retirement
+    /// (<see cref="RollBackCaptureResidency"/>) did it; parameter gradients were landed or handed over in the first stage.
+    /// </summary>
+    private void ReleaseStepScratch()
+    {
+        if (_scratchPool is null && _pooledGradDeviceBuffers is null) return;
+        // The plan drives the engine's backend directly here: lease it so a concurrent Dispose waits.
+        using var __gpuOp = (_engine.As<Engines.DirectGpuTensorEngine>())?.EnterGpuOp() ?? default;
+        if (_engine.TryGet<Engines.DirectGpuTensorEngine>(out var engine)
+            && engine.GetBackend() is Engines.DirectGpu.IGpuGraphCapture { ContextIsLive: true })
+        {
+            foreach (var output in _retainedOutputs.Append(_lossOutput))
+            {
+                if (output?._gpuBuffer is null || ReleasedByCaller(output)) continue;
+                try
+                {
+                    if (output.GetBackingArrayForCacheLookupUnsafe() is { } array) Helpers.HostSync.TryMaterialize(array);
+                    Helpers.HostSync.TryMaterialize(output.DataVector);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    System.Diagnostics.Trace.TraceWarning(
+                        "An output of a compiled training step could not be copied to the host when the plan was released: " + ex.Message);
+                }
+            }
+        }
+
+        _scratchPool?.Release();
+        _scratchPool = null;
+        if (_pooledGradDeviceBuffers is { } pooled)
+            foreach (var buffer in pooled.Values) buffer.Dispose();
+        _pooledGradDeviceBuffers = null;
     }
 
     private void DisposeRemainingStepState()
@@ -1925,6 +1964,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             return false;
         }
         gradient._gpuBuffer = copy;
+        gradient._ownsGpuBuffer = true;
+        // Freed with the gradient, and at the latest with the engine that placed it.
+        _engine.As<Engines.DirectGpuTensorEngine>()?.TrackOwnedResult(gradient, backend);
         (_gradientsHandedOff ??= new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance)).Add(gradient);
         (_gradientArraysHandedOff ??= new HashSet<object>(ReferenceEqualityComparer<object>.Instance)).Add(backing);
         return true;
@@ -5525,11 +5567,30 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     /// (<see cref="Engines.DirectGpu.IOverlappedUploadBackend"/>), else in place on the compute stream. Queued in
     /// stream order before the replay either way. On the parity Transformer (CUDA) the in-stream copy of each step's
     /// batch left the device idle ~135 us between replays.</summary>
-    private static void UploadForReplay(Engines.DirectGpu.IGpuGraphCapture cb, [ReadOnlyOperand] float[] data, Engines.DirectGpu.IGpuBuffer buffer)
+    private void UploadForReplay(Engines.DirectGpu.IGpuGraphCapture cb, [ReadOnlyOperand] float[] data, Engines.DirectGpu.IGpuBuffer buffer)
     {
         if (cb is Engines.DirectGpu.IOverlappedUploadBackend overlapped && overlapped.TryUploadOverlapped(data, buffer))
+        {
+            _overlappedUploadBackend = overlapped;
+            _overlappedUploadTargets.Add(buffer.Handle);
             return;
+        }
         cb.UploadBufferInPlace(data, buffer);
+    }
+
+    // The addresses this plan refreshed through the backend's upload staging, which is the plan's to release: the
+    // backend is shared and outlives it.
+    private readonly HashSet<IntPtr> _overlappedUploadTargets = new();
+    private Engines.DirectGpu.IOverlappedUploadBackend? _overlappedUploadBackend;
+
+    private void ReleaseOverlappedUploads()
+    {
+        if (_overlappedUploadBackend is not { } backend) return;
+        // The plan drives the engine's backend directly here: lease it so a concurrent Dispose waits.
+        using var __gpuOp = (_engine.As<Engines.DirectGpuTensorEngine>())?.EnterGpuOp() ?? default;
+        foreach (var target in _overlappedUploadTargets) backend.ReleaseOverlappedUploads(target);
+        _overlappedUploadTargets.Clear();
+        _overlappedUploadBackend = null;
     }
 
     /// <summary>

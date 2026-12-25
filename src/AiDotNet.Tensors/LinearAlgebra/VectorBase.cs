@@ -138,16 +138,16 @@ public abstract class VectorBase<T> : Helpers.IHostSyncOwner, Engines.DirectGpu.
     }
 
     /// <inheritdoc/>
-    void Engines.DirectGpu.IDeviceResultStorage.EvacuateToHost(Engines.DirectGpu.IDirectGpuBackend backend)
+    Engines.DirectGpu.IGpuBuffer? Engines.DirectGpu.IDeviceResultStorage.EvacuateToHost(Engines.DirectGpu.IDirectGpuBackend backend)
     {
-        if (_deviceState is not { Buffer: { } buffer } state || !ReferenceEquals(state.Backend, backend)) return;
+        if (_deviceState is not { Buffer: { } buffer } state || !ReferenceEquals(state.Backend, backend)) return null;
         // The same download a host read runs; it throws when the result was released without a host copy, which
         // leaves the binding (and that error) for the read.
         SyncHostFromDevice();
         state.Buffer = null;
         state.Backend = null;
         state.DeviceValid = false;
-        buffer.Dispose();
+        return buffer;
     }
 
     /// <summary>Installs the owner validation that must run before mutable storage is exposed.</summary>

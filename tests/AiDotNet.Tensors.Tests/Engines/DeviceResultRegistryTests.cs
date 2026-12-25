@@ -20,10 +20,13 @@ public class DeviceResultRegistryTests
         internal readonly List<IDirectGpuBackend> EvacuatedFrom = new();
         internal bool Throw;
 
-        public void EvacuateToHost(IDirectGpuBackend backend)
+        internal IGpuBuffer? Buffer;
+
+        public IGpuBuffer? EvacuateToHost(IDirectGpuBackend backend)
         {
             if (Throw) throw new InvalidOperationException("download failed");
             EvacuatedFrom.Add(backend);
+            return Buffer;
         }
     }
 
@@ -117,5 +120,44 @@ public class DeviceResultRegistryTests
         Assert.Equal(1, registry.EvacuateAll());
         Assert.Single(fine.EvacuatedFrom);
         GC.KeepAlive(failing);
+    }
+
+    private sealed class FakeBuffer : IGpuBuffer
+    {
+        internal int Disposals;
+        public int Size => 1;
+        public long SizeInBytes => 4;
+        public GpuElementType ElementType => GpuElementType.Float32;
+        public IntPtr Handle => new(1);
+        public void Dispose() => Disposals++;
+    }
+
+    // On a shared backend the buffers are freed only once other engines' running ops are done, and that is asked after
+    // the results were unbound; when it cannot be established they are left alone.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Buffers_are_freed_after_every_result_was_unbound_and_only_if_allowed(bool allowed)
+    {
+        var registry = new DeviceResultRegistry();
+        var backend = Backend();
+        var a = new FakeStorage { Buffer = new FakeBuffer() };
+        var b = new FakeStorage { Buffer = new FakeBuffer() };
+        registry.Add(a, backend);
+        registry.Add(b, backend);
+        int asked = 0;
+
+        registry.EvacuateAll(() =>
+        {
+            asked++;
+            Assert.Single(a.EvacuatedFrom);
+            Assert.Single(b.EvacuatedFrom);
+            Assert.Equal(0, ((FakeBuffer)a.Buffer!).Disposals + ((FakeBuffer)b.Buffer!).Disposals);
+            return allowed;
+        });
+
+        Assert.Equal(1, asked);
+        Assert.Equal(allowed ? 1 : 0, ((FakeBuffer)a.Buffer!).Disposals);
+        Assert.Equal(allowed ? 1 : 0, ((FakeBuffer)b.Buffer!).Disposals);
     }
 }

@@ -31,6 +31,8 @@ internal sealed class GpuOpGate
         private long _p0, _p1, _p2, _p3, _p4, _p5, _p6;
 #pragma warning restore CS0169, IDE0051
         internal int Depth;
+        // How often Depth returned to zero (WaitForRunningOps): written by whichever thread returns the last lease.
+        internal long Completed;
 #pragma warning disable CS0169, IDE0051
         private long _q0, _q1, _q2, _q3, _q4, _q5, _q6;
 #pragma warning restore CS0169, IDE0051
@@ -82,7 +84,16 @@ internal sealed class GpuOpGate
                 t_opCounter = _previousCounter;
                 outermost = _previousBackend is null;
             }
-            Interlocked.Decrement(ref _counter.Depth);
+            // Beside Depth on the same uncontended line. A lease can be returned from another thread, hence interlocked.
+            if (Interlocked.Decrement(ref _counter.Depth) == 0)
+            {
+                Interlocked.Increment(ref _counter.Completed);
+                if (OnThreadOpEnd is { } ended)
+                {
+                    OnThreadOpEnd = null;
+                    ended();
+                }
+            }
             // A policy rejection raised inside this op and swallowed by an op's "any GPU failure -> CPU fallback" catch
             // is rethrown here, as the outermost op on the thread ends: the caller sees it instead of a CPU result.
             // (When it was not swallowed this rethrows the exception already propagating.)
@@ -93,6 +104,10 @@ internal sealed class GpuOpGate
             }
         }
     }
+
+    /// <summary>Runs once as the calling thread's current op ends (the next lease count to reach zero on it): a backend
+    /// takes back what it lent the op.</summary>
+    [ThreadStatic] internal static Action? OnThreadOpEnd;
 
     // The backend of the innermost engine op running on this thread (null outside every op), with the lease counter
     // that holds it. Tensor.TryGetGpuBuffer compares a tensor's owning backend against it, so a buffer another backend
@@ -264,6 +279,33 @@ internal sealed class GpuOpGate
             if (clock.Elapsed >= timeout) return false;
             spin.SpinOnce();
         }
+    }
+
+    /// <summary>
+    /// Waits up to <paramref name="timeout"/> until every lease held when the call began has been returned, leaving the
+    /// gate open: ops that start meanwhile are not waited for. A caller that unbound something before the call may free
+    /// it after, since an op able to have read it was already running. Returns false on timeout, and at once when the
+    /// calling thread itself holds a lease.
+    /// </summary>
+    public bool WaitForRunningOps(TimeSpan timeout)
+    {
+        // Full fence: what the caller unbound is visible before any counter is read (Enter's increment is the other half).
+        Interlocked.MemoryBarrier();
+        if (HeldByCurrentThread) return false;
+        var clock = Stopwatch.StartNew();
+        foreach (var counter in _counters.Values)
+        {
+            // Completed counts returns to zero, so a thread issuing ops back to back is not waited for past the one
+            // that was running.
+            long completed = Volatile.Read(ref counter.Completed);
+            var spin = new SpinWait();
+            while (Volatile.Read(ref counter.Depth) > 0 && Volatile.Read(ref counter.Completed) == completed)
+            {
+                if (clock.Elapsed >= timeout) return false;
+                spin.SpinOnce();
+            }
+        }
+        return true;
     }
 
     /// <summary>Reopens a gate whose drain timed out, so the engine it guards can be used (and released) again.</summary>

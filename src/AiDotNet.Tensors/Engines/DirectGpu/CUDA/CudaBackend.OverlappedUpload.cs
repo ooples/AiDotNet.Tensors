@@ -100,6 +100,27 @@ public sealed partial class CudaBackend : IOverlappedUploadBackend
         }
     }
 
+    void IOverlappedUploadBackend.ReleaseOverlappedUploads(IntPtr destination)
+    {
+        if (destination == IntPtr.Zero || !IsAvailable) return;
+        lock (_overlappedUploadLock)
+        {
+            // A stream cannot be waited for while it records a graph: the staging then stays until the next upload to
+            // this address reuses it, or the backend goes.
+            if (!_uploadTargets.TryGetValue(destination, out var target) || _backendStreamCaptureActive || IsStreamCapturing())
+                return;
+            using var _ = PushContext();
+            _uploadTargets.Remove(destination);
+            ReleaseUploadTarget(target);
+        }
+    }
+
+    /// <summary>How many destinations hold upload staging (tests).</summary>
+    internal int OverlappedUploadTargetsForTests
+    {
+        get { lock (_overlappedUploadLock) return _uploadTargets.Count; }
+    }
+
     private void ReleaseUploadTarget(UploadTarget target)
     {
         // Both streams must be past the slots before their memory goes.

@@ -323,6 +323,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     private readonly DeviceResultRegistry _ownedResults = new();
     internal int LiveOwnedResultsForTest => _ownedResults.CountLive();
 
+    /// <summary>Has this engine's release move <paramref name="tensor"/>'s device value, whose buffer the tensor owns, to
+    /// the host.</summary>
+    internal void TrackOwnedResult<T>(Tensor<T> tensor, IDirectGpuBackend backend) => _ownedResults.Add(tensor.DataVector, backend);
+
     /// <summary>How long <see cref="Dispose"/> waits for ops on other threads to finish before it frees.</summary>
     internal static TimeSpan DisposeDrainTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
@@ -1655,6 +1659,26 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 engines.RemoveAll(r => !r.TryGetTarget(out var e) || ReferenceEquals(e, this));
             _registeredBackend = null;
         }
+    }
+
+    // Waits until the ops now running on this backend's other engines have ended (see GpuOpGate.WaitForRunningOps).
+    private bool WaitForPeerOps(TimeSpan timeout)
+    {
+        if (_directGpu?.Backend is not { } own) return true;
+        var peers = new System.Collections.Generic.List<DirectGpuTensorEngine>();
+        lock (s_engineByBackendLock)
+        {
+            if (s_enginesByBackend.TryGetValue(CrossBackendTensors.Unwrap(own), out var engines))
+                foreach (var reference in engines)
+                    if (reference.TryGetTarget(out var engine) && !ReferenceEquals(engine, this)) peers.Add(engine);
+        }
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        foreach (var peer in peers)
+        {
+            var left = timeout - clock.Elapsed;
+            if (!peer._opGate.WaitForRunningOps(left > TimeSpan.Zero ? left : TimeSpan.Zero)) return false;
+        }
+        return true;
     }
 
     /// <summary>The newest live engine that placed data on <paramref name="backend"/>, or null.</summary>
@@ -3508,7 +3532,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (!upload.OwnsBuffer) return;
         destination._ownsGpuBuffer = true;
         upload.RelinquishOwnership();
-        if (_ownsDirectGpu) _ownedResults.Add(destination.DataVector, backend);
+        _ownedResults.Add(destination.DataVector, backend);
     }
 
     /// <summary>
@@ -5461,6 +5485,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // Both t's newly allocated host array and `buffer` hold zeros at creation time, so attach ResidentHostMirror
         // without arming a redundant zero D2H download until a device kernel actually mutates `t`.
         BindResidentBuffer(t, buffer, backend, isDeviceModified: false);
+        _ownedResults.Add(t.DataVector, backend);
         return t;
     }
 
@@ -6263,7 +6288,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         dest._gpuBufferVersion = dest.GpuCacheVersion;
         dest._ownsGpuBuffer = true;
         RegisterHostDownload<T>(dest.DataVector, backend, copy);
-        if (_ownsDirectGpu) _ownedResults.Add(dest.DataVector, backend);
+        _ownedResults.Add(dest.DataVector, backend);
         return true;
     }
 
@@ -6408,8 +6433,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // #1302: say so on the tensor, or Dispose() leaves the buffer to the finalizer: a 64 MB device result behind a
         // few-hundred-byte object gives the GC no reason to run, so every call allocated a fresh buffer and none was freed.
         tensor._ownsGpuBuffer = true;
-        // A backend this engine frees when it is released: the result must reach the host first.
-        if (_ownsDirectGpu) _ownedResults.Add(vector, backend);
+        // Its device memory goes when this engine is released, so the result must reach the host first.
+        _ownedResults.Add(vector, backend);
         NoteOwnedResultAllocation(backend, outputBuffer.SizeInBytes);
         // Not released when the tape ends: a result the caller holds stays valid, as in PyTorch, and returns to the pool
         // when it is collected. The gradients backward computes but does not return are freed as soon as backward ends
@@ -7335,7 +7360,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         destination._gpuBufferVersion = destination.GpuCacheVersion;
         destination._ownsGpuBuffer = true;
         RegisterHostDownload<T>(destination.DataVector, backend, output.Buffer);
-        if (_ownsDirectGpu) _ownedResults.Add(destination.DataVector, backend);
+        _ownedResults.Add(destination.DataVector, backend);
         output.RelinquishOwnership();
     }
 
@@ -34093,11 +34118,14 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             Stage(ClearActivationCache);
 
             // Results callers still hold keep their values: each live one downloads (if its host copy is stale) and
-            // lets go of its device buffer while the backend can still do both. Only when this engine frees the
-            // backend; a shared backend keeps serving them.
+            // lets go of its device buffer while the backend can still do both. On a shared backend too: no one else
+            // frees the results this engine's models dropped, and they stayed allocated until a garbage collection
+            // finalized them. Another engine on that backend may be running an op that reads one, so there the buffers
+            // are freed only once the ops running when they were unbound have ended.
             Stage(ReleaseIndexReplayBindings);
-            if (_ownsDirectGpu) Stage(() => _ownedResults.EvacuateAll());
+            Stage(() => _ownedResults.EvacuateAll(_ownsDirectGpu ? null : () => WaitForPeerOps(drainTimeout)));
             Stage(() => { _compiledWorkspaceBroker?.Release(); _compiledWorkspaceBroker = null; });
+            Stage(ReleaseOperatorScratch);
 
             Stage(ReleaseGraphAttentionGraphs);
             Stage(ReleaseLookupIndexUploads);
@@ -34192,6 +34220,41 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (failures is { Count: 1 }) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures[0]).Throw();
         if (failures is { Count: > 1 }) throw new AggregateException("Disposing the GPU engine failed in several stages.", failures);
         return true;
+    }
+
+    // The constants and per-output scratch single operators keep for the engine's life. A buffer a captured graph still
+    // replays into is held back by that capture until the graph is destroyed (CaptureMemoryPool).
+    private void ReleaseOperatorScratch()
+    {
+        var release = new List<IGpuBuffer?>();
+        void Take<TKey, TValue>(System.Collections.Concurrent.ConcurrentDictionary<TKey, TValue> cache, Action<TValue> add)
+            where TKey : notnull
+        {
+            foreach (var key in cache.Keys)
+                if (cache.TryRemove(key, out var value)) add(value);
+        }
+        Take(_fp16WeightCache, cached => release.Add(cached.Half));
+        Take(_fp16ColScratchCache, release.Add);
+        Take(_fp16UpconvertScratch, release.Add);
+        Take(_fp16DownconvertScratch, release.Add);
+        Take(_onesBufferCache, release.Add);
+        Take(_lnStatsScratch, stats => { release.Add(stats.mean); release.Add(stats.var); });
+        Take(_gnSwishScratch, stats => { release.Add(stats.norm); release.Add(stats.mean); release.Add(stats.var); });
+        lock (_fusedCeLabelErrorLock)
+        {
+            release.Add(_fusedCeLabelError);
+            _fusedCeLabelError = null;
+        }
+        release.Add(_stableCaptureOutput);
+        _stableCaptureOutput = null;
+        _cachedEmbTableBuffer = null;   // borrowed
+#if NET5_0_OR_GREATER
+        // Weakly keyed by host array; .NET Framework cannot enumerate the table, so there an entry goes with its array.
+        foreach (var slices in _persistentSliceCache)
+            foreach (var slice in slices.Value.Values) release.Add(slice.Buffer);
+        _persistentSliceCache.Clear();
+#endif
+        foreach (var buffer in release) buffer?.Dispose();
     }
 
     // Whether this engine's backend is CUDA and the circuit breaker has found its context corrupted.

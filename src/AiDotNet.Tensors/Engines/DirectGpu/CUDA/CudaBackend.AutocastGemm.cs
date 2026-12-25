@@ -209,8 +209,8 @@ public sealed partial class CudaBackend
         long outputs = (long)p.M * p.N;
         float alphaValue = alpha, zero = 0f, one = 1f, betaValue = beta;
         IntPtr handle = _cublasHandle;
-        // EnsureSplitKBuffers gave this thread both buffers before any split-K route is run.
-        if (_threadCublas?.Value is not { SplitKPartials: { } partials, SplitKOnes: { } ones }) return false;
+        // EnsureSplitKBuffers gave this thread's scratch both buffers before any split-K route is run.
+        if (_threadCublas?.Value?.Current is not { SplitKPartials: { } partials, SplitKOnes: { } ones }) return false;
         if (CuBlasNative.cublasGemmStridedBatchedEx(handle,
                 p.TransA ? CublasOperation.Transpose : CublasOperation.None,
                 p.TransB ? CublasOperation.Transpose : CublasOperation.None,
@@ -227,16 +227,25 @@ public sealed partial class CudaBackend
             CuBlasNative.CUBLAS_GEMM_DEFAULT) == Engines.CublasStatus.Success;
     }
 
-    // The calling thread's partial and ones buffers, grown outside a capture only (a capture cannot allocate). Per
-    // thread, beside the handle's workspace and in the same stream order: threads issuing split-K GEMMs at once (one
-    // capturing, one eager, on different streams) never share partials. A buffer outgrown is retired, not freed: a
+    // The partial and ones buffers beside the workspace this thread is using (CudaBackend.CublasScratch), grown outside
+    // a capture only (a capture cannot allocate): threads issuing split-K GEMMs at once (one capturing, one eager, on
+    // different streams) never share partials. A buffer outgrown is retired, not freed: a
     // graph captured with it keeps its address and replays into it until the backend is disposed.
     private bool EnsureSplitKBuffers(in AutocastGemmProblem p, int splits)
     {
         long need = (long)splits * p.M * p.N;
         if (!IsCublasAvailable || GemmLaunchStream != IntPtr.Zero) return false;   // a fan-out slice: no workspace either
         _ = _cublasHandle;
-        if (_threadCublas?.Value is not { } tc) return false;
+        if (_threadCublas?.Value?.Current is not { } scratch) return false;
+        // Remembered for the next capture, which has to find its own buffers large enough.
+        long seen;
+        while (need > (seen = System.Threading.Interlocked.Read(ref _splitKPartialFloats)))
+            if (System.Threading.Interlocked.CompareExchange(ref _splitKPartialFloats, need, seen) == seen) break;
+        return TryGrowSplitKBuffers(scratch, need);
+    }
+
+    private bool TryGrowSplitKBuffers(CublasScratch tc, long need)
+    {
         if (tc.SplitKOnes is null)
         {
             if (IsStreamCapturing()) return false;
@@ -561,17 +570,5 @@ public sealed partial class CudaBackend
         };
         Synchronize();
         return ok;
-    }
-
-    // The thread's split-K buffers, with the cuBLAS handle they serve (the backend's Dispose).
-    private static void DisposeSplitKBuffers(ThreadCublas tc)
-    {
-        tc.SplitKPartials?.Dispose();
-        tc.SplitKPartials = null;
-        tc.SplitKOnes?.Dispose();
-        tc.SplitKOnes = null;
-        if (tc.RetiredSplitKPartials is { } retired)
-            foreach (var buffer in retired) buffer.Dispose();
-        tc.RetiredSplitKPartials = null;
     }
 }

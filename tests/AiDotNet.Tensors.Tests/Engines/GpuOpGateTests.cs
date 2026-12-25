@@ -132,4 +132,32 @@ public class GpuOpGateTests
         stop.Cancel();
         Task.WaitAll(workers);
     }
+
+    // An engine on a shared device frees a result only after the ops that could be reading it: the ops running when the
+    // wait begins, not those that start later.
+    [Fact]
+    public async Task Waiting_for_running_ops_leaves_the_gate_open_and_ignores_later_ones()
+    {
+        var gate = new GpuOpGate();
+        Assert.True(gate.WaitForRunningOps(TimeSpan.Zero));
+
+        using var entered = new ManualResetEventSlim();
+        using var finish = new ManualResetEventSlim();
+        var op = Task.Run(() =>
+        {
+            using var lease = gate.Enter();
+            entered.Set();
+            finish.Wait();
+        });
+        entered.Wait();
+        Assert.False(gate.WaitForRunningOps(TimeSpan.FromMilliseconds(50)));
+        var wait = Task.Run(() => gate.WaitForRunningOps(Long));
+        finish.Set();
+        Assert.True(await wait);
+        await op;
+        Assert.True(gate.IsOpen);
+
+        using (gate.Enter())
+            Assert.False(gate.WaitForRunningOps(Long));   // it would wait for its own op
+    }
 }
