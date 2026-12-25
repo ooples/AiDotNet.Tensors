@@ -233,14 +233,11 @@ public partial class CpuEngine
     private static Tensor<T> DequantizeGrouped<T>(IEngine e, Tensor<T> x, Tensor<T> scale, ScalingRecipe recipe, ScaleSwizzle swizzle,
         bool rightOperand, Tensor<int>? jaggedKOffsets)
     {
-        if (x.Rank == 2 && jaggedKOffsets is null) return Dequantize(e, x, scale, recipe, swizzle, rightOperand);
         if (x.Rank == 2)
         {
-            if (recipe == ScalingRecipe.TensorWise) return Dequantize(e, x, scale, recipe, swizzle, rightOperand);
+            if (jaggedKOffsets is null || recipe == ScalingRecipe.TensorWise) return Dequantize(e, x, scale, recipe, swizzle, rightOperand);
             // Row-wise per group along the jagged K: a [M, Ktot] with scale [G, M]; b [Ktot, N] with scale [G, N].
-            ReadOnlySpan<int> ends = jaggedKOffsets is null
-                ? ReadOnlySpan<int>.Empty
-                : (jaggedKOffsets.IsContiguous ? jaggedKOffsets.AsSpan() : jaggedKOffsets.ToArray());
+            ReadOnlySpan<int> ends = jaggedKOffsets.IsContiguous ? jaggedKOffsets.AsSpan() : jaggedKOffsets.ToArray();
             int rows = x._shape[0], cols = x._shape[1], per = rightOperand ? cols : rows;
             var scales = e.Reshape(scale, new[] { ends.Length, per });
             var parts = new List<Tensor<T>>(ends.Length + 1);

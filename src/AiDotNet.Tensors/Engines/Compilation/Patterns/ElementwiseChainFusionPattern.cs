@@ -153,15 +153,35 @@ internal sealed class ElementwiseChainFusionPattern : IFusionPattern
     [ThreadStatic] private static float[][]? s_inScratch3;
     [ThreadStatic] private static float[][]? s_inScratch4;
 
-    private static float[][] GetInScratch(int length)
+    // Reading an input can run its deferred initializer, which can execute another fused kernel on this thread. The scratch
+    // therefore leaves its slot while in use, so that a nested call allocates its own.
+    private static float[][] TakeScratch(ref float[][]? slot, int length)
+    {
+        var scratch = slot ?? new float[length][];
+        slot = null;
+        return scratch;
+    }
+
+    private static float[][] TakeInScratch(int length)
     {
         switch (length)
         {
-            case 1: return s_inScratch1 ??= new float[1][];
-            case 2: return s_inScratch2 ??= new float[2][];
-            case 3: return s_inScratch3 ??= new float[3][];
-            case 4: return s_inScratch4 ??= new float[4][];
+            case 1: return TakeScratch(ref s_inScratch1, 1);
+            case 2: return TakeScratch(ref s_inScratch2, 2);
+            case 3: return TakeScratch(ref s_inScratch3, 3);
+            case 4: return TakeScratch(ref s_inScratch4, 4);
             default: return new float[length][];
+        }
+    }
+
+    private static void ReturnInScratch(float[][] scratch)
+    {
+        switch (scratch.Length)
+        {
+            case 1: s_inScratch1 = scratch; break;
+            case 2: s_inScratch2 = scratch; break;
+            case 3: s_inScratch3 = scratch; break;
+            case 4: s_inScratch4 = scratch; break;
         }
     }
 
@@ -174,8 +194,8 @@ internal sealed class ElementwiseChainFusionPattern : IFusionPattern
         if (outArr is null || outOffset != 0)
             return false;
 
-        var inArrays = GetInScratch(inputs.Length);
-        var outArrays = s_outScratch ??= new float[1][];
+        var inArrays = TakeInScratch(inputs.Length);
+        var outArrays = TakeScratch(ref s_outScratch, 1);
         int populated = 0;
         try
         {
@@ -196,6 +216,8 @@ internal sealed class ElementwiseChainFusionPattern : IFusionPattern
             if (populated > 0)
                 Array.Clear(inArrays, 0, populated);
             outArrays[0] = Array.Empty<float>();
+            ReturnInScratch(inArrays);
+            s_outScratch = outArrays;
         }
         output.IncrementVersion();
         return true;
