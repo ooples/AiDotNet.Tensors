@@ -49,8 +49,10 @@ public class CudnnConvCandidateTests : IDisposable
     public void ASlotDecidedForAModelThatAllowsTF32DoesNotServeOneThatForbidsIt()
     {
         // The generated engines have a TF32 candidate too, so this needs no cuDNN.
+        Skip.IfNot(CudaBackend.IsCudaAvailable, "CUDA driver or NVRTC is unavailable.");
         using var backend = new CudaBackend();
-        Skip.IfNot(backend.IsAvailable && backend.ConvTensorCoresAvailable, "Needs a CUDA GPU with TF32 convolutions.");
+        Assert.True(backend.IsAvailable, "CUDA and NVRTC were detected, but the CUDA backend failed to initialize.");
+        Skip.IfNot(backend.ConvTensorCoresAvailable, "Needs a GPU with TF32 convolutions.");
         CudaDispatchPolicy.ConvReducedPrecisionTF32 = true;
         System.Collections.Generic.IReadOnlyList<string>[] Offered() => new[]
         {

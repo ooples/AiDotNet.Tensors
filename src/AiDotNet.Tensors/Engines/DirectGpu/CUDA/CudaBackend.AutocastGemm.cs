@@ -134,6 +134,7 @@ public sealed partial class CudaBackend
         IntPtr scratch = IntPtr.Zero, start = IntPtr.Zero, stop = IntPtr.Zero;
         (AutocastGemmRoute, int) best = lt;
         float bestMs = float.MaxValue;
+        bool allMeasured = true;   // else one model's tight budget would settle the route every later process uses
         try
         {
             CountHostTransferIfCapturing();   // a synchronous allocation
@@ -144,7 +145,11 @@ public sealed partial class CudaBackend
                 return lt;
             foreach (var candidate in candidates)
             {
-                if (candidate.Item1 == AutocastGemmRoute.SplitK && !EnsureSplitKBuffers(p, candidate.Item2)) continue;
+                if (candidate.Item1 == AutocastGemmRoute.SplitK && !EnsureSplitKBuffers(p, candidate.Item2, out bool overBudget))
+                {
+                    allMeasured &= !overBudget;
+                    continue;
+                }
                 bool Run() => candidate.Item1 switch
                 {
                     AutocastGemmRoute.Classic => RunAutocastClassic(p, a, b, scratch, 1f, 0f),
@@ -180,7 +185,7 @@ public sealed partial class CudaBackend
             if (stop != IntPtr.Zero) CudaNativeBindings.cuEventDestroy(stop);
             if (scratch != IntPtr.Zero) CudaNativeBindings.cuMemFree(scratch);
         }
-        bool stored = bestMs < float.MaxValue && Helpers.Autotune.AutotuneCache.TryStore(id, shape,
+        bool stored = allMeasured && bestMs < float.MaxValue && Helpers.Autotune.AutotuneCache.TryStore(id, shape,
             new Helpers.Autotune.KernelChoice { Variant = RouteName(best), MeasuredTimeMs = bestMs });
         // As for cuBLASLt's own choice: an unrecorded measurement could differ in the next process, so under
         // GpuDeterminism the fixed route (cuBLASLt) runs instead.
@@ -231,8 +236,12 @@ public sealed partial class CudaBackend
     // a capture only (a capture cannot allocate): threads issuing split-K GEMMs at once (one capturing, one eager, on
     // different streams) never share partials. A buffer outgrown is retired, not freed: a
     // graph captured with it keeps its address and replays into it until the backend is disposed.
-    private bool EnsureSplitKBuffers(in AutocastGemmProblem p, int splits)
+    private bool EnsureSplitKBuffers(in AutocastGemmProblem p, int splits) => EnsureSplitKBuffers(p, splits, out _);
+
+    // overBudget: false was returned because the model's budget had no room for them.
+    private bool EnsureSplitKBuffers(in AutocastGemmProblem p, int splits, out bool overBudget)
     {
+        overBudget = false;
         long need = (long)splits * p.M * p.N;
         if (!IsCublasAvailable || GemmLaunchStream != IntPtr.Zero) return false;   // a fan-out slice: no workspace either
         _ = _cublasHandle;
@@ -241,10 +250,26 @@ public sealed partial class CudaBackend
         long seen;
         while (need > (seen = System.Threading.Interlocked.Read(ref _splitKPartialFloats)))
             if (System.Threading.Interlocked.CompareExchange(ref _splitKPartialFloats, need, seen) == seen) break;
-        return TryGrowSplitKBuffers(scratch, need);
+        return TryGrowSplitKBuffers(scratch, need, out overBudget);
     }
 
-    private bool TryGrowSplitKBuffers(CublasScratch tc, long need)
+    // False also when the calling thread's model has no room for them: another route computes the same GEMM without.
+    private bool TryGrowSplitKBuffers(CublasScratch tc, long need, out bool overBudget)
+    {
+        overBudget = false;
+        try
+        {
+            using var optional = ModelGpuMemory.OptionalRequests();
+            return GrowSplitKBuffers(tc, need);
+        }
+        catch (ModelGpuMemory.OptionalMemoryRefused)
+        {
+            overBudget = true;
+            return false;
+        }
+    }
+
+    private bool GrowSplitKBuffers(CublasScratch tc, long need)
     {
         if (tc.SplitKOnes is null)
         {

@@ -135,15 +135,17 @@ public sealed class GpuTensorRegistry : IDisposable
     }
 
     /// <summary>See <see cref="ModelGpuMemory.TryReservePadding"/>.</summary>
-    internal static bool TryReservePadding(long padding)
+    internal static bool TryReservePadding(long padding, ModelGpuMemory.Charge? charge)
     {
-        if (t_reservation is not { } reservation) return true;
+        if (t_reservation is not { } reservation) return charge?.TryReservePadding(padding) != false;
         var registry = reservation.Registry;
         lock (registry._gate)
         {
             long more = reservation.Requested + padding - reservation.Bytes;
+            if (more > 0 && registry._hasLimit && !registry.Fits(more)) return false;
+            // Asked under _gate, so that no other request sees padding here that the model then refuses.
+            if (charge?.TryReservePadding(padding) == false) return false;
             if (more <= 0) return true;
-            if (registry._hasLimit && !registry.Fits(more)) return false;
             registry._reservedBytes += more;
             reservation.Bytes += more;
             return true;
@@ -226,7 +228,7 @@ public sealed class GpuTensorRegistry : IDisposable
             PruneReleased();
             IntPtr handle = buffer.Handle;
             foreach (var entry in _tensors.Values)
-                if (ReferenceEquals(entry.Buffer, buffer) || (handle != IntPtr.Zero && entry.Handle == handle))
+                if (entry.IsFor(buffer) || (handle != IntPtr.Zero && entry.Handle == handle))
                     return false;
             RegisterCore(buffer, tensor.Role, tensor);
             return true;
@@ -340,7 +342,9 @@ public sealed class GpuTensorRegistry : IDisposable
 
     private sealed class TensorEntry
     {
-        internal readonly IGpuBuffer Buffer;
+        // A tensor's buffer is not kept alive from here: it, and what its model is charged for it, go with the tensor.
+        private readonly WeakReference<IGpuBuffer> _buffer;
+        private IGpuBuffer? _rawBuffer;   // one registered without a tensor stays until its handle is disposed
         internal readonly IntPtr Handle;
         internal readonly GpuTensorRole Role;
         internal readonly long SizeInBytes;
@@ -350,27 +354,32 @@ public sealed class GpuTensorRegistry : IDisposable
 
         internal TensorEntry(IGpuBuffer buffer, GpuTensorRole role, long size, bool contextOwned)
         {
-            Buffer = buffer;
+            _buffer = new WeakReference<IGpuBuffer>(buffer);
+            _rawBuffer = buffer;
             Handle = buffer.Handle;
             Role = role;
             SizeInBytes = size;
             ContextOwned = contextOwned;
         }
 
+        internal bool IsFor(IGpuBuffer buffer) => _buffer.TryGetTarget(out var own) && ReferenceEquals(own, buffer);
+
         internal void Observe<T>(Tensor<T> tensor)
         {
-            if (tensor._storage.OwnsGpuBuffer(Buffer))
+            bool owned = tensor._storage.OwnsGpuBuffer(_rawBuffer!);
+            _rawBuffer = null;
+            if (owned)
             {
                 // The tensor may die before a reshape or another view. Check the shared storage,
                 // without retaining it or calling a disposed native buffer.
                 var owner = new WeakReference<TensorStorage<T>>(tensor._storage);
-                _released = () => !owner.TryGetTarget(out var storage) || !storage.OwnsGpuBuffer(Buffer);
+                _released = () => !owner.TryGetTarget(out var storage) || !_buffer.TryGetTarget(out var own) || !storage.OwnsGpuBuffer(own);
             }
             else
             {
                 var view = new WeakReference<Tensor<T>>(tensor);
                 _released = () => !view.TryGetTarget(out var current) || current.IsDisposed
-                    || !ReferenceEquals(current._gpuBuffer, Buffer);
+                    || current._gpuBuffer is not { } bound || !IsFor(bound);
             }
         }
     }

@@ -907,7 +907,9 @@ public sealed class MetalGpuBuffer : IGpuBuffer, IModelGpuBuffer, IPoolableGpuBu
         }
         else
         {
-            PendingFrees.Enqueue(() => { Release(buffer); EndUse(); });
+            // The use ends here, not in the queue: a model at its budget is refused before anything drains that.
+            PendingFrees.Enqueue(() => Release(buffer));
+            EndUse();
         }
     }
 

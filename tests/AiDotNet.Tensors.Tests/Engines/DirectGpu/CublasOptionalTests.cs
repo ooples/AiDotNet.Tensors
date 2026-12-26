@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.DirectGpu;
 using AiDotNet.Tensors.Engines.DirectGpu.CUDA;
+using AiDotNet.Tensors.Engines.Gpu;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -169,12 +170,7 @@ public sealed class CublasOptionalTests
         backend.BeforeCublasScratchAllocationForTests = allocation =>
         {
             if (allocation != refusedAllocation) return;
-            int free = 1;
-            while (memory.CanFit(2L * free * sizeof(float))) free *= 2;
-            var taken = new System.Collections.Generic.List<IGpuBuffer>();
-            for (; free > 0; free /= 2)
-                if (memory.CanFit((long)free * sizeof(float))) taken.Add(backend.AllocateBuffer(free));
-            other = new BufferGroup(taken);
+            other = TakeTheRest(backend, memory);
         };
         using (gate.Enter(backend))
         {
@@ -193,6 +189,60 @@ public sealed class CublasOptionalTests
         Assert.Equal(0, backend.CublasScratchCountsForTests.Total);
         other!.Dispose();
         Assert.Equal(0L, memory.AllocatedBytes + memory.ReservedBytes);
+    }
+
+    private static BufferGroup TakeTheRest(CudaBackend backend, ModelGpuMemory memory)
+    {
+        int free = 1;
+        while (memory.CanFit(2L * free * sizeof(float))) free *= 2;
+        var taken = new System.Collections.Generic.List<IGpuBuffer>();
+        for (; free > 0; free /= 2)
+            if (memory.CanFit((long)free * sizeof(float))) taken.Add(backend.AllocateBuffer(free));
+        return new BufferGroup(taken);
+    }
+
+    // The split-K route is one of several that compute the same product, and only it needs buffers of its own.
+    [SkippableFact]
+    public void AnAutocastGemmTakesAnotherRouteWhenTheSplitKBuffersDoNotFitTheBudget()
+    {
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable && backend.IsCublasAvailable, "Needs CUDA with cuBLAS.");
+        const int budget = 24 * 1024 * 1024, n = 64, k = 8192, splitK = 2, classic = 1;
+        var memory = ModelGpuMemory.Create(backend, (double)budget / backend.GlobalMemoryBytes)!;
+        var gate = new GpuOpGate { ModelMemory = memory };
+        using (gate.Enter(backend))
+        {
+            Assert.True(backend.CublasBindingForTests.HasScratch);
+            using var a = backend.AllocateBuffer(Enumerable.Repeat(1f, n * k).ToArray());
+            using var b = backend.AllocateBuffer(Enumerable.Repeat(0.5f, n * k).ToArray());
+            using var c = backend.AllocateBuffer(new float[n * n]);
+            bool Run(int route) => backend.RunAutocastGemmRouteForTest(route, 8, false, false, n, n, k, a, n, b, k, c, n,
+                1f, 0f, PrecisionMode.Float16);
+            using (TakeTheRest(backend, memory))
+            {
+                Assert.False(Run(splitK));
+                Assert.True(Run(classic));
+                Assert.All(backend.DownloadBuffer(c), value => Assert.Equal(k * 0.5f, value));
+            }
+            Assert.True(Run(splitK));   // there is room again
+            Assert.All(backend.DownloadBuffer(c), value => Assert.Equal(k * 0.5f, value));
+        }   // a refusal noted inside the op would be thrown here
+    }
+
+    // A device that refused a workspace is not asked again for a while; that must not hide that this model has no room.
+    [SkippableFact]
+    public void ATightModelBudgetIsSeenDuringThePauseAfterTheDeviceRefusedAWorkspace()
+    {
+        using (var probe = new CudaBackend()) Skip.IfNot(probe.IsAvailable && probe.IsCublasAvailable, "Needs CUDA with cuBLAS.");
+        using var backend = new CudaBackend { FailCublasScratchForTests = true };
+        using (new GpuOpGate().Enter(backend)) Assert.False(backend.CublasBindingForTests.HasScratch);
+        Assert.Equal(1, backend.CublasScratchAttemptsForTests);   // the pause began
+
+        var tight = new GpuOpGate { ModelMemory = ModelGpuMemory.Create(backend, 1024.0 * 1024 / backend.GlobalMemoryBytes)! };
+        using (tight.Enter(backend)) Assert.True(backend.WorksWithoutScratchForBudget());
+        var roomy = new GpuOpGate { ModelMemory = ModelGpuMemory.Create(backend, 1)! };
+        using (roomy.Enter(backend)) Assert.False(backend.WorksWithoutScratchForBudget());
+        Assert.Equal(1, backend.CublasScratchAttemptsForTests);
     }
 
     private sealed class BufferGroup(System.Collections.Generic.List<IGpuBuffer> buffers) : IGpuBuffer

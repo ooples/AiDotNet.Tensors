@@ -157,7 +157,7 @@ public sealed partial class CudaBackend
 
     /// <summary>Whether the calling thread's next eager cuBLAS call would work without scratch because its model's budget has
     /// no room for it: cuBLAS would then allocate a workspace of its own, which no budget counts. Takes the scratch.</summary>
-    private bool WorksWithoutScratchForBudget()
+    internal bool WorksWithoutScratchForBudget()
     {
         if (ModelGpuMemory.For(this) is null || IsStreamCapturing()) return false;
         _ = _cublasHandle;
@@ -235,9 +235,6 @@ public sealed partial class CudaBackend
     {
         overBudget = false;
         if (!AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CublasWorkspace || IsStreamCapturing()) return null;
-        // The device refused one a moment ago: cuBLAS's own allocator serves meanwhile. Asking again at every GEMM would
-        // run the allocator's out-of-memory recovery each time.
-        if (System.Diagnostics.Stopwatch.GetTimestamp() < Interlocked.Read(ref _cublasScratchRetryAt)) return null;
         // Optional memory: a model whose budget has no room for it works without, rather than having its op (or the
         // capture it is preparing) refused.
         if (!ModelHasRoomForCublasScratch())
@@ -245,6 +242,9 @@ public sealed partial class CudaBackend
             overBudget = true;
             return null;
         }
+        // The device refused one a moment ago: cuBLAS's own allocator serves meanwhile. Asking again at every GEMM would
+        // run the allocator's out-of-memory recovery each time.
+        if (System.Diagnostics.Stopwatch.GetTimestamp() < Interlocked.Read(ref _cublasScratchRetryAt)) return null;
         // cuBLAS keeps the address: never a loan of idle step memory.
         using var noLoans = NoIdleLoans();
         IGpuBuffer? workspace = null;
@@ -292,16 +292,8 @@ public sealed partial class CudaBackend
     {
         _captureCublasScratch ??= TryCreateCublasScratch(out _);
         long splitK = Interlocked.Read(ref _splitKPartialFloats);
-        if (_captureCublasScratch is not { } scratch || splitK <= 0) return;
-        try
-        {
-            using var optional = ModelGpuMemory.OptionalRequests();
-            TryGrowSplitKBuffers(scratch, splitK);
-        }
-        catch (ModelGpuMemory.OptionalMemoryRefused)
-        {
-            // The captured autocast GEMMs that need them take another route.
-        }
+        // Where they do not fit the model's budget, the captured autocast GEMMs that need them take another route.
+        if (_captureCublasScratch is { } scratch && splitK > 0) TryGrowSplitKBuffers(scratch, splitK, out _);
     }
 
     // After the handles that use them were destroyed.

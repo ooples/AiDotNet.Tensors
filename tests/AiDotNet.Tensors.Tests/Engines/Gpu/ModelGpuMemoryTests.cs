@@ -231,6 +231,39 @@ public sealed class ModelGpuMemoryTests
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     private static void AbandonTensor(GpuExecutionContext context) => context.Empty<float>(new[] { 4 });
 
+    // The context's registry must not keep the memory of a tensor nothing references.
+    [Fact]
+    public void AnAbandonedContextTensorIsCollectedBeforeARawRequestOfItsModelIsRefused()
+    {
+        var backend = new LeaseBackend();
+        using var device = new DirectGpuEngine(backend);
+        using var engine = DirectGpuTensorEngine.CreateForModel(device, Options(.5));
+        using var entered = AiDotNetEngine.UseInCurrentContext(engine);
+        using var context = engine.BeginGpuContext()!;
+        AbandonTensor(context);
+        using (var raw = backend.AllocateBuffer(4)) Assert.Equal(16L, backend.Account.AllocatedBytes);
+
+        using var kept = context.Empty<float>(new[] { 4 });
+        Assert.Throws<OutOfMemoryException>(() => backend.AllocateBuffer(1));   // still referenced
+        Assert.Equal(16L, context.GetMemoryStats().TotalAllocatedBytes);
+    }
+
+    [Fact]
+    public void PaddingTheModelRefusesIsNotReservedInTheContextEither()
+    {
+        using var backend = new LeaseBackend();
+        var registry = new GpuTensorRegistry(backend, Options(1));   // 32 bytes, as the model's
+        var memory = ModelGpuMemory.Create(backend, 1)!;
+        using var other = memory.Allocate(4, backend.Account, static account => new LeaseBuffer(account, 1));
+        var reservation = registry.Reserve(20);
+        using (memory.Begin(20))
+        {
+            Assert.False(ModelGpuMemory.TryReservePadding(12));
+            Task.Run(() => registry.CancelReservation(registry.Reserve(8))).GetAwaiter().GetResult();   // fits both
+        }
+        registry.CancelReservation(reservation);
+    }
+
     [Fact]
     public void PaddingStaysReservedWhileAnotherRequestOfTheModelAsksForTheSameRoom()
     {

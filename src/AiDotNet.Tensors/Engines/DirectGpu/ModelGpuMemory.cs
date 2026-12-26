@@ -59,7 +59,7 @@ internal sealed class ModelGpuMemory
     /// checking would let another request take the room before the block is charged, and refuse a request that fits.
     /// </summary>
     internal static bool TryReservePadding(long padding)
-        => padding <= 0 || (Gpu.GpuTensorRegistry.TryReservePadding(padding) && t_charge?.TryReservePadding(padding) != false);
+        => padding <= 0 || Gpu.GpuTensorRegistry.TryReservePadding(padding, t_charge);
 
     /// <summary>Until disposed, a request of this thread its model cannot hold throws <see cref="OptionalMemoryRefused"/>
     /// for the caller to do without, instead of failing the op.</summary>
