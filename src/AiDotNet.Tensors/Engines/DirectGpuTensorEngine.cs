@@ -620,7 +620,9 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
     {
         lock (_persistentBufferLock)
         {
-            int at = _retiredWeightBuffers.FindIndex(retired => ReferenceEquals(retired.Buffer, buffer));
+            // A plain loop: every optimizer step commits every parameter, and a lambda here allocated each time.
+            int at = _retiredWeightBuffers.Count - 1;
+            while (at >= 0 && !ReferenceEquals(_retiredWeightBuffers[at].Buffer, buffer)) at--;
             if (at < 0) return;
             var role = _retiredWeightBuffers[at].Role;
             _retiredWeightBuffers.RemoveAt(at);
@@ -5461,7 +5463,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 }
                 else
                 {
-                    flatBuffer = _retiredWeightBuffers.FindLast(retired => ReferenceEquals(retired.Key, flat))?.Buffer;
+                    for (int i = _retiredWeightBuffers.Count - 1; i >= 0 && flatBuffer is null; i--)
+                        if (ReferenceEquals(_retiredWeightBuffers[i].Key, flat)) flatBuffer = _retiredWeightBuffers[i].Buffer;
                 }
             }
             if (flatBuffer is null) return;
