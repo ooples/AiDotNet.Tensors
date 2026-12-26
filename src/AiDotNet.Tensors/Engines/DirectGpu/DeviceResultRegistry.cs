@@ -196,7 +196,11 @@ internal sealed class DeviceResultRegistry
         if (unbound.Count == 0) return moved;
         foreach (var (_, owner, buffer) in unbound) BufferBorrowers.MoveToHost(buffer, lender, RetirementOn(owner));
         foreach (var retirement in retirements.Values) retirement.BeginWait();
-        if (mayFree is not null && !mayFree()) return moved;
+        if (mayFree is not null && !mayFree())
+        {
+            foreach (var retirement in retirements.Values) retirement.Abandon();
+            return moved;
+        }
         foreach (var retirement in retirements.Values) retirement.End();
         foreach (var (storage, backend, buffer) in unbound)
         {

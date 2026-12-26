@@ -50,8 +50,11 @@ internal sealed class BufferRetirement
     /// buffers; one that begins earlier holds its lease before the wait counts the leases.</summary>
     internal void BeginWait() => Volatile.Write(ref _waitNumber, NextWait());
 
-    /// <summary>Forgets the buffers. Not called when the wait timed out: the ops still running may ask again, and nothing
-    /// is freed then.</summary>
+    /// <summary>Called instead of <see cref="End"/> when the wait timed out: the ops still running may ask again, and nothing
+    /// is freed. Each buffer is then kept by its own holder only, not by all of them through this release.</summary>
+    internal void Abandon() => _holders.Clear();
+
+    /// <summary>Forgets the buffers.</summary>
     internal void End()
     {
         foreach (var holder in _holders.Where(holder => s_retired.TryGetValue(holder, out var retired) && ReferenceEquals(retired.By, this)))

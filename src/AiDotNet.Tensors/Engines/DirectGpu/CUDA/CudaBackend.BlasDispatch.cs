@@ -153,7 +153,7 @@ public sealed partial class CudaBackend : IGemmAutocastBackend
     private void BlasSgemm(CublasOperation opA, CublasOperation opB, int m, int n, int k, ref float alpha,
         IntPtr a, int lda, IntPtr b, int ldb, ref float beta, IntPtr c, int ldc, string what)
     {
-        if (UsesCublas)
+        if (UsesCublas && (GemmAutocastState != 0 || !WorksWithoutScratchForBudget()))
         {
             if (GemmAutocastState is int state and not 0)
             {
@@ -180,6 +180,7 @@ public sealed partial class CudaBackend : IGemmAutocastBackend
                 CuBlasNative.cublasSgemm(_cublasHandle, opA, opB, m, n, k, ref alpha, a, lda, b, ldb, ref beta, c, ldc), what);
             return;
         }
+        Volatile.Write(ref _lastGemmDispatchPath, (int)CudaGemmDispatchPath.GeneratedFallback);
         FallbackGemm(PtxGemmPrecision.Fp32, opA, opB, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, 1, 0, 0, 0, GemmLaunchStream);
     }
 
@@ -188,7 +189,7 @@ public sealed partial class CudaBackend : IGemmAutocastBackend
         IntPtr a, int lda, long strideA, IntPtr b, int ldb, long strideB, ref float beta, IntPtr c, int ldc, long strideC,
         int batch, string what)
     {
-        if (UsesCublas)
+        if (UsesCublas && (GemmAutocastState != 0 || !WorksWithoutScratchForBudget()))
         {
             if (GemmAutocastState is int state and not 0)
             {

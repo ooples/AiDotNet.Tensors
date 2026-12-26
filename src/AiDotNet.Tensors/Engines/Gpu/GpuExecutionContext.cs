@@ -229,14 +229,14 @@ public sealed class GpuExecutionContext : IDisposable
         if (engineOp is { Held: false }) throw new ObjectDisposedException(nameof(DirectGpuTensorEngine));
         // All four context allocation methods request float storage, independent of the host type.
         long requested = (long)size * sizeof(float);
-        Registry.Reserve(requested);
+        var reservation = Registry.Reserve(requested);
         try
         {
             if (zero) data = new float[size];
             buffer = data is null ? _backend.AllocateBuffer(size) : _backend.AllocateBuffer(data);
             tensor = Tensor<T>.FromGpuBuffer(_backend, buffer, shape, role);
             ThrowIfDisposed();
-            Registry.TrackAllocation(tensor, buffer, role, requested);
+            Registry.TrackAllocation(tensor, buffer, role, reservation);
             return tensor;
         }
         catch
@@ -247,7 +247,7 @@ public sealed class GpuExecutionContext : IDisposable
                 if (tensor is null) buffer?.Dispose();
                 else tensor.Dispose();
             }
-            finally { Registry.CancelReservation(requested); }
+            finally { Registry.CancelReservation(reservation); }
             throw;
         }
     }

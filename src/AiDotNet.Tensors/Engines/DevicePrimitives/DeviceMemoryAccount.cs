@@ -440,6 +440,23 @@ internal sealed class DeviceMemoryAccount
 }
 
 /// <summary>
+/// Who still uses a native allocation that outlives its owner's release: the owner, and whoever retains it natively (a
+/// view, a queued device copy). The memory is charged until the last of them ends.
+/// </summary>
+internal sealed class DeviceMemoryUses
+{
+    private int _count = 1;   // the owner
+
+    /// <summary>Whether anyone besides one user (the owner, while it is alive) still uses the memory.</summary>
+    internal bool Shared => Volatile.Read(ref _count) > 1;
+
+    internal void Begin() => Interlocked.Increment(ref _count);
+
+    /// <summary>Ends one use; true for the last, after which the memory is free.</summary>
+    internal bool End() => Interlocked.Decrement(ref _count) == 0;
+}
+
+/// <summary>
 /// The size of one owning device buffer and what the account has counted for it. Embedded as a field in each
 /// backend's buffer type; every transition is idempotent, so a double dispose or a finalizer after a dispose
 /// counts once.

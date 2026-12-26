@@ -13,6 +13,47 @@ namespace AiDotNet.Tensors.Tests.Engines.Gpu;
 
 public class GpuTensorRegistryTests
 {
+    [Theory]
+    [InlineData(32, 32)]   // the pool's larger block fits, and is what the context is charged
+    [InlineData(24, 20)]   // it does not: the request itself still succeeds
+    public void ContextIsChargedTheBlockTheBackendAllocates(long budget, long charged)
+    {
+        var backend = new RoundingBackend(budget);
+        using var context = GpuExecutionContext.Begin(backend, new GpuExecutionOptions { MaxMemoryUsage = 1 });
+        using var tensor = context.Empty<float>(new[] { 5 });
+        Assert.Equal(charged, context.GetMemoryStats().TotalAllocatedBytes);
+        int left = (int)(budget - charged) / sizeof(float);
+        Assert.Throws<OutOfMemoryException>(() => context.Empty<float>(new[] { left + 1 }));
+        if (left == 0) return;
+        using var rest = context.Empty<float>(new[] { left });
+        Assert.Equal(budget, context.GetMemoryStats().TotalAllocatedBytes);
+    }
+
+    // Allocates blocks of 8 elements, as a pooled backend rounds up to its bucket, where the padding is granted.
+    private sealed class RoundingBackend : DelegatingGpuBackend
+    {
+        internal RoundingBackend(long capacity)
+            : base(MockDirectGpuBackend.Create(new MockBackendState { GlobalMemoryBytes = capacity })) { }
+
+        public override IGpuBuffer AllocateBuffer(int size)
+        {
+            int block = (size + 7) / 8 * 8;
+            return new Block(size, ModelGpuMemory.TryReservePadding((long)(block - size) * sizeof(float)) ? block : size);
+        }
+
+        private sealed class Block(int size, int capacity) : IGpuBuffer, IPoolableGpuBuffer
+        {
+            public int Size { get; } = size;
+            public int Capacity { get; } = capacity;
+            public long SizeInBytes => (long)Size * sizeof(float);
+            public IntPtr Handle => (IntPtr)1;
+            public GpuElementType ElementType => GpuElementType.Float32;
+            public void MarkRented(int rented) { }
+            public void Release() { }
+            public void Dispose() { }
+        }
+    }
+
     [Fact]
     public void CapacityIsReservedBeforeAllocationAndReusedOnlyAfterTheLastView()
     {

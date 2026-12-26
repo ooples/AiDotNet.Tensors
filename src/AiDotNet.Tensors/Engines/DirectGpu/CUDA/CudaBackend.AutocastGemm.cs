@@ -260,8 +260,9 @@ public sealed partial class CudaBackend
             long size = 1;
             while (size < need) size <<= 1;
             size = Math.Min(size, Math.Max(need, SplitKMaxPartialFloats));
+            var grown = AllocateBuffer(checked((int)size));   // may be refused: the old one then stays in use
             if (tc.SplitKPartials is not null) (tc.RetiredSplitKPartials ??= new List<IGpuBuffer>()).Add(tc.SplitKPartials);
-            tc.SplitKPartials = AllocateBuffer(checked((int)size));
+            tc.SplitKPartials = grown;
         }
         return true;
     }

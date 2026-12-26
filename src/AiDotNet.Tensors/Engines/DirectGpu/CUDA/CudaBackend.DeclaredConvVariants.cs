@@ -207,14 +207,14 @@ public sealed partial class CudaBackend
         };
     }
 
-    private readonly TunedKernelSlot<CudaConvVariantArgs>?[] _convVariantSlots = new TunedKernelSlot<CudaConvVariantArgs>?[6];
 
     internal TunedKernelSlot<CudaConvVariantArgs> ConvVariantSlot(DeclaredConvVariant variant)
     {
-        if (_convVariantSlots[(int)variant] is { } s) return s;
+        var slots = ConvSlots;
+        if (slots.ConvVariantSlots[(int)variant] is { } s) return s;
         lock (_tunedSlotsLock)
         {
-            if (_convVariantSlots[(int)variant] is null)
+            if (slots.ConvVariantSlots[(int)variant] is null)
             {
                 string name = VariantName(variant);
                 var candidates = new List<ITunedKernelCandidate<CudaConvVariantArgs>>
@@ -234,14 +234,14 @@ public sealed partial class CudaBackend
                             else AddVariantBias(a);
                         }));
                 }
-                _convVariantSlots[(int)variant] = new TunedKernelSlot<CudaConvVariantArgs>(VariantOp(variant),
+                slots.ConvVariantSlots[(int)variant] = new TunedKernelSlot<CudaConvVariantArgs>(VariantOp(variant),
                     TunedDeviceKey,
                     new CudaTunedKernelHarness<CudaConvVariantArgs>(this, ConvolutionTolerance,
                         a => new[] { (a.Output, a.OutputCount) },
                         a => a.Output.Handle == a.A.Handle || a.Output.Handle == a.B.Handle),
                     () => GpuDeterminism.IsActive, candidates.ToArray());
             }
-            return Created(_convVariantSlots[(int)variant] ?? throw new InvalidOperationException("Slot not created."));
+            return Created(slots.ConvVariantSlots[(int)variant] ?? throw new InvalidOperationException("Slot not created."));
         }
     }
 

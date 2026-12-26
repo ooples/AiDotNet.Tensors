@@ -151,6 +151,59 @@ public sealed class CublasOptionalTests
         }
     }
 
+    // Room for the workspace when the GEMM asks, and none when it is allocated: another op of the model took it meanwhile.
+    [SkippableTheory]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(0, true)]
+    [InlineData(1, true)]
+    public void AWorkspaceRefusedAfterTheBudgetCheck_LeavesTheOpWithoutOne(int refusedAllocation, bool capture)
+    {
+        // Asked of another backend: asking makes a handle and its workspace, which this one must not have yet.
+        using (var probe = new CudaBackend()) Skip.IfNot(probe.IsAvailable && probe.IsCublasAvailable, "Needs CUDA with cuBLAS.");
+        using var backend = new CudaBackend();
+        const int budget = 24 * 1024 * 1024, n = 160;
+        var memory = ModelGpuMemory.Create(backend, (double)budget / backend.GlobalMemoryBytes)!;
+        var gate = new GpuOpGate { ModelMemory = memory };
+        IGpuBuffer? other = null;
+        backend.BeforeCublasScratchAllocationForTests = allocation =>
+        {
+            if (allocation != refusedAllocation) return;
+            int free = 1;
+            while (memory.CanFit(2L * free * sizeof(float))) free *= 2;
+            var taken = new System.Collections.Generic.List<IGpuBuffer>();
+            for (; free > 0; free /= 2)
+                if (memory.CanFit((long)free * sizeof(float))) taken.Add(backend.AllocateBuffer(free));
+            other = new BufferGroup(taken);
+        };
+        using (gate.Enter(backend))
+        {
+            if (capture) CudaBackend.PrepareForExternalCapture(backend);
+            else
+            {
+                using var a = backend.AllocateBuffer(Enumerable.Repeat(1f, n * n).ToArray());
+                using var b = backend.AllocateBuffer(Enumerable.Repeat(2f, n * n).ToArray());
+                using var c = backend.AllocateBuffer(Enumerable.Repeat(3f, n * n).ToArray());
+                backend.Gemm(a, b, c, n, n, n, alpha: 0.5f, beta: 2f);
+                Assert.All(backend.DownloadBuffer(c), value => Assert.Equal(n + 6f, value));
+                Assert.Equal(CudaGemmDispatchPath.GeneratedFallback, backend.LastGemmDispatchPath);
+            }
+        }   // a refusal noted inside the op would be thrown here
+        Assert.NotNull(other);
+        Assert.Equal(0, backend.CublasScratchCountsForTests.Total);
+        other!.Dispose();
+        Assert.Equal(0L, memory.AllocatedBytes + memory.ReservedBytes);
+    }
+
+    private sealed class BufferGroup(System.Collections.Generic.List<IGpuBuffer> buffers) : IGpuBuffer
+    {
+        public int Size => buffers.Count;
+        public long SizeInBytes => buffers.Sum(buffer => buffer.SizeInBytes);
+        public IntPtr Handle => IntPtr.Zero;
+        public GpuElementType ElementType => GpuElementType.Float32;
+        public void Dispose() => buffers.ForEach(buffer => buffer.Dispose());
+    }
+
     [SkippableFact]
     public void PreparingACaptureDoesNotRefuseAModelWithoutRoomForAWorkspace()
     {
@@ -164,7 +217,8 @@ public sealed class CublasOptionalTests
         Assert.Equal(0, backend.CublasScratchCountsForTests.Total);
         Assert.Equal(0L, memory.AllocatedBytes + memory.ReservedBytes);
 
-        // Another model is not kept from having one.
+        // Another model is not kept from having one. Asked only now: it creates a handle, which the budget above must see.
+        Skip.IfNot(backend.IsCublasAvailable, "Needs cuBLAS.");
         using (new GpuOpGate().Enter(backend)) CudaBackend.PrepareForExternalCapture(backend);
         Assert.True(backend.CublasScratchCountsForTests.Total > 0);
     }

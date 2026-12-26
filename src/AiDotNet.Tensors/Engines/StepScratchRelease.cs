@@ -48,6 +48,7 @@ internal static class StepScratchRelease
         retirement?.BeginWait();
         bool idle = engine is null || engine.WaitForDeviceOps(wait);
         if (idle) retirement?.End();
+        else retirement?.Abandon();
 
         using var __gpuOp = engine?.EnterGpuOp() ?? default;
         bool mayFreeAny = idle && DeviceIsSafe(__gpuOp);

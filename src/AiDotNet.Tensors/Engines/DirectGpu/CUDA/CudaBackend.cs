@@ -259,6 +259,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         public ThreadCublas? NextBorrower;
         public bool Capturing;
         public bool WorkspaceRefused;
+        public bool OverBudget;   // it has no scratch because its model's budget had no room
         // An external capture on the main stream may have baked Scratch into its graph: this thread keeps it for good.
         public bool KeepsScratch;
         public CublasScratch? Current => Capturing ? CaptureScratch : Scratch;
@@ -581,11 +582,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         }
 
         int rounded = _bufferPool.RoundUpToBucketCapacity(requestedSize);
-        if (rounded <= requestedSize ||
-            !ModelGpuMemory.CanPadRequest((long)(rounded - requestedSize) * elementSizeBytes))
-        {
-            return requestedSize;
-        }
+        if (rounded <= requestedSize) return requestedSize;
 
         long roundedBytes = (long)rounded * elementSizeBytes;
         if (roundedBytes <= 0 || roundedBytes > MaxBufferAllocBytes)
@@ -601,7 +598,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             return requestedSize;
         }
 
-        return rounded;
+        // Last, since it reserves the padding.
+        return ModelGpuMemory.TryReservePadding((long)(rounded - requestedSize) * elementSizeBytes) ? rounded : requestedSize;
     }
     // Event-based deferred buffer free (#555 / #226). A buffer evicted mid-step may still
     // be referenced by an in-flight async kernel; returning it to the pool (for reuse OR a

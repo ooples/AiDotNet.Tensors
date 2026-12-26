@@ -232,6 +232,60 @@ public sealed class ModelGpuMemoryTests
     private static void AbandonTensor(GpuExecutionContext context) => context.Empty<float>(new[] { 4 });
 
     [Fact]
+    public void PaddingStaysReservedWhileAnotherRequestOfTheModelAsksForTheSameRoom()
+    {
+        using var backend = new LeaseBackend();
+        var memory = ModelGpuMemory.Create(backend, 1)!;   // 32 bytes
+        bool otherAdmitted = true;
+        using var padded = memory.Allocate(20, backend.Account, account =>
+        {
+            Assert.True(ModelGpuMemory.TryReservePadding(12));
+            Assert.True(ModelGpuMemory.TryReservePadding(4));     // within what is reserved already
+            Assert.False(ModelGpuMemory.TryReservePadding(16));   // and no more than there is
+            // Another thread's request, between the choice of the larger block and its charge.
+            otherAdmitted = Task.Run(() => memory.CanFit(4)).GetAwaiter().GetResult();
+            return new LeaseBuffer(account, 8);
+        });
+        Assert.False(otherAdmitted);
+        Assert.Equal((32L, 0L), (memory.AllocatedBytes, memory.ReservedBytes));
+        padded.Dispose();
+
+        // Padding that was not used after all goes back with the request.
+        using var exact = memory.Allocate(20, backend.Account, static account =>
+        {
+            Assert.True(ModelGpuMemory.TryReservePadding(12));
+            return new LeaseBuffer(account, 5);
+        });
+        Assert.Equal((20L, 0L), (memory.AllocatedBytes, memory.ReservedBytes));
+        Assert.Throws<InvalidOperationException>(() => memory.Allocate<int, LeaseBuffer>(4, 0, static _ =>
+        {
+            Assert.True(ModelGpuMemory.TryReservePadding(4));
+            throw new InvalidOperationException("The driver failed.");
+        }));
+        Assert.Equal((20L, 0L), (memory.AllocatedBytes, memory.ReservedBytes));
+    }
+
+    [Fact]
+    public void MemoryRetainedByAViewStaysChargedUntilTheViewEnds()
+    {
+        using var backend = new LeaseBackend();
+        var memory = ModelGpuMemory.Create(backend, 1)!;
+        var owner = memory.Allocate(16, backend.Account, static account => new LeaseBuffer(account, 4));
+        var uses = new DeviceMemoryUses();
+        void End() { if (uses.End()) owner.Dispose(); }
+
+        uses.Begin();   // a view
+        uses.Begin();   // a queued device read
+        End();          // the owner is released
+        Assert.True(uses.Shared);
+        End();
+        Assert.Equal(16L, memory.AllocatedBytes);
+        End();
+        Assert.Equal(0L, memory.AllocatedBytes);
+        Assert.Equal(0L, backend.Account.ReservedBytes);
+    }
+
+    [Fact]
     public void UnknownCapacityDoesNotInventALimitAndStillHonorsZero()
     {
         using var backend = MockDirectGpuBackend.Create(new MockBackendState { GlobalMemoryBytes = 0 });

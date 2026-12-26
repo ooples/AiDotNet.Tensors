@@ -27,6 +27,8 @@ internal sealed class ModelGpuMemory
     // A typed request, diagnostics or a pool may delegate to another allocation entry point.
     // Charge the outer request once, at the actual owning buffer returned to its caller.
     [ThreadStatic] private static ModelGpuMemory? t_issuing;
+    [ThreadStatic] private static Charge? t_charge;
+    [ThreadStatic] private static bool t_optional;
 
     private ModelGpuMemory(IDirectGpuBackend backend, long budget)
     {
@@ -51,12 +53,34 @@ internal sealed class ModelGpuMemory
         lock (_gate) return bytes <= _budget - _allocated - _reserved;
     }
 
-    // The logical request is already reserved. Avoid optional padding the model cannot afford
-    // while retaining the atomic check of the returned lease in case another request raced us.
-    internal static bool CanPadRequest(long padding)
+    /// <summary>
+    /// Reserves <paramref name="padding"/> bytes beside the request this thread is issuing, for a block larger than it
+    /// asked for; false when its model or GPU context has no room, and the caller then allocates the exact size. Only
+    /// checking would let another request take the room before the block is charged, and refuse a request that fits.
+    /// </summary>
+    internal static bool TryReservePadding(long padding)
+        => padding <= 0 || (Gpu.GpuTensorRegistry.TryReservePadding(padding) && t_charge?.TryReservePadding(padding) != false);
+
+    /// <summary>Until disposed, a request of this thread its model cannot hold throws <see cref="OptionalMemoryRefused"/>
+    /// for the caller to do without, instead of failing the op.</summary>
+    internal static OptionalScope OptionalRequests()
     {
-        if (padding <= 0 || t_issuing is not { } owner) return true;
-        return owner.CanFit(padding);
+        var scope = new OptionalScope(t_optional);
+        t_optional = true;
+        return scope;
+    }
+
+    internal readonly struct OptionalScope : IDisposable
+    {
+        private readonly bool _previous;
+        internal OptionalScope(bool previous) => _previous = previous;
+        public void Dispose() => t_optional = _previous;
+    }
+
+    /// <summary>A model's budget has no room for memory its op can do without (<see cref="OptionalRequests"/>).</summary>
+    internal sealed class OptionalMemoryRefused : InvalidOperationException
+    {
+        internal OptionalMemoryRefused(string message) : base(message) { }
     }
 
     internal static ModelGpuMemory? For(IDirectGpuBackend backend)
@@ -82,6 +106,7 @@ internal sealed class ModelGpuMemory
     // finalizers take it to return their charges.
     private void ReclaimIfShort(long bytes)
     {
+        if (t_optional) return;
         lock (_gate)
         {
             if (bytes <= _budget - _allocated - _reserved || _allocated == 0 || bytes > _budget) return;
@@ -93,9 +118,10 @@ internal sealed class ModelGpuMemory
     {
         long available = _budget - _allocated - reserved;
         if (requested <= available) return;
-        var refusal = new OutOfMemoryException(
-            $"GPU model memory budget exceeded: allocated={_allocated} bytes, requested={requested} bytes, " +
-            $"available={available} bytes, budget={_budget} bytes, reserved={reserved} bytes.");
+        string message = $"GPU model memory budget exceeded: allocated={_allocated} bytes, requested={requested} bytes, " +
+            $"available={available} bytes, budget={_budget} bytes, reserved={reserved} bytes.";
+        if (t_optional) throw new OptionalMemoryRefused(message);
+        var refusal = new OutOfMemoryException(message);
         // Some dispatch paths support falling back to the CPU on a driver error. A model policy
         // rejection must surface even if a catch around the kernel would otherwise swallow it.
         GpuOpGate.NotePolicyRejection(refusal);
@@ -115,13 +141,16 @@ internal sealed class ModelGpuMemory
     internal readonly struct Request : IDisposable
     {
         private readonly ModelGpuMemory? _previous;
+        private readonly Charge? _previousCharge;
         private readonly Charge? _charge;
 
         internal Request(ModelGpuMemory owner, long bytes)
         {
             _previous = t_issuing;
+            _previousCharge = t_charge;
             _charge = bytes > 0 ? new Charge(owner, bytes) : null;
             t_issuing = owner;
+            t_charge = _charge;
         }
 
         internal TBuffer Complete<TBuffer>(TBuffer buffer) where TBuffer : class, IGpuBuffer
@@ -144,6 +173,7 @@ internal sealed class ModelGpuMemory
         public void Dispose()
         {
             t_issuing = _previous;
+            t_charge = _previousCharge;
             _charge?.CancelIfPending();
         }
     }
@@ -152,7 +182,8 @@ internal sealed class ModelGpuMemory
     internal sealed class Charge : IDisposable
     {
         private readonly ModelGpuMemory _owner;
-        private long _bytes;
+        private readonly long _requested;
+        private long _bytes;   // reserved (the request and its padding), then what was charged
         private bool _committed;
         private bool _released;
         internal bool AlreadyOwned { get; private set; }
@@ -165,7 +196,21 @@ internal sealed class ModelGpuMemory
             {
                 owner.CheckAvailable(bytes, owner._reserved);
                 owner._reserved += bytes;
-                _bytes = bytes;
+                _bytes = _requested = bytes;
+            }
+        }
+
+        internal bool TryReservePadding(long padding)
+        {
+            lock (_owner._gate)
+            {
+                if (_released || _committed) return false;
+                long more = _requested + padding - _bytes;
+                if (more <= 0) return true;
+                if (more > _owner._budget - _owner._allocated - _owner._reserved) return false;
+                _owner._reserved += more;
+                _bytes += more;
+                return true;
             }
         }
 
@@ -175,7 +220,7 @@ internal sealed class ModelGpuMemory
             {
                 if (_released || _committed) throw new InvalidOperationException("GPU model charge already settled.");
                 long remaining = _owner._reserved - _bytes;
-                if (physicalBytes <= 0) physicalBytes = _bytes;
+                if (physicalBytes <= 0) physicalBytes = _requested;
                 _owner.CheckAvailable(physicalBytes, remaining);
                 _owner._reserved = remaining;
                 _owner._allocated += physicalBytes;

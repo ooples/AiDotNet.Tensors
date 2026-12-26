@@ -155,6 +155,50 @@ public class DeviceResultRegistryTests
         Assert.All(storages, storage => Assert.Equal(1, ((FakeBuffer)storage.Buffer!).Disposals));
     }
 
+    private sealed class RetiringStorage : IDeviceResultStorage, IDeviceBufferHolder
+    {
+        internal IGpuBuffer Buffer = new FakeBuffer();
+
+        public IGpuBuffer? EvacuateToHost(IDirectGpuBackend backend, BufferRetirement? retirement)
+        {
+            var buffer = Buffer;
+            retirement?.Add(this, buffer);
+            Buffer = null!;
+            return buffer;
+        }
+
+        public bool IsBoundTo(IGpuBuffer buffer) => ReferenceEquals(Buffer, buffer);
+        public IGpuBuffer? HeldBuffer => Buffer;
+    }
+
+    // When the wait times out nothing is freed there, so each buffer goes with its own result: a result still in use
+    // must not keep the others and their buffers.
+    [Fact]
+    public void After_a_wait_that_timed_out_a_result_keeps_only_its_own_buffer()
+    {
+        var registry = new DeviceResultRegistry();
+        var backend = Backend();
+        var kept = new RetiringStorage();
+        registry.Add(kept, backend);
+        var droppedBuffer = AddOneAndRelease(registry, backend);
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        Assert.False(droppedBuffer.IsAlive);
+        GC.KeepAlive(kept);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference AddOneAndRelease(DeviceResultRegistry registry, IDirectGpuBackend backend)
+    {
+        var dropped = new RetiringStorage();
+        var buffer = new WeakReference(dropped.Buffer);
+        registry.Add(dropped, backend);
+        Assert.Equal(2, registry.EvacuateAll(() => false));
+        return buffer;
+    }
+
     // On a shared backend the buffers are freed only once other engines' running ops are done, and that is asked after
     // the results were unbound; when it cannot be established they are left alone.
     [Theory]

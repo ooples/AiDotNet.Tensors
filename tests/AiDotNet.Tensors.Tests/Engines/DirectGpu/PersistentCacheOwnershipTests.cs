@@ -100,9 +100,11 @@ public sealed class PersistentCacheOwnershipTests
     /// buffer then holds the only current values, so it must stay, and the update must reach the host.
     /// </summary>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task WeightUpdatedInABufferTheCacheLetGo_KeepsTheUpdate(bool flatStorage)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task WeightUpdatedInABufferTheCacheLetGo_KeepsTheUpdate(bool flatStorage, bool uploadedAgain)
     {
         var backend = new TrackingBackend();
         using var direct = new DirectGpuEngine(backend);
@@ -113,17 +115,25 @@ public sealed class PersistentCacheOwnershipTests
         MockGpuBuffer original = Assert.IsType<MockGpuBuffer>(whole.TryGetGpuBuffer());
         using var weight = flatStorage ? whole.Slice(0, 2, 4) : whole;
         float[] expected = flatStorage ? new float[] { 7, 8 } : new float[] { 5, 6, 7, 8 };
+        MockGpuBuffer current = original;
 
         using (engine.EnterGpuOp())
         {
-            await Task.Run(engine.InvalidateAllWeightCaches).ConfigureAwait(true);
+            await Task.Run(() =>
+            {
+                engine.InvalidateAllWeightCaches();
+                if (uploadedAgain) engine.RegisterResidentParamBuffer(whole);
+            }).ConfigureAwait(true);
+            if (uploadedAgain && flatStorage) current = Assert.IsType<MockGpuBuffer>(whole.TryGetGpuBuffer());
             new float[] { 5, 6, 7, 8 }.CopyTo(original.Data, 0);   // the step's kernel
             engine.CommitParameterUpdatedOnDevice(weight, original, backend, null);
         }
         engine.InvalidateAllWeightCaches();   // as every model does after its step
 
-        Assert.Equal(0, original.DisposeCount);
+        Assert.Equal(0, current.DisposeCount);
         Assert.Equal(expected, weight.ToArray());
+        // The other parameters of the array keep the values that were uploaded again.
+        if (uploadedAgain && flatStorage) Assert.Equal(new float[] { 1, 2, 7, 8 }, current.Data);
     }
 
     [Fact]

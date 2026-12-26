@@ -244,7 +244,7 @@ internal sealed partial class GpuBufferPool<TBuffer> : IDisposable where TBuffer
                 // Pool capacities are 32-bit words. Keep a larger idle block available for other
                 // callers if this model has room for the logical request but not for its padding.
                 if (candidate.Capacity < size
-                    || !ModelGpuMemory.CanPadRequest((long)(candidate.Capacity - size) * sizeof(float)))
+                    || !ModelGpuMemory.TryReservePadding((long)(candidate.Capacity - size) * sizeof(float)))
                 {
                     if (candidate.Capacity < size) Interlocked.Increment(ref _undersizedCandidateSkips);
                     (skipped ??= new List<TBuffer>()).Add(candidate);

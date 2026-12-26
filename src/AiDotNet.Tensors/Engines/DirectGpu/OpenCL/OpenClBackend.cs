@@ -1457,8 +1457,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             }
 
             int rounded = _bufferPool.RoundUpToBucketCapacity(requestedSize);
-            if (rounded <= requestedSize ||
-                !ModelGpuMemory.CanPadRequest((long)(rounded - requestedSize) * elementSizeBytes))
+            if (rounded <= requestedSize)
             {
                 return requestedSize;
             }
@@ -1470,7 +1469,8 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                 return requestedSize;
             }
 
-            return rounded;
+            // Last, since it reserves the padding.
+            return ModelGpuMemory.TryReservePadding((long)(rounded - requestedSize) * elementSizeBytes) ? rounded : requestedSize;
         }
 
         public IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data)

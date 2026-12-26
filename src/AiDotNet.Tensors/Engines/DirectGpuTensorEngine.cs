@@ -628,7 +628,11 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             if (at < 0) return;
             var role = _retiredWeightBuffers[at].Role;
             _retiredWeightBuffers.RemoveAt(at);
-            if (_persistentBufferCache.TryGetValue(key, out var uploaded)) RetireWeightBuffer(uploaded.Buffer);
+            if (_persistentBufferCache.TryGetValue(key, out var uploaded))
+            {
+                role = uploaded.Role;
+                RetireWeightBuffer(uploaded.Buffer);
+            }
             _persistentBufferCache[key] = new GpuBufferCacheEntry(buffer, role);
             _persistentWeightHostVersion[key] = hostVersion;
         }
@@ -5512,23 +5516,27 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             // in it; a host read of any of them downloads the whole flat buffer once. The view is not bound to the
             // tensor: forwards resolve it from the flat buffer while that stays authoritative (a bound view could
             // outlive a later re-upload of the flat array).
-            IGpuBuffer? flatBuffer = null;
+            // The optimizer wrote to the memory of its own buffer, which is the flat array's only while the cache still has
+            // it: another thread may have emptied the cache since, or uploaded the array again.
+            IGpuBuffer flatBuffer = GpuBufferViewRoot.Of(buffer);
+            bool holdsFlatArray = flatBuffer.Size >= flat.Length;   // else the parameter alone (a compiled plan's own copy)
             lock (_persistentBufferLock)
             {
                 if (_persistentBufferCache.TryGetValue(flat, out var flatEntry))
                 {
-                    flatBuffer = flatEntry.Buffer;
+                    if (!ReferenceEquals(flatEntry.Buffer, flatBuffer))
+                    {
+                        // Uploaded again: it has the other parameters' current values, so only this one moves there.
+                        if (holdsFlatArray) backend.Copy(flatBuffer, flatView.Offset, flatEntry.Buffer, flatView.Offset, param.Length);
+                        else backend.Copy(buffer, 0, flatEntry.Buffer, flatView.Offset, param.Length);
+                        flatBuffer = flatEntry.Buffer;
+                    }
                     // The device buffer now holds the values at this version: once a host read downloads them (the
                     // pending download clears), a lookup at the same version must reuse this buffer, not re-upload.
                     _persistentWeightHostVersion[flat] = param.GpuCacheVersion;
                 }
-                else
-                {
-                    for (int i = _retiredWeightBuffers.Count - 1; i >= 0 && flatBuffer is null; i--)
-                        if (ReferenceEquals(_retiredWeightBuffers[i].Key, flat)) flatBuffer = _retiredWeightBuffers[i].Buffer;
-                }
+                else if (!holdsFlatArray) return;
             }
-            if (flatBuffer is null) return;
             var capFlat = flatBuffer; var capFlatBackend = backend;
             Helpers.HostSync.Remove(flat);
             Helpers.HostSync.Register(flat, a =>

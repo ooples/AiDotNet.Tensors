@@ -128,7 +128,8 @@ public sealed partial class CudaBackend
                     _idleCublasScratch.RemoveAt(index);
                 }
             }
-            tc.Scratch = idle ?? TryCreateCublasScratch();
+            tc.OverBudget = false;
+            tc.Scratch = idle ?? TryCreateCublasScratch(out tc.OverBudget);
             if (tc.Scratch is null)
             {
                 DetachCublasWorkspace(tc);
@@ -152,6 +153,15 @@ public sealed partial class CudaBackend
         if (ModelHasRoomForCublasScratch()) return false;
         if (_threadCublas is { IsValueCreated: true } local && local.Value is { Scratch: not null }) return false;
         lock (_cublasScratchLock) return _idleCublasScratch.Count == 0;
+    }
+
+    /// <summary>Whether the calling thread's next eager cuBLAS call would work without scratch because its model's budget has
+    /// no room for it: cuBLAS would then allocate a workspace of its own, which no budget counts. Takes the scratch.</summary>
+    private bool WorksWithoutScratchForBudget()
+    {
+        if (ModelGpuMemory.For(this) is null || IsStreamCapturing()) return false;
+        _ = _cublasHandle;
+        return _threadCublas?.Value is { Current: null, OverBudget: true };
     }
 
     private bool ModelHasRoomForCublasScratch()
@@ -213,20 +223,28 @@ public sealed partial class CudaBackend
     /// <summary>Makes every new workspace allocation fail, as on a full device (tests).</summary>
     internal bool FailCublasScratchForTests { get; set; }
 
+    /// <summary>Runs before each of a new scratch's two allocations, 0 the workspace and 1 the counters (tests).</summary>
+    internal Action<int>? BeforeCublasScratchAllocationForTests { get; set; }
+
     /// <summary>How often a workspace allocation was attempted (tests).</summary>
     internal int CublasScratchAttemptsForTests => Volatile.Read(ref _cublasScratchAttempts);
 
     // Null where cuBLAS is to keep its internal allocator: by option (AIDOTNET_CUBLAS_WORKSPACE=0), or because a capture
     // is recording, when an allocation would be pinned to it.
-    private CublasScratch? TryCreateCublasScratch()
+    private CublasScratch? TryCreateCublasScratch(out bool overBudget)
     {
+        overBudget = false;
         if (!AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CublasWorkspace || IsStreamCapturing()) return null;
         // The device refused one a moment ago: cuBLAS's own allocator serves meanwhile. Asking again at every GEMM would
         // run the allocator's out-of-memory recovery each time.
         if (System.Diagnostics.Stopwatch.GetTimestamp() < Interlocked.Read(ref _cublasScratchRetryAt)) return null;
         // Optional memory: a model whose budget has no room for it works without, rather than having its op (or the
         // capture it is preparing) refused.
-        if (!ModelHasRoomForCublasScratch()) return null;
+        if (!ModelHasRoomForCublasScratch())
+        {
+            overBudget = true;
+            return null;
+        }
         // cuBLAS keeps the address: never a loan of idle step memory.
         using var noLoans = NoIdleLoans();
         IGpuBuffer? workspace = null;
@@ -235,11 +253,21 @@ public sealed partial class CudaBackend
         {
             Interlocked.Increment(ref _cublasScratchAttempts);
             if (FailCublasScratchForTests) throw new InvalidOperationException("Refused by a test.");
+            // The room seen above can be gone by now: another request of the model took it.
+            using var optional = ModelGpuMemory.OptionalRequests();
+            BeforeCublasScratchAllocationForTests?.Invoke(0);
             workspace = AllocateBuffer(CublasWorkspaceFloats);
+            BeforeCublasScratchAllocationForTests?.Invoke(1);
             // Zeroed: skinny_gemm_tn requires every counter at zero between launches (its last block resets one). The
             // sized allocation zero-fills on the device; uploading a zero array was a host-to-device transfer counted
             // against whichever op first used cuBLAS on this thread.
             scratch = new CublasScratch(workspace, AllocateBuffer(SkinnyCounterSlots));
+        }
+        catch (ModelGpuMemory.OptionalMemoryRefused)
+        {
+            workspace?.Dispose();
+            overBudget = true;
+            return null;   // no pause as below: another model may have room
         }
         catch (InvalidOperationException ex)
         {
@@ -262,9 +290,18 @@ public sealed partial class CudaBackend
     // large as the eager GEMMs before it needed. Under the capture gate.
     private void PrepareCaptureCublasScratch()
     {
-        _captureCublasScratch ??= TryCreateCublasScratch();
+        _captureCublasScratch ??= TryCreateCublasScratch(out _);
         long splitK = Interlocked.Read(ref _splitKPartialFloats);
-        if (_captureCublasScratch is { } scratch && splitK > 0) TryGrowSplitKBuffers(scratch, splitK);
+        if (_captureCublasScratch is not { } scratch || splitK <= 0) return;
+        try
+        {
+            using var optional = ModelGpuMemory.OptionalRequests();
+            TryGrowSplitKBuffers(scratch, splitK);
+        }
+        catch (ModelGpuMemory.OptionalMemoryRefused)
+        {
+            // The captured autocast GEMMs that need them take another route.
+        }
     }
 
     // After the handles that use them were destroyed.

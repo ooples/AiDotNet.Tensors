@@ -92,7 +92,7 @@ public sealed class GpuTensorRegistry : IDisposable
 
     // Reserve before calling the backend. Avoid holding the registry lock while device work
     // is queued, and account for concurrent callers until their allocations are committed.
-    internal void Reserve(long bytes)
+    internal Reservation Reserve(long bytes)
     {
         // A tensor nothing references stays registered until a collection clears it: collect before refusing.
         bool collect;
@@ -113,13 +113,56 @@ public sealed class GpuTensorRegistry : IDisposable
             CheckAvailable(bytes, _reservedBytes);
             _reservedBytes = checked(_reservedBytes + bytes);
         }
+        return t_reservation = new Reservation(this, bytes, t_reservation);
+    }
+
+    // The context allocation this thread is making. A backend that wants a larger block for it asks TryReservePadding.
+    [ThreadStatic] private static Reservation? t_reservation;
+
+    internal sealed class Reservation
+    {
+        internal Reservation(GpuTensorRegistry registry, long bytes, Reservation? outer)
+        {
+            Registry = registry;
+            Requested = Bytes = bytes;
+            Outer = outer;
+        }
+
+        internal GpuTensorRegistry Registry { get; }
+        internal Reservation? Outer { get; }
+        internal long Requested { get; }
+        internal long Bytes { get; set; }   // with padding; guarded by the registry's _gate
+    }
+
+    /// <summary>See <see cref="ModelGpuMemory.TryReservePadding"/>.</summary>
+    internal static bool TryReservePadding(long padding)
+    {
+        if (t_reservation is not { } reservation) return true;
+        var registry = reservation.Registry;
+        lock (registry._gate)
+        {
+            long more = reservation.Requested + padding - reservation.Bytes;
+            if (more <= 0) return true;
+            if (registry._hasLimit && !registry.Fits(more)) return false;
+            registry._reservedBytes += more;
+            reservation.Bytes += more;
+            return true;
+        }
+    }
+
+    // Under _gate.
+    private void EndReservation(Reservation reservation)
+    {
+        _reservedBytes -= reservation.Bytes;
+        reservation.Bytes = 0;
+        if (ReferenceEquals(t_reservation, reservation)) t_reservation = reservation.Outer;
     }
 
     private bool Fits(long bytes) => bytes <= MaxMemoryBytes - _totalAllocatedBytes - _reservedBytes;
 
-    internal void CancelReservation(long bytes)
+    internal void CancelReservation(Reservation reservation)
     {
-        lock (_gate) _reservedBytes -= bytes;
+        lock (_gate) EndReservation(reservation);
     }
 
     private void CheckAvailable(long requested, long otherReservations)
@@ -137,18 +180,23 @@ public sealed class GpuTensorRegistry : IDisposable
                 $"reserved={otherReservations} bytes.");
     }
 
-    internal void TrackAllocation<T>(Tensor<T> tensor, IGpuBuffer buffer, GpuTensorRole role, long reservedBytes)
+    internal void TrackAllocation<T>(Tensor<T> tensor, IGpuBuffer buffer, GpuTensorRole role, Reservation reservation)
     {
         lock (_gate)
         {
             ThrowIfDisposed();
             // A backend may round allocations up. Validate the real allocation before publishing it.
-            long actualBytes = buffer.SizeInBytes;
-            CheckAvailable(actualBytes, _reservedBytes - reservedBytes);
+            long actualBytes = PhysicalBytes(buffer);
+            CheckAvailable(actualBytes, _reservedBytes - reservation.Bytes);
             RegisterCore(buffer, role, tensor, actualBytes);
-            _reservedBytes -= reservedBytes;
+            EndReservation(reservation);
         }
     }
+
+    // SizeInBytes is what was asked for on CUDA, HIP and OpenCL; a pooled block can be larger. Capacity counts 32-bit words.
+    private static long PhysicalBytes(IGpuBuffer buffer)
+        => buffer is IPoolableGpuBuffer block && ReferenceEquals(GpuBufferViewRoot.Of(buffer), buffer)
+            ? Math.Max(buffer.SizeInBytes, (long)block.Capacity * sizeof(float)) : buffer.SizeInBytes;
 
     private TensorRegistration RegisterCore<T>(IGpuBuffer buffer, GpuTensorRole role, Tensor<T>? tensor,
         long? contextAllocationBytes = null)

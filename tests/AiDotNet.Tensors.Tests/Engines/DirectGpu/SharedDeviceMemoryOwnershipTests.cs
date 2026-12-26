@@ -425,8 +425,11 @@ public class SharedDeviceMemoryOwnershipTests
         using var device = new DirectGpuEngine(backend);
         var engine = new DirectGpuTensorEngine(device);
         var plan = TrainedPlan(engine);
-        var expected = read ? plan.Gradients.Select(gradient => gradient.ToArray()).ToArray() : null;
-        using (AiDotNetEngine.UseInCurrentContext(engine)) plan.Step().ToArray();   // on the device again
+        // The values of the last step, from a second plan trained alike: reading this one's would bring them to the host.
+        float[][] expected;
+        using (var other = new DirectGpuTensorEngine(device))
+        using (var reference = TrainedPlan(other))
+            expected = reference.Gradients.Select(gradient => gradient.ToArray()).ToArray();
         var given = read ? plan.Gradients : null;
         long bytes = plan.Parameters.Sum(parameter => 4L * parameter.Length);
 
@@ -448,8 +451,12 @@ public class SharedDeviceMemoryOwnershipTests
         if (!read) Assert.Throws<ObjectDisposedException>(() => plan.Gradients);
         else
         {
-            Assert.All(given!, gradient => Assert.Contains(gradient.ToArray(), value => value != 0f));
-            Assert.Equal(expected!.Select(values => values.Length), given!.Select(gradient => gradient.Length));
+            Assert.Equal(expected.Length, given!.Length);
+            for (int i = 0; i < expected.Length; i++)
+            {
+                Assert.Contains(expected[i], value => value != 0f);
+                AssertClose(expected[i], given[i].ToArray());
+            }
             Assert.Equal(given!, plan.Gradients);   // still readable: they were handed out
         }
     }
