@@ -432,7 +432,8 @@ public class GraphModeRecordingAuditTests
         }
 
         Assert.Equal(eagerSnapshot.Length, insideSnapshot.Length);
+        // The distance, not two rounded values: the inputs are random, and values 2e-7 apart can round differently.
         for (int i = 0; i < eagerSnapshot.Length; i++)
-            Assert.Equal(eagerSnapshot[i], insideSnapshot[i], precision: 3);
+            Assert.True(Math.Abs(eagerSnapshot[i] - insideSnapshot[i]) < 1e-5f, $"[{i}]: {eagerSnapshot[i]} != {insideSnapshot[i]}");
     }
 }

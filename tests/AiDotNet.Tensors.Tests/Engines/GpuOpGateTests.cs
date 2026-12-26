@@ -132,4 +132,86 @@ public class GpuOpGateTests
         stop.Cancel();
         Task.WaitAll(workers);
     }
+
+    // An engine on a shared device frees a result only after the ops that could be reading it: the ops running when the
+    // wait begins, not those that start later.
+    [Fact]
+    public async Task Waiting_for_running_ops_leaves_the_gate_open_and_ignores_later_ones()
+    {
+        var gate = new GpuOpGate();
+        Assert.True(gate.WaitForRunningOps(TimeSpan.Zero));
+
+        using var entered = new ManualResetEventSlim();
+        using var finish = new ManualResetEventSlim();
+        var op = Task.Run(() =>
+        {
+            using var lease = gate.Enter();
+            entered.Set();
+            finish.Wait();
+        });
+        entered.Wait();
+        Assert.False(gate.WaitForRunningOps(TimeSpan.FromMilliseconds(50)));
+        var wait = Task.Run(() => gate.WaitForRunningOps(Long));
+        finish.Set();
+        Assert.True(await wait);
+        await op;
+        Assert.True(gate.IsOpen);
+
+        using (gate.Enter())
+            Assert.False(gate.WaitForRunningOps(Long));   // it would wait for its own op
+    }
+
+    // An async op returns its lease from another thread: the thread that took it can be in its next op before that return is
+    // over, and its end must not pass for the next op's.
+    [Theory]
+    [InlineData(300)]
+    [InlineData(2_000)]
+    public void A_late_return_of_an_earlier_lease_does_not_pass_for_the_running_ops_end(int rounds)
+    {
+        var gate = new GpuOpGate();
+        GpuOpGate.Lease earlier = default;
+        int ended = -1, running = -1;
+        // One barrier for a round's start and end. The end keeps the owner from taking the next round's lease while this
+        // round's wait is still to begin: that wait would rightly include the lease, and never end. In between, the wait
+        // begins as soon as the second op runs, whether or not the other thread is through with returning the first lease.
+        using var step = new Barrier(3);
+        void Meet()
+        {
+            if (!step.SignalAndWait(Long)) throw new TimeoutException("The threads of the test lost each other.");
+        }
+        var owner = Task.Factory.StartNew(() =>
+        {
+            for (int round = 0; round < rounds; round++)
+            {
+                earlier = gate.Enter();
+                Meet();
+                while (gate.HeldByCurrentThread) { }   // until the other thread returned it
+                var lease = gate.Enter();
+                Volatile.Write(ref running, round);
+                Thread.SpinWait(500);
+                Volatile.Write(ref ended, round);
+                lease.Dispose();
+                Meet();
+            }
+        }, TaskCreationOptions.LongRunning);
+        var returner = Task.Factory.StartNew(() =>
+        {
+            for (int round = 0; round < rounds; round++)
+            {
+                Meet();
+                earlier.Dispose();
+                Meet();
+            }
+        }, TaskCreationOptions.LongRunning);
+        for (int round = 0; round < rounds; round++)
+        {
+            Meet();
+            var limit = System.Diagnostics.Stopwatch.StartNew();
+            while (Volatile.Read(ref running) < round) Assert.True(limit.Elapsed < Long, $"Round {round}: no second op.");
+            Assert.True(gate.WaitForRunningOps(Long), $"Round {round}: the wait did not end.");
+            Assert.True(Volatile.Read(ref ended) >= round, $"Round {round}: the wait ended before the op did.");
+            Meet();
+        }
+        Assert.True(Task.WaitAll(new[] { owner, returner }, Long));
+    }
 }

@@ -11,15 +11,21 @@ internal interface IDeviceResultStorage
 {
     /// <summary>
     /// When this storage's device copy lives on <paramref name="backend"/>: downloads it if the host copy is stale, then
-    /// frees the device buffer and unbinds it, so the host array is the only copy. Otherwise does nothing.
+    /// unbinds the device buffer, so the host array is the only copy, and returns the buffer for the caller to free.
+    /// Otherwise does nothing and returns null. <paramref name="retirement"/> keeps the buffer reachable for the ops the
+    /// caller is about to wait for.
     /// </summary>
-    void EvacuateToHost(IDirectGpuBackend backend);
+    IGpuBuffer? EvacuateToHost(IDirectGpuBackend backend, BufferRetirement? retirement = null);
+
+    /// <summary>Whether <paramref name="buffer"/> holds this storage's device copy.</summary>
+    bool IsBoundTo(IGpuBuffer buffer);
 }
 
 /// <summary>
 /// The device results a GPU engine handed out (results whose tensors own their buffers), held weakly, so releasing the
-/// engine can download every one still alive before it frees the backend: a result read after the release returns its
-/// values instead of faulting on a freed buffer. A collected result costs nothing here beyond its slot until the next
+/// engine can download every one still alive before it lets go of the backend: a result read after the release returns
+/// its values, and no result keeps device memory past its engine. On a shared backend nothing else would free it before
+/// the garbage collector happened to run. A collected result costs nothing here beyond its slot until the next
 /// compaction.
 /// </summary>
 /// <remarks>
@@ -137,10 +143,27 @@ internal sealed class DeviceResultRegistry
     /// Moves every live result's device copy to the host (see <see cref="IDeviceResultStorage.EvacuateToHost"/>) and
     /// frees every handle. Called by the releasing engine after its ops have drained and before it frees the backend.
     /// A result whose download fails keeps its error for the read that would have needed it; the rest still move.
+    /// <paramref name="mayFree"/> is asked once, after every result was unbound and before any buffer is freed; when it
+    /// answers false the buffers, which nothing references any more, are left to their finalizers. Null frees at once.
+    /// An op of another engine that was writing a result in place binds its buffer again as it ends: that result keeps
+    /// the buffer, which holds its newest values. <paramref name="free"/> releases a buffer of the given backend once the
+    /// work queued on it can no longer use it; null disposes the buffer. Tensors borrowing a result's buffer move to the
+    /// host too: those lent by <paramref name="lender"/>, or all of them when it is null; a buffer another one is still
+    /// bound to stays, and goes with that tensor.
     /// </summary>
-    public int EvacuateAll()
+    public int EvacuateAll(Func<bool>? mayFree = null, Action<IDirectGpuBackend, IGpuBuffer>? free = null, long? lender = null)
     {
         int moved = 0;
+        // Without a wait no other engine runs ops here, and this one's have drained.
+        var retirements = new System.Collections.Generic.Dictionary<IDirectGpuBackend, BufferRetirement>(
+            Autodiff.ReferenceEqualityComparer<IDirectGpuBackend>.Instance);
+        BufferRetirement? RetirementOn(IDirectGpuBackend backend)
+        {
+            if (mayFree is null) return null;
+            if (!retirements.TryGetValue(backend, out var retirement)) retirements[backend] = retirement = new BufferRetirement(backend);
+            return retirement;
+        }
+        var unbound = new System.Collections.Generic.List<(IDeviceResultStorage Storage, IDirectGpuBackend Backend, IGpuBuffer Buffer)>();
         foreach (var shard in _shards.Values)
         {
             lock (shard)
@@ -151,7 +174,7 @@ internal sealed class DeviceResultRegistry
                     {
                         try
                         {
-                            storage.EvacuateToHost(backend);
+                            if (storage.EvacuateToHost(backend, RetirementOn(backend)) is { } buffer) unbound.Add((storage, backend, buffer));
                             moved++;
                         }
                         catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException
@@ -168,6 +191,28 @@ internal sealed class DeviceResultRegistry
                 shard.Count = 0;
                 shard.CompactAt = MinCompactAt;
                 shard.RecheckAt = MinCompactAt;
+            }
+        }
+        if (unbound.Count == 0) return moved;
+        foreach (var (_, owner, buffer) in unbound) BufferBorrowers.MoveToHost(buffer, lender, RetirementOn(owner));
+        foreach (var retirement in retirements.Values) retirement.BeginWait();
+        if (mayFree is not null && !mayFree())
+        {
+            foreach (var retirement in retirements.Values) retirement.Abandon();
+            return moved;
+        }
+        foreach (var retirement in retirements.Values) retirement.End();
+        foreach (var (storage, backend, buffer) in unbound)
+        {
+            if (storage.IsBoundTo(buffer) || BufferBorrowers.Any(buffer)) continue;
+            try
+            {
+                if (free is null) buffer.Dispose();
+                else free(backend, buffer);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException or NotSupportedException)
+            {
+                Trace.TraceWarning($"[DirectGpu] A device result's buffer could not be freed when the engine was released: {ex.Message}");
             }
         }
         return moved;

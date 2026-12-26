@@ -11,7 +11,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.Vulkan;
 /// Wraps a Vulkan device-local storage buffer and host-visible staging buffer
 /// as an <see cref="IGpuBuffer"/> for use with <see cref="IDirectGpuBackend"/> operations.
 /// </summary>
-public sealed class VulkanGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferViewSource, IRetypableGpuBuffer,
+public sealed class VulkanGpuBuffer : IGpuBuffer, IModelGpuBuffer, IPoolableGpuBuffer, IGpuBufferViewSource, IRetypableGpuBuffer,
     IElementTypedByteBuffer
 {
     internal readonly VulkanBuffer Storage;
@@ -22,6 +22,7 @@ public sealed class VulkanGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBuffer
     private VulkanBackend? _batchUploadOwner;
     // What GpuMemoryStats counts for the device-local storage buffer (the staging buffer is host-visible memory).
     private DeviceMemoryHold _memory;
+    void IModelGpuBuffer.AttachModelCharge(ModelGpuMemory.Charge charge) => _memory.AttachModelCharge(charge);
 
     /// <summary>The device's memory counters. Every Vulkan backend shares one device (VulkanDevice.Instance).</summary>
     internal static readonly DeviceMemoryAccount Account = DeviceMemoryAccount.For("vulkan", 0);

@@ -73,7 +73,8 @@ internal static class BlasProvider
     /// Returns whether deterministic mode is currently enabled on the calling thread.
     /// Reads the thread-local override first, falling back to the process-wide default.
     /// </summary>
-    public static bool IsDeterministicMode => _threadLocalDeterministicOverride ?? _deterministicMode;
+    public static bool IsDeterministicMode => _threadLocalDeterministicOverride
+        ?? Engines.Compilation.ModelCompilationPolicy.Current?.Deterministic ?? _deterministicMode;
 
     /// <summary>
     /// Installs a per-thread determinism override, or clears it with <c>null</c>. The

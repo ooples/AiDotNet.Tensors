@@ -463,7 +463,7 @@ public partial class DirectGpuTensorEngine
     {
         lock (_typedLock)
         {
-            if (_typedByVector.TryGetValue(tensor.DataVector, out var resident)) ReleaseResident(resident, bringToHost: true);
+            if (_typedByVector.TryGetValue(StoredValues(tensor), out var resident)) ReleaseResident(resident, bringToHost: true);
             // The registration is the ARRAY: another tensor wrapping the same array through its own vector has its own
             // kept upload of it, which the host write made just as stale.
             if (tensor.GetBackingArrayForCacheLookupUnsafe() is not { } registered) return;

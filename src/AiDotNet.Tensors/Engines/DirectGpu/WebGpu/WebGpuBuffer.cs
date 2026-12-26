@@ -31,7 +31,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.WebGpu;
 /// 3. Read data by copying to MAP_READ buffer, then mapping
 /// </para>
 /// </remarks>
-public sealed class WebGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IDisposable, IGpuBufferViewSource, IRetypableGpuBuffer,
+public sealed class WebGpuBuffer : IGpuBuffer, IModelGpuBuffer, IPoolableGpuBuffer, IDisposable, IGpuBufferViewSource, IRetypableGpuBuffer,
     IElementTypedByteBuffer
 {
     internal const WebGpuBufferUsage DefaultStorageUsage =
@@ -71,6 +71,7 @@ public sealed class WebGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IDisposable, 
     private readonly WebGpuBuffer? _viewParent;
     IGpuBuffer? IGpuBufferViewSource.ViewParent => _viewParent;
     private AiDotNet.Tensors.Engines.DevicePrimitives.DeviceMemoryHold _memory; // what GpuMemoryStats counts (nothing for a view)
+    void IModelGpuBuffer.AttachModelCharge(ModelGpuMemory.Charge charge) => _memory.AttachModelCharge(charge);
     private long _reclaimCharge;
     private long _reclaimEpoch = -1;
 

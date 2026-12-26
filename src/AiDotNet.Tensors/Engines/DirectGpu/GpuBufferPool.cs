@@ -230,7 +230,7 @@ internal sealed partial class GpuBufferPool<TBuffer> : IDisposable where TBuffer
         if (_buckets.TryGetValue(bucketKey, out var bucket)
             && bucket.Buffers.TryGetValue(affinity, out var affinityBuffers))
         {
-            List<TBuffer>? undersized = null;
+            List<TBuffer>? skipped = null;
             while (affinityBuffers.TryPop(out var candidate))
             {
                 // Debited as it leaves the bag, like the count: an undersized candidate goes back through Return, which
@@ -241,21 +241,24 @@ internal sealed partial class GpuBufferPool<TBuffer> : IDisposable where TBuffer
                 // Power-of-two bucketing can contain different physical capacities (for example,
                 // both 6272 and 8192 elements in bucket 8192). Keep searching instead of turning
                 // an undersized top entry into a false miss when a sufficient entry is also pooled.
-                if (candidate.Capacity < size)
+                // Pool capacities are 32-bit words. Keep a larger idle block available for other
+                // callers if this model has room for the logical request but not for its padding.
+                if (candidate.Capacity < size
+                    || !ModelGpuMemory.TryReservePadding((long)(candidate.Capacity - size) * sizeof(float)))
                 {
-                    Interlocked.Increment(ref _undersizedCandidateSkips);
-                    (undersized ??= new List<TBuffer>()).Add(candidate);
+                    if (candidate.Capacity < size) Interlocked.Increment(ref _undersizedCandidateSkips);
+                    (skipped ??= new List<TBuffer>()).Add(candidate);
                     continue;
                 }
 
-                RestoreUndersizedCandidates(undersized, affinity);
+                RestoreUndersizedCandidates(skipped, affinity);
                 UnmarkMeasurementParked(candidate);
                 candidate.MarkRented(size);
                 buffer = candidate;
                 return true;
             }
 
-            RestoreUndersizedCandidates(undersized, affinity);
+            RestoreUndersizedCandidates(skipped, affinity);
         }
 
         return false;

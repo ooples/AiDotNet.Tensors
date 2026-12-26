@@ -128,6 +128,10 @@ internal enum OpType : byte
     Reshape,
     GlaScan,
     FusedSparseLinear,
+    // Keep the persisted ordinal of every existing operation.
+    RBFKernel,
+    TensorCDist,
+    TensorBroadcastDivide,
 }
 
 internal static class OpTypeParser
@@ -152,6 +156,9 @@ internal static class OpTypeParser
         "TensorBroadcastAdd" => OpType.TensorBroadcastAdd,
         "TensorBroadcastSubtract" => OpType.TensorBroadcastSubtract,
         "TensorBroadcastMultiply" => OpType.TensorBroadcastMultiply,
+        "TensorBroadcastDivide" => OpType.TensorBroadcastDivide,
+        "RBFKernel" => OpType.RBFKernel,
+        "TensorCDist" => OpType.TensorCDist,
         "TensorExp" => OpType.TensorExp,
         "TensorLog" => OpType.TensorLog,
         "TensorSqrt" => OpType.TensorSqrt,

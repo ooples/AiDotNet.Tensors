@@ -43,6 +43,42 @@ public class CudnnConvCandidateTests : IDisposable
         return backend;
     }
 
+    // The slots keep what they decided, and the policy is a model's own: one model's TF32 choice must not serve another
+    // model on the same device that forbids it.
+    [SkippableFact]
+    public void ASlotDecidedForAModelThatAllowsTF32DoesNotServeOneThatForbidsIt()
+    {
+        // The generated engines have a TF32 candidate too, so this needs no cuDNN.
+        Skip.IfNot(CudaBackend.IsCudaAvailable, "CUDA driver or NVRTC is unavailable.");
+        using var backend = new CudaBackend();
+        Assert.True(backend.IsAvailable, "CUDA and NVRTC were detected, but the CUDA backend failed to initialize.");
+        Skip.IfNot(backend.ConvTensorCoresAvailable, "Needs a GPU with TF32 convolutions.");
+        CudaDispatchPolicy.ConvReducedPrecisionTF32 = true;
+        System.Collections.Generic.IReadOnlyList<string>[] Offered() => new[]
+        {
+            backend.Conv2DForwardSlot.CandidateIds, backend.Conv2DBackwardFilterSlot.CandidateIds,
+            backend.Conv2DBackwardDataSlot.CandidateIds,
+        };
+        static bool IsPlainTf32(string id) => id.EndsWith("_tf32", StringComparison.Ordinal);
+
+        var slot = backend.Conv2DForwardSlot;
+        Assert.All(Offered(), ids => Assert.Contains(ids, IsPlainTf32));
+
+        var previous = AiDotNet.Tensors.Engines.Compilation.ModelCompilationPolicy.Current;
+        AiDotNet.Tensors.Engines.Compilation.ModelCompilationPolicy.Current =
+            new AiDotNet.Tensors.Engines.Compilation.ModelCompilationPolicy(allowTf32: false, enableCudaGraphs: true, deterministic: false);
+        try
+        {
+            Assert.NotSame(slot, backend.Conv2DForwardSlot);
+            Assert.All(Offered(), ids => Assert.DoesNotContain(ids, IsPlainTf32));
+        }
+        finally
+        {
+            AiDotNet.Tensors.Engines.Compilation.ModelCompilationPolicy.Current = previous;
+        }
+        Assert.Same(slot, backend.Conv2DForwardSlot);
+    }
+
     private static float[] Fill(int count, int salt)
     {
         var values = new float[count];

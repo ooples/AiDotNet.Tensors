@@ -9,7 +9,7 @@ internal sealed partial class CompiledTrainingPlan<T>
 {
     internal static bool GpuWeightNormWorkspaceEnabled
     {
-        get => CompiledTrainingOptions.GpuWeightNormWorkspace;
+        get => ModelCompilationPolicy.GraphEnabled(CompiledTrainingOptions.GpuWeightNormWorkspaceOption);
         set => CompiledTrainingOptions.GpuWeightNormWorkspaceOption.SetOrClear(value);
     }
 

@@ -488,6 +488,12 @@ public sealed class GpuGeneralAndServingWave10Tests : IClassFixture<DirectGpuTen
                 {
                     plan.ConfigureOptimizer(OptimizerType.SGD, learningRate: 0.0f);
                     gpuLoss = plan.Step().ToArray()[0];
+                    // Before the plan goes: a GPU plan takes gradients nobody read with it.
+                    foreach (var src in sources)
+                    {
+                        Assert.NotNull(src.Grad);
+                        Assert.All(src.Grad.ToArray(), v => Assert.True(MathCompat.IsFinite(v), "Non-finite GRU grad."));
+                    }
                 }
 
                 AiDotNetEngine.Current = cpu;
@@ -495,11 +501,6 @@ public sealed class GpuGeneralAndServingWave10Tests : IClassFixture<DirectGpuTen
                     CloneTensor(bIh), CloneTensor(bHh), returnSequences: true, resetAfter: true);
                 float cpuLoss = cpu.ReduceMean(cpu.TensorMultiply(yCpu, proj), new[] { 0, 1, 2 }, keepDims: false).ToArray()[0];
                 Assert.True(MathF.Abs(gpuLoss - cpuLoss) <= 1e-4f, $"Compiled GRU loss mismatch: gpu={gpuLoss}, cpu={cpuLoss}.");
-                foreach (var src in sources)
-                {
-                    Assert.NotNull(src.Grad);
-                    Assert.All(src.Grad.ToArray(), v => Assert.True(MathCompat.IsFinite(v), "Non-finite GRU grad."));
-                }
             }
         }
         finally

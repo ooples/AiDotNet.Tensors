@@ -146,8 +146,16 @@ public sealed class GpuResidentScheduleScalars : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        _deviceBuffer?.Dispose();
-        _deviceBuffer = null;
+        try
+        {
+            if (_deviceBuffer is { } buffer && _customUploader is null)
+                (_backend as IOverlappedUploadBackend)?.ReleaseOverlappedUploads(buffer.Handle);
+        }
+        finally
+        {
+            _deviceBuffer?.Dispose();
+            _deviceBuffer = null;
+        }
     }
 }
 

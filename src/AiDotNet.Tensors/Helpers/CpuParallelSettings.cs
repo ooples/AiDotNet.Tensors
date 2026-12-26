@@ -242,7 +242,13 @@ public static class CpuParallelSettings
     /// reductions bit-reproducible. Default false (full speed); test harnesses that assert on exact
     /// training trajectories set it true alongside <see cref="BlasProvider.SetDeterministicMode"/>.
     /// </summary>
-    public static bool DeterministicReductions { get; set; }
+    public static bool DeterministicReductions
+    {
+        get => Engines.Compilation.ModelCompilationPolicy.Current?.Deterministic ?? s_deterministicReductions;
+        set => s_deterministicReductions = value;
+    }
+
+    private static volatile bool s_deterministicReductions;
 
     /// <summary>
     /// Gets or sets whether SIMD (Single Instruction, Multiple Data) operations are enabled.

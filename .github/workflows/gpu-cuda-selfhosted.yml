@@ -1410,14 +1410,15 @@ jobs:
           path: ${{ runner.temp }}/cuda-coverage
       - name: Find the coverage files
         id: found
-        run: echo "any=$(find '${{ runner.temp }}/cuda-coverage' -name coverage.cobertura.xml 2>/dev/null | head -1 | wc -l)" >> "$GITHUB_OUTPUT"
+        # Named one by one: codecov's uploader takes a pattern in `files` literally, finds nothing and fails.
+        run: echo "files=$(find '${{ runner.temp }}/cuda-coverage' -name coverage.cobertura.xml 2>/dev/null | sort | paste -sd, -)" >> "$GITHUB_OUTPUT"
       - name: Upload CUDA coverage to Codecov
-        if: ${{ steps.found.outputs.any == '1' }}
+        if: ${{ steps.found.outputs.files != '' }}
         # A Codecov outage is not a CUDA failure: the nightly stays green on the suites' own result.
         continue-on-error: true
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
-          files: ${{ runner.temp }}/cuda-coverage/**/coverage.cobertura.xml
+          files: ${{ steps.found.outputs.files }}
           disable_search: true
           flags: unittests
           name: gpu-cuda

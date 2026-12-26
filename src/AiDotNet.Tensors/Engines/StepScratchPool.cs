@@ -20,8 +20,8 @@ namespace AiDotNet.Tensors.Engines;
 /// Concurrent GPU Autoformer training faulted with CUDA 700 once its step started capturing (AiDotNet#1804).
 /// </para>
 /// <para>
-/// The pool frees nothing itself when its plan retires: tensors that outlive the plan (a result, a gradient view) may
-/// still be bound to its buffers, so each buffer is released by its finalizer once nothing references it.
+/// A retiring plan frees the buffers through <see cref="StepScratchRelease"/>: tensors that outlive the plan (a result, a
+/// gradient view) may still be bound to them, and one that something may still read is left to its finalizer.
 /// </para>
 /// </remarks>
 internal sealed partial class StepScratchPool
@@ -100,7 +100,10 @@ internal sealed partial class StepScratchPool
 
     internal static bool IsPooled(IGpuBuffer buffer) => s_pooled.TryGetValue(buffer, out _);
 
-    internal void Track(IGpuBuffer buffer)
+    internal void Track(IGpuBuffer buffer) => MarkPooled(buffer);
+
+    /// <summary>Makes a cache entry over <paramref name="buffer"/> a borrower, until <see cref="Untrack"/>.</summary>
+    internal static void MarkPooled(IGpuBuffer buffer)
     {
         // Ownership lives in Slots/free lists. The marker only prevents tensor/cache owners from disposing scratch.
         // Moving backing between a plan and the broker must not allocate a new weak-table entry or retain its old pool.
@@ -625,9 +628,13 @@ internal sealed partial class StepScratchPool
         _leasedThisRun.Clear();
     }
 
-    /// <summary>Frees every buffer now. Only for a caller that knows no captured graph or tensor still uses them.</summary>
-    internal void Release()
+    /// <summary>Frees every buffer now. Only for a caller that knows no captured graph or tensor still uses them.
+    /// With <paramref name="queued"/>, each buffer goes once the work already queued on the device is done with it.
+    /// A buffer <paramref name="mayFree"/> refuses is let go of, not freed: it goes with the last tensor bound to it.</summary>
+    internal void Release(IQueuedBufferRelease? queued = null, Func<IGpuBuffer, bool>? mayFree = null)
     {
+        _releaseThrough = queued;
+        _mayFree = mayFree;
         EndLeases(null);
         EndSpanLeases();
         foreach (var buffer in Slots.Values) DisposeReleased(buffer);
@@ -641,17 +648,32 @@ internal sealed partial class StepScratchPool
         _retiredTransient.Clear();
         _free.Clear();
         _leasedThisRun.Clear();
+        _releaseThrough = null;
+        _mayFree = null;
         Begin(-1);
     }
+
+    private IQueuedBufferRelease? _releaseThrough;
+    private Func<IGpuBuffer, bool>? _mayFree;
 
     private void DisposeReleased(IGpuBuffer buffer)
     {
         if (ReleaseOwnership(buffer)) return;   // another plan still co-owns it
-        try { buffer.Dispose(); }
+        if (_mayFree?.Invoke(buffer) == false) return;
+        try
+        {
+            if (_releaseThrough is { } queued) queued.ReleaseAfterQueuedWork(buffer);
+            else buffer.Dispose();
+        }
         catch (ObjectDisposedException ex)
         {
             // Released already, with its backend (an engine disposed before the plan): nothing is left to free.
             System.Diagnostics.Trace.TraceInformation($"Step scratch buffer already released: {ex.ObjectName}");
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
+        {
+            // The rest of the pool must still go.
+            System.Diagnostics.Trace.TraceWarning($"A step scratch buffer could not be freed: {ex.Message}");
         }
     }
 }

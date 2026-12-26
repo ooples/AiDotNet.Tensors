@@ -127,12 +127,21 @@ public sealed class CudaGraphScope : IDisposable
         // Clean up any previous graph
         CleanupGraph();
 
-        // Library state a captured GEMM would otherwise create lazily (an allocation, which invalidates the capture).
-        CudaBackend.PrepareForExternalCapture(Backend);
-
         object? gate = CudaBackend.ExternalCaptureGate(Backend);
         if (gate is not null) System.Threading.Monitor.Enter(gate);
         _captureGate = gate;
+
+        try
+        {
+            // Library state a captured GEMM would otherwise create lazily (an allocation, which invalidates the capture).
+            // Under the gate, as a capture of the backend's own prepares it: two at once would each create the scratch.
+            CudaBackend.PrepareForExternalCapture(Backend);
+        }
+        catch
+        {
+            ReleaseCaptureGate();
+            throw;
+        }
 
         var result = CudaNativeBindings.cuStreamBeginCapture(
             // Thread-local: other threads' engines share the device context and must keep working during capture.

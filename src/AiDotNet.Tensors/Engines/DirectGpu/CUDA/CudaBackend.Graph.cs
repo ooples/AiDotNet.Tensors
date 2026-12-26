@@ -156,7 +156,7 @@ public sealed partial class CudaBackend
             // Inside the try: on net471 this call used to throw DllNotFoundException (no cuBLAS resolver), and from
             // after the try it left the gate held and the depth raised, so the next capture on any other thread
             // waited on the gate forever - the full net471 test run hung in DirectPtxGatherTests for hours.
-            if (IsCublasAvailable) CuBlasNative.cublasSetStream(_cublasHandle, _captureStream);
+            if (IsCublasAvailable) _ = _cublasHandle;   // follows this thread onto the capture stream, with the captures' workspace
         }
         catch
         {
@@ -191,6 +191,7 @@ public sealed partial class CudaBackend
         {
             using var context = PushContext();
             _ = _cublasHandle;
+            PrepareCaptureCublasScratch();
             if (UsesCublas) _ = TryGetCuBlasLt();
         }
         catch (Exception ex) when (ex is InvalidOperationException or DllNotFoundException or EntryPointNotFoundException)
@@ -206,7 +207,10 @@ public sealed partial class CudaBackend
     /// </summary>
     internal static void PrepareForExternalCapture(IDirectGpuBackend backend)
     {
-        if (backend is CudaBackend cuda && cuda.IsAvailable) cuda.PrepareGemmLibrariesForCapture();
+        if (backend is not CudaBackend { IsAvailable: true } cuda) return;
+        cuda.PrepareGemmLibrariesForCapture();
+        // Recorded on the main stream through the workspace this thread holds, which the graph then replays into.
+        if (cuda._threadCublas is { IsValueCreated: true } local && local.Value is { Scratch: not null } tc) tc.KeepsScratch = true;
     }
 
     /// <summary>
@@ -402,7 +406,7 @@ public sealed partial class CudaBackend
             t_ambientBeforeCapture = default;
             t_captureMainStream = IntPtr.Zero;
             t_captureStream = IntPtr.Zero;
-            if (IsCublasAvailable) CuBlasNative.cublasSetStream(_cublasHandle, _mainStream);
+            if (IsCublasAvailable) _ = _cublasHandle;   // back on the compute stream
         }
         finally
         {

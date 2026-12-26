@@ -373,6 +373,9 @@ public sealed class DeviceMemoryReclaimTests
             using (var tape = new AiDotNet.Tensors.Engines.Autodiff.GradientTape<float>())
             {
                 weakForward = RecordUnpooledEntry(tape, x);
+                // Another thread's allocations can collect at any time, twice while the tape holds the tensor.
+                GC.Collect(1);
+                GC.Collect(1);
                 // Device allocations inside an open tape below the in-tape threshold defer to tape.Dispose()
                 // rather than running a mid-step GC while _entries still roots unpooled.
                 DeviceMemoryReclaim.OnDeviceAllocation(DeviceMemoryReclaim.CollectInsideTapeAfterDeviceBytes - 1);
@@ -382,6 +385,10 @@ public sealed class DeviceMemoryReclaimTests
         }
 
         DeviceMemoryReclaim.ResetCountsForTests();
+        // An earlier step's allocations: with this step's they make the boundary's collection a full one. A Gen 1
+        // collection would miss a tensor promoted to Gen 2 by collections during the step.
+        DeviceMemoryReclaim.OnDeviceAllocation(DeviceMemoryReclaim.CollectAfterDeviceBytes);
+        Assert.True(DeviceMemoryReclaim.CollectIfDueAtStepBoundary());
         var weak = RecordForwardStepAndDispose();
         Assert.False(DeviceMemoryReclaim.CollectionDue);
         Assert.False(weak.IsAlive);

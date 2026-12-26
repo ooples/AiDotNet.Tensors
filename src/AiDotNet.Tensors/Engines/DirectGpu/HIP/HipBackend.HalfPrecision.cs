@@ -149,6 +149,11 @@ public sealed partial class HipBackend : IGpuHalfFusedKernels, IFp16ConvBatchedG
             return;
         }
 
+        // Converted resident operands use float scratch buffers. Typed host
+        // uploads use byte buffers with the same binary16 representation.
+        if (aFp16 is not (HipGpuBuffer or HipGpuByteBuffer) || bFp16 is not (HipGpuBuffer or HipGpuByteBuffer))
+            throw new ArgumentException("Half GEMM operands must be HIP buffers.");
+
         // FP32 alpha/beta (compute type = FP32). The accumulator is FP32 even
         // though A/B are FP16 — the standard AMP mixed-precision matmul.
         float alpha = 1.0f, beta = 0.0f;
@@ -159,8 +164,8 @@ public sealed partial class HipBackend : IGpuHalfFusedKernels, IFp16ConvBatchedG
             HipBlasNative.HipBlasOperation.None,
             n, m, k,
             ref alpha,
-            ((HipGpuBuffer)bFp16).Handle, HipBlasNative.HipBlasDatatype.R_16F, n,
-            ((HipGpuBuffer)aFp16).Handle, HipBlasNative.HipBlasDatatype.R_16F, k,
+            bFp16.Handle, HipBlasNative.HipBlasDatatype.R_16F, n,
+            aFp16.Handle, HipBlasNative.HipBlasDatatype.R_16F, k,
             ref beta,
             ((HipGpuBuffer)cFp32).Handle, HipBlasNative.HipBlasDatatype.R_32F, n,
             HipBlasNative.HipBlasDatatype.R_32F,

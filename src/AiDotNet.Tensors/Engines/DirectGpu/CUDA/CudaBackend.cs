@@ -250,20 +250,22 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         public IntPtr Handle;
         public int ActiveMathMode;
         public IntPtr Stream;
-        // Held for the handle's lifetime: cuBLAS keeps the raw pointer.
-        public IGpuBuffer? Workspace;
-        // skinny_gemm_tn's per-tile arrival counters (zero between launches): its partials use Workspace, in the
-        // same stream order, so the counters live beside it.
-        public IGpuBuffer? SkinnyCounters;
-        // Autocast split-K partials and the ones vector that reduces them (CudaBackend.AutocastGemm), and partials
-        // outgrown while a captured graph may still replay into them.
-        public IGpuBuffer? SplitKPartials;
-        public IGpuBuffer? SplitKOnes;
-        public List<IGpuBuffer>? RetiredSplitKPartials;
+        // The scratch the handle works in (CudaBackend.CublasScratch): borrowed for the running engine op, the captures'
+        // while this thread captures, and the one cublasSetWorkspace last attached.
+        public CublasScratch? Scratch;
+        public CublasScratch? CaptureScratch;
+        public CublasScratch? Attached;
+        public CudaBackend? Owner;
+        public ThreadCublas? NextBorrower;
+        public bool Capturing;
+        public bool WorkspaceRefused;
+        public bool OverBudget;   // it has no scratch because its model's budget had no room
+        // An external capture on the main stream may have baked Scratch into its graph: this thread keeps it for good.
+        public bool KeepsScratch;
+        public CublasScratch? Current => Capturing ? CaptureScratch : Scratch;
+        public IGpuBuffer? Workspace => Current?.Workspace;
+        public IGpuBuffer? SkinnyCounters => Current?.SkinnyCounters;
     }
-
-    // Per-handle cuBLAS workspace (PyTorch sets one the same way). 8 MiB covers the fp32 GEMM algorithms used here.
-    private const int CublasWorkspaceFloats = 2 * 1024 * 1024;
 
     /// <summary>True when the calling thread's cuBLAS handle has its own workspace, so cuBLAS needs no allocation
     /// inside a stream capture and the strided-batched GEMM can be captured.</summary>
@@ -580,10 +582,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         }
 
         int rounded = _bufferPool.RoundUpToBucketCapacity(requestedSize);
-        if (rounded <= requestedSize)
-        {
-            return requestedSize;
-        }
+        if (rounded <= requestedSize) return requestedSize;
 
         long roundedBytes = (long)rounded * elementSizeBytes;
         if (roundedBytes <= 0 || roundedBytes > MaxBufferAllocBytes)
@@ -599,7 +598,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             return requestedSize;
         }
 
-        return rounded;
+        // Last, since it reserves the padding.
+        return ModelGpuMemory.TryReservePadding((long)(rounded - requestedSize) * elementSizeBytes) ? rounded : requestedSize;
     }
     // Event-based deferred buffer free (#555 / #226). A buffer evicted mid-step may still
     // be referenced by an in-flight async kernel; returning it to the pool (for reuse OR a
@@ -2273,6 +2273,11 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data)
     {
+        if (ModelGpuMemory.For(this) is { } modelMemory)
+        {
+            using var admission = modelMemory.Begin(BufferAllocationDiagnostics.Primitive32Bytes(data));
+            return admission.Complete(AllocateBuffer(data));
+        }
         CountHostTransferIfCapturing();
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
         {
@@ -2781,6 +2786,9 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public IGpuBuffer AllocateBuffer(int size)
     {
+        if (ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)size * sizeof(float), (this, size),
+                static state => state.Item1.AllocateBuffer(state.Item2));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             return BufferAllocationDiagnostics.Observe("CUDA", (long)size * sizeof(float), (this, size),
                 static state => state.Item1.AllocateBuffer(state.Item2));
@@ -2894,6 +2902,9 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     /// <inheritdoc/>
     public IGpuBuffer AllocateBufferUninitialized(int size)
     {
+        if (ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)size * sizeof(float), (this, size),
+                static state => state.Item1.AllocateBufferUninitialized(state.Item2));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             return BufferAllocationDiagnostics.Observe("CUDA", (long)size * sizeof(float), (this, size),
                 static state => state.Item1.AllocateBufferUninitialized(state.Item2));
@@ -2955,6 +2966,9 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public IGpuBuffer AllocateByteBuffer(int size)
     {
+        if (ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)size * sizeof(byte), (this, size),
+                static state => state.Item1.AllocateByteBuffer(state.Item2));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             return BufferAllocationDiagnostics.Observe("CUDA", (long)size * sizeof(byte), (this, size),
                 static state => state.Item1.AllocateByteBuffer(state.Item2));
@@ -3303,7 +3317,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         return DownloadBytes(buffer, byteCount);
     }
 
-    public void UploadByteBuffer(IGpuBuffer buffer, byte[] data)
+    public unsafe void UploadByteBuffer(IGpuBuffer buffer, byte[] data)
     {
         // Counted once, by DownloadBytes / UploadBytes, which direct callers reach as well.
         if (data is null)
@@ -3311,6 +3325,29 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (data.LongLength > buffer.SizeInBytes)
             throw new ArgumentException($"Host data ({data.Length} bytes) exceeds buffer capacity ({buffer.SizeInBytes} bytes).", nameof(data));
         GpuLaunchProbe.OnUpload(data, sizeof(byte), GpuBackendType.Cuda);
+
+        // Typed half storage can be allocated asynchronously on _stream. Keep
+        // its copy on that same stream instead of relying on null-stream ordering.
+        if (buffer.ElementType == GpuElementType.Float16 && data.Length > 0 &&
+            !_backendStreamCaptureActive && !IsCapturingOnThisThread)
+        {
+            using var context = PushContext();
+            AuditSyncIO("HtoD-half", data.Length);
+            fixed (byte* source = data)
+            {
+                if (!TryStageUploadBytes(buffer.Handle, source, (ulong)data.Length))
+                {
+                    // Without pinned staging the host array must stay pinned until completion.
+                    CuBlasNative.CheckCudaResult(
+                        CudaNativeBindings.cuMemcpyHtoDAsync(buffer.Handle, (IntPtr)source, (ulong)data.Length, _stream),
+                        "cuMemcpyHtoDAsync(half)");
+                    CuBlasNative.CheckCudaResult(
+                        CudaNativeBindings.cuStreamSynchronize(_stream),
+                        "cuStreamSynchronize(half)");
+                }
+            }
+            return;
+        }
 
         UploadBytes(buffer, data);
     }
@@ -3391,6 +3428,22 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             throw new GpuCapabilityUnavailableException("CUDA backend is not available.");
 
         ValidateGemmArgs(A, B, C, M, N, K);
+
+        // Even querying GemmAutocastActive can initialize this thread's cuBLAS handle. For an
+        // FP32 operation whose model cannot fit the optional workspace and counters, choose
+        // the existing workspace-free CUDA kernel before that first allocation. The generated
+        // kernel cannot be compiled during capture; the capture path already omits the workspace.
+        if (GemmAutocastState == 0 && CublasScratchExceedsModelBudget())
+        {
+            using var context = PushContext();
+            if (!IsStreamCapturing())
+            {
+                System.Threading.Volatile.Write(ref _lastGemmDispatchPath, (int)CudaGemmDispatchPath.GeneratedFallback);
+                FallbackGemm(PtxGemmPrecision.Fp32, CublasOperation.None, CublasOperation.None, N, M, K, alpha,
+                    B.Handle, N, A.Handle, K, beta, C.Handle, N, 1, 0, 0, 0, GemmLaunchStream);
+                return;
+            }
+        }
 
         if (GemmAutocastActive)
         {
@@ -7077,10 +7130,15 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             return;
         }
 
-        // Set cuBLAS to use the specified stream. Read the handle once: the property re-binds it to _stream.
+        // Set cuBLAS to use the specified stream. Read the handle once: the property re-binds it to _stream. On another
+        // stream it works in cuBLAS's default pool, to which cublasSetStream resets it: the workspace is only free for
+        // the next GEMM once this one is done in the backend stream's order.
         IntPtr cublas = _cublasHandle;
-        CuBlasNative.CheckCublasStatus(CuBlasNative.cublasSetStream(cublas, stream.Handle), "cublasSetStream");
-        ReattachCurrentThreadCublasWorkspace(cublas);
+        if (stream.Handle != _stream)
+        {
+            CuBlasNative.CheckCublasStatus(CuBlasNative.cublasSetStream(cublas, stream.Handle), "cublasSetStream");
+            NoteCurrentThreadCublasStream(cublas, stream.Handle);
+        }
 
         try
         {
@@ -7100,9 +7158,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         }
         finally
         {
-            // Restore the default stream
-            CuBlasNative.cublasSetStream(cublas, _stream);
-            ReattachCurrentThreadCublasWorkspace(cublas);
+            // Back to the backend's stream, with its workspace
+            RebindCublasHandle();
         }
     }
 
@@ -7663,39 +7720,25 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             if (tc.Stream != stream)
             {
                 CuBlasNative.CheckCublasStatus(CuBlasNative.cublasSetStream(tc.Handle, stream), "cublasSetStream(follow current stream)");
-                // Fan-out slices run concurrently on different streams, so they must not share the handle's one
-                // workspace: on a lease the handle keeps cuBLAS's default pool (cublasSetStream just reset it to that),
-                // and the workspace comes back when the handle returns to the backend's stream.
-                if (fanout == IntPtr.Zero) ReattachCublasWorkspace(tc);
+                tc.Attached = null;   // cublasSetStream reset the handle to cuBLAS's default pool
                 tc.Stream = stream;
             }
+            // Fan-out slices run concurrently on different streams, so they must not share the handle's one workspace: on
+            // a lease the handle keeps cuBLAS's default pool.
+            if (fanout == IntPtr.Zero) EnsureCublasScratch(tc, capturing: stream != _mainStream);
             return tc.Handle;
         }
     }
 
-    // cublasSetStream unconditionally resets a handle's workspace to cuBLAS's default pool (cuBLAS documentation),
-    // so every stream switch re-attaches the handle-owned workspace. Without it the first switch silently dropped
-    // the workspace, and a GEMM captured afterwards allocated inside the capture, which CurrentCublasHasWorkspace
-    // had promised it would not. If cuBLAS refuses, the workspace is released and the handle reports none, so the
-    // capture paths take their per-slice fallback.
-    private static void ReattachCublasWorkspace(ThreadCublas tc)
-    {
-        if (tc.Workspace is not { } workspace) return;
-        var status = CuBlasNative.cublasSetWorkspace(tc.Handle, workspace.Handle,
-            (UIntPtr)((ulong)CublasWorkspaceFloats * sizeof(float)));
-        if ((int)status != 0)
-        {
-            NoteTunedWorkspaceReleased();   // a held timing graph may read it
-            workspace.Dispose();
-            tc.Workspace = null;
-        }
-    }
+    // Puts the calling thread's handle back on its current stream, with the workspace it works in there.
+    private void RebindCublasHandle() => _ = _cublasHandle;
 
-    // As ReattachCublasWorkspace, for a call site that switched the calling thread's handle by hand.
-    private void ReattachCurrentThreadCublasWorkspace(IntPtr handle)
+    // For a call site that switched the calling thread's handle to a stream by hand.
+    private void NoteCurrentThreadCublasStream(IntPtr handle, IntPtr stream)
     {
-        if (_threadCublas is { IsValueCreated: true } local && local.Value is { } tc && tc.Handle == handle)
-            ReattachCublasWorkspace(tc);
+        if (_threadCublas is not { IsValueCreated: true } local || local.Value is not { } tc || tc.Handle != handle) return;
+        tc.Stream = stream;
+        tc.Attached = null;
     }
 
     // ThreadLocal factory: build this thread's cuBLAS handle for this engine. Runs on the accessing thread,
@@ -7709,66 +7752,24 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     {
         EnsureContextCurrent();
         CuBlasNative.CheckCublasStatus(CuBlasNative.cublasCreate(out var h), "cublasCreate(per-thread)");
-        IGpuBuffer? workspace = null;
-        IGpuBuffer? skinnyCounters = null;
         try
         {
-            return CreateThreadCublas(h, ref workspace, ref skinnyCounters);
+            CuBlasNative.CheckCublasStatus(CuBlasNative.cublasSetStream(h, _stream), "cublasSetStream(per-thread)");
+            int initMode = ResolveDesiredGemmMathMode();
+            CuBlasNative.CheckCublasStatus(CuBlasNative.cublasSetMathMode(h, initMode), "cublasSetMathMode(per-thread)");
+            // The workspace comes with the handle's first use (EnsureCublasScratch).
+            var created = new ThreadCublas { Handle = h, ActiveMathMode = initMode, Stream = _stream, Owner = this };
+            _allThreadCublas.Enqueue(created);
+            return created;
         }
         catch
         {
-            // Registered only once every allocation succeeded, so nothing else would free these: release them here.
-            skinnyCounters?.Dispose();
-            workspace?.Dispose();
-            // Not on a context the GPU circuit breaker gave up on (a native call there can fail or block): the handle
+            // Registered only once everything succeeded, so nothing else would destroy the handle. Not on a context the GPU circuit breaker gave up on (a native call there can fail or block): the handle
             // then leaks until process exit, as Dispose accepts for such a context.
             if (!AiDotNetEngine.GpuCircuitBroken)
                 lock (CaptureGateFor(_cudaContext)) CuBlasNative.cublasDestroy(h);   // synchronizes the device
             throw;
         }
-    }
-
-    // The rest of CreateThreadCublas, after cublasCreate: every allocation is reported through the refs so the caller
-    // can release it if a later step throws.
-    private ThreadCublas CreateThreadCublas(IntPtr h, ref IGpuBuffer? workspace, ref IGpuBuffer? skinnyCounters)
-    {
-        CuBlasNative.CheckCublasStatus(CuBlasNative.cublasSetStream(h, _stream), "cublasSetStream(per-thread)");
-        int initMode = ResolveDesiredGemmMathMode();
-        CuBlasNative.CheckCublasStatus(CuBlasNative.cublasSetMathMode(h, initMode), "cublasSetMathMode(per-thread)");
-        try
-        {
-            // AIDOTNET_CUBLAS_WORKSPACE=0: kill switch back to cuBLAS's internal allocator (and per-slice capture GEMMs).
-            if (!AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CublasWorkspace) throw new InvalidOperationException("cuBLAS workspace disabled");
-            // A handle first created inside a stream capture gets no workspace: allocating there would pin the
-            // buffer to the capture. It keeps cuBLAS's internal allocator, and its capture GEMMs take the
-            // per-slice path, as with an older cuBLAS.
-            if (IsStreamCapturing()) throw new InvalidOperationException("cuBLAS workspace not allocated during capture");
-            // cuBLAS keeps the workspace address: never a loan of idle step memory.
-            using (NoIdleLoans()) workspace = AllocateBuffer(CublasWorkspaceFloats);
-            var status = CuBlasNative.cublasSetWorkspace(h, workspace.Handle, (UIntPtr)((ulong)CublasWorkspaceFloats * sizeof(float)));
-            if ((int)status != 0)   // CUBLAS_STATUS_SUCCESS
-            {
-                workspace.Dispose();
-                workspace = null;
-            }
-        }
-        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException or InvalidOperationException)
-        {
-            // An older cuBLAS without cublasSetWorkspace: keep the internal allocator (and the per-slice
-            // capture fallback in BatchedGemm).
-            workspace?.Dispose();
-            workspace = null;
-        }
-        // Zeroed: skinny_gemm_tn requires every counter at zero between launches (its last block resets one). The sized
-        // allocation zero-fills on the device; uploading a zero array was a host-to-device transfer counted against
-        // whichever op first used cuBLAS on this thread (a residency scope saw it as that op leaving the device).
-        skinnyCounters = workspace is null ? null : AllocateBuffer(SkinnyCounterSlots);
-        var created = new ThreadCublas
-        {
-            Handle = h, ActiveMathMode = initMode, Stream = _stream, Workspace = workspace, SkinnyCounters = skinnyCounters,
-        };
-        _allThreadCublas.Enqueue(created);
-        return created;
     }
 
     // Every per-thread cuBLAS handle ever created, independent of the ThreadLocal: an abandoned backend is disposed after
@@ -11221,6 +11222,9 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     private IGpuBuffer AllocateIntBufferCore(int[] data)
     {
+        if (data is not null && ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)data.Length * sizeof(float), (this, data),
+                static state => state.Item1.AllocateIntBufferCore(state.Item2));
         CountHostTransferIfCapturing();
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest && data is not null)
             return BufferAllocationDiagnostics.Observe("CUDA", (long)data.Length * sizeof(float), (this, data),
@@ -21619,13 +21623,13 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             foreach (var tc in handles)
             {
                 if (tc is null) continue;
-                // The handle's 8 MiB workspace is the backend's allocation, not cuBLAS's: free it with the handle.
-                tc.Workspace?.Dispose();
-                tc.Workspace = null;
-                tc.SkinnyCounters?.Dispose();
-                tc.SkinnyCounters = null;
-                DisposeSplitKBuffers(tc);
+                tc.Scratch = null;
+                tc.CaptureScratch = null;
+                tc.Attached = null;
+                tc.Owner = null;   // a thread's borrower chain can outlive the backend; it skips a handle without one
             }
+            // The workspaces are the backend's allocations, not cuBLAS's.
+            DisposeCublasScratch();
 
             try
             {
@@ -22991,7 +22995,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             PendingFinalizerFrees.Enqueue((finalizerPtr, context, contextGeneration, asyncFreeStream));
     }
 
-    internal sealed class CudaGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IRetypableGpuBuffer
+    internal sealed class CudaGpuBuffer : IGpuBuffer, IModelGpuBuffer, IPoolableGpuBuffer, IRetypableGpuBuffer
     {
         private IntPtr _context;
         private IntPtr _devicePtr;
@@ -23006,6 +23010,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         private int _size;
         private CaptureMemoryPool[]? _capturePins; // live captures whose graphs use this buffer (CaptureMemoryPool)
         private DeviceMemoryHold _memory; // what GpuMemoryStats counts for this memory
+        void IModelGpuBuffer.AttachModelCharge(ModelGpuMemory.Charge charge) => _memory.AttachModelCharge(charge);
         private long _reclaimCharge;
         private long _reclaimEpoch = -1;
 
@@ -23085,6 +23090,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         private bool TryEndIdleLoan()
         {
             if (_idleLoan is not { } loan) return false;
+            _memory.OnReturned();
             if (loan.TryMarkReturned())
             {
                 Interlocked.Exchange(ref _devicePtr, IntPtr.Zero);
@@ -23112,6 +23118,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         private bool TryEndArenaLease()
         {
             if (_arenaBlock is not { } block) return false;
+            _memory.OnReturned();
             if (Interlocked.Exchange(ref _devicePtr, IntPtr.Zero) != IntPtr.Zero)
                 CudaStepArena.OnSlotDead(block, _arenaSlot);
             _context = IntPtr.Zero;
@@ -23345,12 +23352,14 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             // enqueue nothing, so the pointer is never freed twice (the double-free that crashed the host).
             if (_arenaBlock is { } block)
             {
+                _memory.OnReturned();
                 // Only marks the slot dead (safe on the finalizer thread): the arena owns the memory.
                 if (Interlocked.Exchange(ref _devicePtr, IntPtr.Zero) != IntPtr.Zero) CudaStepArena.OnSlotDead(block, _arenaSlot);
                 return;
             }
             if (_idleLoan is { } idleLoan)
             {
+                _memory.OnReturned();
                 // Only hands the range back (a lock, no driver call). A moved loan's memory is freed by its own finalizer.
                 if (idleLoan.TryMarkReturned()) idleLoan.Lender.ReturnIdleLoan(idleLoan);
                 return;
@@ -23362,7 +23371,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         }
     }
 
-    internal sealed class CudaGpuByteBuffer : IGpuBuffer, IElementTypedByteBuffer
+    internal sealed class CudaGpuByteBuffer : IGpuBuffer, IModelGpuBuffer, IElementTypedByteBuffer
     {
         private IntPtr _context;
         private IntPtr _devicePtr;
@@ -23393,6 +23402,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
         private CaptureMemoryPool[]? _capturePins; // live captures whose graphs use this buffer (CaptureMemoryPool)
         private DeviceMemoryHold _memory; // see CudaGpuBuffer
+        void IModelGpuBuffer.AttachModelCharge(ModelGpuMemory.Charge charge) => _memory.AttachModelCharge(charge);
         private long _reclaimCharge;
         private long _reclaimEpoch = -1;
 

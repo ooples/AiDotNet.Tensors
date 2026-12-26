@@ -16,7 +16,6 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 /// </summary>
 public sealed partial class CudaBackend
 {
-    private TunedKernelSlot<TunedConv2DBackwardArgs>? _conv2DBackwardFilterSlot, _conv2DBackwardDataSlot;
 
     private static bool s_convImplicitWgradEnv =>
         AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.ImplicitConvWgrad;
@@ -32,10 +31,11 @@ public sealed partial class CudaBackend
     {
         get
         {
-            if (_conv2DBackwardFilterSlot is { } s) return s;
+            var slots = ConvSlots;
+            if (slots.Conv2DBackwardFilterSlot is { } s) return s;
             lock (_tunedSlotsLock)
             {
-                if (_conv2DBackwardFilterSlot is null)
+                if (slots.Conv2DBackwardFilterSlot is null)
                 {
                     // The first applicable candidate is the slot's reference: it is served under capture, after the
                     // process's online tuning budget is spent, and as the correctness baseline. So the strongest general
@@ -100,12 +100,12 @@ public sealed partial class CudaBackend
                             true, _ => HasTunedKernel("conv2d_backward_kernel"), (in TunedConv2DBackwardArgs a) => LaunchDwDirect(a)));
                     // #890 phase 4b: the declared implicit-GEMM programs, last, so never the reference.
                     AddDeclaredConvBackwardCandidates(candidates, weightGradient: true);
-                    _conv2DBackwardFilterCandidateList = candidates.ToArray();
-                    _conv2DBackwardFilterSlot = new TunedKernelSlot<TunedConv2DBackwardArgs>(TunedKernelOp.Conv2DBackwardFilter,
+                    slots.Conv2DBackwardFilterCandidateList = candidates.ToArray();
+                    slots.Conv2DBackwardFilterSlot = new TunedKernelSlot<TunedConv2DBackwardArgs>(TunedKernelOp.Conv2DBackwardFilter,
                         TunedDeviceKey, BackwardHarness(), () => GpuDeterminism.IsActive, candidates.ToArray());
-                    _conv2DBackwardFilterSlot.UntunedPreference = static shape => ConvUntuned.Filter(shape);
+                    slots.Conv2DBackwardFilterSlot.UntunedPreference = static shape => ConvUntuned.Filter(shape);
                 }
-                return Created(_conv2DBackwardFilterSlot);
+                return Created(slots.Conv2DBackwardFilterSlot);
             }
         }
     }
@@ -114,10 +114,11 @@ public sealed partial class CudaBackend
     {
         get
         {
-            if (_conv2DBackwardDataSlot is { } s) return s;
+            var slots = ConvSlots;
+            if (slots.Conv2DBackwardDataSlot is { } s) return s;
             lock (_tunedSlotsLock)
             {
-                if (_conv2DBackwardDataSlot is null)
+                if (slots.Conv2DBackwardDataSlot is null)
                 {
                     // Reference first (see the weight-gradient slot): the engine (fastest stride-1 input gradient, but
                     // Cout % 8 == 0 only), then #1323's implicit GEMM, which takes every shape; direct only alone.
@@ -176,12 +177,12 @@ public sealed partial class CudaBackend
                         candidates.Add(new CudaTunedKernelCandidate<TunedConv2DBackwardArgs>("nvrtc.conv2d_dx.direct", TunedKernelOrigin.Builtin,
                             true, _ => HasTunedKernel("conv2d_backward_input"), (in TunedConv2DBackwardArgs a) => LaunchDxDirect(a)));
                     AddDeclaredConvBackwardCandidates(candidates, weightGradient: false);
-                    _conv2DBackwardDataCandidateList = candidates.ToArray();
-                    _conv2DBackwardDataSlot = new TunedKernelSlot<TunedConv2DBackwardArgs>(TunedKernelOp.Conv2DBackwardData,
+                    slots.Conv2DBackwardDataCandidateList = candidates.ToArray();
+                    slots.Conv2DBackwardDataSlot = new TunedKernelSlot<TunedConv2DBackwardArgs>(TunedKernelOp.Conv2DBackwardData,
                         TunedDeviceKey, BackwardHarness(), () => GpuDeterminism.IsActive, candidates.ToArray());
-                    _conv2DBackwardDataSlot.UntunedPreference = static shape => ConvUntuned.Data(shape);
+                    slots.Conv2DBackwardDataSlot.UntunedPreference = static shape => ConvUntuned.Data(shape);
                 }
-                return Created(_conv2DBackwardDataSlot);
+                return Created(slots.Conv2DBackwardDataSlot);
             }
         }
     }

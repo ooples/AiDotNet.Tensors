@@ -117,7 +117,7 @@ public static class Profiler
     {
         var session = Current;
         if (session is null) return NoOpScope.Instance;
-        return new RangeScope(session, name, category, args: null, recordToLegacy: false);
+        return new RangeScope(session, name, category, args: null);
     }
 
     /// <summary>
@@ -137,7 +137,7 @@ public static class Profiler
         // legacy per-op aggregator. See no-args Range(string, string).
         var session = Current;
         if (session is null) return NoOpScope.Instance;
-        return new RangeScope(session, name, category, args, recordToLegacy: false);
+        return new RangeScope(session, name, category, args);
     }
 
     /// <summary>Records an instantaneous event on the active session.
@@ -175,18 +175,18 @@ public static class Profiler
     public static IDisposable OpScope(string opName)
     {
         var session = Current;
-        bool legacyEnabled = PerformanceProfiler.Instance.Enabled;
-        if (session is null && !legacyEnabled) return NoOpScope.Instance;
-        return new RangeScope(session, opName, category: "cpu_op", args: null, legacyEnabled);
+        var legacy = PerformanceProfiler.Current;
+        if (session is null && !legacy.Enabled) return NoOpScope.Instance;
+        return new RangeScope(session, opName, category: "cpu_op", args: null, legacy.Enabled ? legacy : null);
     }
 
     /// <summary>Op scope with structured args (typical: shape, dtype, dispatch tier).</summary>
     public static IDisposable OpScope(string opName, IReadOnlyDictionary<string, string> args)
     {
         var session = Current;
-        bool legacyEnabled = PerformanceProfiler.Instance.Enabled;
-        if (session is null && !legacyEnabled) return NoOpScope.Instance;
-        return new RangeScope(session, opName, category: "cpu_op", args, legacyEnabled);
+        var legacy = PerformanceProfiler.Current;
+        if (session is null && !legacy.Enabled) return NoOpScope.Instance;
+        return new RangeScope(session, opName, category: "cpu_op", args, legacy.Enabled ? legacy : null);
     }
 
     /// <summary>
@@ -206,7 +206,7 @@ public static class Profiler
     {
         var session = Current;
         if (session is null) return NoOpScope.Instance;
-        return new RangeScope(session, passName, category: "compile_pass", args: null, recordToLegacy: false);
+        return new RangeScope(session, passName, category: "compile_pass", args: null);
     }
 
     /// <summary>
@@ -219,14 +219,14 @@ public static class Profiler
     public static IDisposable FusedOpScope(string fusedName, IReadOnlyList<string> originalOpNames)
     {
         var session = Current;
-        bool legacyEnabled = PerformanceProfiler.Instance.Enabled;
-        if (session is null && !legacyEnabled) return NoOpScope.Instance;
+        var legacy = PerformanceProfiler.Current;
+        if (session is null && !legacy.Enabled) return NoOpScope.Instance;
         var args = new Dictionary<string, string>(2)
         {
             ["subops"] = string.Join(",", originalOpNames),
             ["fused"]  = "true",
         };
-        return new RangeScope(session, fusedName, category: "cpu_op", args, legacyEnabled);
+        return new RangeScope(session, fusedName, category: "cpu_op", args, legacy.Enabled ? legacy : null);
     }
 
     /// <summary>
@@ -265,7 +265,7 @@ public static class Profiler
         private readonly long _startTicks;
         private readonly bool _emitNvtx;
         private readonly bool _emitItt;
-        private readonly bool _recordToLegacy;
+        private readonly PerformanceProfiler? _legacy;
         private bool _disposed;
 
         public RangeScope(
@@ -273,13 +273,14 @@ public static class Profiler
             string name,
             string category,
             IReadOnlyDictionary<string, string>? args,
-            bool recordToLegacy = false)
+            PerformanceProfiler? legacy = null)
         {
             _session = session;
             _name = name;
             _category = category;
             _args = args;
-            _recordToLegacy = recordToLegacy;
+            // Bind at entry. An operation may complete after a nested model has taken over.
+            _legacy = legacy;
             _startTicks = Stopwatch.GetTimestamp();
 
             if (session is not null)
@@ -305,7 +306,7 @@ public static class Profiler
             if (_emitNvtx) Native.NvtxBridge.PopRange();
             long endTicks = Stopwatch.GetTimestamp();
             _session?.RecordCompleteInternal(_name, _category, _startTicks, endTicks, _args);
-            if (_recordToLegacy)
+            if (_legacy is not null)
             {
                 // Issue #363: tick the legacy PerformanceProfiler.Instance so the
                 // documented `PerformanceProfiler.Instance.Enabled = true` knob
@@ -316,7 +317,7 @@ public static class Profiler
                 // not allocations). Profile() callers who explicitly want
                 // allocation tracking continue to use the legacy Profile() API
                 // directly — that path's ProfileScope still captures it.
-                PerformanceProfiler.Instance.RecordOperation(_name, endTicks - _startTicks, memoryBytes: 0);
+                _legacy.RecordOperation(_name, endTicks - _startTicks, memoryBytes: 0);
             }
         }
     }

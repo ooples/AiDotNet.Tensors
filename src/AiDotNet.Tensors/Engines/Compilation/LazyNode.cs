@@ -144,14 +144,8 @@ internal sealed class LazyNode<T> : ILazyNode, IInPlaceReadOrdering, ISignableLa
     public bool WritesInPlace => ReferenceEquals(Input0, Output);
     public ILazyNode? PriorWriter => WritesInPlace ? _externalPrerequisite : null;
 
-    // An in-place write's earlier readers of its target (recorded after the target's prior producer): the write must
-    // run after them, or a reader scheduled later would see the updated value (write-after-read).
-    private ILazyNode[]? _earlierReaders;
-
-    internal void SetEarlierReaders(ILazyNode[] readers) => _earlierReaders = readers.Length == 0 ? null : readers;
-
     /// <inheritdoc />
-    public IReadOnlyList<ILazyNode> EarlierReaders => _earlierReaders ?? Array.Empty<ILazyNode>();
+    public ILazyNode[]? OrderPrerequisites { get; set; }
 
     /// <inheritdoc />
     public bool ReadsStorageOf(object tensor)
@@ -284,6 +278,7 @@ internal sealed class LazyNode<T> : ILazyNode, IInPlaceReadOrdering, ISignableLa
             // later write. Realizing this node (an eager op reading its output mid-trace) then ran the write early,
             // and the compiled plan ran it again: an MoE's selection-bias nudge landed twice in the first step.
             var shown = ShowInputsAsRecorded();
+            var laterWrite = LazyNodeOrder.HideLaterWrite(ref Output.LazySource, this);
             try
             {
                 if (BeforeTraceExecute is { } beforeExecute)
@@ -295,6 +290,7 @@ internal sealed class LazyNode<T> : ILazyNode, IInPlaceReadOrdering, ISignableLa
             }
             finally
             {
+                if (laterWrite is not null) Output.LazySource = laterWrite;
                 if (shown is not null)
                     foreach (var (input, latest) in shown) input.LazySource = latest;
             }
@@ -355,10 +351,11 @@ internal sealed class LazyNode<T> : ILazyNode, IInPlaceReadOrdering, ISignableLa
         if (InputsOverflow != null)
             foreach (var inp in InputsOverflow)
                 if (ProducerOf(inp) is { IsRealized: false } n && !ReferenceEquals(n, this)) n.Realize(engine);
-        // A write realizes the target's earlier readers first, so they read the value before it.
-        if (_earlierReaders is not null)
-            foreach (var reader in _earlierReaders)
-                if (!reader.IsRealized && !ReferenceEquals(reader, this)) reader.Realize(engine);
+        if (OrderPrerequisites is { } prerequisites)
+        {
+            for (int i = 0; i < prerequisites.Length; i++)
+                if (prerequisites[i] is { IsRealized: false } prior && !ReferenceEquals(prior, this)) prior.Realize(engine);
+        }
     }
 
     /// <summary>The prior producer of an in-place target (see <c>_externalPrerequisite</c>), or null.</summary>
@@ -366,18 +363,18 @@ internal sealed class LazyNode<T> : ILazyNode, IInPlaceReadOrdering, ISignableLa
 
     /// <summary>Get input nodes for graph traversal.</summary>
     public ILazyNode[] GetInputNodes()
-        => GetInputNodes(includeEarlierReaders: true);
+        => GetInputNodes(includeOrdering: true);
 
     // Execution ordering edges keep old reads ahead of in-place writes; they do not carry derivatives.
     // An in-place write recorded under NoGradScope is not on the eager tape at all: the target keeps its producer's
     // history, so the gradient of the target's later uses reaches that producer as if the write were not there (torch's
     // no_grad in-place write does the same). The write itself adds no derivative, to the target or its other operands:
     // only the prior writer stays reachable, and the write's own backward stays null.
-    internal ILazyNode[] GetGradientInputNodes()
+    public ILazyNode[] GetGradientInputNodes()
     {
         if (BackwardFn is not null)
         {
-            if (_differentiableInputIndices is null) return GetInputNodes(includeEarlierReaders: false);
+            if (_differentiableInputIndices is null) return GetInputNodes(includeOrdering: false);
             var nodes = new List<ILazyNode>();
             var inputs = GetInputsArray();
             foreach (int index in _differentiableInputIndices)
@@ -393,7 +390,7 @@ internal sealed class LazyNode<T> : ILazyNode, IInPlaceReadOrdering, ISignableLa
             : Array.Empty<ILazyNode>();
     }
 
-    private ILazyNode[] GetInputNodes(bool includeEarlierReaders)
+    private ILazyNode[] GetInputNodes(bool includeOrdering)
     {
         bool input0IsInPlaceTarget = ReferenceEquals(Input0, Output);
         ILazyNode? pre = _externalPrerequisite is ILazyNode p && !ReferenceEquals(p, this) ? p : null;
@@ -401,8 +398,8 @@ internal sealed class LazyNode<T> : ILazyNode, IInPlaceReadOrdering, ISignableLa
         ILazyNode? n1 = ProducerOf(Input1) is { } p1 && !ReferenceEquals(p1, this) ? p1 : null;
         ILazyNode? n2 = ProducerOf(Input2) is { } p2 && !ReferenceEquals(p2, this) ? p2 : null;
 
-        // Fast path for the common case (no overflow inputs and no earlier readers): zero List allocation.
-        if (InputsOverflow is null && (!includeEarlierReaders || _earlierReaders is null))
+        // Fast path for the common case (no overflow inputs and no ordering prerequisites): zero List allocation.
+        if (InputsOverflow is null && (!includeOrdering || OrderPrerequisites is null))
         {
             int count = (pre is not null ? 1 : 0)
                       + (n0 is not null ? 1 : 0)
@@ -426,9 +423,9 @@ internal sealed class LazyNode<T> : ILazyNode, IInPlaceReadOrdering, ISignableLa
         if (InputsOverflow != null)
             for (int i = 0; i < InputsOverflow.Length; i++)
                 if (ProducerOf(InputsOverflow[i]) is { } n && !ReferenceEquals(n, this)) nodes.Add(n);
-        if (includeEarlierReaders && _earlierReaders is not null)
-            for (int i = 0; i < _earlierReaders.Length; i++)
-                if (!ReferenceEquals(_earlierReaders[i], this)) nodes.Add(_earlierReaders[i]);
+        if (includeOrdering && OrderPrerequisites is { } prerequisites)
+            for (int i = 0; i < prerequisites.Length; i++)
+                if (prerequisites[i] is { } prior && !ReferenceEquals(prior, this)) nodes.Add(prior);
         return nodes.Count == 0 ? Array.Empty<ILazyNode>() : nodes.ToArray();
     }
 

@@ -441,6 +441,9 @@ public interface ICompiledTrainingPlan<T> : IDisposable
     /// Gradient tensors for each parameter, in the same order as the parameters
     /// passed to compilation. Updated after each Step() call.
     /// </summary>
+    /// <remarks>Tensors read here keep the last step's values after the plan is disposed. A GPU plan disposed before its
+    /// gradients were ever read frees them, and reading them then throws.</remarks>
+    /// <exception cref="ObjectDisposedException">A GPU plan was disposed before its gradients were first read.</exception>
     Tensor<T>[] Gradients { get; }
 
     /// <summary>Number of forward execution steps.</summary>

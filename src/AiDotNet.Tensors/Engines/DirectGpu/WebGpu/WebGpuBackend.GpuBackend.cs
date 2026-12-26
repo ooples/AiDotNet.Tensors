@@ -158,6 +158,9 @@ public sealed partial class WebGpuBackend
 
     private IGpuBuffer AllocateByteBufferCore(int size)
     {
+        if (ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)size * sizeof(byte), (this, size),
+                static state => state.Item1.AllocateByteBufferCore(state.Item2));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             return BufferAllocationDiagnostics.Observe("WebGPU", (long)size * sizeof(byte), (this, size),
                 static state => state.Item1.AllocateByteBufferCore(state.Item2));
@@ -179,6 +182,9 @@ public sealed partial class WebGpuBackend
 
     private IGpuBuffer AllocateIntBufferCore(int size)
     {
+        if (ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)size * sizeof(float), (this, size),
+                static state => state.Item1.AllocateIntBufferCore(state.Item2));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             return BufferAllocationDiagnostics.Observe("WebGPU", (long)size * sizeof(float), (this, size),
                 static state => state.Item1.AllocateIntBufferCore(state.Item2));
@@ -194,6 +200,9 @@ public sealed partial class WebGpuBackend
 
     private IGpuBuffer AllocateIntBufferCore(int[] data)
     {
+        if (data is not null && ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)data.Length * sizeof(float), (this, data),
+                static state => state.Item1.AllocateIntBufferCore(state.Item2));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest && data is not null)
             return BufferAllocationDiagnostics.Observe("WebGPU", (long)data.Length * sizeof(float), (this, data),
                 static state => state.Item1.AllocateIntBufferCore(state.Item2));

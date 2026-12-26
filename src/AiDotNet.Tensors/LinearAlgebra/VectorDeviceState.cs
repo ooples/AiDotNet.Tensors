@@ -12,8 +12,10 @@ namespace AiDotNet.Tensors.LinearAlgebra;
 /// vector (contiguous, offset 0, full length) read and write this shared state; a strided view keeps a private
 /// binding of its own contiguous copy (see <see cref="TensorBase{T}"/>).
 /// </remarks>
-internal sealed class VectorDeviceState
+internal sealed class VectorDeviceState : Engines.DirectGpu.IDeviceBufferHolder
 {
+    Engines.DirectGpu.IGpuBuffer? Engines.DirectGpu.IDeviceBufferHolder.HeldBuffer => Buffer;
+
     /// <summary>The device buffer holding this vector's elements, or null when it has no device copy.</summary>
     internal Engines.DirectGpu.IGpuBuffer? Buffer;
 

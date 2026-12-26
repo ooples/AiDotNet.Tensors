@@ -107,16 +107,29 @@ internal interface ILazyNode
     void AddStorageLeases(TensorStorageLeaseSet leases);
 }
 
-/// <summary>An in-place write ordered after the earlier readers of its target (see <c>LazyTensorScope.RecordInPlace</c>).</summary>
+/// <summary>Orders accesses to mutable storage independently of the differentiation graph.</summary>
 internal interface IInPlaceReadOrdering
 {
-    /// <summary>The nodes that read the write's target before it was recorded; empty when none did.</summary>
-    IReadOnlyList<ILazyNode> EarlierReaders { get; }
+    /// <summary>Readers that must finish before a write, or writers a read through a view must observe.</summary>
+    ILazyNode[]? OrderPrerequisites { get; set; }
+
+    /// <summary>Returns just the differentiable dependencies, omitting the storage ordering edges.</summary>
+    ILazyNode[] GetGradientInputNodes();
 }
 
 /// <summary>Resolves a node's producers by record order.</summary>
 internal static class LazyNodeOrder
 {
+    // Obtaining writable output storage may realize its LazySource. While the
+    // current producer is filling it, a subsequent in-place write must not run
+    // recursively and then be overwritten by the producer that triggered it.
+    internal static ILazyNode? HideLaterWrite(ref ILazyNode? source, ILazyNode current)
+    {
+        if (source is not { WritesInPlace: true } later || ReferenceEquals(later, current)) return null;
+        source = current;
+        return later;
+    }
+
     /// <summary>
     /// The producer a node recorded at <paramref name="order"/> read: <paramref name="latest"/> (the input's current
     /// <c>LazySource</c>) stepped back past every in-place write recorded after the reader. Without this, a node that

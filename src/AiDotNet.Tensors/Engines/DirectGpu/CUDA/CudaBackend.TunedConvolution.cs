@@ -98,16 +98,33 @@ public sealed partial class CudaBackend : IConvBiasActivationBackend, IConvPreAc
     // The gate is set to the reference's own precision instead.
     private double ConvolutionTolerance =>
         CudaDispatchPolicy.ConvReducedPrecisionTF32 && ConvTensorCoresAvailable ? 2e-3 : 1e-4;
-    private TunedKernelSlot<CudaConv2DArgs>? _conv2DForwardSlot;
+
+    // The convolution slots and what they were built from: one set where plain TF32 convolutions are allowed, one where
+    // they are not. The policy is a model's own (ModelCompilationPolicy), and a slot serves whatever it decided for a
+    // shape without asking again: shared, it ran one model's TF32 choice for another that forbids it.
+    private sealed class ConvolutionSlots
+    {
+        internal TunedKernelSlot<CudaConv2DArgs>? Conv2DForwardSlot, Conv2DForwardVendorSlot;
+        internal TunedKernelSlot<TunedConv2DBackwardArgs>? Conv2DBackwardFilterSlot, Conv2DBackwardDataSlot,
+            Conv2DBackwardFilterVendorSlot, Conv2DBackwardDataVendorSlot;
+        internal ITunedKernelCandidate<CudaConv2DArgs>[]? Conv2DForwardCandidateList;
+        internal ITunedKernelCandidate<TunedConv2DBackwardArgs>[]? Conv2DBackwardFilterCandidateList, Conv2DBackwardDataCandidateList;
+        internal readonly TunedKernelSlot<CudaConvVariantArgs>?[] ConvVariantSlots = new TunedKernelSlot<CudaConvVariantArgs>?[6];
+    }
+
+    private readonly ConvolutionSlots _tf32ConvSlots = new(), _fp32ConvSlots = new();
+
+    private ConvolutionSlots ConvSlots => CudaDispatchPolicy.ConvReducedPrecisionTF32 ? _tf32ConvSlots : _fp32ConvSlots;
 
     internal TunedKernelSlot<CudaConv2DArgs> Conv2DForwardSlot
     {
         get
         {
-            if (_conv2DForwardSlot is { } s) return s;
+            var slots = ConvSlots;
+            if (slots.Conv2DForwardSlot is { } s) return s;
             lock (_tunedSlotsLock)
             {
-                if (_conv2DForwardSlot is null)
+                if (slots.Conv2DForwardSlot is null)
                 {
                     // A route switched off for the process (AIDOTNET_CONV_GEMM_BACKWARD=0, AIDOTNET_IMPLICIT_CONV=0,
                     // AIDOTNET_CONV_ENGINE_FPROP=0) is not registered at all, rather than registered as inapplicable:
@@ -200,16 +217,16 @@ public sealed partial class CudaBackend : IConvBiasActivationBackend, IConvPreAc
                         true, _ => HasTunedKernel("conv2d_direct"), (in CudaConv2DArgs a) => { LaunchConv2DDirect(a); RunActivationAfterKernelEpilogue(a); }));
                     // #890 phase 4b: the declared implicit-GEMM programs, last, so never the reference.
                     AddDeclaredConvForwardCandidates(candidates);
-                    _conv2DForwardCandidateList = candidates.ToArray();
-                    _conv2DForwardSlot = new TunedKernelSlot<CudaConv2DArgs>(TunedKernelOp.Conv2DForward,
+                    slots.Conv2DForwardCandidateList = candidates.ToArray();
+                    slots.Conv2DForwardSlot = new TunedKernelSlot<CudaConv2DArgs>(TunedKernelOp.Conv2DForward,
                         TunedDeviceKey,
                         new CudaTunedKernelHarness<CudaConv2DArgs>(this, ConvolutionTolerance,
                             a => new[] { (a.Output, a.OutputCount) },
                             a => a.Output.Handle == a.Input.Handle || a.Output.Handle == a.Kernel.Handle),
                         () => GpuDeterminism.IsActive, candidates.ToArray());
-                    _conv2DForwardSlot.UntunedPreference = static shape => ConvUntuned.Forward(shape);
+                    slots.Conv2DForwardSlot.UntunedPreference = static shape => ConvUntuned.Forward(shape);
                 }
-                return Created(_conv2DForwardSlot);
+                return Created(slots.Conv2DForwardSlot);
             }
         }
     }

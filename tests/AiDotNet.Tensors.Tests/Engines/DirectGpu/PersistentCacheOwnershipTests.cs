@@ -45,6 +45,97 @@ public sealed class PersistentCacheOwnershipTests
         Assert.All(backend.Allocations, buffer => Assert.Equal(1, buffer.DisposeCount));
     }
 
+    /// <summary>
+    /// The weight cache serves every model on the engine. An op of another thread that took a weight's buffer and has not
+    /// launched yet must still find it alive when one model's weight update empties the cache; it then ran on address 0,
+    /// which loses the device for the whole process (CUDA error 700).
+    /// </summary>
+    [Theory]
+    [InlineData("invalidate all")]
+    [InlineData("drop all")]
+    [InlineData("replace")]
+    public async Task ReleasedWeightBuffer_StaysAliveForAnOpAlreadyRunningOnAnotherThread(string release)
+    {
+        var backend = new TrackingBackend();
+        using var direct = new DirectGpuEngine(backend);
+        using var engine = new DirectGpuTensorEngine(direct);
+        using var tensor = new Tensor<float>(new float[] { 1, 2, 3 }, new[] { 3 });
+        engine.RegisterResidentParamBuffer(tensor);
+        MockGpuBuffer original = Assert.IsType<MockGpuBuffer>(tensor.TryGetGpuBuffer());
+
+        void Release()
+        {
+            if (release == "invalidate all") engine.InvalidateAllWeightCaches();
+            else if (release == "drop all") engine.DropAllWeightCaches();
+            else
+            {
+                engine.InvalidatePersistentTensor(tensor);
+                engine.RegisterResidentParamBuffer(tensor);
+            }
+        }
+
+        using var running = new System.Threading.ManualResetEventSlim();
+        using var end = new System.Threading.ManualResetEventSlim();
+        var op = Task.Run(() =>
+        {
+            using var lease = engine.EnterGpuOp();
+            running.Set();
+            Assert.True(end.Wait(TimeSpan.FromSeconds(30)));
+        });
+        try
+        {
+            Assert.True(running.Wait(TimeSpan.FromSeconds(30)));
+            Release();
+            Assert.Equal(0, original.DisposeCount);
+        }
+        finally { end.Set(); }
+        await op;
+
+        Release();   // no op can use it any more
+        Assert.Equal(1, original.DisposeCount);
+    }
+
+    /// <summary>
+    /// The cache is emptied by one model while an optimizer step of another updates a weight in its cached buffer: the
+    /// buffer then holds the only current values, so it must stay, and the update must reach the host.
+    /// </summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task WeightUpdatedInABufferTheCacheLetGo_KeepsTheUpdate(bool flatStorage, bool uploadedAgain)
+    {
+        var backend = new TrackingBackend();
+        using var direct = new DirectGpuEngine(backend);
+        using var engine = new DirectGpuTensorEngine(direct);
+        var values = new float[] { 1, 2, 3, 4 };
+        using var whole = new Tensor<float>(values, new[] { 4 });
+        engine.RegisterResidentParamBuffer(whole);
+        MockGpuBuffer original = Assert.IsType<MockGpuBuffer>(whole.TryGetGpuBuffer());
+        using var weight = flatStorage ? whole.Slice(0, 2, 4) : whole;
+        float[] expected = flatStorage ? new float[] { 7, 8 } : new float[] { 5, 6, 7, 8 };
+        MockGpuBuffer current = original;
+
+        using (engine.EnterGpuOp())
+        {
+            await Task.Run(() =>
+            {
+                engine.InvalidateAllWeightCaches();
+                if (uploadedAgain) engine.RegisterResidentParamBuffer(whole);
+            }).ConfigureAwait(true);
+            if (uploadedAgain && flatStorage) current = Assert.IsType<MockGpuBuffer>(whole.TryGetGpuBuffer());
+            new float[] { 5, 6, 7, 8 }.CopyTo(original.Data, 0);   // the step's kernel
+            engine.CommitParameterUpdatedOnDevice(weight, original, backend, null);
+        }
+        engine.InvalidateAllWeightCaches();   // as every model does after its step
+
+        Assert.Equal(0, current.DisposeCount);
+        Assert.Equal(expected, weight.ToArray());
+        // The other parameters of the array keep the values that were uploaded again.
+        if (uploadedAgain && flatStorage) Assert.Equal(new float[] { 1, 2, 7, 8 }, current.Data);
+    }
+
     [Fact]
     public async Task ConcurrentInvalidations_RetireEveryReplacedAllocationExactlyOnce()
     {

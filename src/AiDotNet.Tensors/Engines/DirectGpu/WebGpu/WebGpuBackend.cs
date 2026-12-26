@@ -239,6 +239,9 @@ public sealed partial class WebGpuBackend : IDirectGpuBackend, IDisposable, IFus
 
     internal IGpuBuffer AllocateBufferCore(int elementCount, bool zeroInitialize)
     {
+        if (ModelGpuMemory.For(this) is { } modelMemory)
+            return modelMemory.Allocate((long)elementCount * sizeof(float), (this, elementCount, zeroInitialize),
+                static state => state.Item1.AllocateBufferCore(state.Item2, state.Item3));
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             return BufferAllocationDiagnostics.Observe("WebGPU", (long)elementCount * sizeof(float), (this, elementCount, zeroInitialize),
                 static state => state.Item1.AllocateBufferCore(state.Item2, state.Item3));
@@ -264,6 +267,11 @@ public sealed partial class WebGpuBackend : IDirectGpuBackend, IDisposable, IFus
     /// <returns>A new GPU buffer containing the data.</returns>
     public IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data)
     {
+        if (data is not null && ModelGpuMemory.For(this) is { } modelMemory)
+        {
+            using var admission = modelMemory.Begin(BufferAllocationDiagnostics.Primitive32Bytes(data));
+            return admission.Complete(AllocateBuffer(data));
+        }
         if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest && data is not null)
         {
             using var request = BufferAllocationDiagnostics.Begin("WebGPU", (long)data.Length * sizeof(float));

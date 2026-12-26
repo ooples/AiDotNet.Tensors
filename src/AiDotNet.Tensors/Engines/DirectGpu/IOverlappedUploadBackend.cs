@@ -1,3 +1,4 @@
+using System;
 using AiDotNet.Tensors.Helpers;
 namespace AiDotNet.Tensors.Engines.DirectGpu;
 
@@ -17,4 +18,11 @@ internal interface IOverlappedUploadBackend
     /// when the backend cannot overlap the copy now (e.g. during stream capture); the caller then uploads in place.
     /// </summary>
     bool TryUploadOverlapped([ReadOnlyOperand] float[] data, IGpuBuffer destination);
+
+    /// <summary>
+    /// Frees the staging memory the backend keeps for uploads to the buffer at <paramref name="destination"/>. Whoever
+    /// uploads to a buffer calls this when it is done with it: the backend can outlive every model that ran on it. A
+    /// later upload to the same address sets the staging up again.
+    /// </summary>
+    void ReleaseOverlappedUploads(IntPtr destination);
 }
