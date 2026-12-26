@@ -105,8 +105,8 @@ public sealed class CublasOptionalTests
     [SkippableFact]
     public void TightModelBudgetUsesTheWorkspaceFreeGemmWhenAnotherOpHoldsTheOnlyWorkspace()
     {
-        using var backend = new CudaBackend();
-        Skip.IfNot(backend.IsAvailable && backend.IsCublasAvailable, "Needs CUDA with cuBLAS.");
+        using var backend = RequireCuda();
+        Skip.IfNot(backend.IsCublasAvailable, "Needs cuBLAS.");
         const int budget = 2 * 1024 * 1024;
         var tight = new GpuOpGate { ModelMemory = ModelGpuMemory.Create(backend, (double)budget / backend.GlobalMemoryBytes)! };
         var unlimited = new GpuOpGate();
@@ -161,7 +161,7 @@ public sealed class CublasOptionalTests
     public void AWorkspaceRefusedAfterTheBudgetCheck_LeavesTheOpWithoutOne(int refusedAllocation, bool capture)
     {
         // Asked of another backend: asking makes a handle and its workspace, which this one must not have yet.
-        using (var probe = new CudaBackend()) Skip.IfNot(probe.IsAvailable && probe.IsCublasAvailable, "Needs CUDA with cuBLAS.");
+        using (var probe = RequireCuda()) Skip.IfNot(probe.IsCublasAvailable, "Needs cuBLAS.");
         using var backend = new CudaBackend();
         const int budget = 24 * 1024 * 1024, n = 160;
         var memory = ModelGpuMemory.Create(backend, (double)budget / backend.GlobalMemoryBytes)!;
@@ -191,6 +191,59 @@ public sealed class CublasOptionalTests
         Assert.Equal(0L, memory.AllocatedBytes + memory.ReservedBytes);
     }
 
+    // A missing prerequisite skips; a backend that fails to start with both present is a fault.
+    private static CudaBackend RequireCuda()
+    {
+        Skip.IfNot(CudaBackend.IsCudaAvailable, "The CUDA driver or NVRTC is unavailable.");
+        var backend = new CudaBackend();
+        if (backend.IsAvailable) return backend;
+        backend.Dispose();
+        throw new InvalidOperationException("CUDA and NVRTC were detected, but the CUDA backend failed to initialize.");
+    }
+
+    // A route chosen while the model had no room to try them all serves that model until it has, and nobody else.
+    [SkippableFact]
+    public void ARouteChosenWithoutRoomForSplitKIsMeasuredAgainOnceThereIsRoom()
+    {
+        using var backend = RequireCuda();
+        Skip.IfNot(backend.IsCublasAvailable && CuBlasLtMatmul.IsAvailable, "Needs cuBLAS and cuBLASLt.");
+        const int budget = 24 * 1024 * 1024, n = 56, k = 8192, asDispatched = -1;
+        var tight = ModelGpuMemory.Create(backend, (double)budget / backend.GlobalMemoryBytes)!;
+        string? previousCache = AiDotNet.Tensors.Helpers.Autotune.AutotuneCache.CachePath;
+        string cache = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "route-" + Guid.NewGuid().ToString("N"));
+        AiDotNet.Tensors.Helpers.Autotune.AutotuneCache.CachePath = cache;   // no choice recorded by an earlier run
+        try
+        {
+            using var a = backend.AllocateBuffer(Enumerable.Repeat(1f, n * k).ToArray());
+            using var b = backend.AllocateBuffer(Enumerable.Repeat(0.5f, n * k).ToArray());
+            using var c = backend.AllocateBuffer(new float[n * n]);
+            void Run(int measurements)
+            {
+                Assert.True(backend.RunAutocastGemmRouteForTest(asDispatched, 0, false, false, n, n, k, a, n, b, k, c, n, 1f, 0f,
+                    PrecisionMode.Float16));
+                Assert.All(backend.DownloadBuffer(c), value => Assert.Equal(k * 0.5f, value));
+                Assert.Equal(measurements, backend.AutocastRouteMeasurementsForTest);
+            }
+            var gate = new GpuOpGate { ModelMemory = tight };
+            using (gate.Enter(backend))
+            {
+                Assert.True(backend.CublasBindingForTests.HasScratch);
+                using (TakeTheRest(backend, tight))
+                {
+                    Run(1);
+                    Run(1);   // not timed again at every GEMM while there is still no room
+                }
+                Run(2);
+            }
+            using (new GpuOpGate().Enter(backend)) Run(2);   // every route was tried: the choice now serves all models
+        }
+        finally
+        {
+            AiDotNet.Tensors.Helpers.Autotune.AutotuneCache.CachePath = previousCache;
+            if (System.IO.Directory.Exists(cache)) System.IO.Directory.Delete(cache, recursive: true);
+        }
+    }
+
     private static BufferGroup TakeTheRest(CudaBackend backend, ModelGpuMemory memory)
     {
         int free = 1;
@@ -205,8 +258,8 @@ public sealed class CublasOptionalTests
     [SkippableFact]
     public void AnAutocastGemmTakesAnotherRouteWhenTheSplitKBuffersDoNotFitTheBudget()
     {
-        using var backend = new CudaBackend();
-        Skip.IfNot(backend.IsAvailable && backend.IsCublasAvailable, "Needs CUDA with cuBLAS.");
+        using var backend = RequireCuda();
+        Skip.IfNot(backend.IsCublasAvailable, "Needs cuBLAS.");
         const int budget = 24 * 1024 * 1024, n = 64, k = 8192, splitK = 2, classic = 1;
         var memory = ModelGpuMemory.Create(backend, (double)budget / backend.GlobalMemoryBytes)!;
         var gate = new GpuOpGate { ModelMemory = memory };
@@ -233,7 +286,7 @@ public sealed class CublasOptionalTests
     [SkippableFact]
     public void ATightModelBudgetIsSeenDuringThePauseAfterTheDeviceRefusedAWorkspace()
     {
-        using (var probe = new CudaBackend()) Skip.IfNot(probe.IsAvailable && probe.IsCublasAvailable, "Needs CUDA with cuBLAS.");
+        using (var probe = RequireCuda()) Skip.IfNot(probe.IsCublasAvailable, "Needs cuBLAS.");
         using var backend = new CudaBackend { FailCublasScratchForTests = true };
         using (new GpuOpGate().Enter(backend)) Assert.False(backend.CublasBindingForTests.HasScratch);
         Assert.Equal(1, backend.CublasScratchAttemptsForTests);   // the pause began
@@ -257,8 +310,7 @@ public sealed class CublasOptionalTests
     [SkippableFact]
     public void PreparingACaptureDoesNotRefuseAModelWithoutRoomForAWorkspace()
     {
-        using var backend = new CudaBackend();
-        Skip.IfNot(backend.IsAvailable, "Needs CUDA.");
+        using var backend = RequireCuda();
         const int budget = 2 * 1024 * 1024;
         var memory = ModelGpuMemory.Create(backend, (double)budget / backend.GlobalMemoryBytes)!;
         var gate = new GpuOpGate { ModelMemory = memory };
@@ -278,8 +330,7 @@ public sealed class CublasOptionalTests
     {
         // Do not probe IsCublasAvailable first. That would allocate a handle before the model
         // budget applies, hiding the first-use failure that this test guards against.
-        using var backend = new CudaBackend();
-        Skip.IfNot(backend.IsAvailable, "Needs CUDA.");
+        using var backend = RequireCuda();
         const int budget = 2 * 1024 * 1024;
         Assert.True(backend.GlobalMemoryBytes > budget);
         var memory = ModelGpuMemory.Create(backend, (double)budget / backend.GlobalMemoryBytes)!;

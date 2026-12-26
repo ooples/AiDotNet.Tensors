@@ -293,7 +293,7 @@ public sealed partial class CudaBackend
         _captureCublasScratch ??= TryCreateCublasScratch(out _);
         long splitK = Interlocked.Read(ref _splitKPartialFloats);
         // Where they do not fit the model's budget, the captured autocast GEMMs that need them take another route.
-        if (_captureCublasScratch is { } scratch && splitK > 0) TryGrowSplitKBuffers(scratch, splitK, out _);
+        if (_captureCublasScratch is { } scratch && splitK > 0) TryGrowSplitKBuffers(scratch, splitK);
     }
 
     // After the handles that use them were destroyed.
