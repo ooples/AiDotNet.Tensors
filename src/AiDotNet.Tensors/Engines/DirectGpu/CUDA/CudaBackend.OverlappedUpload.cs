@@ -1,6 +1,7 @@
 using AiDotNet.Tensors.Helpers;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 
@@ -42,6 +43,7 @@ public sealed partial class CudaBackend : IOverlappedUploadBackend
         using var _ = PushContext();
         lock (_overlappedUploadLock)
         {
+            FreeReleasedUploadTargets();
             if (_uploadStream == IntPtr.Zero)
                 CuBlasNative.CheckCudaResult(
                     CudaNativeBindings.cuStreamCreate(out _uploadStream, CudaNativeBindings.CU_STREAM_NON_BLOCKING),
@@ -100,6 +102,38 @@ public sealed partial class CudaBackend : IOverlappedUploadBackend
         }
     }
 
+    void IOverlappedUploadBackend.ReleaseOverlappedUploads(IntPtr destination)
+    {
+        if (destination == IntPtr.Zero || !IsAvailable) return;
+        lock (_overlappedUploadLock)
+        {
+            if (_uploadTargets.TryGetValue(destination, out var target))
+            {
+                _uploadTargets.Remove(destination);
+                _releasedUploadTargets.Add(target);
+            }
+            // A stream cannot be waited for while it records a graph: the staging then goes with the next upload or release.
+            if (_backendStreamCaptureActive || IsStreamCapturing()) return;
+            using var _ = PushContext();
+            FreeReleasedUploadTargets();
+        }
+    }
+
+    // Staging whose destination was released while a graph was being recorded. Under _overlappedUploadLock.
+    private readonly List<UploadTarget> _releasedUploadTargets = new List<UploadTarget>();
+
+    private void FreeReleasedUploadTargets()
+    {
+        foreach (var target in _releasedUploadTargets) ReleaseUploadTarget(target);
+        _releasedUploadTargets.Clear();
+    }
+
+    /// <summary>How many destinations hold upload staging (tests).</summary>
+    internal int OverlappedUploadTargetsForTests
+    {
+        get { lock (_overlappedUploadLock) return _uploadTargets.Count + _releasedUploadTargets.Count; }
+    }
+
     private void ReleaseUploadTarget(UploadTarget target)
     {
         // Both streams must be past the slots before their memory goes.
@@ -121,13 +155,19 @@ public sealed partial class CudaBackend : IOverlappedUploadBackend
     {
         lock (_overlappedUploadLock)
         {
-            if (_uploadTargets.Count == 0 && _uploadStream == IntPtr.Zero) return;
+            if (_uploadTargets.Count == 0 && _releasedUploadTargets.Count == 0 && _uploadStream == IntPtr.Zero) return;
             using var _ = PushContext();
-            foreach (var target in _uploadTargets.Values)
+            foreach (var target in _uploadTargets.Values.Concat(_releasedUploadTargets))
             {
-                try { ReleaseUploadTarget(target); } catch { }
+                try { ReleaseUploadTarget(target); }
+                catch (Exception ex) when (ex is InvalidOperationException or DllNotFoundException or EntryPointNotFoundException)
+                {
+                    // The others must still go.
+                    System.Diagnostics.Trace.TraceWarning($"[CUDA] An upload's staging could not be freed: {ex.Message}");
+                }
             }
             _uploadTargets.Clear();
+            _releasedUploadTargets.Clear();
             if (_uploadStream != IntPtr.Zero)
             {
                 try { CudaNativeBindings.cuStreamDestroy(_uploadStream); } catch { }

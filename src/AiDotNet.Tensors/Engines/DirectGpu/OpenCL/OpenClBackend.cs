@@ -1469,11 +1469,17 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
                 return requestedSize;
             }
 
-            return rounded;
+            // Last, since it reserves the padding.
+            return ModelGpuMemory.TryReservePadding((long)(rounded - requestedSize) * elementSizeBytes) ? rounded : requestedSize;
         }
 
         public IGpuBuffer AllocateBuffer([ReadOnlyOperand] float[] data)
         {
+            if (ModelGpuMemory.For(this) is { } modelMemory)
+            {
+                using var admission = modelMemory.Begin(BufferAllocationDiagnostics.Primitive32Bytes(data));
+                return admission.Complete(AllocateBuffer(data));
+            }
             if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
             {
                 using var request = BufferAllocationDiagnostics.Begin("OpenCL", BufferAllocationDiagnostics.Primitive32Bytes(data));
@@ -1548,6 +1554,9 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
 
         public IGpuBuffer AllocateBuffer(int size)
         {
+            if (ModelGpuMemory.For(this) is { } modelMemory)
+                return modelMemory.Allocate((long)size * sizeof(float), (this, size),
+                    static state => state.Item1.AllocateBuffer(state.Item2));
             if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
                 return BufferAllocationDiagnostics.Observe("OpenCL", (long)size * sizeof(float), (this, size),
                     static state => state.Item1.AllocateBuffer(state.Item2));
@@ -4633,6 +4642,9 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
 
         public IGpuBuffer AllocateByteBuffer(int size)
         {
+            if (ModelGpuMemory.For(this) is { } modelMemory)
+                return modelMemory.Allocate((long)size * sizeof(byte), (this, size),
+                    static state => state.Item1.AllocateByteBuffer(state.Item2));
             if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest)
                 return BufferAllocationDiagnostics.Observe("OpenCL", (long)size * sizeof(byte), (this, size),
                     static state => state.Item1.AllocateByteBuffer(state.Item2));
@@ -9319,6 +9331,9 @@ KERNEL VARIANTS (A/B testing):
 
         private IGpuBuffer AllocateIntBufferCore(int[] data)
         {
+            if (data is not null && ModelGpuMemory.For(this) is { } modelMemory)
+                return modelMemory.Allocate((long)data.Length * sizeof(float), (this, data),
+                    static state => state.Item1.AllocateIntBufferCore(state.Item2));
             if (BufferAllocationDiagnostics.Enabled && !BufferAllocationDiagnostics.IsInsideRequest && data is not null)
                 return BufferAllocationDiagnostics.Observe("OpenCL", (long)data.Length * sizeof(float), (this, data),
                     static state => state.Item1.AllocateIntBufferCore(state.Item2));
@@ -14918,7 +14933,7 @@ KERNEL VARIANTS (A/B testing):
     /// OpenCL GPU buffer wrapper implementing IGpuBuffer.
     /// Uses pure P/Invoke with no managed GPU runtime dependency.
     /// </summary>
-    internal sealed class DirectOpenClGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferViewSource, IRetypableGpuBuffer
+    internal sealed class DirectOpenClGpuBuffer : IGpuBuffer, IModelGpuBuffer, IPoolableGpuBuffer, IGpuBufferViewSource, IRetypableGpuBuffer
     {
         internal readonly DirectOpenClBuffer Buffer;
         private readonly IGpuBuffer? _viewParent;
@@ -14946,6 +14961,7 @@ KERNEL VARIANTS (A/B testing):
         internal static readonly DeviceFreeQueue PendingFrees = new();
 
         private DeviceMemoryHold _memory; // what GpuMemoryStats counts for this memory
+        void IModelGpuBuffer.AttachModelCharge(ModelGpuMemory.Charge charge) => _memory.AttachModelCharge(charge);
 
         /// <summary>Wraps an OpenCL buffer as a GPU buffer that may return itself to a pool on dispose.</summary>
         /// <param name="account">The device's memory counters, for a fresh allocation; null for a view or a pool's new
@@ -15194,7 +15210,7 @@ KERNEL VARIANTS (A/B testing):
     /// OpenCL byte buffer wrapper implementing IGpuBuffer.
     /// Used for sparse matrix indices (1 byte per group of 4 elements).
     /// </summary>
-    internal sealed class DirectOpenClGpuByteBuffer : IGpuBuffer, IElementTypedByteBuffer
+    internal sealed class DirectOpenClGpuByteBuffer : IGpuBuffer, IModelGpuBuffer, IElementTypedByteBuffer
     {
         internal readonly DirectOpenClByteBuffer Buffer;
         private int _disposed;
@@ -15213,6 +15229,7 @@ KERNEL VARIANTS (A/B testing):
         public IntPtr Handle => Buffer.Handle;
 
         private DeviceMemoryHold _memory; // see DirectOpenClGpuBuffer
+        void IModelGpuBuffer.AttachModelCharge(ModelGpuMemory.Charge charge) => _memory.AttachModelCharge(charge);
 
         public DirectOpenClGpuByteBuffer(DirectOpenClByteBuffer buffer, DeviceMemoryAccount? account = null)
         {

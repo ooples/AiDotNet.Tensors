@@ -839,14 +839,9 @@ public partial class CpuEngine
     /// <inheritdoc/>
     public virtual Tensor<T> TensorCDist<T>(Tensor<T> x1, Tensor<T> x2, double p = 2.0)
     {
-        if (TryRecordCompiledOp("TensorCDist", new Tensor<T>?[] { x1, x2 }, e => e.TensorCDist(x1, x2, p), out var compiledNode))
-            return compiledNode;
         // Cross pairwise p-norm: output[i, j] = ‖x1[i] − x2[j]‖_p.
         if (x1 == null) throw new ArgumentNullException(nameof(x1));
         if (x2 == null) throw new ArgumentNullException(nameof(x2));
-        if (GraphMode.IsInferenceTrace)
-            return CaptureInferenceKernel(
-                new[] { x1, x2 }, engine => engine.TensorCDist(x1, x2, p));
         if (x1.Rank < 2 || x2.Rank < 2)
             throw new ArgumentException("CDist needs inputs of shape [..., P, M] and [..., R, M].");
         ValidateNormOrder(p);
@@ -854,6 +849,23 @@ public partial class CpuEngine
             throw new ArgumentException("CDist: feature dim must match");
         // torch.cdist: leading batch dims broadcast; the output is [batch..., P, R].
         var batchShape = CDistBatchLayout(x1._shape, x2._shape, out var base1, out var base2);
+        int m = x1._shape[x1.Rank - 2], n = x2._shape[x2.Rank - 2], d = x1._shape[x1.Rank - 1];
+        var outShape = new int[batchShape.Length + 2];
+        Array.Copy(batchShape, outShape, batchShape.Length);
+        outShape[batchShape.Length] = m;
+        outShape[batchShape.Length + 1] = n;
+
+        // The order is part of the serialized operation. Keep both input slots
+        // even for CDist(x, x), and use the same derivative as the eager tape.
+        if (GraphMode.Current is { } scope)
+        {
+            scope.BindEngineIfUnset(this);
+            var left = x1;
+            var right = x2;
+            return scope.RecordBinary(LazyNodeType.Custom, nameof(TensorCDist), left, right, outShape,
+                (engine, output) => DirectGpuTensorEngine.CopyResultInto(engine, engine.TensorCDist(left, right, p), output),
+                BackwardFunctions<T>.CDistBackward, new object[] { p });
+        }
 
         var ops = MathHelper.GetNumericOperations<T>();
         // #257: preserve the user-facing refs before .Contiguous() discards GradFn.
@@ -865,12 +877,6 @@ public partial class CpuEngine
         var a = aLease.Span;
         using var bLease = x2.Lease();
         var b = bLease.Span;
-        int m = x1._shape[x1.Rank - 2], n = x2._shape[x2.Rank - 2], d = x1._shape[x1.Rank - 1];
-
-        var outShape = new int[batchShape.Length + 2];
-        Array.Copy(batchShape, outShape, batchShape.Length);
-        outShape[batchShape.Length] = m;
-        outShape[batchShape.Length + 1] = n;
         var result = new Tensor<T>(outShape);
         using var dstLease = result.LeaseWritable();
         var dst = dstLease.Span;

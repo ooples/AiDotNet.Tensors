@@ -68,6 +68,29 @@ public class MetalBackendTests : IDisposable
         _backend?.Dispose();
     }
 
+    // Collecting an abandoned buffer and its view returns their charge at once: nothing has drained the queue of native
+    // releases when the model's next request is admitted.
+    [SkippableFact]
+    public void AbandonedBufferAndView_ReturnTheirChargeBeforeTheNextRequestIsRefused()
+    {
+        SkipIfNoMetal();
+        const int size = 1024;
+        var memory = AiDotNet.Tensors.Engines.DirectGpu.ModelGpuMemory.Create(_backend!,
+            1.5 * size * sizeof(float) / _backend!.GlobalMemoryBytes)!;
+        var gate = new AiDotNet.Tensors.Engines.DirectGpu.GpuOpGate { ModelMemory = memory };
+        using (gate.Enter(_backend))
+        {
+            Assert.True(AbandonBufferAndView(size));
+            using var next = _backend.AllocateBuffer(size);
+            Assert.True(memory.AllocatedBytes >= size * sizeof(float));
+        }
+        Assert.Equal(0L, memory.AllocatedBytes);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private bool AbandonBufferAndView(int size)
+        => ((AiDotNet.Tensors.Engines.DirectGpu.IGpuBufferViews)_backend!).TryCreateView(_backend.AllocateBuffer(size), 0, size / 2) is not null;
+
     #region Initialization Tests
 
     [SkippableFact]

@@ -237,16 +237,20 @@ internal sealed class TensorStorage<T> : Engines.DirectGpu.IDeviceResultStorage,
 
     /// <summary>
     /// Moves the vector's device copy to the host (see <see cref="Engines.DirectGpu.IDeviceResultStorage"/>). When this
-    /// storage owns the buffer the vector was bound to, the vector's evacuation has just freed it, so the ownership is
-    /// dropped too: a later release or rebind then finds no owner and frees nothing twice.
+    /// storage owns the buffer the vector was bound to, the caller now frees it, so the ownership is dropped too: a later release or rebind then finds no owner and frees nothing twice.
     /// </summary>
-    void Engines.DirectGpu.IDeviceResultStorage.EvacuateToHost(Engines.DirectGpu.IDirectGpuBackend backend)
+    Engines.DirectGpu.IGpuBuffer? Engines.DirectGpu.IDeviceResultStorage.EvacuateToHost(Engines.DirectGpu.IDirectGpuBackend backend,
+        Engines.DirectGpu.BufferRetirement? retirement)
     {
         var bound = _data._deviceState?.Buffer;
-        ((Engines.DirectGpu.IDeviceResultStorage)_data).EvacuateToHost(backend);
+        var unbound = ((Engines.DirectGpu.IDeviceResultStorage)_data).EvacuateToHost(backend, retirement);
         if (bound is not null && !ReferenceEquals(_data._deviceState?.Buffer, bound))
             Interlocked.CompareExchange(ref _gpuBufferOwner, null, bound);
+        return unbound;
     }
+
+    bool Engines.DirectGpu.IDeviceResultStorage.IsBoundTo(Engines.DirectGpu.IGpuBuffer buffer)
+        => ReferenceEquals(_data._deviceState?.Buffer, buffer);
 
     /// <summary>
     /// Creates a new storage wrapping an existing Vector (zero-copy).

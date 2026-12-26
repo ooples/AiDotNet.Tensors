@@ -40,6 +40,7 @@ internal static class GpuBufferSizeGuard
         long deviceCap,
         string deviceName)
     {
+        ModelGpuMemory.CheckRequest(requestedBytes);
         // Apply user override (GpuFallbackOptions.MaxBufferBytes). At runtime
         // the override is typically null, so EffectiveMaxBufferBytes returns
         // deviceCap unchanged — single null-coalesce, no allocations.

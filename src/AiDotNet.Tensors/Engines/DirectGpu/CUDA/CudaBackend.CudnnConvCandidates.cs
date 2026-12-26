@@ -25,10 +25,6 @@ public sealed partial class CudaBackend
     // A cuDNN algorithm needing more workspace than this is not offered (FFT algorithms can ask for gigabytes).
     private const ulong CudnnCandidateMaxWorkspace = 256UL << 20;
 
-    private ITunedKernelCandidate<CudaConv2DArgs>[]? _conv2DForwardCandidateList;
-    private ITunedKernelCandidate<TunedConv2DBackwardArgs>[]? _conv2DBackwardDataCandidateList, _conv2DBackwardFilterCandidateList;
-    private TunedKernelSlot<CudaConv2DArgs>? _conv2DForwardVendorSlot;
-    private TunedKernelSlot<TunedConv2DBackwardArgs>? _conv2DBackwardDataVendorSlot, _conv2DBackwardFilterVendorSlot;
 
     internal bool CudnnExecutionDiagnosticsEnabled { get; set; } =
         AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.CudnnExecutionDiagnostics;
@@ -184,18 +180,19 @@ public sealed partial class CudaBackend
     {
         get
         {
-            if (_conv2DForwardVendorSlot is { } s) return s;
+            var slots = ConvSlots;
+            if (slots.Conv2DForwardVendorSlot is { } s) return s;
             _ = Conv2DForwardSlot;   // builds the backend's own candidate list
             lock (_tunedSlotsLock)
             {
-                if (_conv2DForwardVendorSlot is null)
+                if (slots.Conv2DForwardVendorSlot is null)
                 {
                     var candidates = new List<ITunedKernelCandidate<CudaConv2DArgs>>
                     {
                         new CudaTunedKernelCandidate<CudaConv2DArgs>("cudnn.conv2d.default", TunedKernelOrigin.Vendor, true,
                             _ => true, (in CudaConv2DArgs a) => RunCudnnForward(a, -1)),
                     };
-                    candidates.AddRange(_conv2DForwardCandidateList ?? Array.Empty<ITunedKernelCandidate<CudaConv2DArgs>>());
+                    candidates.AddRange(slots.Conv2DForwardCandidateList ?? Array.Empty<ITunedKernelCandidate<CudaConv2DArgs>>());
                     candidates.Add(new CudaTunedKernelCandidate<CudaConv2DArgs>("cudnn.conv2d.default.nhwc",
                         TunedKernelOrigin.Vendor, true, _ => true, (in CudaConv2DArgs a) => RunCudnnForwardChannelsLast(a, -1)));
                     for (int algorithm = 0; algorithm < (int)CuDnnNative.CudnnConvolutionFwdAlgo.Count; algorithm++)
@@ -210,14 +207,14 @@ public sealed partial class CudaBackend
                             TunedKernelOrigin.Vendor, CudnnAlgorithmIsDeterministic(0, al), shape => CudnnAdmits(0, al, shape),
                             (in CudaConv2DArgs a) => RunCudnnForwardChannelsLast(a, al)));
                     }
-                    _conv2DForwardVendorSlot = new TunedKernelSlot<CudaConv2DArgs>(TunedKernelOp.Conv2DForward,
+                    slots.Conv2DForwardVendorSlot = new TunedKernelSlot<CudaConv2DArgs>(TunedKernelOp.Conv2DForward,
                         TunedDeviceKey,
                         new CudaTunedKernelHarness<CudaConv2DArgs>(this, ConvolutionTolerance,
                             a => new[] { (a.Output, a.OutputCount) },
                             a => a.Output.Handle == a.Input.Handle || a.Output.Handle == a.Kernel.Handle),
                         () => GpuDeterminism.IsActive, candidates.ToArray());
                 }
-                return Created(_conv2DForwardVendorSlot);
+                return Created(slots.Conv2DForwardVendorSlot);
             }
         }
     }
@@ -225,18 +222,19 @@ public sealed partial class CudaBackend
     /// <summary>A gradient slot with cuDNN: the backend's own reference first, then its routes, then cuDNN's.</summary>
     internal TunedKernelSlot<TunedConv2DBackwardArgs> Conv2DBackwardVendorSlot(bool weightGradient)
     {
-        var existing = weightGradient ? _conv2DBackwardFilterVendorSlot : _conv2DBackwardDataVendorSlot;
+        var slots = ConvSlots;
+        var existing = weightGradient ? slots.Conv2DBackwardFilterVendorSlot : slots.Conv2DBackwardDataVendorSlot;
         if (existing is { } s) return s;
         _ = weightGradient ? Conv2DBackwardFilterSlot : Conv2DBackwardDataSlot;   // builds the backend's own list
         lock (_tunedSlotsLock)
         {
-            existing = weightGradient ? _conv2DBackwardFilterVendorSlot : _conv2DBackwardDataVendorSlot;
+            existing = weightGradient ? slots.Conv2DBackwardFilterVendorSlot : slots.Conv2DBackwardDataVendorSlot;
             if (existing is null)
             {
                 int pass = weightGradient ? 2 : 1;
                 string prefix = weightGradient ? "cudnn.conv2d_dw.algo" : "cudnn.conv2d_dx.algo";
                 var candidates = new List<ITunedKernelCandidate<TunedConv2DBackwardArgs>>(
-                    (weightGradient ? _conv2DBackwardFilterCandidateList : _conv2DBackwardDataCandidateList)
+                    (weightGradient ? slots.Conv2DBackwardFilterCandidateList : slots.Conv2DBackwardDataCandidateList)
                     ?? Array.Empty<ITunedKernelCandidate<TunedConv2DBackwardArgs>>());
                 int count = weightGradient ? (int)CuDnnNative.CudnnConvolutionBwdFilterAlgo.Count
                     : (int)CuDnnNative.CudnnConvolutionBwdDataAlgo.Count;
@@ -251,8 +249,8 @@ public sealed partial class CudaBackend
                 existing = new TunedKernelSlot<TunedConv2DBackwardArgs>(
                     weightGradient ? TunedKernelOp.Conv2DBackwardFilter : TunedKernelOp.Conv2DBackwardData,
                     TunedDeviceKey, BackwardHarness(), () => GpuDeterminism.IsActive, candidates.ToArray());
-                if (weightGradient) _conv2DBackwardFilterVendorSlot = existing;
-                else _conv2DBackwardDataVendorSlot = existing;
+                if (weightGradient) slots.Conv2DBackwardFilterVendorSlot = existing;
+                else slots.Conv2DBackwardDataVendorSlot = existing;
             }
             return Created(existing);
         }

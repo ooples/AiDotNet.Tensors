@@ -30,7 +30,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.Metal;
 /// <item><b>Managed</b>: Metal manages synchronization (macOS only).</item>
 /// </list>
 /// </remarks>
-public sealed class MetalGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferViewSource, IRetypableGpuBuffer,
+public sealed class MetalGpuBuffer : IGpuBuffer, IModelGpuBuffer, IPoolableGpuBuffer, IGpuBufferViewSource, IRetypableGpuBuffer,
     IElementTypedByteBuffer
 {
     private const long MinimumReclaimCharge = 128 * 1024;
@@ -67,22 +67,28 @@ public sealed class MetalGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferV
     IGpuBuffer? IGpuBufferViewSource.ViewParent => _viewParent;
     // The buffer that owns the MTLBuffer: this one, or the root of a view chain.
     private MetalGpuBuffer Owner => _viewParent is null ? this : _viewParent.Owner;
-    // Live views of this owner's MTLBuffer, and device copies queued to read it and not yet completed. While either is
-    // non-zero the allocation is still addressed after the owner is disposed, so it must not go back to the pool, where
-    // the next rent would clear or overwrite it. Released instead, it stays alive through the view's own retain or the
+    // Who still addresses this owner's MTLBuffer: itself, its live views, and device copies queued to read it and not yet
+    // completed. While any other than itself does, the allocation must not go back to the pool, where the next rent would
+    // clear or overwrite it, and it stays charged. Released instead, it stays alive through the view's own retain or the
     // command buffer's retained reference until that last use ends.
-    private int _liveViews;
-    private int _deviceReadsInFlight;
+    private readonly DeviceMemoryUses _uses = new();
 
-    private bool IsSharedWithDevice =>
-        System.Threading.Volatile.Read(ref _liveViews) != 0 || System.Threading.Volatile.Read(ref _deviceReadsInFlight) != 0;
+    private bool IsSharedWithDevice => _uses.Shared;
+
+    // Ends one use of the owner's memory; the last one ends its charge.
+    private void EndUse()
+    {
+        var owner = Owner;
+        if (owner._uses.End()) owner._memory.OnFreed();
+    }
 
     /// <summary>Marks a queued device copy that reads this buffer; pair with <see cref="EndDeviceRead"/>.</summary>
-    internal void BeginDeviceRead() => System.Threading.Interlocked.Increment(ref Owner._deviceReadsInFlight);
+    internal void BeginDeviceRead() => Owner._uses.Begin();
 
     /// <summary>Marks a device copy from <see cref="BeginDeviceRead"/> as completed.</summary>
-    internal void EndDeviceRead() => System.Threading.Interlocked.Decrement(ref Owner._deviceReadsInFlight);
+    internal void EndDeviceRead() => EndUse();
     private DeviceMemoryHold _memory; // what GpuMemoryStats counts for this memory (nothing for a view)
+    void IModelGpuBuffer.AttachModelCharge(ModelGpuMemory.Charge charge) => _memory.AttachModelCharge(charge);
     private long _reclaimCharge;
     private long _reclaimEpoch = -1;
 
@@ -433,7 +439,7 @@ public sealed class MetalGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferV
         WordCount = elementCount;
         StorageMode = parent.StorageMode;
         Retain(_buffer);
-        System.Threading.Interlocked.Increment(ref Owner._liveViews);
+        Owner._uses.Begin();
     }
     /// <summary>
     /// Creates a wrapper around an existing Metal buffer handle.
@@ -801,7 +807,6 @@ public sealed class MetalGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferV
             }
 
             _disposed = true;
-            if (_viewParent is not null) System.Threading.Interlocked.Decrement(ref Owner._liveViews);
             long charge = System.Threading.Interlocked.Exchange(ref _reclaimCharge, 0);
             if (charge > 0) DeviceMemoryReclaim.OnDeviceRelease(charge, _reclaimEpoch);
 
@@ -816,12 +821,12 @@ public sealed class MetalGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferV
             }
             else
             {
-                _memory.OnFreed();
                 if (_buffer != IntPtr.Zero)
                 {
                     Release(_buffer);
                     _buffer = IntPtr.Zero;
                 }
+                EndUse();
             }
         }
 
@@ -862,7 +867,6 @@ public sealed class MetalGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferV
         {
             if (_disposed) return;
             _disposed = true;
-            if (_viewParent is not null) System.Threading.Interlocked.Decrement(ref Owner._liveViews);
             long charge = System.Threading.Interlocked.Exchange(ref _reclaimCharge, 0);
             DeviceMemoryReclaim.OnDeviceFinalized(charge, _reclaimEpoch);
             buffer = _buffer;
@@ -874,13 +878,13 @@ public sealed class MetalGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferV
                 memoryLease = _memory.TransferToLease();
                 poolDevice = dev;
             }
-            else
-            {
-                _memory.OnFreed();
-            }
         }
 
-        if (buffer == IntPtr.Zero) return;
+        if (buffer == IntPtr.Zero)
+        {
+            EndUse();
+            return;
+        }
         if (poolDevice is not null)
         {
             PendingFrees.Enqueue(() =>
@@ -903,7 +907,9 @@ public sealed class MetalGpuBuffer : IGpuBuffer, IPoolableGpuBuffer, IGpuBufferV
         }
         else
         {
+            // The use ends here, not in the queue: a model at its budget is refused before anything drains that.
             PendingFrees.Enqueue(() => Release(buffer));
+            EndUse();
         }
     }
 

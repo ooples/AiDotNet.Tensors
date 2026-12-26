@@ -550,8 +550,8 @@ public partial class DirectGpuTensorEngine
 
             // Reuse resident GPU bias directly when available (reshape [numCapsules*capsuleDim] -> [1, numCapsules, capsuleDim]).
             biasBuffer = GetWeightBufferPreferResident(backend, biasContiguous, PersistentTensorRole.Biases);
-            var biasGpu = Tensor<T>.FromGpuBuffer(backend, biasBuffer.Buffer,
-                new[] { 1, numCapsules, capsuleDim }, GpuTensorRole.Bias, ownsBuffer: false);
+            var biasGpu = Lent(Tensor<T>.FromGpuBuffer(backend, biasBuffer.Buffer,
+                new[] { 1, numCapsules, capsuleDim }, GpuTensorRole.Bias, ownsBuffer: false));
 
             Tensor<T>? output = null;
 

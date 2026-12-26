@@ -30,6 +30,7 @@ public sealed class DeferredScope : IDeferredScope
     /// </summary>
     private static void SetCurrentScope(DeferredScope? scope) => _current = scope;
 
+    private readonly DirectGpuTensorEngine? _owner;
     private readonly IAsyncGpuBackend _backend;
     private readonly RecordingGpuBackend _recordingBackend;
     private readonly GpuStreamPool? _streamPool;
@@ -59,6 +60,15 @@ public sealed class DeferredScope : IDeferredScope
 
     /// <inheritdoc/>
     public int OperationCount => GraphBuilder.NodeCount;
+
+    // Backend-only scopes remain usable on their device. A dispatcher-owned scope also
+    // requires the same dispatcher, even when multiple models borrow the same backend.
+    internal bool IsFor(DirectGpuTensorEngine engine, IDirectGpuBackend backend)
+        => (_owner is null || ReferenceEquals(_owner, engine))
+            && CrossBackendTensors.SameAddressSpace(_recordingBackend, backend);
+
+    internal DeferredScope(DirectGpuTensorEngine owner, IAsyncGpuBackend backend, GpuExecutionOptions options)
+        : this(backend, options) => _owner = owner;
 
     /// <summary>
     /// Creates a new deferred scope.

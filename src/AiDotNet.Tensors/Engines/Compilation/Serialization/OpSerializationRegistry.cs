@@ -66,6 +66,7 @@ internal static class OpSerializationRegistry<T>
         Tensor<T> output,
         object[]? savedState)
     {
+        ValidateRadialShape(opType, inputs, output._shape);
         return opType switch
         {
             // ── Parameterless unary ─────────────────────────────────────
@@ -105,6 +106,9 @@ internal static class OpSerializationRegistry<T>
             OpType.TensorBroadcastAdd      => Binary(inputs, (e, a, b) => e.TensorAdd(a, b)),
             OpType.TensorBroadcastSubtract => Binary(inputs, (e, a, b) => e.TensorSubtract(a, b)),
             OpType.TensorBroadcastMultiply => Binary(inputs, (e, a, b) => e.TensorMultiply(a, b)),
+            OpType.TensorBroadcastDivide   => Binary(inputs, (e, a, b) => e.TensorDivide(a, b)),
+            OpType.RBFKernel   => RebuildRbfKernel(inputs),
+            OpType.TensorCDist => RebuildCDist(inputs, savedState),
 
             // ── Batch MatMul ────────────────────────────────────────────
             OpType.BatchMatMul => Binary(inputs, (e, a, b) => e.TensorBatchMatMul(a, b)),
@@ -196,6 +200,76 @@ internal static class OpSerializationRegistry<T>
                 $"Binary op rebuild requires exactly 2 inputs, got {inputs.Length}.");
         var a = inputs[0]; var b = inputs[1];
         return (eng, output) => { var r = op(eng, a, b); AiDotNet.Tensors.Engines.DirectGpuTensorEngine.CopyResultInto(eng, r, output); };
+    }
+
+    // Both plan readers must check the concrete destination before replay: a flat
+    // copy into a larger tensor would otherwise leave stale values in its tail.
+    internal static void ValidateRadialShape(OpType op, Tensor<T>[] inputs, int[]? output)
+    {
+        if (op == OpType.RBFKernel)
+        {
+            RequireInputs(inputs, 3, "RBFKernel");
+            var x = inputs[0]._shape;
+            var centers = inputs[1]._shape;
+            var eps = inputs[2]._shape;
+            if (x.Length != 2 || centers.Length != 2 || eps.Length != 1
+                || x[1] != centers[1] || centers[0] != eps[0]
+                || (output != null && (output.Length != 2 || output[0] != x[0] || output[1] != centers[0])))
+                throw new InvalidDataException("RBFKernel input, center, epsilon and output shapes are inconsistent.");
+            return;
+        }
+        if (op == OpType.TensorMultiplyScalar)
+        {
+            RequireInputs(inputs, 1, "TensorMultiplyScalar");
+            if (output != null && !output.AsSpan().SequenceEqual(inputs[0]._shape))
+                throw new InvalidDataException("TensorMultiplyScalar must preserve its input shape.");
+            return;
+        }
+        if (op is not (OpType.TensorCDist or OpType.TensorBroadcastDivide)) return;
+        RequireInputs(inputs, 2, op.ToString());
+        var a = inputs[0]._shape;
+        var b = inputs[1]._shape;
+        int rank = Math.Max(a.Length, b.Length);
+        if (output == null) return;
+        if (output.Length != rank)
+            throw new InvalidDataException($"{op} output rank must be {rank}.");
+
+        // CDist broadcasts only the batch prefix and replaces [P, M], [R, M] with [P, R].
+        bool distance = op == OpType.TensorCDist;
+        if (distance && (a.Length < 2 || b.Length < 2 || a[a.Length - 1] != b[b.Length - 1]
+            || output[rank - 2] != a[a.Length - 2] || output[rank - 1] != b[b.Length - 2]))
+            throw new InvalidDataException("TensorCDist feature or point dimensions are inconsistent.");
+        for (int i = distance ? 3 : 1; i <= rank; i++)
+        {
+            int left = i <= a.Length ? a[a.Length - i] : 1;
+            int right = i <= b.Length ? b[b.Length - i] : 1;
+            if ((left != right && left != 1 && right != 1) || output[rank - i] != (left == 1 ? right : left))
+                throw new InvalidDataException($"{op} shapes disagree at broadcast axis {rank - i}.");
+        }
+    }
+
+    private static Action<IEngine, Tensor<T>> RebuildRbfKernel(Tensor<T>[] inputs)
+    {
+        var input = inputs[0];
+        var centers = inputs[1];
+        var epsilons = inputs[2];
+        // Epsilons are a tensor computed from the live widths and kernel coefficient.
+        // Re-read it at execution time, including when the plan binds external weights.
+        return (engine, destination) => DirectGpuTensorEngine.CopyResultInto(engine,
+            engine.RBFKernel(input, centers, epsilons), destination);
+    }
+
+    internal static double ReadCDistOrder(object[]? state)
+    {
+        if (state is not { Length: 1 } || state[0] is not double order || double.IsNaN(order) || order < 0)
+            throw new InvalidDataException("TensorCDist requires a saved p-norm order in [0, +infinity].");
+        return order;
+    }
+
+    private static Action<IEngine, Tensor<T>> RebuildCDist(Tensor<T>[] inputs, object[]? state)
+    {
+        double order = ReadCDistOrder(state);
+        return Binary(inputs, (engine, a, b) => engine.TensorCDist(a, b, order));
     }
 
     private static Action<IEngine, Tensor<T>> RebuildExpand(Tensor<T>[] inputs, Tensor<T> output)

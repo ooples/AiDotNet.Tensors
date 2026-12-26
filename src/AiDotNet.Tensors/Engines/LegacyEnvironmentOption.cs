@@ -28,7 +28,7 @@ internal sealed class LegacyEnvironmentOption<T>
 
     private readonly string _variable;
     private readonly string _replacement;
-    private readonly T _default;
+    private readonly Box _default;
     private readonly Func<string, T> _parse;
     private readonly bool _readEveryTime;
     private Box? _set;
@@ -52,7 +52,7 @@ internal sealed class LegacyEnvironmentOption<T>
     {
         _variable = variable;
         _replacement = replacement;
-        _default = defaultValue;
+        _default = new Box(defaultValue);
         _parse = parse;
         _readEveryTime = readEveryTime;
     }
@@ -67,7 +67,7 @@ internal sealed class LegacyEnvironmentOption<T>
     internal T Parse(string value) => _parse(value);
 
     /// <summary>The value when neither the option nor the variable is set.</summary>
-    internal T Default => _default;
+    internal T Default => _default.Value;
 
     /// <summary>Whether the variable is read on every use rather than once.</summary>
     internal bool ReadsEveryTime => _readEveryTime;
@@ -79,29 +79,37 @@ internal sealed class LegacyEnvironmentOption<T>
         {
             var resolved = Volatile.Read(ref _resolved);
             if (resolved is not null) return resolved.Value;
-            return Resolve();
+            return Resolve().Value;
         }
     }
 
-    private T Resolve()
+    // A facade can provide a different default without overwriting explicit typed or
+    // legacy settings, even when the user explicitly chose the library's default.
+    internal T ValueWithDefault(T fallback)
+    {
+        var box = Volatile.Read(ref _resolved) ?? Resolve();
+        return ReferenceEquals(box, _default) ? fallback : box.Value;
+    }
+
+    private Box Resolve()
     {
         var set = Volatile.Read(ref _set);
-        if (set is not null) return set.Value;
+        if (set is not null) return set;
         var legacy = ReadLegacy();
         if (!_readEveryTime)
         {
             // A set that raced this reading wins: publish the reading only if the option is still unset.
-            var box = legacy ?? new Box(_default);
-            if (Interlocked.CompareExchange(ref _resolved, box, null) is { } won) return won.Value;
+            var box = legacy ?? _default;
+            if (Interlocked.CompareExchange(ref _resolved, box, null) is { } won) return won;
             set = Volatile.Read(ref _set);
             if (set is not null)
             {
                 Volatile.Write(ref _resolved, set);
-                return set.Value;
+                return set;
             }
-            return box.Value;
+            return box;
         }
-        return legacy is null ? _default : legacy.Value;
+        return legacy ?? _default;
     }
 
     /// <summary>Whether the typed option has been set (then the variable is never read).</summary>

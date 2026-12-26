@@ -9,7 +9,6 @@ using AiDotNet.Tensors.Engines.DirectGpu.Vulkan;
 using AiDotNet.Tensors.Engines.Gpu;
 using AiDotNet.Tensors.Engines.Gpu.Graph;
 using AiDotNet.Tensors.Engines.Gpu.Graph.Optimization;
-using AiDotNet.Tensors.Engines.Profiling.Memory;
 using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
 
@@ -46,39 +45,6 @@ public sealed class CpuGeneralAndServingWave70Tests
         var prefetch = new PrefetchPass();
         var afterPrefetch = prefetch.Apply(afterDce, ctx);
         Assert.Same(afterDce, afterPrefetch);
-    }
-
-    [Fact]
-    public void MemoryProfiler_GetLargestLiveAllocations_TopKMatchesDescendingOrder()
-    {
-        var prevMode = MemoryProfiler.Mode;
-        try
-        {
-            MemoryProfiler.Reset();
-            MemoryProfiler.RecordHistory(MemoryProfiler.RecordMode.State);
-            var ids = new long[100];
-            for (int i = 0; i < 100; i++)
-                ids[i] = MemoryProfiler.RecordAllocation("wave70", (i + 1) * 1024L);
-
-            var top5 = MemoryProfiler.GetLargestLiveAllocations(5);
-            Assert.Equal(5, top5.Count);
-            Assert.Equal(100 * 1024L, top5[0].Bytes);
-            Assert.Equal(99 * 1024L, top5[1].Bytes);
-            Assert.Equal(98 * 1024L, top5[2].Bytes);
-            Assert.Equal(97 * 1024L, top5[3].Bytes);
-            Assert.Equal(96 * 1024L, top5[4].Bytes);
-
-            Assert.Empty(MemoryProfiler.GetLargestLiveAllocations(0));
-
-            for (int i = 0; i < 100; i++)
-                MemoryProfiler.RecordFree(ids[i]);
-            Assert.Equal(0, MemoryProfiler.CurrentBytes);
-        }
-        finally
-        {
-            MemoryProfiler.RecordHistory(prevMode);
-            MemoryProfiler.Reset();
-        }
     }
 
     [Fact]

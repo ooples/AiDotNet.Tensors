@@ -90,9 +90,9 @@ internal sealed class CpuFusionPass : ILazyGraphOptimizationPass
                 || (node is ISignableLazyNode { BackwardDelegate: null }
                     && node.OpName is not ("BatchNormBatchMean" or "BatchNormBatchVariance" or "LayerNormMean" or "LayerNormVariance" or "RMSNormRms"))
                 || node is ISignableLazyNode { DifferentiableInputIndices: not null })) blocked.Add(node);
-            if (node is not IInPlaceReadOrdering ordered || ordered.EarlierReaders.Count == 0) continue;
+            if (node is not IInPlaceReadOrdering { OrderPrerequisites: { Length: > 0 } prerequisites }) continue;
             blocked.Add(node);
-            foreach (var reader in ordered.EarlierReaders) blocked.Add(reader);
+            foreach (var prior in prerequisites) blocked.Add(prior);
         }
 
         var result = new List<ILazyNode>(nodes.Count);

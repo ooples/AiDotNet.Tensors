@@ -60,6 +60,11 @@ public static class AiDotNetEngine
     internal static IEngine PeekCurrent()
         => Volatile.Read(ref _threadOverrides) != 0 && _threadEngine.Value is { } local ? local : ReadCurrent();
 
+    internal static DirectGpu.ModelGpuMemory? ContextModelMemory =>
+        Volatile.Read(ref _threadOverrides) != 0 && _threadEngine.Value is { } local
+            && local.TryGet<DirectGpuTensorEngine>(out var engine)
+            ? engine.ModelMemory : null;
+
     private static void PublishCurrent(IEngine engine, bool callerAssigned)
         => Volatile.Write(ref _slot, new EngineSlot(engine, callerAssigned));
 
@@ -215,6 +220,9 @@ public static class AiDotNetEngine
         lock (_deferredLock)
         {
             if (Volatile.Read(ref _deferredDetection) == 0) return;
+            // A sticky device fault makes any required backend unusable, even if detection is also
+            // disabled or a previous probe failed. Preserve the fault before replaying either error.
+            if (_gpuCircuitBroken) ThrowIfTrippedUnderRequirement();
             if (_requiredDetectionFailure is { } failed && failed.Required == global::AiDotNet.Tensors.Engines.DirectGpu.GpuBackendOptions.RequiredBackend)
                 failed.Failure.Throw();
             // The GPU is an opt-in (EngineOptions.AutoDetectGpu, or a required backend, which names the GPU the caller
