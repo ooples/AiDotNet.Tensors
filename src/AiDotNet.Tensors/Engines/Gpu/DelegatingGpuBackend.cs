@@ -2165,4 +2165,24 @@ public class DelegatingGpuBackend : IDirectGpuBackend, IIndexConversionBackend, 
     internal virtual void DispatchCausalDepthwiseConv1dSilu(IGpuBuffer input, IGpuBuffer weight, IGpuBuffer output,
         int batch, int seqLen, int channels, int kernelSize)
         => Inner.CausalDepthwiseConv1dSilu(input, weight, output, batch, seqLen, channels, kernelSize);
+
+    /// <inheritdoc />
+    public virtual void BlockRht128Fp32(IGpuBuffer x, IGpuBuffer signs, IGpuBuffer? invDiagH, IGpuBuffer xRot, int cols)
+        => Inner.BlockRht128Fp32(x, signs, invDiagH, xRot, cols);
+
+    /// <inheritdoc />
+    public virtual void DequantGemvLloydMaxRht128(int bits, IGpuBuffer codes, IGpuBuffer scalesFp16, IGpuBuffer xRot, IGpuBuffer y, int rows, int cols)
+        => Inner.DequantGemvLloydMaxRht128(bits, codes, scalesFp16, xRot, y, rows, cols);
+
+    /// <inheritdoc />
+    public virtual void RmsNormVectorFp32(IGpuBuffer x, IGpuBuffer weight, IGpuBuffer y, int dim, float epsilon = 1e-6f)
+        => Inner.RmsNormVectorFp32(x, weight, y, dim, epsilon);
+
+    /// <inheritdoc />
+    public virtual void SwiGluPairFp32(IGpuBuffer gate, IGpuBuffer up, IGpuBuffer output, int length)
+        => Inner.SwiGluPairFp32(gate, up, output, length);
+
+    /// <inheritdoc />
+    public virtual void MoeWeightedAccumFp32(IGpuBuffer dst, IGpuBuffer expertOut, float weight, int length)
+        => Inner.MoeWeightedAccumFp32(dst, expertOut, weight, length);
 }

@@ -1,0 +1,265 @@
+using System;
+using System.Reflection;
+using AiDotNet.Tensors.Engines.DirectGpu;
+using AiDotNet.Tensors.Engines.DirectGpu.CUDA;
+using AiDotNet.Tensors.Engines.DirectGpu.CUDA.Kernels;
+using AiDotNet.Tensors.Engines.DirectGpu.HIP;
+using AiDotNet.Tensors.Engines.DirectGpu.HIP.Kernels;
+using AiDotNet.Tensors.Engines.DirectGpu.Metal;
+using AiDotNet.Tensors.Engines.DirectGpu.OpenCL;
+using AiDotNet.Tensors.Engines.DirectGpu.OpenCL.Kernels;
+using AiDotNet.Tensors.Engines.DirectGpu.Vulkan;
+#if NET7_0_OR_GREATER
+using AiDotNet.Tensors.Engines.DirectGpu.WebGpu;
+#endif
+using Xunit;
+
+namespace AiDotNet.Tensors.Tests.Engines.DirectGpu;
+
+public class DequantGemvMoeKernelsTests
+{
+    private static readonly string[] ExpectedKernelNames =
+    {
+        "block_rht128_fp32",
+        "gemv_lm4_rht128",
+        "gemv_lm4_rht128_v4",
+        "gemv_lm3_rht128",
+        "gemv_lm2_rht128",
+        "rmsnorm_fp32",
+        "swiglu_fp32",
+        "moe_weighted_accum_fp32"
+    };
+
+    [Fact]
+    public void AllSixGpuBackends_ImplementAllFiveDequantGemvMoeMethods()
+    {
+        var backendTypes = new[]
+        {
+            typeof(CudaBackend),
+            typeof(HipBackend),
+            typeof(OpenClBackend),
+            typeof(MetalBackend),
+            typeof(VulkanBackend),
+#if NET7_0_OR_GREATER
+            typeof(WebGpuBackend),
+#endif
+        };
+
+        var flags = BindingFlags.Public | BindingFlags.Instance;
+        foreach (var t in backendTypes)
+        {
+            Assert.NotNull(t.GetMethod(nameof(IDirectGpuBackend.BlockRht128Fp32), flags));
+            Assert.NotNull(t.GetMethod(nameof(IDirectGpuBackend.DequantGemvLloydMaxRht128), flags));
+            Assert.NotNull(t.GetMethod(nameof(IDirectGpuBackend.RmsNormVectorFp32), flags));
+            Assert.NotNull(t.GetMethod(nameof(IDirectGpuBackend.SwiGluPairFp32), flags));
+            Assert.NotNull(t.GetMethod(nameof(IDirectGpuBackend.MoeWeightedAccumFp32), flags));
+        }
+    }
+
+    [Fact]
+    public void AllSixGpuBackends_ExposeAllEightNativeKernelSources()
+    {
+        // 1. CUDA raw PTX (sm_86)
+        Assert.Equal(8, CudaDequantGemvMoePtxKernels.GetKernelNames().Length);
+        Assert.Contains(".version 7.5", CudaDequantGemvMoePtxKernels.PtxSource, StringComparison.Ordinal);
+        Assert.Contains(".target sm_86", CudaDequantGemvMoePtxKernels.PtxSource, StringComparison.Ordinal);
+        foreach (var k in ExpectedKernelNames)
+        {
+            Assert.Contains($".visible .entry {k}(", CudaDequantGemvMoePtxKernels.PtxSource, StringComparison.Ordinal);
+        }
+
+        // 2. HIP/ROCm
+        string hipSrc = HipDequantGemvMoeKernels.GetSource();
+        Assert.Equal(8, HipDequantGemvMoeKernels.GetKernelNames().Length);
+        foreach (var k in ExpectedKernelNames)
+        {
+            Assert.Contains($"void {k}(", hipSrc, StringComparison.Ordinal);
+        }
+
+        // 3. OpenCL
+        string oclSrc = OpenClDequantGemvMoeKernels.GetSource();
+        Assert.Equal(8, OpenClDequantGemvMoeKernels.GetKernelNames().Length);
+        foreach (var k in ExpectedKernelNames)
+        {
+            Assert.Contains($"__kernel void {k}(", oclSrc, StringComparison.Ordinal);
+        }
+
+        // 4. Metal
+        string mtlSrc = MetalDequantGemvMoeKernels.GetSource();
+        Assert.Equal(8, MetalDequantGemvMoeKernels.GetKernelNames().Length);
+        foreach (var k in ExpectedKernelNames)
+        {
+            Assert.Contains($"kernel void {k}(", mtlSrc, StringComparison.Ordinal);
+        }
+
+        // 5. Vulkan GLSL 450
+        var vkSpecs = VulkanDequantGemvMoeKernels.GetAllSpecs();
+        Assert.Equal(8, vkSpecs.Length);
+        foreach (var (shader, bindings, pushInts) in vkSpecs)
+        {
+            Assert.Contains("#version 450", shader, StringComparison.Ordinal);
+            Assert.True(bindings >= 2);
+            Assert.True(pushInts >= 1);
+        }
+
+#if NET7_0_OR_GREATER
+        // 6. WebGPU WGSL
+        var wgNames = WebGpuDequantGemvMoeKernels.GetKernelNames();
+        Assert.Equal(8, wgNames.Length);
+        foreach (var k in ExpectedKernelNames)
+        {
+            string wgSrc = WebGpuDequantGemvMoeKernels.SourceFor(k);
+            Assert.Contains($"fn {k}(", wgSrc, StringComparison.Ordinal);
+        }
+#endif
+    }
+
+    [Fact]
+    public void CpuReference_BlockRht128_IsOrthogonalAndEnergyPreserving()
+    {
+        const int cols = 256;
+        var rng = new Random(101);
+        var x = new float[cols];
+        for (int i = 0; i < cols; i++) x[i] = (float)(rng.NextDouble() * 2.0 - 1.0);
+        var signs = DequantGemvMoeCpuReference.BuildRht128Signs();
+        var xRot = new float[cols];
+
+        DequantGemvMoeCpuReference.BlockRht128Fp32(x, signs, ReadOnlySpan<float>.Empty, applyDiagH: false, xRot);
+
+        double energyBefore = 0.0;
+        double energyAfter = 0.0;
+        for (int i = 0; i < cols; i++)
+        {
+            energyBefore += (double)x[i] * x[i];
+            energyAfter += (double)xRot[i] * xRot[i];
+        }
+        Assert.Equal(energyBefore, energyAfter, 4);
+
+        // Applying FWHT again (with signs = +1) recovers x * signs exactly.
+        var ones = new float[DequantGemvMoeCpuReference.GroupSize];
+        for (int i = 0; i < ones.Length; i++) ones[i] = 1.0f;
+        var recovered = new float[cols];
+        DequantGemvMoeCpuReference.BlockRht128Fp32(xRot, ones, ReadOnlySpan<float>.Empty, applyDiagH: false, recovered);
+        for (int i = 0; i < cols; i++)
+        {
+            Assert.Equal(x[i] * signs[i % 128], recovered[i], 4);
+        }
+    }
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(3)]
+    [InlineData(2)]
+    public void CpuReference_DequantGemvLloydMaxRht128_MatchesNaiveFp64MatVec(int bits)
+    {
+        const int rows = 8;
+        const int cols = 256;
+        int groupsPerRow = cols / 128;
+        int totalGroups = rows * groupsPerRow;
+        int codeBytesPerGroup = bits * 16;
+
+        var rng = new Random(202 + bits);
+        var codes = new byte[totalGroups * codeBytesPerGroup];
+        rng.NextBytes(codes);
+
+        var scaleBits = new ushort[totalGroups];
+        for (int g = 0; g < totalGroups; g++)
+        {
+            scaleBits[g] = DequantGemvMoeCpuReference.SingleToHalfBits((float)(0.05 + 0.2 * rng.NextDouble()));
+        }
+
+        var xRot = new float[cols];
+        for (int c = 0; c < cols; c++) xRot[c] = (float)(rng.NextDouble() * 2.0 - 1.0);
+
+        var y = new float[rows];
+        DequantGemvMoeCpuReference.DequantGemvLloydMaxRht128(bits, codes, scaleBits, xRot, y, rows, cols);
+
+        // Independent FP64 reference check.
+        float[] centroids = bits switch
+        {
+            4 => DequantGemvMoeCpuReference.LloydMax4Centroids,
+            3 => DequantGemvMoeCpuReference.LloydMax3Centroids,
+            _ => DequantGemvMoeCpuReference.LloydMax2Centroids
+        };
+
+        for (int r = 0; r < rows; r++)
+        {
+            double expected = 0.0;
+            for (int g = 0; g < groupsPerRow; g++)
+            {
+                int gIdx = r * groupsPerRow + g;
+                double sc = DequantGemvMoeCpuReference.HalfBitsToSingle(scaleBits[gIdx]);
+                int codeOff = gIdx * codeBytesPerGroup;
+                int xOff = g * 128;
+                double dot = 0.0;
+
+                if (bits == 4)
+                {
+                    for (int i = 0; i < 128; i++)
+                    {
+                        byte p = codes[codeOff + (i >> 1)];
+                        int idx = (i & 1) == 0 ? (p & 15) : ((p >> 4) & 15);
+                        dot += centroids[idx] * (double)xRot[xOff + i];
+                    }
+                }
+                else if (bits == 3)
+                {
+                    for (int chunk = 0; chunk < 16; chunk++)
+                    {
+                        int cOff = codeOff + chunk * 3;
+                        int p24 = codes[cOff] | (codes[cOff + 1] << 8) | (codes[cOff + 2] << 16);
+                        for (int k = 0; k < 8; k++)
+                        {
+                            dot += centroids[(p24 >> (k * 3)) & 7] * (double)xRot[xOff + chunk * 8 + k];
+                        }
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < 128; i++)
+                    {
+                        byte p = codes[codeOff + (i >> 2)];
+                        int idx = (p >> ((i & 3) * 2)) & 3;
+                        dot += centroids[idx] * (double)xRot[xOff + i];
+                    }
+                }
+
+                expected += dot * sc;
+            }
+            Assert.Equal((float)expected, y[r], 4);
+        }
+    }
+
+    [Fact]
+    public void CpuReference_RmsNormSwiGluAndMoeAccum_MatchExactFormulas()
+    {
+        var x = new float[] { 1.0f, -2.0f, 3.0f, -4.0f };
+        var w = new float[] { 0.5f, 1.0f, 1.5f, 2.0f };
+        var y = new float[4];
+        DequantGemvMoeCpuReference.RmsNormVectorFp32(x, w, y, 1e-6f);
+
+        double invRms = 1.0 / Math.Sqrt((1.0 + 4.0 + 9.0 + 16.0) / 4.0 + 1e-6);
+        for (int i = 0; i < 4; i++)
+        {
+            Assert.Equal((float)(x[i] * invRms * w[i]), y[i], 5);
+        }
+
+        var gate = new float[] { -1.5f, 0.0f, 1.25f, 3.0f };
+        var up = new float[] { 2.0f, 4.0f, -1.0f, 0.5f };
+        var swi = new float[4];
+        DequantGemvMoeCpuReference.SwiGluPairFp32(gate, up, swi);
+        for (int i = 0; i < 4; i++)
+        {
+            double expected = gate[i] / (1.0 + Math.Exp(-gate[i])) * up[i];
+            Assert.Equal((float)expected, swi[i], 5);
+        }
+
+        var dst = new float[] { 1.0f, 2.0f, 3.0f, 4.0f };
+        var expOut = new float[] { 0.5f, -1.0f, 2.0f, 0.25f };
+        DequantGemvMoeCpuReference.MoeWeightedAccumFp32(dst, expOut, 0.4f);
+        Assert.Equal(1.2f, dst[0], 5);
+        Assert.Equal(1.6f, dst[1], 5);
+        Assert.Equal(3.8f, dst[2], 5);
+        Assert.Equal(4.1f, dst[3], 5);
+    }
+}
