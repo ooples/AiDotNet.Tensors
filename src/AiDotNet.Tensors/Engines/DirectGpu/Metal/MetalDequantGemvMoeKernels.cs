@@ -90,23 +90,24 @@ kernel void gemv_lm4_rht128(
     uint subId = tid >> 5;
     uint lane = tid & 31;
     int row = int((gid << 2) + subId);
-    if (row >= rows) return;
-
-    long baseGroup = long(row) * long(groupsPerRow);
-    device const ushort* rowCodes = reinterpret_cast<device const ushort*>(codes + (baseGroup << 6)) + lane;
-    device const half* rowScales = scales + baseGroup;
-    device const float4* rowX = reinterpret_cast<device const float4*>(xRot) + lane;
-
+    bool active = row < rows;
     float acc = 0.0f;
-    for (int g = 0; g < groupsPerRow; g++) {
-        float sc = float(rowScales[g]);
-        uint packed = uint(rowCodes[g * 32]);
-        float4 xv = rowX[g * 32];
-        float dot = c_lm4[packed & 15u] * xv.x
-                  + c_lm4[(packed >> 4) & 15u] * xv.y
-                  + c_lm4[(packed >> 8) & 15u] * xv.z
-                  + c_lm4[(packed >> 12) & 15u] * xv.w;
-        acc = fma(dot, sc, acc);
+    if (active) {
+        long baseGroup = long(row) * long(groupsPerRow);
+        device const ushort* rowCodes = reinterpret_cast<device const ushort*>(codes + (baseGroup << 6)) + lane;
+        device const half* rowScales = scales + baseGroup;
+        device const float4* rowX = reinterpret_cast<device const float4*>(xRot) + lane;
+
+        for (int g = 0; g < groupsPerRow; g++) {
+            float sc = float(rowScales[g]);
+            uint packed = uint(rowCodes[g * 32]);
+            float4 xv = rowX[g * 32];
+            float dot = c_lm4[packed & 15u] * xv.x
+                      + c_lm4[(packed >> 4) & 15u] * xv.y
+                      + c_lm4[(packed >> 8) & 15u] * xv.z
+                      + c_lm4[(packed >> 12) & 15u] * xv.w;
+            acc = fma(dot, sc, acc);
+        }
     }
 
     smem[tid] = acc;
@@ -115,7 +116,7 @@ kernel void gemv_lm4_rht128(
         if (lane < off) smem[tid] += smem[tid + off];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (lane == 0) y[row] = smem[tid];
+    if (active && lane == 0) y[row] = smem[tid];
 }
 
 kernel void gemv_lm4_rht128_v4(
@@ -132,34 +133,35 @@ kernel void gemv_lm4_rht128_v4(
     uint subId = tid >> 5;
     uint lane = tid & 31;
     int row = int((gid << 2) + subId);
-    if (row >= rows) return;
-
-    long baseGroup = long(row) * long(groupsPerRow);
-    device const uint4* rowCodes = reinterpret_cast<device const uint4*>(codes + (baseGroup << 6)) + lane;
-    device const half* rowScales = scales + baseGroup + (lane >> 2);
-    device const float4* rowX = reinterpret_cast<device const float4*>(xRot) + (lane << 3);
-
+    bool active = row < rows;
     float acc = 0.0f;
-    for (int g = 0; g < groupsPerRow; g += 8) {
-        float sc = float(rowScales[g]);
-        uint4 w4 = rowCodes[(g >> 3) * 32];
-        uint words[4] = { w4.x, w4.y, w4.z, w4.w };
-        device const float4* xp = rowX + (g * 32);
-        float dot = 0.0f;
-        for (int wi = 0; wi < 4; wi++) {
-            uint w = words[wi];
-            float4 x0 = xp[wi * 2];
-            float4 x1 = xp[wi * 2 + 1];
-            dot = fma(c_lm4[w & 15u], x0.x, dot);
-            dot = fma(c_lm4[(w >> 4) & 15u], x0.y, dot);
-            dot = fma(c_lm4[(w >> 8) & 15u], x0.z, dot);
-            dot = fma(c_lm4[(w >> 12) & 15u], x0.w, dot);
-            dot = fma(c_lm4[(w >> 16) & 15u], x1.x, dot);
-            dot = fma(c_lm4[(w >> 20) & 15u], x1.y, dot);
-            dot = fma(c_lm4[(w >> 24) & 15u], x1.z, dot);
-            dot = fma(c_lm4[(w >> 28) & 15u], x1.w, dot);
+    if (active) {
+        long baseGroup = long(row) * long(groupsPerRow);
+        device const uint4* rowCodes = reinterpret_cast<device const uint4*>(codes + (baseGroup << 6)) + lane;
+        device const half* rowScales = scales + baseGroup + (lane >> 2);
+        device const float4* rowX = reinterpret_cast<device const float4*>(xRot) + (lane << 3);
+
+        for (int g = 0; g < groupsPerRow; g += 8) {
+            float sc = float(rowScales[g]);
+            uint4 w4 = rowCodes[(g >> 3) * 32];
+            uint words[4] = { w4.x, w4.y, w4.z, w4.w };
+            device const float4* xp = rowX + (g * 32);
+            float dot = 0.0f;
+            for (int wi = 0; wi < 4; wi++) {
+                uint w = words[wi];
+                float4 x0 = xp[wi * 2];
+                float4 x1 = xp[wi * 2 + 1];
+                dot = fma(c_lm4[w & 15u], x0.x, dot);
+                dot = fma(c_lm4[(w >> 4) & 15u], x0.y, dot);
+                dot = fma(c_lm4[(w >> 8) & 15u], x0.z, dot);
+                dot = fma(c_lm4[(w >> 12) & 15u], x0.w, dot);
+                dot = fma(c_lm4[(w >> 16) & 15u], x1.x, dot);
+                dot = fma(c_lm4[(w >> 20) & 15u], x1.y, dot);
+                dot = fma(c_lm4[(w >> 24) & 15u], x1.z, dot);
+                dot = fma(c_lm4[(w >> 28) & 15u], x1.w, dot);
+            }
+            acc = fma(dot, sc, acc);
         }
-        acc = fma(dot, sc, acc);
     }
 
     smem[tid] = acc;
@@ -168,7 +170,7 @@ kernel void gemv_lm4_rht128_v4(
         if (lane < off) smem[tid] += smem[tid + off];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (lane == 0) y[row] = smem[tid];
+    if (active && lane == 0) y[row] = smem[tid];
 }
 
 kernel void gemv_lm3_rht128(
@@ -185,25 +187,26 @@ kernel void gemv_lm3_rht128(
     uint subId = tid >> 5;
     uint lane = tid & 31;
     int row = int((gid << 2) + subId);
-    if (row >= rows) return;
-
-    long baseGroup = long(row) * long(groupsPerRow);
-    device const uchar* rowCodes = codes + baseGroup * 48L + (lane >> 1) * 3;
-    uint baseShift = (lane & 1) * 12;
-    device const half* rowScales = scales + baseGroup;
-    device const float4* rowX = reinterpret_cast<device const float4*>(xRot) + lane;
-
+    bool active = row < rows;
     float acc = 0.0f;
-    for (int g = 0; g < groupsPerRow; g++) {
-        float sc = float(rowScales[g]);
-        device const uchar* cp = rowCodes + g * 48;
-        uint packed = (uint(cp[0]) | (uint(cp[1]) << 8) | (uint(cp[2]) << 16)) >> baseShift;
-        float4 xv = rowX[g * 32];
-        float dot = c_lm3[packed & 7u] * xv.x
-                  + c_lm3[(packed >> 3) & 7u] * xv.y
-                  + c_lm3[(packed >> 6) & 7u] * xv.z
-                  + c_lm3[(packed >> 9) & 7u] * xv.w;
-        acc = fma(dot, sc, acc);
+    if (active) {
+        long baseGroup = long(row) * long(groupsPerRow);
+        device const uchar* rowCodes = codes + baseGroup * 48L + (lane >> 1) * 3;
+        uint baseShift = (lane & 1) * 12;
+        device const half* rowScales = scales + baseGroup;
+        device const float4* rowX = reinterpret_cast<device const float4*>(xRot) + lane;
+
+        for (int g = 0; g < groupsPerRow; g++) {
+            float sc = float(rowScales[g]);
+            device const uchar* cp = rowCodes + g * 48;
+            uint packed = (uint(cp[0]) | (uint(cp[1]) << 8) | (uint(cp[2]) << 16)) >> baseShift;
+            float4 xv = rowX[g * 32];
+            float dot = c_lm3[packed & 7u] * xv.x
+                      + c_lm3[(packed >> 3) & 7u] * xv.y
+                      + c_lm3[(packed >> 6) & 7u] * xv.z
+                      + c_lm3[(packed >> 9) & 7u] * xv.w;
+            acc = fma(dot, sc, acc);
+        }
     }
 
     smem[tid] = acc;
@@ -212,7 +215,7 @@ kernel void gemv_lm3_rht128(
         if (lane < off) smem[tid] += smem[tid + off];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (lane == 0) y[row] = smem[tid];
+    if (active && lane == 0) y[row] = smem[tid];
 }
 
 kernel void gemv_lm2_rht128(
@@ -229,23 +232,24 @@ kernel void gemv_lm2_rht128(
     uint subId = tid >> 5;
     uint lane = tid & 31;
     int row = int((gid << 2) + subId);
-    if (row >= rows) return;
-
-    long baseGroup = long(row) * long(groupsPerRow);
-    device const uchar* rowCodes = codes + (baseGroup << 5) + lane;
-    device const half* rowScales = scales + baseGroup;
-    device const float4* rowX = reinterpret_cast<device const float4*>(xRot) + lane;
-
+    bool active = row < rows;
     float acc = 0.0f;
-    for (int g = 0; g < groupsPerRow; g++) {
-        float sc = float(rowScales[g]);
-        uint packed = uint(rowCodes[g * 32]);
-        float4 xv = rowX[g * 32];
-        float dot = c_lm2[packed & 3u] * xv.x
-                  + c_lm2[(packed >> 2) & 3u] * xv.y
-                  + c_lm2[(packed >> 4) & 3u] * xv.z
-                  + c_lm2[(packed >> 6) & 3u] * xv.w;
-        acc = fma(dot, sc, acc);
+    if (active) {
+        long baseGroup = long(row) * long(groupsPerRow);
+        device const uchar* rowCodes = codes + (baseGroup << 5) + lane;
+        device const half* rowScales = scales + baseGroup;
+        device const float4* rowX = reinterpret_cast<device const float4*>(xRot) + lane;
+
+        for (int g = 0; g < groupsPerRow; g++) {
+            float sc = float(rowScales[g]);
+            uint packed = uint(rowCodes[g * 32]);
+            float4 xv = rowX[g * 32];
+            float dot = c_lm2[packed & 3u] * xv.x
+                      + c_lm2[(packed >> 2) & 3u] * xv.y
+                      + c_lm2[(packed >> 4) & 3u] * xv.z
+                      + c_lm2[(packed >> 6) & 3u] * xv.w;
+            acc = fma(dot, sc, acc);
+        }
     }
 
     smem[tid] = acc;
@@ -254,7 +258,7 @@ kernel void gemv_lm2_rht128(
         if (lane < off) smem[tid] += smem[tid + off];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (lane == 0) y[row] = smem[tid];
+    if (active && lane == 0) y[row] = smem[tid];
 }
 
 kernel void rmsnorm_fp32(

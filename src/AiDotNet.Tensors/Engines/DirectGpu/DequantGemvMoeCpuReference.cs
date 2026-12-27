@@ -221,9 +221,9 @@ public static class DequantGemvMoeCpuReference
     /// <summary>Converts an IEEE-754 binary16 bit pattern to FP32 across all target frameworks.</summary>
     public static float HalfBitsToSingle(ushort h)
     {
-        uint sign = (uint)(h & 0x8000u) << 16;
-        uint exp = (uint)((h >> 10) & 0x1Fu);
-        uint mant = (uint)(h & 0x03FFu);
+        uint sign = (h & 0x8000u) << 16;
+        uint exp = (uint)((h >> 10) & 0x1F);
+        uint mant = h & 0x03FFu;
         uint bits;
 
         if (exp == 0)

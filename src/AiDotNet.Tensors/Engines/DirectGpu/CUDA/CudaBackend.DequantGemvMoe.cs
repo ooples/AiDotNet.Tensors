@@ -22,7 +22,10 @@ public sealed partial class CudaBackend
             if (!_dequantGemvMoePtxLoaded)
             {
                 using var _ = PushContext();
-                byte[] ptxBytes = Encoding.ASCII.GetBytes(CudaDequantGemvMoePtxKernels.PtxSource + "\0");
+                string ptxText = _ccMajor > 0
+                    ? CudaDequantGemvMoePtxKernels.EmitPtx(_ccMajor, _ccMinor)
+                    : CudaDequantGemvMoePtxKernels.PtxSource;
+                byte[] ptxBytes = Encoding.ASCII.GetBytes(ptxText + "\0");
                 IntPtr ptxPtr = Marshal.AllocHGlobal(ptxBytes.Length);
                 try
                 {

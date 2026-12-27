@@ -1,3 +1,6 @@
+using System.Text;
+using AiDotNet.Tensors.Engines.DirectGpu.CUDA.Ptx;
+
 namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA.Kernels;
 
 /// <summary>
@@ -29,11 +32,22 @@ internal static class CudaDequantGemvMoePtxKernels
     };
 
     /// <summary>
-    /// Raw PTX 7.5 (sm_86) module source verified offline with <c>ptxas -arch=sm_86 -v</c> (0 B stack, 0 B spills).
+    /// Emits the PTX module source for the given compute capability using <see cref="PtxIsa"/>
+    /// (minimum ISA 7.5; verified offline with <c>ptxas -arch=sm_86 -v</c>, 0 B stack, 0 B spills).
     /// </summary>
-    internal const string PtxSource = """
-.version 7.5
-.target sm_86
+    internal static string EmitPtx(int computeMajor, int computeMinor)
+    {
+        var sb = new StringBuilder(PtxBody.Length + 64);
+        sb.Append(".version ").AppendLine(PtxIsa.VersionFor(computeMajor, computeMinor, "7.5"));
+        sb.Append(".target ").AppendLine(PtxIsa.TargetFor(computeMajor, computeMinor));
+        sb.Append(PtxBody);
+        return sb.ToString();
+    }
+
+    /// <summary>Default sm_86 PTX module source.</summary>
+    internal static string PtxSource => EmitPtx(8, 6);
+
+    private const string PtxBody = """
 .address_size 64
 
 // Optimal unit-variance Gaussian Lloyd-Max centroids

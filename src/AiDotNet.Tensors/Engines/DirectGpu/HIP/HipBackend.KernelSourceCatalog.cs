@@ -151,6 +151,8 @@ public sealed partial class HipBackend
             DataDecodeKernelTemplate.GetKernelNames(), fastMath: false);
         Add("data_transform", DataTransformKernelTemplate.GetModuleSource(WinogradKernelDialect.Hip),
             DataTransformKernelTemplate.GetKernelNames(), fastMath: false);
+        Add("dequant_gemv_moe_kernels", HipDequantGemvMoeKernels.GetSource(),
+            HipDequantGemvMoeKernels.GetKernelNames(), fastMath: false);
         Add("general_loss_and_index", HipGeneralLossAndIndexKernels.GetSource(),
             HipGeneralLossAndIndexKernels.GetKernelNames(), fastMath: false);
         Add("grouped_gemm_kernels", GroupedGemmKernelTemplate.GetModuleSource(WinogradKernelDialect.Hip),

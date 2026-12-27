@@ -79,20 +79,22 @@ void main() {
     uint subId = tid >> 5u;
     uint lane = tid & 31u;
     int row = int((gl_WorkGroupID.x << 2u) + subId);
-    if (row >= pm.rows) return;
-    uint baseGroup = uint(row) * uint(pm.groupsPerRow);
+    bool active = row < pm.rows;
     float acc = 0.0;
-    for (uint g = 0u; g < uint(pm.groupsPerRow); g++) {
-        uint gIdx = baseGroup + g;
-        float sc = load_scale_f16(gIdx);
-        uint word = codes_u32[(gIdx << 4u) + (lane >> 1u)];
-        uint packed = ((lane & 1u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
-        uint xBase = (g << 7u) + (lane << 2u);
-        float dot = c_lm4[packed & 15u] * x_rot[xBase]
-                  + c_lm4[(packed >> 4u) & 15u] * x_rot[xBase + 1u]
-                  + c_lm4[(packed >> 8u) & 15u] * x_rot[xBase + 2u]
-                  + c_lm4[(packed >> 12u) & 15u] * x_rot[xBase + 3u];
-        acc += dot * sc;
+    if (active) {
+        uint baseGroup = uint(row) * uint(pm.groupsPerRow);
+        for (uint g = 0u; g < uint(pm.groupsPerRow); g++) {
+            uint gIdx = baseGroup + g;
+            float sc = load_scale_f16(gIdx);
+            uint word = codes_u32[(gIdx << 4u) + (lane >> 1u)];
+            uint packed = ((lane & 1u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
+            uint xBase = (g << 7u) + (lane << 2u);
+            float dot = c_lm4[packed & 15u] * x_rot[xBase]
+                      + c_lm4[(packed >> 4u) & 15u] * x_rot[xBase + 1u]
+                      + c_lm4[(packed >> 8u) & 15u] * x_rot[xBase + 2u]
+                      + c_lm4[(packed >> 12u) & 15u] * x_rot[xBase + 3u];
+            acc += dot * sc;
+        }
     }
     smem[tid] = acc;
     barrier();
@@ -100,7 +102,7 @@ void main() {
         if (lane < off) smem[tid] += smem[tid + off];
         barrier();
     }
-    if (lane == 0u) y_out[row] = smem[tid];
+    if (active && lane == 0u) y_out[row] = smem[tid];
 }
 """;
 
@@ -117,26 +119,28 @@ void main() {
     uint subId = tid >> 5u;
     uint lane = tid & 31u;
     int row = int((gl_WorkGroupID.x << 2u) + subId);
-    if (row >= pm.rows) return;
-    uint baseGroup = uint(row) * uint(pm.groupsPerRow);
-    uint subGroup = lane >> 2u;
+    bool active = row < pm.rows;
     float acc = 0.0;
-    for (uint g = 0u; g < uint(pm.groupsPerRow); g += 8u) {
-        float sc = load_scale_f16(baseGroup + g + subGroup);
-        uvec4 w4 = codes_u4[((baseGroup + g) << 2u) + lane];
-        uint words[4] = uint[4](w4.x, w4.y, w4.z, w4.w);
-        uint x4Base = ((g << 5u) + (lane << 3u));
-        float dot = 0.0;
-        for (uint wi = 0u; wi < 4u; wi++) {
-            uint w = words[wi];
-            vec4 x0 = x_rot4[x4Base + wi * 2u];
-            vec4 x1 = x_rot4[x4Base + wi * 2u + 1u];
-            dot += c_lm4[w & 15u] * x0.x + c_lm4[(w >> 4u) & 15u] * x0.y
-                 + c_lm4[(w >> 8u) & 15u] * x0.z + c_lm4[(w >> 12u) & 15u] * x0.w
-                 + c_lm4[(w >> 16u) & 15u] * x1.x + c_lm4[(w >> 20u) & 15u] * x1.y
-                 + c_lm4[(w >> 24u) & 15u] * x1.z + c_lm4[(w >> 28u) & 15u] * x1.w;
+    if (active) {
+        uint baseGroup = uint(row) * uint(pm.groupsPerRow);
+        uint subGroup = lane >> 2u;
+        for (uint g = 0u; g < uint(pm.groupsPerRow); g += 8u) {
+            float sc = load_scale_f16(baseGroup + g + subGroup);
+            uvec4 w4 = codes_u4[((baseGroup + g) << 2u) + lane];
+            uint words[4] = uint[4](w4.x, w4.y, w4.z, w4.w);
+            uint x4Base = ((g << 5u) + (lane << 3u));
+            float dot = 0.0;
+            for (uint wi = 0u; wi < 4u; wi++) {
+                uint w = words[wi];
+                vec4 x0 = x_rot4[x4Base + wi * 2u];
+                vec4 x1 = x_rot4[x4Base + wi * 2u + 1u];
+                dot += c_lm4[w & 15u] * x0.x + c_lm4[(w >> 4u) & 15u] * x0.y
+                     + c_lm4[(w >> 8u) & 15u] * x0.z + c_lm4[(w >> 12u) & 15u] * x0.w
+                     + c_lm4[(w >> 16u) & 15u] * x1.x + c_lm4[(w >> 20u) & 15u] * x1.y
+                     + c_lm4[(w >> 24u) & 15u] * x1.z + c_lm4[(w >> 28u) & 15u] * x1.w;
+            }
+            acc += dot * sc;
         }
-        acc += dot * sc;
     }
     smem[tid] = acc;
     barrier();
@@ -144,7 +148,7 @@ void main() {
         if (lane < off) smem[tid] += smem[tid + off];
         barrier();
     }
-    if (lane == 0u) y_out[row] = smem[tid];
+    if (active && lane == 0u) y_out[row] = smem[tid];
 }
 """;
 
@@ -164,22 +168,24 @@ void main() {
     uint subId = tid >> 5u;
     uint lane = tid & 31u;
     int row = int((gl_WorkGroupID.x << 2u) + subId);
-    if (row >= pm.rows) return;
-    uint baseGroup = uint(row) * uint(pm.groupsPerRow);
-    uint chunkOff = (lane >> 1u) * 3u;
-    uint baseShift = (lane & 1u) * 12u;
+    bool active = row < pm.rows;
     float acc = 0.0;
-    for (uint g = 0u; g < uint(pm.groupsPerRow); g++) {
-        uint gIdx = baseGroup + g;
-        float sc = load_scale_f16(gIdx);
-        uint bOff = gIdx * 48u + chunkOff;
-        uint packed = (load_byte(bOff) | (load_byte(bOff + 1u) << 8u) | (load_byte(bOff + 2u) << 16u)) >> baseShift;
-        uint xBase = (g << 7u) + (lane << 2u);
-        float dot = c_lm3[packed & 7u] * x_rot[xBase]
-                  + c_lm3[(packed >> 3u) & 7u] * x_rot[xBase + 1u]
-                  + c_lm3[(packed >> 6u) & 7u] * x_rot[xBase + 2u]
-                  + c_lm3[(packed >> 9u) & 7u] * x_rot[xBase + 3u];
-        acc += dot * sc;
+    if (active) {
+        uint baseGroup = uint(row) * uint(pm.groupsPerRow);
+        uint chunkOff = (lane >> 1u) * 3u;
+        uint baseShift = (lane & 1u) * 12u;
+        for (uint g = 0u; g < uint(pm.groupsPerRow); g++) {
+            uint gIdx = baseGroup + g;
+            float sc = load_scale_f16(gIdx);
+            uint bOff = gIdx * 48u + chunkOff;
+            uint packed = (load_byte(bOff) | (load_byte(bOff + 1u) << 8u) | (load_byte(bOff + 2u) << 16u)) >> baseShift;
+            uint xBase = (g << 7u) + (lane << 2u);
+            float dot = c_lm3[packed & 7u] * x_rot[xBase]
+                      + c_lm3[(packed >> 3u) & 7u] * x_rot[xBase + 1u]
+                      + c_lm3[(packed >> 6u) & 7u] * x_rot[xBase + 2u]
+                      + c_lm3[(packed >> 9u) & 7u] * x_rot[xBase + 3u];
+            acc += dot * sc;
+        }
     }
     smem[tid] = acc;
     barrier();
@@ -187,7 +193,7 @@ void main() {
         if (lane < off) smem[tid] += smem[tid + off];
         barrier();
     }
-    if (lane == 0u) y_out[row] = smem[tid];
+    if (active && lane == 0u) y_out[row] = smem[tid];
 }
 """;
 
@@ -204,20 +210,22 @@ void main() {
     uint subId = tid >> 5u;
     uint lane = tid & 31u;
     int row = int((gl_WorkGroupID.x << 2u) + subId);
-    if (row >= pm.rows) return;
-    uint baseGroup = uint(row) * uint(pm.groupsPerRow);
+    bool active = row < pm.rows;
     float acc = 0.0;
-    for (uint g = 0u; g < uint(pm.groupsPerRow); g++) {
-        uint gIdx = baseGroup + g;
-        float sc = load_scale_f16(gIdx);
-        uint byteOff = (gIdx << 5u) + lane;
-        uint packed = (codes_u32[byteOff >> 2u] >> ((byteOff & 3u) << 3u)) & 0xFFu;
-        uint xBase = (g << 7u) + (lane << 2u);
-        float dot = c_lm2[packed & 3u] * x_rot[xBase]
-                  + c_lm2[(packed >> 2u) & 3u] * x_rot[xBase + 1u]
-                  + c_lm2[(packed >> 4u) & 3u] * x_rot[xBase + 2u]
-                  + c_lm2[(packed >> 6u) & 3u] * x_rot[xBase + 3u];
-        acc += dot * sc;
+    if (active) {
+        uint baseGroup = uint(row) * uint(pm.groupsPerRow);
+        for (uint g = 0u; g < uint(pm.groupsPerRow); g++) {
+            uint gIdx = baseGroup + g;
+            float sc = load_scale_f16(gIdx);
+            uint byteOff = (gIdx << 5u) + lane;
+            uint packed = (codes_u32[byteOff >> 2u] >> ((byteOff & 3u) << 3u)) & 0xFFu;
+            uint xBase = (g << 7u) + (lane << 2u);
+            float dot = c_lm2[packed & 3u] * x_rot[xBase]
+                      + c_lm2[(packed >> 2u) & 3u] * x_rot[xBase + 1u]
+                      + c_lm2[(packed >> 4u) & 3u] * x_rot[xBase + 2u]
+                      + c_lm2[(packed >> 6u) & 3u] * x_rot[xBase + 3u];
+            acc += dot * sc;
+        }
     }
     smem[tid] = acc;
     barrier();
@@ -225,7 +233,7 @@ void main() {
         if (lane < off) smem[tid] += smem[tid + off];
         barrier();
     }
-    if (lane == 0u) y_out[row] = smem[tid];
+    if (active && lane == 0u) y_out[row] = smem[tid];
 }
 """;
 

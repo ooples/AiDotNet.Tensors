@@ -112,21 +112,23 @@ fn gemv_lm4_rht128(
     let subId = tid >> 5u;
     let lane = tid & 31u;
     let row = i32((wgid.x << 2u) + subId);
-    if (row >= pm.a) { return; }
-    let groupsPerRow = u32(pm.b);
-    let baseGroup = u32(row) * groupsPerRow;
+    let active = row < pm.a;
     var acc: f32 = 0.0;
-    for (var g: u32 = 0u; g < groupsPerRow; g = g + 1u) {
-        let gIdx = baseGroup + g;
-        let sc = load_scale_f16(gIdx);
-        let word = codes_u32[(gIdx << 4u) + (lane >> 1u)];
-        let packed = select(word & 0xFFFFu, word >> 16u, (lane & 1u) != 0u);
-        let xBase = (g << 7u) + (lane << 2u);
-        let dot = c_lm4[packed & 15u] * x_rot[xBase]
-                + c_lm4[(packed >> 4u) & 15u] * x_rot[xBase + 1u]
-                + c_lm4[(packed >> 8u) & 15u] * x_rot[xBase + 2u]
-                + c_lm4[(packed >> 12u) & 15u] * x_rot[xBase + 3u];
-        acc = acc + dot * sc;
+    if (active) {
+        let groupsPerRow = u32(pm.b);
+        let baseGroup = u32(row) * groupsPerRow;
+        for (var g: u32 = 0u; g < groupsPerRow; g = g + 1u) {
+            let gIdx = baseGroup + g;
+            let sc = load_scale_f16(gIdx);
+            let word = codes_u32[(gIdx << 4u) + (lane >> 1u)];
+            let packed = select(word & 0xFFFFu, word >> 16u, (lane & 1u) != 0u);
+            let xBase = (g << 7u) + (lane << 2u);
+            let dot = c_lm4[packed & 15u] * x_rot[xBase]
+                    + c_lm4[(packed >> 4u) & 15u] * x_rot[xBase + 1u]
+                    + c_lm4[(packed >> 8u) & 15u] * x_rot[xBase + 2u]
+                    + c_lm4[(packed >> 12u) & 15u] * x_rot[xBase + 3u];
+            acc = acc + dot * sc;
+        }
     }
     smem[tid] = acc;
     workgroupBarrier();
@@ -137,7 +139,7 @@ fn gemv_lm4_rht128(
         workgroupBarrier();
         off = off >> 1u;
     }
-    if (lane == 0u) { y_out[row] = smem[tid]; }
+    if (active && lane == 0u) { y_out[row] = smem[tid]; }
 }
 """;
 
@@ -157,27 +159,29 @@ fn gemv_lm4_rht128_v4(
     let subId = tid >> 5u;
     let lane = tid & 31u;
     let row = i32((wgid.x << 2u) + subId);
-    if (row >= pm.a) { return; }
-    let groupsPerRow = u32(pm.b);
-    let baseGroup = u32(row) * groupsPerRow;
-    let subGroup = lane >> 2u;
+    let active = row < pm.a;
     var acc: f32 = 0.0;
-    for (var g: u32 = 0u; g < groupsPerRow; g = g + 8u) {
-        let sc = load_scale_f16(baseGroup + g + subGroup);
-        let w4 = codes_u4[((baseGroup + g) << 2u) + lane];
-        var words = array<u32, 4>(w4.x, w4.y, w4.z, w4.w);
-        let x4Base = (g << 5u) + (lane << 3u);
-        var dot: f32 = 0.0;
-        for (var wi: u32 = 0u; wi < 4u; wi = wi + 1u) {
-            let w = words[wi];
-            let x0 = x_rot4[x4Base + wi * 2u];
-            let x1 = x_rot4[x4Base + wi * 2u + 1u];
-            dot = dot + c_lm4[w & 15u] * x0.x + c_lm4[(w >> 4u) & 15u] * x0.y
-                      + c_lm4[(w >> 8u) & 15u] * x0.z + c_lm4[(w >> 12u) & 15u] * x0.w
-                      + c_lm4[(w >> 16u) & 15u] * x1.x + c_lm4[(w >> 20u) & 15u] * x1.y
-                      + c_lm4[(w >> 24u) & 15u] * x1.z + c_lm4[(w >> 28u) & 15u] * x1.w;
+    if (active) {
+        let groupsPerRow = u32(pm.b);
+        let baseGroup = u32(row) * groupsPerRow;
+        let subGroup = lane >> 2u;
+        for (var g: u32 = 0u; g < groupsPerRow; g = g + 8u) {
+            let sc = load_scale_f16(baseGroup + g + subGroup);
+            let w4 = codes_u4[((baseGroup + g) << 2u) + lane];
+            var words = array<u32, 4>(w4.x, w4.y, w4.z, w4.w);
+            let x4Base = (g << 5u) + (lane << 3u);
+            var dot: f32 = 0.0;
+            for (var wi: u32 = 0u; wi < 4u; wi = wi + 1u) {
+                let w = words[wi];
+                let x0 = x_rot4[x4Base + wi * 2u];
+                let x1 = x_rot4[x4Base + wi * 2u + 1u];
+                dot = dot + c_lm4[w & 15u] * x0.x + c_lm4[(w >> 4u) & 15u] * x0.y
+                          + c_lm4[(w >> 8u) & 15u] * x0.z + c_lm4[(w >> 12u) & 15u] * x0.w
+                          + c_lm4[(w >> 16u) & 15u] * x1.x + c_lm4[(w >> 20u) & 15u] * x1.y
+                          + c_lm4[(w >> 24u) & 15u] * x1.z + c_lm4[(w >> 28u) & 15u] * x1.w;
+            }
+            acc = acc + dot * sc;
         }
-        acc = acc + dot * sc;
     }
     smem[tid] = acc;
     workgroupBarrier();
@@ -188,7 +192,7 @@ fn gemv_lm4_rht128_v4(
         workgroupBarrier();
         off = off >> 1u;
     }
-    if (lane == 0u) { y_out[row] = smem[tid]; }
+    if (active && lane == 0u) { y_out[row] = smem[tid]; }
 }
 """;
 
@@ -211,23 +215,25 @@ fn gemv_lm3_rht128(
     let subId = tid >> 5u;
     let lane = tid & 31u;
     let row = i32((wgid.x << 2u) + subId);
-    if (row >= pm.a) { return; }
-    let groupsPerRow = u32(pm.b);
-    let baseGroup = u32(row) * groupsPerRow;
-    let chunkOff = (lane >> 1u) * 3u;
-    let baseShift = (lane & 1u) * 12u;
+    let active = row < pm.a;
     var acc: f32 = 0.0;
-    for (var g: u32 = 0u; g < groupsPerRow; g = g + 1u) {
-        let gIdx = baseGroup + g;
-        let sc = load_scale_f16(gIdx);
-        let bOff = gIdx * 48u + chunkOff;
-        let packed = (load_byte(bOff) | (load_byte(bOff + 1u) << 8u) | (load_byte(bOff + 2u) << 16u)) >> baseShift;
-        let xBase = (g << 7u) + (lane << 2u);
-        let dot = c_lm3[packed & 7u] * x_rot[xBase]
-                + c_lm3[(packed >> 3u) & 7u] * x_rot[xBase + 1u]
-                + c_lm3[(packed >> 6u) & 7u] * x_rot[xBase + 2u]
-                + c_lm3[(packed >> 9u) & 7u] * x_rot[xBase + 3u];
-        acc = acc + dot * sc;
+    if (active) {
+        let groupsPerRow = u32(pm.b);
+        let baseGroup = u32(row) * groupsPerRow;
+        let chunkOff = (lane >> 1u) * 3u;
+        let baseShift = (lane & 1u) * 12u;
+        for (var g: u32 = 0u; g < groupsPerRow; g = g + 1u) {
+            let gIdx = baseGroup + g;
+            let sc = load_scale_f16(gIdx);
+            let bOff = gIdx * 48u + chunkOff;
+            let packed = (load_byte(bOff) | (load_byte(bOff + 1u) << 8u) | (load_byte(bOff + 2u) << 16u)) >> baseShift;
+            let xBase = (g << 7u) + (lane << 2u);
+            let dot = c_lm3[packed & 7u] * x_rot[xBase]
+                    + c_lm3[(packed >> 3u) & 7u] * x_rot[xBase + 1u]
+                    + c_lm3[(packed >> 6u) & 7u] * x_rot[xBase + 2u]
+                    + c_lm3[(packed >> 9u) & 7u] * x_rot[xBase + 3u];
+            acc = acc + dot * sc;
+        }
     }
     smem[tid] = acc;
     workgroupBarrier();
@@ -238,7 +244,7 @@ fn gemv_lm3_rht128(
         workgroupBarrier();
         off = off >> 1u;
     }
-    if (lane == 0u) { y_out[row] = smem[tid]; }
+    if (active && lane == 0u) { y_out[row] = smem[tid]; }
 }
 """;
 
@@ -258,21 +264,23 @@ fn gemv_lm2_rht128(
     let subId = tid >> 5u;
     let lane = tid & 31u;
     let row = i32((wgid.x << 2u) + subId);
-    if (row >= pm.a) { return; }
-    let groupsPerRow = u32(pm.b);
-    let baseGroup = u32(row) * groupsPerRow;
+    let active = row < pm.a;
     var acc: f32 = 0.0;
-    for (var g: u32 = 0u; g < groupsPerRow; g = g + 1u) {
-        let gIdx = baseGroup + g;
-        let sc = load_scale_f16(gIdx);
-        let byteOff = (gIdx << 5u) + lane;
-        let packed = (codes_u32[byteOff >> 2u] >> ((byteOff & 3u) << 3u)) & 0xFFu;
-        let xBase = (g << 7u) + (lane << 2u);
-        let dot = c_lm2[packed & 3u] * x_rot[xBase]
-                + c_lm2[(packed >> 2u) & 3u] * x_rot[xBase + 1u]
-                + c_lm2[(packed >> 4u) & 3u] * x_rot[xBase + 2u]
-                + c_lm2[(packed >> 6u) & 3u] * x_rot[xBase + 3u];
-        acc = acc + dot * sc;
+    if (active) {
+        let groupsPerRow = u32(pm.b);
+        let baseGroup = u32(row) * groupsPerRow;
+        for (var g: u32 = 0u; g < groupsPerRow; g = g + 1u) {
+            let gIdx = baseGroup + g;
+            let sc = load_scale_f16(gIdx);
+            let byteOff = (gIdx << 5u) + lane;
+            let packed = (codes_u32[byteOff >> 2u] >> ((byteOff & 3u) << 3u)) & 0xFFu;
+            let xBase = (g << 7u) + (lane << 2u);
+            let dot = c_lm2[packed & 3u] * x_rot[xBase]
+                    + c_lm2[(packed >> 2u) & 3u] * x_rot[xBase + 1u]
+                    + c_lm2[(packed >> 4u) & 3u] * x_rot[xBase + 2u]
+                    + c_lm2[(packed >> 6u) & 3u] * x_rot[xBase + 3u];
+            acc = acc + dot * sc;
+        }
     }
     smem[tid] = acc;
     workgroupBarrier();
@@ -283,7 +291,7 @@ fn gemv_lm2_rht128(
         workgroupBarrier();
         off = off >> 1u;
     }
-    if (lane == 0u) { y_out[row] = smem[tid]; }
+    if (active && lane == 0u) { y_out[row] = smem[tid]; }
 }
 """;
 
