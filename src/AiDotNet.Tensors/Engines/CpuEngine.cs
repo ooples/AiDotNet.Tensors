@@ -29578,12 +29578,7 @@ public partial class CpuEngine : ITensorLevelEngine
         float[] fOutput, float[] fMean, float[] fVar,
         int batchSize, int fs, float fEps, int xOff = 0, int gOff = 0, int bOff = 0, int oOff = 0)
     {
-#if NET5_0_OR_GREATER
-        bool useSimd = System.Runtime.Intrinsics.X86.Avx.IsSupported
-                    && System.Runtime.Intrinsics.X86.Fma.IsSupported;
-#else
-        bool useSimd = false;
-#endif
+        SelectLayerNormKernel(batchSize, fs, out bool useSimd, out bool fusedFs64);
         // Serial below the parallel break-even. The old 50K threshold was far too
         // low: a transformer LayerNorm at [B*seq, d] = [1024, 64] = 65 536 elements
         // is only ~25 µs of single-pass SIMD work, but dispatching its 1024 tiny rows
@@ -29594,10 +29589,6 @@ public partial class CpuEngine : ITensorLevelEngine
         // Raised to 512K elements so small/medium LayerNorms (transformers at modest
         // batch×seq) stay serial; large ones (BERT-scale, millions of elements, where
         // serial is ms and dwarfs the wakeup) still parallelize. Env-tunable.
-        // Enable the register-resident single-pass fs=64 fast path only for batch
-        // sizes where it is profiled to win (see _lnFusedFs64MaxBatch). fs==64 is the
-        // common transformer/LSTM hidden width; the path requires the AVX2 branch.
-        bool fusedFs64 = useSimd && _layerNormFusedFs64Enabled && fs == 64 && batchSize <= _lnFusedFs64MaxBatch;
 
         long lnWork = (long)batchSize * fs;
         if (lnWork < _lnParallelMinWork && batchSize < _lnParallelMinRows)
@@ -29655,6 +29646,19 @@ public partial class CpuEngine : ITensorLevelEngine
         if (variance < 0f) variance = 0f;
     }
 
+    private static void SelectLayerNormKernel(int rows, int cols, out bool useSimd, out bool fusedFs64)
+    {
+#if NET5_0_OR_GREATER
+        useSimd = Avx.IsSupported && Fma.IsSupported;
+#else
+        useSimd = false;
+#endif
+        // Enable the register-resident single-pass fs=64 fast path only for batch
+        // sizes where it is profiled to win (see _lnFusedFs64MaxBatch). fs==64 is the
+        // common transformer/LSTM hidden width; the path requires the AVX2 branch.
+        fusedFs64 = useSimd && _layerNormFusedFs64Enabled && cols == 64 && rows <= _lnFusedFs64MaxBatch;
+    }
+
     // Residual fusion must use the same reduction, affine arithmetic and SIMD selection
     // as Add followed by LayerNorm. The output row holds the sum until normalization.
     internal static void NormalizeResidualRows(
@@ -29662,12 +29666,7 @@ public partial class CpuEngine : ITensorLevelEngine
         ReadOnlySpan<float> gamma, ReadOnlySpan<float> beta, Span<float> output,
         Span<float> means, Span<float> invStds, int rows, int cols, float epsilon)
     {
-#if NET8_0_OR_GREATER
-        bool useSimd = System.Runtime.Intrinsics.X86.Avx.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported;
-#else
-        bool useSimd = false;
-#endif
-        bool fusedFs64 = useSimd && _layerNormFusedFs64Enabled && cols == 64 && rows <= _lnFusedFs64MaxBatch;
+        SelectLayerNormKernel(rows, cols, out bool useSimd, out bool fusedFs64);
         for (int r = 0; r < rows; r++)
         {
             int offset = r * cols;
