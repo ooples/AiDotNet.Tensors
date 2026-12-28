@@ -5415,40 +5415,16 @@ internal static partial class BackwardFunctions<T>
         var inputGrad = TensorPool<T>.RentZeroed(inShape);
         var outShape = gradOutput._shape;
 
-        int totalSrc = inputs[0].Length;
-        for (int flat = 0; flat < totalSrc; flat++)
-        {
-            int remaining = flat;
-            var coords = new int[inShape.Length];
-            for (int d = inShape.Length - 1; d >= 0; d--)
-            {
-                coords[d] = remaining % inShape[d];
-                remaining /= inShape[d];
-            }
-            int dstIdx = 0;
-            int stride = 1;
-            for (int d = inShape.Length - 1; d >= 0; d--)
-            {
-                // TensorConstantPad follows the PyTorch convention:
-                // [before_last, after_last, before_second_last, after_second_last, ...].
-                // Convert the source dimension back to that last-axis-first pair index.
-                // The old d*2 lookup interpreted padding from axis zero forward, so it was
-                // accidentally correct only when every padded axis used the same values.
-                int paddingAxis = inShape.Length - 1 - d;
-                // Forward applies only complete (before, after) pairs, i.e.
-                // padding.Length / 2 of them. Testing paddingAxis * 2 against the
-                // raw length instead accepts a dangling odd entry: forward padding
-                // [1] pads nothing, while this would shift the source coordinate by
-                // one and read the wrong gradient.
-                int padBefore = paddingAxis < padding.Length / 2
-                    ? padding[paddingAxis * 2]
-                    : 0;
-                dstIdx += (coords[d] + padBefore) * stride;
-                stride *= outShape[d];
-            }
-            if (dstIdx < gradOutput.Length)
-                inputGrad[flat] = gradOutput[dstIdx];
-        }
+        // The gradient is the box of the padded one that the values were copied to. Only complete (before, after) pairs
+        // count, last axis first, as in the forward.
+        var (first, extents) = CpuEngine.PaddedBox(inShape, outShape, padding);
+        var inStrides = CpuEngine.ComputeRowMajorStrides(inShape);
+        var outStrides = CpuEngine.ComputeRowMajorStrides(outShape);
+        using (var gradLease = inputGrad.LeaseArray())
+            StridedCopy.Copy(
+                ReadOnlyKernelArray.Of(gradOutput.ReadFlattened()),
+                CpuEngine.OffsetOf(first, outStrides) + CpuEngine.PaddingOffset(padding, outStrides), outStrides,
+                gradLease.Array, CpuEngine.OffsetOf(first, inStrides), inStrides, extents);
         DifferentiableOps.AccumulateGrad(grads, inputs[0], inputGrad, engine);
     }
 
@@ -5975,6 +5951,60 @@ internal static partial class BackwardFunctions<T>
         return zeroCount == 0 ? prodNonZero / factor : 0.0;
     }
 
+    // The gradients of a write over [start, start + length) of one axis: the written source gets that range, and the
+    // tensor it was written into keeps everything else.
+    private static (Tensor<T> Tensor, Tensor<T> Source) SplitWrittenRange(
+        Tensor<T> gradOutput, int[] shape, int[] sourceShape, int dim, int start, int length)
+    {
+        int outer = 1, inner = 1;
+        for (int k = 0; k < dim; k++) outer *= shape[k];
+        for (int k = dim + 1; k < shape.Length; k++) inner *= shape[k];
+        int[] full = { shape[dim] * inner, 1 }, range = { outer, length * inner };
+
+        var gradTensor = TensorPool<T>.RentZeroed(shape);
+        var gradSource = TensorPool<T>.RentZeroed(sourceShape);
+        var grad = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
+        using var tensorLease = gradTensor.LeaseArray();
+        using var sourceLease = gradSource.LeaseArray();
+        Array.Copy(grad, 0, tensorLease.Array, 0, gradOutput.Length);
+        StridedCopy.Fill(MathHelper.GetNumericOperations<T>().Zero, tensorLease.Array, start * inner, full, range);
+        StridedCopy.Copy(grad, start * inner, full, sourceLease.Array, 0, new[] { length * inner, 1 }, range);
+        return (gradTensor, gradSource);
+    }
+
+    // The gradients of a write to single flat positions. A write that adds passes the whole gradient on to both; one that
+    // replaces takes it from the tensor, and of several writes to one position only the last gets it.
+    private static (Tensor<T> Tensor, Tensor<T> Source) SplitWrittenPositions(
+        Tensor<T> gradOutput, int[] shape, int[] sourceShape, int[] positions, bool accumulate)
+    {
+        var gradTensor = TensorPool<T>.RentZeroed(shape);
+        var gradSource = TensorPool<T>.RentZeroed(sourceShape);
+        var grad = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
+        using var tensorLease = gradTensor.LeaseArray();
+        using var sourceLease = gradSource.LeaseArray();
+        T[] toTensor = tensorLease.Array, toSource = sourceLease.Array;
+        Array.Copy(grad, 0, toTensor, 0, gradOutput.Length);
+        if (accumulate)
+        {
+            for (int i = 0; i < positions.Length; i++) toSource[i] = grad[positions[i]];
+            return (gradTensor, gradSource);
+        }
+
+        T zero = MathHelper.GetNumericOperations<T>().Zero;
+        var taken = System.Buffers.ArrayPool<bool>.Shared.Rent(gradOutput.Length);
+        Array.Clear(taken, 0, gradOutput.Length);
+        for (int i = positions.Length - 1; i >= 0; i--)
+        {
+            int position = positions[i];
+            toSource[i] = taken[position] ? zero : grad[position];
+            toTensor[position] = zero;
+            taken[position] = true;
+        }
+
+        System.Buffers.ArrayPool<bool>.Shared.Return(taken);
+        return (gradTensor, gradSource);
+    }
+
     /// <summary>
     /// SelectScatter backward: the output is the destination tensor with ONE slice along
     /// <c>dim</c> replaced by <c>source</c>.
@@ -5997,25 +6027,7 @@ internal static partial class BackwardFunctions<T>
         var tensor = inputs[0];
         var source = inputs[1];
         var shape = tensor._shape;
-        int rank = shape.Length;
-        int axisSize = shape[dim];
-
-        var gradTensor = TensorPool<T>.RentZeroed(shape);
-        for (int i = 0; i < gradOutput.Length; i++) gradTensor[i] = gradOutput[i];
-        var gradSource = TensorPool<T>.RentZeroed(source._shape);
-
-        var numOps = MathHelper.GetNumericOperations<T>();
-        int outerSize = 1; for (int k = 0; k < dim; k++) outerSize *= shape[k];
-        int innerSize = 1; for (int k = dim + 1; k < rank; k++) innerSize *= shape[k];
-
-        for (int outer = 0; outer < outerSize; outer++)
-            for (int inner = 0; inner < innerSize; inner++)
-            {
-                int dstPos = outer * axisSize * innerSize + index * innerSize + inner;
-                int srcPos = outer * innerSize + inner;
-                gradSource[srcPos] = gradOutput[dstPos];
-                gradTensor[dstPos] = numOps.Zero;
-            }
+        var (gradTensor, gradSource) = SplitWrittenRange(gradOutput, shape, source._shape, dim, index, 1);
 
         if (DifferentiableOps.IsGradientRequired(tensor)) DifferentiableOps.AccumulateGrad(grads, tensor, gradTensor, engine);
         if (DifferentiableOps.IsGradientRequired(source)) DifferentiableOps.AccumulateGrad(grads, source, gradSource, engine);
@@ -6052,26 +6064,7 @@ internal static partial class BackwardFunctions<T>
         var tensor = inputs[0];
         var source = inputs[1];
         var shape = tensor._shape;
-        int rank = shape.Length;
-        int dstAxis = shape[dim];
-
-        var gradTensor = TensorPool<T>.RentZeroed(shape);
-        for (int i = 0; i < gradOutput.Length; i++) gradTensor[i] = gradOutput[i];
-        var gradSource = TensorPool<T>.RentZeroed(source._shape);
-
-        var numOps = MathHelper.GetNumericOperations<T>();
-        int outerSize = 1; for (int k = 0; k < dim; k++) outerSize *= shape[k];
-        int innerSize = 1; for (int k = dim + 1; k < rank; k++) innerSize *= shape[k];
-
-        for (int outer = 0; outer < outerSize; outer++)
-            for (int i = 0; i < length; i++)
-                for (int inner = 0; inner < innerSize; inner++)
-                {
-                    int dstPos = outer * dstAxis * innerSize + (start + i) * innerSize + inner;
-                    int srcPos = outer * length * innerSize + i * innerSize + inner;
-                    gradSource[srcPos] = gradOutput[dstPos];
-                    gradTensor[dstPos] = numOps.Zero;
-                }
+        var (gradTensor, gradSource) = SplitWrittenRange(gradOutput, shape, source._shape, dim, start, length);
 
         if (DifferentiableOps.IsGradientRequired(tensor)) DifferentiableOps.AccumulateGrad(grads, tensor, gradTensor, engine);
         if (DifferentiableOps.IsGradientRequired(source)) DifferentiableOps.AccumulateGrad(grads, source, gradSource, engine);
@@ -6134,29 +6127,8 @@ internal static partial class BackwardFunctions<T>
                 SparseMap(gradOutput, (int[])source._shape.Clone(), srcTo.ToArray(), srcFrom.ToArray(), null), engine);
             return;
         }
-        var numOps = MathHelper.GetNumericOperations<T>();
 
-        var gradTensor = TensorPool<T>.RentZeroed(tensor._shape);
-        for (int i = 0; i < gradOutput.Length; i++) gradTensor[i] = gradOutput[i];
-        var gradSource = TensorPool<T>.RentZeroed(source._shape);
-
-        if (accumulate)
-        {
-            // output = tensor + (scattered source): both keep the full gradient.
-            for (int i = 0; i < positions.Length; i++)
-                gradSource[i] = gradOutput[positions[i]];
-        }
-        else
-        {
-            var winner = new Dictionary<int, int>(positions.Length);
-            for (int i = 0; i < positions.Length; i++) winner[positions[i]] = i;
-            for (int i = 0; i < positions.Length; i++)
-            {
-                int pos = positions[i];
-                gradTensor[pos] = numOps.Zero;
-                gradSource[i] = winner[pos] == i ? gradOutput[pos] : numOps.Zero;
-            }
-        }
+        var (gradTensor, gradSource) = SplitWrittenPositions(gradOutput, tensor._shape, source._shape, positions, accumulate);
 
         if (DifferentiableOps.IsGradientRequired(tensor)) DifferentiableOps.AccumulateGrad(grads, tensor, gradTensor, engine);
         if (DifferentiableOps.IsGradientRequired(source)) DifferentiableOps.AccumulateGrad(grads, source, gradSource, engine);
@@ -6184,22 +6156,7 @@ internal static partial class BackwardFunctions<T>
 
         var tensor = inputs[0];
         var source = inputs[1];
-        var numOps = MathHelper.GetNumericOperations<T>();
-
-        var gradTensor = TensorPool<T>.RentZeroed(tensor._shape);
-        for (int i = 0; i < gradOutput.Length; i++) gradTensor[i] = gradOutput[i];
-        var gradSource = TensorPool<T>.RentZeroed(source._shape);
-
-        // Last write to each position wins, matching the forward's sequential overwrite.
-        var winner = new Dictionary<int, int>(indices.Length);
-        for (int i = 0; i < indices.Length; i++) winner[indices[i]] = i;
-
-        for (int i = 0; i < indices.Length; i++)
-        {
-            int pos = indices[i];
-            gradTensor[pos] = numOps.Zero;
-            gradSource[i] = winner[pos] == i ? gradOutput[pos] : numOps.Zero;
-        }
+        var (gradTensor, gradSource) = SplitWrittenPositions(gradOutput, tensor._shape, source._shape, indices, accumulate: false);
 
         if (DifferentiableOps.IsGradientRequired(tensor)) DifferentiableOps.AccumulateGrad(grads, tensor, gradTensor, engine);
         if (DifferentiableOps.IsGradientRequired(source)) DifferentiableOps.AccumulateGrad(grads, source, gradSource, engine);
@@ -6234,13 +6191,14 @@ internal static partial class BackwardFunctions<T>
             return;
         int totalCols = output._shape[1];
         int rowOffset = 0, colOffset = 0;
+        var gradData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
         foreach (var m in inputs)
         {
             int r = m._shape[0], c = m._shape[1];
             var gradM = TensorPool<T>.RentZeroed(m._shape);
-            for (int i = 0; i < r; i++)
-                for (int j = 0; j < c; j++)
-                    gradM[i * c + j] = gradOutput[(rowOffset + i) * totalCols + (colOffset + j)];
+            using (var gradLease = gradM.LeaseArray())
+                StridedCopy.Copy(gradData, rowOffset * totalCols + colOffset, new[] { totalCols, 1 },
+                    gradLease.Array, 0, new[] { c, 1 }, new[] { r, c });
             DifferentiableOps.AccumulateGrad(grads, m, gradM, engine);
             rowOffset += r;
             colOffset += c;
@@ -6822,28 +6780,39 @@ internal static partial class BackwardFunctions<T>
 
         int rank = shape.Length;
         var idx = new int[rank];
-        int n = tensor.Length;
-        for (int i = 0; i < n; i++)
+        bool broadcasts = minStrides is not null || maxStrides is not null;
+        using var tensorGradLease = gradTensor.LeaseWritable();
+        using var minGradLease = (gradMin ?? gradTensor).LeaseWritable();
+        using var maxGradLease = (gradMax ?? gradTensor).LeaseWritable();
+        var toTensor = tensorGradLease.Span;
+        var toMin = minGradLease.Span;
+        var toMax = maxGradLease.Span;
+        var values = tensor.ReadFlattened().Span;
+        var minValues = min is null ? default : min.ReadFlattened().Span;
+        var maxValues = max is null ? default : max.ReadFlattened().Span;
+        var grad = gradOutput.ReadFlattened().Span;
+        for (int i = 0; i < values.Length; i++)
         {
-            T v = tensor[i];
+            T v = values[i];
             int target = 0;                 // 0 = tensor, 1 = min, 2 = max
             int mIdx = 0, xIdx = 0;
 
             if (min is not null)
             {
                 mIdx = minStrides == null ? i : BroadcastLookupLocal(idx, minStrides);
-                if (numOps.LessThan(v, min[mIdx])) { v = min[mIdx]; target = 1; }
+                if (ScalarOps.Less(numOps, v, minValues[mIdx])) { v = minValues[mIdx]; target = 1; }
             }
             if (max is not null)
             {
                 xIdx = maxStrides == null ? i : BroadcastLookupLocal(idx, maxStrides);
-                if (numOps.GreaterThan(v, max[xIdx])) { target = 2; }
+                if (ScalarOps.Greater(numOps, v, maxValues[xIdx])) { target = 2; }
             }
 
-            T g = gradOutput[i];
-            if (target == 0) gradTensor[i] = numOps.Add(gradTensor[i], g);
-            else if (target == 1) gradMin![mIdx] = numOps.Add(gradMin[mIdx], g);
-            else gradMax![xIdx] = numOps.Add(gradMax[xIdx], g);
+            T g = grad[i];
+            if (target == 0) toTensor[i] = ScalarOps.Add(numOps, toTensor[i], g);
+            else if (target == 1) toMin[mIdx] = ScalarOps.Add(numOps, toMin[mIdx], g);
+            else toMax[xIdx] = ScalarOps.Add(numOps, toMax[xIdx], g);
+            if (!broadcasts) continue;
 
             for (int k = rank - 1; k >= 0; k--)
             {

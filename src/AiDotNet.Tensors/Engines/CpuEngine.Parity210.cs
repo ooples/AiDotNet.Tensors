@@ -82,35 +82,32 @@ public partial class CpuEngine
         }
 
         if (!tensor.IsContiguous) tensor = tensor.Contiguous();
-        using var srcLease = tensor.Lease();
-        var src = srcLease.Span;
+        using var srcLease = tensor.LeaseReadMemory();
+        var src = ReadOnlyKernelArray.Of(srcLease.Memory);
         var result = AutoTensorCache.RentOrAllocate<T>(shape);
-        using var dstLease = result.LeaseWritable();
-        var dst = dstLease.Span;
-
-        // Iterate every index; destination position = (i_k + shift_k) mod d_k.
-        var idx = new int[rank];
-        int total = tensor.Length;
+        using var dstLease = result.LeaseArray();
+        var dst = dstLease.Array;
         var strides = ComputeRowMajorStrides(shape);
-        for (int linear = 0; linear < total; linear++)
+
+        // A rolled axis falls into two blocks: the part that moves up, and the part that comes back in at the start.
+        void CopyBlocks(int axis, int from, int to, int[] extents)
         {
-            // Compute destination linear index applying rolls.
-            int dstLinear = 0;
-            for (int k = 0; k < rank; k++)
+            while (axis < rank && effShift[axis] == 0) axis++;
+            if (axis == rank)
             {
-                int newIdx = idx[k] + effShift[k];
-                if (newIdx >= shape[k]) newIdx -= shape[k];
-                dstLinear += newIdx * strides[k];
+                StridedCopy.Copy(src, from, strides, dst, to, strides, extents);
+                return;
             }
-            dst[dstLinear] = src[linear];
-            // increment idx
-            for (int k = rank - 1; k >= 0; k--)
-            {
-                idx[k]++;
-                if (idx[k] < shape[k]) break;
-                idx[k] = 0;
-            }
+
+            int shift = effShift[axis], stay = shape[axis] - shift;
+            var block = (int[])extents.Clone();
+            block[axis] = stay;
+            CopyBlocks(axis + 1, from, to + shift * strides[axis], block);
+            block[axis] = shift;
+            CopyBlocks(axis + 1, from + stay * strides[axis], to, block);
         }
+
+        CopyBlocks(0, 0, 0, shape);
 
         DifferentiableOps.RecordUnary(
             "TensorRoll", result, tensor,
@@ -146,31 +143,20 @@ public partial class CpuEngine
 
         if (!tensor.IsContiguous) tensor = tensor.Contiguous();
         var shape = tensor._shape;
-        using var srcLease = tensor.Lease();
-        var src = srcLease.Span;
+        using var srcLease = tensor.LeaseReadMemory();
         var result = AutoTensorCache.RentOrAllocate<T>(shape);
-        using var dstLease = result.LeaseWritable();
-        var dst = dstLease.Span;
+        using var dstLease = result.LeaseArray();
 
-        var idx = new int[rank];
-        int total = tensor.Length;
         var strides = ComputeRowMajorStrides(shape);
-        for (int linear = 0; linear < total; linear++)
+        var backwards = (int[])strides.Clone();
+        int last = 0;
+        foreach (int a in flipSet)
         {
-            int dstLinear = 0;
-            for (int k = 0; k < rank; k++)
-            {
-                int newIdx = flipSet.Contains(k) ? shape[k] - 1 - idx[k] : idx[k];
-                dstLinear += newIdx * strides[k];
-            }
-            dst[dstLinear] = src[linear];
-            for (int k = rank - 1; k >= 0; k--)
-            {
-                idx[k]++;
-                if (idx[k] < shape[k]) break;
-                idx[k] = 0;
-            }
+            backwards[a] = -strides[a];
+            last += (shape[a] - 1) * strides[a];
         }
+
+        StridedCopy.Copy(ReadOnlyKernelArray.Of(srcLease.Memory), 0, strides, dstLease.Array, last, backwards, shape);
 
         DifferentiableOps.RecordUnary(
             "TensorFlip", result, tensor,
@@ -209,33 +195,18 @@ public partial class CpuEngine
         var outShape = (int[])inShape.Clone();
         outShape[dim] = checked(inShape[dim] * repeats);
 
-        using var srcLease = tensor.Lease();
-        var src = srcLease.Span;
+        using var srcLease = tensor.LeaseReadMemory();
         var result = AutoTensorCache.RentOrAllocate<T>(outShape);
-        using var dstLease = result.LeaseWritable();
-        var dst = dstLease.Span;
+        using var dstLease = result.LeaseArray();
 
-        // Iterate over the output's index space, map each to the source.
-        var idx = new int[rank];
-        int total = result.Length;
-        var srcStrides = ComputeRowMajorStrides(inShape);
-        for (int linear = 0; linear < total; linear++)
-        {
-            // Source index = same, except dim is idx[dim] / repeats.
-            int srcLinear = 0;
-            for (int k = 0; k < rank; k++)
-            {
-                int i = (k == dim) ? idx[k] / repeats : idx[k];
-                srcLinear += i * srcStrides[k];
-            }
-            dst[linear] = src[srcLinear];
-            for (int k = rank - 1; k >= 0; k--)
-            {
-                idx[k]++;
-                if (idx[k] < outShape[k]) break;
-                idx[k] = 0;
-            }
-        }
+        // The repeats are an axis of their own, right behind the repeated one, along which the source stands still.
+        int outerSize = 1; for (int k = 0; k < dim; k++) outerSize *= inShape[k];
+        int innerSize = 1; for (int k = dim + 1; k < rank; k++) innerSize *= inShape[k];
+        int axisLen = inShape[dim];
+        StridedCopy.Copy(
+            ReadOnlyKernelArray.Of(srcLease.Memory), 0, new[] { axisLen * innerSize, innerSize, 0, 1 },
+            dstLease.Array, 0, new[] { axisLen * repeats * innerSize, repeats * innerSize, innerSize, 1 },
+            new[] { outerSize, axisLen, repeats, innerSize });
 
         DifferentiableOps.RecordUnary(
             "TensorRepeatInterleave", result, tensor,
@@ -1141,11 +1112,10 @@ public partial class CpuEngine
             outStrides[k] = outStrides[k + 1] * outShape[k + 1];
         }
 
-        // Walk every output element: for position idx, decompose into
-        // (i, j) per axis via idx / outStrides[k], then map back to
-        // aIdx and bIdx.
+        // Row by row: along the last axis every value of a scales one whole row of b.
         var idx = new int[rank];
-        for (int o = 0; o < outTotal; o++)
+        int aRow = aShape[rank - 1], bRow = bShape[rank - 1];
+        for (int o = 0; o < outTotal; o += aRow * bRow)
         {
             // Decompose flat o into per-axis indices.
             int rem = o;
@@ -1162,7 +1132,8 @@ public partial class CpuEngine
                 aFlat += i * aStrides[k];
                 bFlat += j * bStrides[k];
             }
-            dst[o] = ops.Multiply(aSrc[aFlat], bSrc[bFlat]);
+            for (int i = 0; i < aRow; i++)
+                ops.MultiplyScalar(bSrc.Slice(bFlat, bRow), aSrc[aFlat + i], dst.Slice(o + i * bRow, bRow));
         }
 
         DifferentiableOps.RecordBinary(
@@ -1572,8 +1543,8 @@ public partial class CpuEngine
                     BackwardFunctions<T>.CumProdBackward, new object[] { ca });
             }
         }
-        return CumulativeAlongAxis(tensor, axis, MathHelper.GetNumericOperations<T>().One,
-            (a, b) => MathHelper.GetNumericOperations<T>().Multiply(a, b),
+        return CumulativeAlongAxis(tensor, axis,
+            CumulativeRule.Product,
             "TensorCumProd", BackwardFunctions<T>.CumProdBackward);
     }
 
@@ -1617,13 +1588,9 @@ public partial class CpuEngine
             }
         }
         return CumulativeAlongAxis(tensor, axis,
-            CumulativeInitial<T>(max: true),
             // The running value moves only to a strictly greater element (ScanKernels.RunningMaxFloat's rule): taking
             // the new element unless the running value was greater let a NaN in and handed +0 / -0 ties to the later one.
-            (acc, x) => {
-                var ops = MathHelper.GetNumericOperations<T>();
-                return ops.GreaterThan(x, acc) ? x : acc;
-            },
+            CumulativeRule.Maximum,
             "TensorCumMax", BackwardFunctions<T>.CumMaxBackward);
     }
 
@@ -1666,12 +1633,8 @@ public partial class CpuEngine
             }
         }
         return CumulativeAlongAxis(tensor, axis,
-            CumulativeInitial<T>(max: false),
             // Only a strictly smaller element replaces the running value (ScanKernels.RunningMinFloat's rule).
-            (acc, x) => {
-                var ops = MathHelper.GetNumericOperations<T>();
-                return ops.LessThan(x, acc) ? x : acc;
-            },
+            CumulativeRule.Minimum,
             "TensorCumMin", BackwardFunctions<T>.CumMinBackward);
     }
 
@@ -2211,7 +2174,7 @@ public partial class CpuEngine
         using var dstLease = result.LeaseWritable();
         var dst = dstLease.Span;
         for (int i = 0; i < src.Length; i++)
-            dst[i] = ops.LessThan(src[i], min) ? min : src[i];
+            dst[i] = ScalarOps.Less(ops, src[i], min) ? min : src[i];
 
         // Box min as object; T can be any numeric here so a direct cast is
         // safe. The backward unboxes via savedState[0].
@@ -2250,7 +2213,7 @@ public partial class CpuEngine
         using var dstLease = result.LeaseWritable();
         var dst = dstLease.Span;
         for (int i = 0; i < src.Length; i++)
-            dst[i] = ops.GreaterThan(src[i], max) ? max : src[i];
+            dst[i] = ScalarOps.Greater(ops, src[i], max) ? max : src[i];
 
         var maxBox = (object?)max ?? throw new InvalidOperationException(
             "Clamp max must not be null");
@@ -2303,20 +2266,22 @@ public partial class CpuEngine
 
         int rank = tensor.Rank;
         var idx = new int[rank];
+        bool broadcasts = minStrides is not null || maxStrides is not null;
         for (int i = 0; i < src.Length; i++)
         {
             var v = src[i];
             if (min is not null)
             {
                 int mIdx = minStrides == null ? i : BroadcastLookup(idx, minStrides);
-                if (ops.LessThan(v, minSpan[mIdx])) v = minSpan[mIdx];
+                if (ScalarOps.Less(ops, v, minSpan[mIdx])) v = minSpan[mIdx];
             }
             if (max is not null)
             {
                 int xIdx = maxStrides == null ? i : BroadcastLookup(idx, maxStrides);
-                if (ops.GreaterThan(v, maxSpan[xIdx])) v = maxSpan[xIdx];
+                if (ScalarOps.Greater(ops, v, maxSpan[xIdx])) v = maxSpan[xIdx];
             }
             dst[i] = v;
+            if (!broadcasts) continue;
             // Advance row-major index.
             for (int k = rank - 1; k >= 0; k--)
             {
@@ -2392,21 +2357,13 @@ public partial class CpuEngine
         if (!source.IsContiguous) source = source.Contiguous();
 
         var result = (Tensor<T>)tensor.Clone();
-        using var dstLease = result.LeaseWritable();
-        var dst = dstLease.Span;
-        using var srcLease = source.Lease();
-        var src = srcLease.Span;
+        using var dstLease = result.LeaseArray();
+        using var srcLease = source.LeaseReadMemory();
 
         int outerSize = 1; for (int k = 0; k < dim; k++) outerSize *= tensor._shape[k];
         int innerSize = 1; for (int k = dim + 1; k < rank; k++) innerSize *= tensor._shape[k];
-
-        for (int outer = 0; outer < outerSize; outer++)
-            for (int inner = 0; inner < innerSize; inner++)
-            {
-                int dstPos = outer * axisSize * innerSize + index * innerSize + inner;
-                int srcPos = outer * innerSize + inner;
-                dst[dstPos] = src[srcPos];
-            }
+        StridedCopy.Copy(ReadOnlyKernelArray.Of(srcLease.Memory), 0, new[] { innerSize, 1 },
+            dstLease.Array, index * innerSize, new[] { axisSize * innerSize, 1 }, new[] { outerSize, innerSize });
 
         // Tape registration — recorded nothing, so neither the destination nor the scattered
         // source received a gradient. Surfaced once the sweep could construct valid arguments.
@@ -2866,23 +2823,13 @@ public partial class CpuEngine
         if (!source.IsContiguous) source = source.Contiguous();
 
         var result = (Tensor<T>)tensor.Clone();
-        using var dstLease = result.LeaseWritable();
-        var dst = dstLease.Span;
-        using var srcLease = source.Lease();
-        var src = srcLease.Span;
+        using var dstLease = result.LeaseArray();
+        using var srcLease = source.LeaseReadMemory();
 
         int outerSize = 1; for (int k = 0; k < dim; k++) outerSize *= tensor._shape[k];
         int innerSize = 1; for (int k = dim + 1; k < rank; k++) innerSize *= tensor._shape[k];
-        int dstAxis = tensor._shape[dim];
-
-        for (int outer = 0; outer < outerSize; outer++)
-            for (int i = 0; i < length; i++)
-                for (int inner = 0; inner < innerSize; inner++)
-                {
-                    int dstPos = outer * dstAxis * innerSize + (start + i) * innerSize + inner;
-                    int srcPos = outer * length * innerSize + i * innerSize + inner;
-                    dst[dstPos] = src[srcPos];
-                }
+        StridedCopy.Copy(ReadOnlyKernelArray.Of(srcLease.Memory), 0, new[] { length * innerSize, 1 },
+            dstLease.Array, start * innerSize, new[] { tensor._shape[dim] * innerSize, 1 }, new[] { outerSize, length * innerSize });
 
         // Tape registration — see TensorSelectScatter above.
         DifferentiableOps.RecordBinary(
@@ -4913,7 +4860,7 @@ public partial class CpuEngine
     // ==================================================================
 
     [MethodImpl(Hot)]
-    private static int[] ComputeRowMajorStrides(int[] shape)
+    internal static int[] ComputeRowMajorStrides(int[] shape)
     {
         var strides = new int[shape.Length];
         int acc = 1;
@@ -4925,12 +4872,13 @@ public partial class CpuEngine
         return strides;
     }
 
+    private enum CumulativeRule { Product, Maximum, Minimum }
+
     [MethodImpl(Hot)]
     private Tensor<T> CumulativeAlongAxis<T>(
         Tensor<T> tensor,
         int axis,
-        T initial,
-        Func<T, T, T> combine,
+        CumulativeRule rule,
         string opName,
         BackwardFunction<T> backward)
     {
@@ -4947,24 +4895,25 @@ public partial class CpuEngine
         using var dstLease = result.LeaseWritable();
         var dst = dstLease.Span;
 
-        var strides = ComputeRowMajorStrides(shape);
         int axisLen = shape[axis];
         int outerSize = 1; for (int k = 0; k < axis; k++) outerSize *= shape[k];
         int innerSize = 1; for (int k = axis + 1; k < rank; k++) innerSize *= shape[k];
-        int axisStride = strides[axis];
+        var ops = MathHelper.GetNumericOperations<T>();
 
-        for (int outer = 0; outer < outerSize; outer++)
+        // The first values start the run; every later value combines with the one innerSize places before it.
+        for (int outer = 0; outer < outerSize && axisLen > 0; outer++)
         {
-            int basePos = outer * axisLen * innerSize;
-            for (int inner = 0; inner < innerSize; inner++)
+            int start = outer * axisLen * innerSize, end = start + axisLen * innerSize;
+            src.Slice(start, innerSize).CopyTo(dst.Slice(start, innerSize));
+            for (int pos = start + innerSize; pos < end; pos++)
             {
-                T acc = initial;
-                for (int i = 0; i < axisLen; i++)
+                T acc = dst[pos - innerSize], x = src[pos];
+                dst[pos] = rule switch
                 {
-                    int pos = basePos + i * axisStride + inner;
-                    acc = (i == 0) ? src[pos] : combine(acc, src[pos]);
-                    dst[pos] = acc;
-                }
+                    CumulativeRule.Product => ScalarOps.Multiply(ops, acc, x),
+                    CumulativeRule.Maximum => ScalarOps.Greater(ops, x, acc) ? x : acc,
+                    _ => ScalarOps.Less(ops, x, acc) ? x : acc,
+                };
             }
         }
 
@@ -4973,13 +4922,6 @@ public partial class CpuEngine
             backward,
             savedState: new object[] { axis });
         return result;
-    }
-
-    private static T CumulativeInitial<T>(bool max)
-    {
-        var ops = MathHelper.GetNumericOperations<T>();
-        // Not actually used — cumulative fns handle the first element specially.
-        return ops.Zero;
     }
 
     /// <summary>
