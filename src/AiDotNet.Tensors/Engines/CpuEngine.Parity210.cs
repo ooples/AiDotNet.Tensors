@@ -199,7 +199,19 @@ public partial class CpuEngine
                 var graphShape = (int[])tensor._shape.Clone();
                 graphShape[dim] = checked(tensor._shape[dim] * repeats);
                 return scope.RecordUnary(LazyNodeType.TensorRepeatInterleave, "TensorRepeatInterleave", tensor, graphShape,
-                    (eng, output) => { var r = eng.TensorRepeatInterleave(ct, cr, cd); DirectGpuTensorEngine.CopyResultInto(eng, r, output); },
+                    (eng, output) =>
+                    {
+                        if (eng.Unwrap().GetType() == typeof(CpuEngine) && ReferenceEquals(eng, eng.Unwrap())
+                            && ct.IsContiguous && output.IsContiguous)
+                        {
+                            RepeatContiguousBlocks(ct, output, cr, cd);
+                        }
+                        else
+                        {
+                            var r = eng.TensorRepeatInterleave(ct, cr, cd);
+                            DirectGpuTensorEngine.CopyResultInto(eng, r, output);
+                        }
+                    },
                     BackwardFunctions<T>.RepeatInterleaveBackward, new object[] { cr, cd });
             }
         }
@@ -209,39 +221,52 @@ public partial class CpuEngine
         var outShape = (int[])inShape.Clone();
         outShape[dim] = checked(inShape[dim] * repeats);
 
-        using var srcLease = tensor.Lease();
-        var src = srcLease.Span;
         var result = AutoTensorCache.RentOrAllocate<T>(outShape);
-        using var dstLease = result.LeaseWritable();
-        var dst = dstLease.Span;
-
-        // Iterate over the output's index space, map each to the source.
-        var idx = new int[rank];
-        int total = result.Length;
-        var srcStrides = ComputeRowMajorStrides(inShape);
-        for (int linear = 0; linear < total; linear++)
-        {
-            // Source index = same, except dim is idx[dim] / repeats.
-            int srcLinear = 0;
-            for (int k = 0; k < rank; k++)
-            {
-                int i = (k == dim) ? idx[k] / repeats : idx[k];
-                srcLinear += i * srcStrides[k];
-            }
-            dst[linear] = src[srcLinear];
-            for (int k = rank - 1; k >= 0; k--)
-            {
-                idx[k]++;
-                if (idx[k] < outShape[k]) break;
-                idx[k] = 0;
-            }
-        }
+        RepeatContiguousBlocks(tensor, result, repeats, dim);
 
         DifferentiableOps.RecordUnary(
             "TensorRepeatInterleave", result, tensor,
             BackwardFunctions<T>.RepeatInterleaveBackward,
             savedState: new object[] { repeats, dim });
         return result;
+    }
+
+    // A row-major slice along dim is a contiguous block of all its trailing axes.
+    // Copy that block repeatedly, preserving the source bit pattern even for NaNs.
+    [MethodImpl(Hot)]
+    private static void RepeatContiguousBlocks<T>(Tensor<T> source, Tensor<T> output, int repeats, int dim)
+    {
+        if (source.Length == 0) return;
+        using var srcLease = source.Lease();
+        using var dstLease = output.LeaseWritable();
+        var src = srcLease.Span;
+        var dst = dstLease.Span;
+        if (repeats == 1)
+        {
+            src.CopyTo(dst);
+            return;
+        }
+
+        int width = 1;
+        for (int i = dim + 1; i < source.Rank; i++) width = checked(width * source._shape[i]);
+        int write = 0;
+        if (width == 1)
+        {
+            for (int i = 0; i < src.Length; i++)
+            {
+                T value = src[i];
+                for (int copy = 0; copy < repeats; copy++) dst[write++] = value;
+            }
+        }
+        else
+        {
+            for (int i = 0; i < src.Length; i += width)
+            {
+                var slice = src.Slice(i, width);
+                for (int copy = 0; copy < repeats; copy++, write += width)
+                    slice.CopyTo(dst.Slice(write, width));
+            }
+        }
     }
 
     /// <inheritdoc/>
