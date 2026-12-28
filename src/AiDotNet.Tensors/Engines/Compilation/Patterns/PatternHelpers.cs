@@ -40,6 +40,12 @@ internal static class PatternHelpers
         IReadOnlyDictionary<ILazyNode, int> consumerCounts)
         => !consumerCounts.TryGetValue(node, out var fanOut) || fanOut <= 1;
 
+    // TensorMatMulTransposed shares the MatMul node type but stores [out, in].
+    // Shape checks cannot distinguish the two layouts for square projections.
+    // Only match the operation with the [in, out] contract these kernels require.
+    public static bool IsStandardMatMul(ILazyNode node)
+        => node.OpType == LazyNodeType.MatMul && node.OpName == "TensorMatMul";
+
     public static bool IsAdd(LazyNodeType type)
         => type == LazyNodeType.Add || type == LazyNodeType.BroadcastAdd;
 

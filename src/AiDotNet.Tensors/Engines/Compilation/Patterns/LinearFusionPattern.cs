@@ -28,7 +28,7 @@ internal sealed class LinearFusionPattern : IFusionPattern
     {
         fused = null;
         var matmul = nodes[index];
-        if (matmul.OpType != LazyNodeType.MatMul)
+        if (!PatternHelpers.IsStandardMatMul(matmul))
             return false;
 
         // MatMul output must have exactly one consumer (the Add).

@@ -32,14 +32,14 @@ internal sealed class LoRAFusionPattern : IFusionPattern
         out ILazyNode? fused)
     {
         fused = null;
-        if (nodes[index] is not LazyNode<float> matmulA || matmulA.OpType != LazyNodeType.MatMul)
+        if (nodes[index] is not LazyNode<float> matmulA || !PatternHelpers.IsStandardMatMul(matmulA))
             return false;
         if (!PatternHelpers.FanOutAtMostOne(matmulA, consumerCounts))
             return false;
 
         var matmulB = PatternHelpers.FindNextFloat(
             nodes, index + 1, index + 6, alreadyRemoved,
-            n => n.OpType == LazyNodeType.MatMul
+            n => PatternHelpers.IsStandardMatMul(n)
                 && PatternHelpers.ConsumesOutput(n, matmulA)
                 && PatternHelpers.FanOutAtMostOne(n, consumerCounts));
         if (matmulB is null)
