@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -14,7 +15,16 @@ internal sealed class ProgramRecorder : IEngineCallRecorder
     private readonly Type _element;
     private readonly HashSet<object> _parameters;
     private readonly IReadOnlyDictionary<object, string>? _names;
-    private readonly Dictionary<object, int> _ids = new(ReferenceEqualityComparer<object>.Instance);
+    // The graph keeps value IDs and shape metadata. Keeping every tensor here as a
+    // strong key would retain the entire activation history of an unrolled decoder.
+    // Identity stays stable while any user, output, view or later call needs it.
+    // Constants still own their snapshots and Live holds the original parameters.
+    private sealed class ValueId
+    {
+        internal int Current;
+    }
+
+    private readonly ConditionalWeakTable<object, ValueId> _ids = new();
     private int _depth;
     private bool _enabled = true;
 
@@ -87,10 +97,7 @@ internal sealed class ProgramRecorder : IEngineCallRecorder
     private bool TouchesTraced(object? arg)
     {
         if (arg is null) return false;
-        lock (_ids)
-        {
-            if (_ids.ContainsKey(arg)) return true;
-        }
+        if (_ids.TryGetValue(arg, out _)) return true;
         IEnumerable? items = arg switch
         {
             Array arr when !arr.GetType().GetElementType()!.IsValueType => arr,
@@ -278,10 +285,10 @@ internal sealed class ProgramRecorder : IEngineCallRecorder
 
     private int Resolve(object tensor)
     {
-        if (_ids.TryGetValue(tensor, out var id)) return id;
+        if (_ids.TryGetValue(tensor, out var value)) return value.Current;
         // Not an input and not produced by a recorded op: a tensor the function captured.
         var role = _parameters.Contains(tensor) ? ProgramValueRole.Parameter : ProgramValueRole.Constant;
-        id = Define(tensor, role);
+        int id = Define(tensor, role);
         Snapshots[id] = TensorValues.Snapshot(tensor);
         if (role == ProgramValueRole.Parameter) Live[id] = tensor;
         if (_names is not null && _names.TryGetValue(tensor, out var name)) Values[id].Name = name;
@@ -295,7 +302,9 @@ internal sealed class ProgramRecorder : IEngineCallRecorder
             ?? throw new TraceException($"Element type {element.Name} has no portable form.");
         int id = Values.Count;
         Values.Add(new ProgramValue(id, role, key, shape, container));
-        lock (_ids) _ids[tensor] = id;
+        // An in-place operation defines a new value for the same object. Only
+        // the tracing thread updates IDs. Other threads test membership only.
+        _ids.GetValue(tensor, static _ => new ValueId()).Current = id;
         return id;
     }
 }

@@ -63,6 +63,7 @@ public sealed partial class TensorProgram
 
     private readonly ConcurrentDictionary<Type, object[]> _parameterCache = new();
     private readonly ConcurrentDictionary<Type, object> _constantCache = new();
+    private readonly Lazy<ReplayLifetimes> _replayLifetimes;
 
     internal TensorProgram(string elementType, List<ProgramValue> values, List<ProgramNode> nodes, int[] inputs, int[] outputs,
         Dictionary<int, object> stored, SymbolicInt[][] inputDimensions, string[] symbols, List<string> diagnostics)
@@ -77,6 +78,7 @@ public sealed partial class TensorProgram
         Symbols = symbols;
         Diagnostics = diagnostics;
         OpSetHash = EngineOpCatalog.OpSetHash;
+        _replayLifetimes = new Lazy<ReplayLifetimes>(() => new ReplayLifetimes(this));
     }
 
     /// <summary>The element type the program was traced at (a key such as <c>float</c>).</summary>
@@ -551,7 +553,7 @@ public sealed partial class TensorProgram
         {
             env[Inputs[0]] = input;
             PopulateCapturedValues<T>(env);
-            for (int i = 0; i < Nodes.Count; i++) Execute(engine, Nodes[i], env, symbols, typeof(T));
+            Replay(engine, env, symbols, typeof(T));
             return env[Outputs[0]] as Tensor<T>
                 ?? throw new InvalidOperationException($"Output 0 is not a Tensor<{typeof(T).Name}>.");
         }
@@ -584,7 +586,7 @@ public sealed partial class TensorProgram
         {
             for (int i = 0; i < inputs.Length; i++) env[Inputs[i]] = inputs[i];
             PopulateCapturedValues<T>(env);
-            for (int i = 0; i < Nodes.Count; i++) Execute(engine, Nodes[i], env, symbols, typeof(T));
+            Replay(engine, env, symbols, typeof(T));
 
             var outputs = new Tensor<T>[Outputs.Count];
             for (int i = 0; i < outputs.Length; i++)
@@ -595,6 +597,59 @@ public sealed partial class TensorProgram
         finally
         {
             System.Buffers.ArrayPool<object?>.Shared.Return(env, clearArray: true);
+        }
+    }
+
+    // Each execution owns its environment. Only remove references from that array:
+    // a view, in-place result, output or gradient tape can still own the same storage.
+    private void Replay(IEngine engine, object?[] env, long[] symbols, Type element)
+    {
+        var lifetimes = _replayLifetimes.Value;
+        for (int i = 0; i < Nodes.Count; i++)
+        {
+            Execute(engine, Nodes[i], env, symbols, element);
+            lifetimes.Release(i, env);
+        }
+    }
+
+    // Build once from the final graph, including a deserialized one. During replay
+    // the live set then depends on the width of the graph, not its unrolled depth.
+    private sealed class ReplayLifetimes
+    {
+        private readonly int[] _first;
+        private readonly int[] _next;
+
+        internal ReplayLifetimes(TensorProgram program)
+        {
+            _first = new int[program.Nodes.Count];
+            _next = new int[program.Values.Count];
+            // Initially _next holds the last node that needs each value. An unused
+            // result (such as an unselected tuple member) dies at its producing node.
+            for (int i = 0; i < program.Nodes.Count; i++)
+            {
+                var node = program.Nodes[i];
+                foreach (int id in node.Outputs) _next[id] = i;
+                foreach (var arg in node.Args)
+                    foreach (int id in arg.Values) _next[id] = i;
+            }
+            foreach (int id in program.Outputs) _next[id] = -1;
+
+            // Reuse that storage for lists of values released after each call.
+            // One-based links leave zero as the end marker, including for value 0.
+            foreach (var value in program.Values)
+            {
+                if (value.Role != ProgramValueRole.Intermediate) continue;
+                int node = _next[value.Id];
+                if (node < 0) continue;
+                _next[value.Id] = _first[node];
+                _first[node] = value.Id + 1;
+            }
+        }
+
+        internal void Release(int node, object?[] env)
+        {
+            for (int link = _first[node]; link != 0; link = _next[link - 1])
+                env[link - 1] = null;
         }
     }
 
