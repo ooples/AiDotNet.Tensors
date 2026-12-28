@@ -268,7 +268,7 @@ extern "C" __global__ void rmsnorm_fp32(
     float eps)
 {
     __shared__ double smem[256];
-    __shared__ float sInvRms;
+    __shared__ double sInvRms;
     int tid = threadIdx.x;
     double sum = 0.0;
     for (int i = tid; i < dim; i += 256) {
@@ -283,12 +283,12 @@ extern "C" __global__ void rmsnorm_fp32(
     }
     if (tid == 0) {
         double denom = smem[0] / (double)dim + (double)eps;
-        sInvRms = denom > 0.0 ? (float)(1.0 / sqrt(denom)) : 0.0f;
+        sInvRms = denom > 0.0 ? (1.0 / sqrt(denom)) : 0.0;
     }
     __syncthreads();
-    float invRms = sInvRms;
+    double invRms = sInvRms;
     for (int i = tid; i < dim; i += 256) {
-        y[i] = x[i] * invRms * w[i];
+        y[i] = (float)((double)x[i] * invRms * (double)w[i]);
     }
 }
 
@@ -301,7 +301,13 @@ extern "C" __global__ void swiglu_fp32(
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n) return;
     float g = gate[idx];
-    float sig = 1.0f / (1.0f + expf(-g));
+    float sig;
+    if (g >= 0.0f) {
+        sig = 1.0f / (1.0f + expf(-g));
+    } else {
+        float e = expf(g);
+        sig = e / (1.0f + e);
+    }
     outBuf[idx] = g * sig * up[idx];
 }
 

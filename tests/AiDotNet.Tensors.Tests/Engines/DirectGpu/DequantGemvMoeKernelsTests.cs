@@ -303,6 +303,18 @@ public class DequantGemvMoeKernelsTests
         DequantGemvMoeCpuReference.RmsNormVectorFp32(new float[4], new float[] { 1f, 1f, 1f, 1f }, zeroOut, epsilon: 0f);
         for (int i = 0; i < 4; i++)
             Assert.Equal(0f, zeroOut[i]);
+
+        // Tiny nonzero input with epsilon=0 keeps invRms in FP64 so output normalizes to ~1f instead of +Infinity.
+        var tinyOut = new float[1];
+        DequantGemvMoeCpuReference.RmsNormVectorFp32(new float[] { 1e-40f }, new float[] { 1f }, tinyOut, epsilon: 0f);
+        Assert.Equal(1.0f, tinyOut[0], 4);
+
+        // Very negative gate in SwiGLU stays finite and non-zero when up is large.
+        var negGateOut = new float[1];
+        DequantGemvMoeCpuReference.SwiGluPairFp32(new float[] { -90f }, new float[] { 1e35f }, negGateOut);
+        double expectedNeg = -90.0 * (Math.Exp(-90.0) / (1.0 + Math.Exp(-90.0))) * 1e35;
+        Assert.True(negGateOut[0] < 0f && !float.IsInfinity(negGateOut[0]) && !float.IsNaN(negGateOut[0]));
+        Assert.InRange(negGateOut[0], (float)(expectedNeg * 1.05), (float)(expectedNeg * 0.95));
     }
 
     [SkippableFact]
@@ -311,6 +323,24 @@ public class DequantGemvMoeKernelsTests
         using var backend = new CudaBackend();
         Skip.IfNot(backend.IsAvailable, "CUDA is not available.");
         AssertBackendMatchesCpuReference(backend);
+
+        // CUDA FP64 invRms tiny-input RMSNorm check (1e-40f with epsilon=0 normalizes to ~1f, not +Inf)
+        using var tinyXBuf = backend.AllocateBuffer(new float[] { 1e-40f });
+        using var tinyWBuf = backend.AllocateBuffer(new float[] { 1f });
+        using var tinyYBuf = backend.AllocateBuffer(1);
+        backend.RmsNormVectorFp32(tinyXBuf, tinyWBuf, tinyYBuf, 1, 0f);
+        var tinyYGpu = backend.DownloadBuffer(tinyYBuf);
+        Assert.Equal(1.0f, tinyYGpu[0], 4);
+
+        // CUDA negative-gate SwiGLU check (g = -90f, up = 1e35f stays finite and matches CPU reference)
+        using var negGateBuf = backend.AllocateBuffer(new float[] { -90f });
+        using var bigUpBuf = backend.AllocateBuffer(new float[] { 1e35f });
+        using var negOutBuf = backend.AllocateBuffer(1);
+        backend.SwiGluPairFp32(negGateBuf, bigUpBuf, negOutBuf, 1);
+        var negOutGpu = backend.DownloadBuffer(negOutBuf);
+        double expectedNeg = -90.0 * (Math.Exp(-90.0) / (1.0 + Math.Exp(-90.0))) * 1e35;
+        Assert.True(negOutGpu[0] < 0f && !float.IsInfinity(negOutGpu[0]) && !float.IsNaN(negOutGpu[0]));
+        Assert.InRange(negOutGpu[0], (float)(expectedNeg * 1.15), (float)(expectedNeg * 0.85));
     }
 
     [SkippableFact]

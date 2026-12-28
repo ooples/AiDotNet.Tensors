@@ -688,7 +688,7 @@ LM2_EXIT:
 )
 {
     .shared .align 8 .f64 smem[256];
-    .shared .align 4 .f32 s_invRms;
+    .shared .align 8 .f64 s_invRms;
     .reg .pred %p<5>;
     .reg .u32 %r<12>;
     .reg .u64 %rd<10>;
@@ -750,18 +750,17 @@ RMS_FINAL:
     add.f64 %fd4, %fd4, %fd6;
     mov.f64 %fd7, 0d0000000000000000;
     setp.gt.f64 %p4, %fd4, %fd7;
-    mov.f32 %f4, 0f00000000;
+    mov.f64 %fd5, 0d0000000000000000;
     @!%p4 bra RMS_STORE_INV;
     sqrt.rn.f64 %fd4, %fd4;
     mov.f64 %fd7, 0d3FF0000000000000;
-    div.rn.f64 %fd4, %fd7, %fd4;
-    cvt.rn.f32.f64 %f4, %fd4;
+    div.rn.f64 %fd5, %fd7, %fd4;
 RMS_STORE_INV:
-    st.shared.f32 [s_invRms], %f4;
+    st.shared.f64 [s_invRms], %fd5;
 RMS_SYNC2:
     bar.sync 0;
 
-    ld.shared.f32 %f7, [s_invRms];
+    ld.shared.f64 %fd7, [s_invRms];
     mov.u32 %r4, %r0;
 RMS_APPLY:
     setp.ge.u32 %p3, %r4, %r3;
@@ -772,8 +771,11 @@ RMS_APPLY:
     add.u64 %rd6, %rd2, %rd3;
     ld.global.f32 %f2, [%rd4];
     ld.global.f32 %f8, [%rd5];
-    mul.f32 %f2, %f2, %f7;
-    mul.f32 %f2, %f2, %f8;
+    cvt.f64.f32 %fd2, %f2;
+    cvt.f64.f32 %fd3, %f8;
+    mul.f64 %fd2, %fd2, %fd7;
+    mul.f64 %fd2, %fd2, %fd3;
+    cvt.rn.f32.f64 %f2, %fd2;
     st.global.f32 [%rd6], %f2;
     add.u32 %r4, %r4, 256;
     bra RMS_APPLY;
@@ -792,7 +794,7 @@ RMS_EXIT:
     .param .u32 p_n
 )
 {
-    .reg .pred %p0;
+    .reg .pred %p<2>;
     .reg .u32 %r<4>;
     .reg .u64 %rd<8>;
     .reg .f32 %f<8>;
@@ -817,10 +819,20 @@ RMS_EXIT:
 
     ld.global.f32 %f0, [%rd4];
     ld.global.f32 %f1, [%rd5];
+    setp.lt.f32 %p1, %f0, 0f00000000;
+    @%p1 bra SWI_NEG;
     mul.f32 %f2, %f0, 0fBFB8AA3B;
     ex2.approx.f32 %f3, %f2;
     add.f32 %f3, %f3, 0f3F800000;
     rcp.approx.f32 %f4, %f3;
+    bra SWI_MUL;
+SWI_NEG:
+    mul.f32 %f2, %f0, 0f3FB8AA3B;
+    ex2.approx.f32 %f3, %f2;
+    add.f32 %f6, %f3, 0f3F800000;
+    rcp.approx.f32 %f6, %f6;
+    mul.f32 %f4, %f3, %f6;
+SWI_MUL:
     mul.f32 %f5, %f0, %f4;
     mul.f32 %f5, %f5, %f1;
     st.global.f32 [%rd6], %f5;

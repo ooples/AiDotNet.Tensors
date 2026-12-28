@@ -214,10 +214,10 @@ public static class DequantGemvMoeCpuReference
             sumSq += v * v;
         }
         double denom = sumSq / dim + epsilon;
-        float invRms = denom > 0.0 ? (float)(1.0 / Math.Sqrt(denom)) : 0.0f;
+        double invRms = denom > 0.0 ? 1.0 / Math.Sqrt(denom) : 0.0;
         for (int i = 0; i < dim; i++)
         {
-            y[i] = x[i] * invRms * weight[i];
+            y[i] = (float)(x[i] * invRms * weight[i]);
         }
     }
 
@@ -232,7 +232,16 @@ public static class DequantGemvMoeCpuReference
         for (int i = 0; i < n; i++)
         {
             float g = gate[i];
-            float sig = 1.0f / (1.0f + (float)Math.Exp(-g));
+            float sig;
+            if (g >= 0f)
+            {
+                sig = 1.0f / (1.0f + (float)Math.Exp(-g));
+            }
+            else
+            {
+                float e = (float)Math.Exp(g);
+                sig = e / (1.0f + e);
+            }
             output[i] = g * sig * up[i];
         }
     }
