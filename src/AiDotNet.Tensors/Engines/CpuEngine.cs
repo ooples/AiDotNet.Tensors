@@ -29566,7 +29566,7 @@ public partial class CpuEngine : ITensorLevelEngine
     private static void ProcessBatchesSimd(
         [ReadOnlyOperand] float[] fInput, [ReadOnlyOperand] float[] fGamma, [ReadOnlyOperand] float[] fBeta,
         float[] fOutput, float[] fMean, float[] fVar,
-        int batchSize, int fs, float fEps)
+        int batchSize, int fs, float fEps, int xOff = 0, int gOff = 0, int bOff = 0, int oOff = 0)
     {
 #if NET5_0_OR_GREATER
         bool useSimd = System.Runtime.Intrinsics.X86.Avx.IsSupported
@@ -29593,7 +29593,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (lnWork < _lnParallelMinWork && batchSize < _lnParallelMinRows)
         {
             for (int b = 0; b < batchSize; b++)
-                ProcessRow(fInput, fGamma, fBeta, fOutput, fMean, fVar, b, fs, fEps, useSimd, fusedFs64);
+                ProcessRow(fInput, fGamma, fBeta, fOutput, fMean, fVar, b, fs, fEps, useSimd, fusedFs64, xOff, gOff, bOff, oOff);
         }
         else
         {
@@ -29612,7 +29612,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 int start = c * chunkSize;
                 int end = Math.Min(start + chunkSize, totalBatch);
                 for (int b = start; b < end; b++)
-                    ProcessRow(fInput, fGamma, fBeta, fOutput, fMean, fVar, b, fs, fEps, useSimd, fusedFs64);
+                    ProcessRow(fInput, fGamma, fBeta, fOutput, fMean, fVar, b, fs, fEps, useSimd, fusedFs64, xOff, gOff, bOff, oOff);
             });
         }
     }
@@ -29649,7 +29649,7 @@ public partial class CpuEngine : ITensorLevelEngine
     private static void ProcessRow(
         [ReadOnlyOperand] float[] fInput, [ReadOnlyOperand] float[] fGamma, [ReadOnlyOperand] float[] fBeta,
         float[] fOutput, float[] fMean, float[] fVar,
-        int b, int fs, float fEps, bool useSimd, bool fusedFs64 = false)
+        int b, int fs, float fEps, bool useSimd, bool fusedFs64, int xOff, int gOff, int bOff, int oOff)
     {
         int off = b * fs;
         float m, v2;
@@ -29664,7 +29664,7 @@ public partial class CpuEngine : ITensorLevelEngine
             // Pass 1 (fused): sum AND sum-of-squares, 16 floats/op, of the row SHIFTED by its first
             // element (see ShiftedVariance below - the unshifted E[x^2] - E[x]^2 cancels away every
             // significant digit once the row's mean is large next to its spread).
-            float shift512 = fInput[off];
+            float shift512 = fInput[xOff + off];
             var vShift512 = System.Runtime.Intrinsics.Vector512.Create(shift512);
             var vSum512 = System.Runtime.Intrinsics.Vector512<float>.Zero;
             var vSumSq512 = System.Runtime.Intrinsics.Vector512<float>.Zero;
@@ -29673,7 +29673,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 var v = System.Runtime.Intrinsics.X86.Avx512F.Subtract(
                     System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector512<float>>(
-                        ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f512])),
+                        ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[xOff + off + f512])),
                     vShift512);
                 vSum512 = System.Runtime.Intrinsics.X86.Avx512F.Add(vSum512, v);
                 vSumSq512 = System.Runtime.Intrinsics.X86.Avx512F.FusedMultiplyAdd(v, v, vSumSq512);
@@ -29686,7 +29686,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 System.Runtime.Intrinsics.X86.Avx.Add(vSumSq512.GetLower(), vSumSq512.GetUpper()));
             for (; f512 < fs; f512++)
             {
-                float x = fInput[off + f512] - shift512;
+                float x = fInput[xOff + off + f512] - shift512;
                 sum512 += x;
                 sumSq512 += x * x;
             }
@@ -29702,19 +29702,19 @@ public partial class CpuEngine : ITensorLevelEngine
             for (; f512 + 16 <= fs; f512 += 16)
             {
                 var v = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector512<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f512]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[xOff + off + f512]));
                 var vG = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector512<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[f512]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[gOff + f512]));
                 var vB = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector512<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[f512]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[bOff + f512]));
                 var d = System.Runtime.Intrinsics.X86.Avx512F.Subtract(v, vMNeg512);
                 var scaled = System.Runtime.Intrinsics.X86.Avx512F.Multiply(d, vInvStd512);
                 var final = System.Runtime.Intrinsics.X86.Avx512F.FusedMultiplyAdd(scaled, vG, vB);
                 System.Runtime.CompilerServices.Unsafe.WriteUnaligned(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + f512]), final);
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + f512]), final);
             }
             for (; f512 < fs; f512++)
-                fOutput[off + f512] = (fInput[off + f512] - m) * invStd512 * fGamma[f512] + fBeta[f512];
+                fOutput[oOff + off + f512] = (fInput[xOff + off + f512] - m) * invStd512 * fGamma[gOff + f512] + fBeta[bOff + f512];
             return;
         }
 #endif
@@ -29753,25 +29753,25 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 // Load all 8 input vectors once.
                 var v0 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[xOff + off]));
                 var v1 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + 8]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[xOff + off + 8]));
                 var v2v = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + 16]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[xOff + off + 16]));
                 var v3 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + 24]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[xOff + off + 24]));
                 var v4 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + 32]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[xOff + off + 32]));
                 var v5 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + 40]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[xOff + off + 40]));
                 var v6 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + 48]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[xOff + off + 48]));
                 var v7 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + 56]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[xOff + off + 56]));
 
                 // Pass 1: 4-way unrolled fused sum + sumSq across the 8 vectors, shifted by the row's
                 // first element (see ShiftedMoments). v0..v7 stay unshifted for pass 2.
-                float shift_ = fInput[off];
+                float shift_ = fInput[xOff + off];
                 var vShift_ = System.Runtime.Intrinsics.Vector256.Create(shift_);
                 var u0 = System.Runtime.Intrinsics.X86.Avx.Subtract(v0, vShift_);
                 var u1 = System.Runtime.Intrinsics.X86.Avx.Subtract(v1, vShift_);
@@ -29827,32 +29827,32 @@ public partial class CpuEngine : ITensorLevelEngine
                 d6 = System.Runtime.Intrinsics.X86.Avx.Multiply(d6, vInvStd_);
                 d7 = System.Runtime.Intrinsics.X86.Avx.Multiply(d7, vInvStd_);
 
-                var vG0 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[0]));
-                var vG1 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[8]));
-                var vG2 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[16]));
-                var vG3 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[24]));
-                var vG4 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[32]));
-                var vG5 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[40]));
-                var vG6 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[48]));
-                var vG7 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[56]));
+                var vG0 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[gOff + 0]));
+                var vG1 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[gOff + 8]));
+                var vG2 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[gOff + 16]));
+                var vG3 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[gOff + 24]));
+                var vG4 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[gOff + 32]));
+                var vG5 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[gOff + 40]));
+                var vG6 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[gOff + 48]));
+                var vG7 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[gOff + 56]));
 
-                var vB0 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[0]));
-                var vB1 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[8]));
-                var vB2 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[16]));
-                var vB3 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[24]));
-                var vB4 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[32]));
-                var vB5 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[40]));
-                var vB6 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[48]));
-                var vB7 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[56]));
+                var vB0 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[bOff + 0]));
+                var vB1 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[bOff + 8]));
+                var vB2 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[bOff + 16]));
+                var vB3 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[bOff + 24]));
+                var vB4 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[bOff + 32]));
+                var vB5 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[bOff + 40]));
+                var vB6 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[bOff + 48]));
+                var vB7 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[bOff + 56]));
 
-                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off]),      System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d0, vG0, vB0));
-                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + 8]),  System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d1, vG1, vB1));
-                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + 16]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d2, vG2, vB2));
-                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + 24]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d3, vG3, vB3));
-                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + 32]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d4, vG4, vB4));
-                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + 40]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d5, vG5, vB5));
-                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + 48]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d6, vG6, vB6));
-                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + 56]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d7, vG7, vB7));
+                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off]),      System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d0, vG0, vB0));
+                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + 8]),  System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d1, vG1, vB1));
+                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + 16]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d2, vG2, vB2));
+                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + 24]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d3, vG3, vB3));
+                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + 32]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d4, vG4, vB4));
+                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + 40]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d5, vG5, vB5));
+                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + 48]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d6, vG6, vB6));
+                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + 56]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d7, vG7, vB7));
                 return;
             }
 
@@ -29869,7 +29869,7 @@ public partial class CpuEngine : ITensorLevelEngine
             // both FMA ports — 1.5–2× speedup on this pass alone for fs >= 32.
             //
             // Every value is accumulated SHIFTED by the row's first element (see ShiftedMoments).
-            float shift = fInput[off];
+            float shift = fInput[xOff + off];
             var vShift = System.Runtime.Intrinsics.Vector256.Create(shift);
             var vSum0 = System.Runtime.Intrinsics.Vector256<float>.Zero;
             var vSum1 = System.Runtime.Intrinsics.Vector256<float>.Zero;
@@ -29884,13 +29884,13 @@ public partial class CpuEngine : ITensorLevelEngine
             for (; f < fs32; f += 32)
             {
                 var v0 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f])), vShift);
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[xOff + off + f])), vShift);
                 var v1 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f + 8])), vShift);
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[xOff + off + f + 8])), vShift);
                 var v2v = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f + 16])), vShift);
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[xOff + off + f + 16])), vShift);
                 var v3 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f + 24])), vShift);
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[xOff + off + f + 24])), vShift);
                 vSum0 = System.Runtime.Intrinsics.X86.Avx.Add(vSum0, v0);
                 vSum1 = System.Runtime.Intrinsics.X86.Avx.Add(vSum1, v1);
                 vSum2 = System.Runtime.Intrinsics.X86.Avx.Add(vSum2, v2v);
@@ -29904,7 +29904,7 @@ public partial class CpuEngine : ITensorLevelEngine
             for (; f + 8 <= fs; f += 8)
             {
                 var v = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f])), vShift);
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[xOff + off + f])), vShift);
                 vSum0 = System.Runtime.Intrinsics.X86.Avx.Add(vSum0, v);
                 vSumSq0 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(v, v, vSumSq0);
             }
@@ -29919,7 +29919,7 @@ public partial class CpuEngine : ITensorLevelEngine
             float sumSq = SimdKernels.HorizontalSum(vSumSq);
             for (; f < fs; f++)
             {
-                float x = fInput[off + f] - shift;
+                float x = fInput[xOff + off + f] - shift;
                 sum += x;
                 sumSq += x * x;
             }
@@ -29939,29 +29939,29 @@ public partial class CpuEngine : ITensorLevelEngine
             for (; f < fs2_32; f += 32)
             {
                 var v0 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[xOff + off + f]));
                 var v1 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f + 8]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[xOff + off + f + 8]));
                 var v2v = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f + 16]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[xOff + off + f + 16]));
                 var v3 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f + 24]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[xOff + off + f + 24]));
                 var vG0 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[f]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[gOff + f]));
                 var vG1 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[f + 8]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[gOff + f + 8]));
                 var vG2 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[f + 16]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[gOff + f + 16]));
                 var vG3 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[f + 24]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[gOff + f + 24]));
                 var vB0 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[f]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[bOff + f]));
                 var vB1 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[f + 8]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[bOff + f + 8]));
                 var vB2 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[f + 16]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[bOff + f + 16]));
                 var vB3 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[f + 24]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[bOff + f + 24]));
                 var d0 = System.Runtime.Intrinsics.X86.Avx.Subtract(v0, vMNeg);
                 var d1 = System.Runtime.Intrinsics.X86.Avx.Subtract(v1, vMNeg);
                 var d2 = System.Runtime.Intrinsics.X86.Avx.Subtract(v2v, vMNeg);
@@ -29975,31 +29975,31 @@ public partial class CpuEngine : ITensorLevelEngine
                 var f2 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(s2, vG2, vB2);
                 var f3 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(s3, vG3, vB3);
                 System.Runtime.CompilerServices.Unsafe.WriteUnaligned(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + f]), f0);
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + f]), f0);
                 System.Runtime.CompilerServices.Unsafe.WriteUnaligned(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + f + 8]), f1);
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + f + 8]), f1);
                 System.Runtime.CompilerServices.Unsafe.WriteUnaligned(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + f + 16]), f2);
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + f + 16]), f2);
                 System.Runtime.CompilerServices.Unsafe.WriteUnaligned(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + f + 24]), f3);
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + f + 24]), f3);
             }
             // Tail: handle remaining 8-vector chunks.
             for (; f + 8 <= fs; f += 8)
             {
                 var v = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[xOff + off + f]));
                 var vG = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[f]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[gOff + f]));
                 var vB = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[f]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[bOff + f]));
                 var d = System.Runtime.Intrinsics.X86.Avx.Subtract(v, vMNeg);
                 var scaled = System.Runtime.Intrinsics.X86.Avx.Multiply(d, vInvStd);
                 var final = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(scaled, vG, vB);
                 System.Runtime.CompilerServices.Unsafe.WriteUnaligned(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + f]), final);
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + f]), final);
             }
             for (; f < fs; f++)
-                fOutput[off + f] = (fInput[off + f] - m) * invStd * fGamma[f] + fBeta[f];
+                fOutput[oOff + off + f] = (fInput[xOff + off + f] - m) * invStd * fGamma[gOff + f] + fBeta[bOff + f];
             return;
         }
 #endif
@@ -30010,21 +30010,21 @@ public partial class CpuEngine : ITensorLevelEngine
         // the row's first element instead; here double accumulation costs nothing measurable.
         {
             double sum = 0d;
-            for (int f = 0; f < fs; f++) sum += fInput[off + f];
+            for (int f = 0; f < fs; f++) sum += fInput[xOff + off + f];
             double meanD = sum / fs;
             m = (float)meanD;
             fMean[b] = m;
             double sumSq = 0d;
             for (int f = 0; f < fs; f++)
             {
-                double d = fInput[off + f] - meanD;
+                double d = fInput[xOff + off + f] - meanD;
                 sumSq += d * d;
             }
             v2 = (float)(sumSq / fs);
             fVar[b] = v2;
             float invStd = 1f / MathF.Sqrt(v2 + fEps);
             for (int f = 0; f < fs; f++)
-                fOutput[off + f] = (fInput[off + f] - m) * invStd * fGamma[f] + fBeta[f];
+                fOutput[oOff + off + f] = (fInput[xOff + off + f] - m) * invStd * fGamma[gOff + f] + fBeta[bOff + f];
         }
     }
 
