@@ -53,6 +53,32 @@ public sealed class CompiledReductionParityTests
         Assert.Equal(expected, plan.Execute().ToArray());
     }
 
+    [Theory]
+    [InlineData(8, 0)]
+    [InlineData(32, 0)]
+    [InlineData(64, 0)]
+    [InlineData(257, 0)]
+    [InlineData(257, 256)]
+    public void FiniteOutlierPreservesRepresentableVariance(int width, int outlier)
+    {
+        var x = new float[width];
+        x[outlier] = 1e19f;
+        var zeros = new float[width];
+        var gamma = Array.ConvertAll(zeros, _ => 1f);
+        var actual = new float[width];
+        var mean = new float[1];
+        var invStd = new float[1];
+        CompiledFusedKernels.LayerNormResidualForward(x, zeros, gamma, zeros, actual,
+            mean, invStd, 1, width, 1e-5f);
+        double peak = Math.Sqrt(width - 1);
+        Assert.True(invStd[0] > 0);
+        for (int i = 0; i < width; i++)
+        {
+            double expected = i == outlier ? peak : -1 / peak;
+            Assert.InRange(Math.Abs(actual[i] / expected - 1), 0, 1e-5);
+        }
+    }
+
     private static Tensor<float> Values(Random random, params int[] shape)
     {
         var tensor = new Tensor<float>(shape);

@@ -29637,13 +29637,36 @@ public partial class CpuEngine : ITensorLevelEngine
     /// </para>
     /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void ShiftedMoments(float shift, float shiftedSum, float shiftedSumSq, int count, out float mean, out float variance)
+    private static void ShiftedMoments(float shift, float shiftedSum, float shiftedSumSq, ReadOnlySpan<float> row, out float mean, out float variance)
     {
+        // A far-out first value can overflow the shifted sum of squares even
+        // when the population variance is representable in single precision.
+        if (float.IsInfinity(shiftedSumSq) || float.IsNaN(shiftedSumSq))
+        {
+            DoubleMoments(row, out mean, out variance);
+            return;
+        }
+        int count = row.Length;
         float shiftedMean = shiftedSum / count;
         mean = shift + shiftedMean;
         variance = shiftedSumSq / count - shiftedMean * shiftedMean;
         // Rounding can still leave a near-constant row's variance a hair below zero; zero it.
         if (variance < 0f) variance = 0f;
+    }
+
+    private static void DoubleMoments(ReadOnlySpan<float> row, out float mean, out float variance)
+    {
+        double sum = 0;
+        foreach (float value in row) sum += value;
+        double center = sum / row.Length;
+        double sumSq = 0;
+        foreach (float value in row)
+        {
+            double delta = value - center;
+            sumSq += delta * delta;
+        }
+        mean = (float)center;
+        variance = (float)(sumSq / row.Length);
     }
 
     private static void SelectLayerNormKernel(int rows, int cols, out bool useSimd, out bool fusedFs64)
@@ -29724,7 +29747,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 sum512 += x;
                 sumSq512 += x * x;
             }
-            ShiftedMoments(shift512, sum512, sumSq512, fs, out m, out v2);
+            ShiftedMoments(shift512, sum512, sumSq512, fInput.Slice(xOff + off, fs), out m, out v2);
             rowMean = m;
             rowVariance = v2;
 
@@ -29825,7 +29848,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
                 float sum_ = SimdKernels.HorizontalSum(vSum_);
                 float sumSq_ = SimdKernels.HorizontalSum(vSumSq_);
-                ShiftedMoments(shift_, sum_, sumSq_, 64, out m, out v2);
+                ShiftedMoments(shift_, sum_, sumSq_, fInput.Slice(xOff + off, fs), out m, out v2);
                 rowMean = m;
                 rowVariance = v2;
 
@@ -29944,7 +29967,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 sum += x;
                 sumSq += x * x;
             }
-            ShiftedMoments(shift, sum, sumSq, fs, out m, out v2);
+            ShiftedMoments(shift, sum, sumSq, fInput.Slice(xOff + off, fs), out m, out v2);
             rowMean = m;
             rowVariance = v2;
 
@@ -30015,18 +30038,8 @@ public partial class CpuEngine : ITensorLevelEngine
         // normalized output 0.0019 off where the input's own precision allows 0.0017. The SIMD paths above shift by
         // the row's first element instead; here double accumulation costs nothing measurable.
         {
-            double sum = 0d;
-            for (int f = 0; f < fs; f++) sum += fInput[xOff + off + f];
-            double meanD = sum / fs;
-            m = (float)meanD;
+            DoubleMoments(fInput.Slice(xOff + off, fs), out m, out v2);
             rowMean = m;
-            double sumSq = 0d;
-            for (int f = 0; f < fs; f++)
-            {
-                double d = fInput[xOff + off + f] - meanD;
-                sumSq += d * d;
-            }
-            v2 = (float)(sumSq / fs);
             rowVariance = v2;
             float invStd = 1f / MathF.Sqrt(v2 + fEps);
             for (int f = 0; f < fs; f++)
