@@ -299,61 +299,51 @@ public class DequantGemvMoeKernelsTests
             DequantGemvMoeCpuReference.RmsNormVectorFp32(new float[4], new float[4], new float[4], epsilon: float.NaN));
     }
 
-    [Fact]
+    [SkippableFact]
     public void DirectGpuBackend_WhenAvailable_MatchesCpuReferenceForAllFiveOps()
     {
-        IDirectGpuBackend? backend = null;
-        try
-        {
-            var cuda = new CudaBackend();
-            if (cuda.IsAvailable)
-            {
-                backend = cuda;
-            }
-            else
-            {
-                cuda.Dispose();
-            }
-        }
-        catch
-        {
-            // No CUDA runtime available on CPU-only runners.
-        }
+        using var backend = new CudaBackend();
+        Skip.IfNot(backend.IsAvailable, "CUDA is not available.");
+        AssertBackendMatchesCpuReference(backend);
+    }
 
-        if (backend is null)
-            return;
+    [SkippableFact]
+    public void VulkanBackend_WhenAvailable_MatchesCpuReferenceForAllFiveOps()
+    {
+        var backend = VulkanBackend.Instance;
+        Skip.IfNot(backend.Initialize() && backend.IsGlslCompilerAvailable, "Vulkan with a GLSL compiler is not available.");
+        AssertBackendMatchesCpuReference(backend);
+    }
 
-        using (backend)
-        {
-            const int rows = 8;
-            const int cols = 256;
-            var rng = new Random(777);
-            var x = new float[cols];
-            for (int i = 0; i < cols; i++) x[i] = (float)(rng.NextDouble() * 2.0 - 1.0);
-            var signs = DequantGemvMoeCpuReference.BuildRht128Signs();
-            var xRotCpu = new float[cols];
-            DequantGemvMoeCpuReference.BlockRht128Fp32(x, signs, ReadOnlySpan<float>.Empty, applyDiagH: false, xRotCpu);
+    private static void AssertBackendMatchesCpuReference(IDirectGpuBackend backend)
+    {
+        const int cols = 256;
+        var rng = new Random(777);
+        var x = new float[cols];
+        for (int i = 0; i < cols; i++) x[i] = (float)(rng.NextDouble() * 2.0 - 1.0);
+        var signs = DequantGemvMoeCpuReference.BuildRht128Signs();
+        var xRotCpu = new float[cols];
+        DequantGemvMoeCpuReference.BlockRht128Fp32(x, signs, ReadOnlySpan<float>.Empty, applyDiagH: false, xRotCpu);
 
-            using var xBuf = backend.AllocateBuffer(x);
-            using var signsBuf = backend.AllocateBuffer(signs);
-            using var xRotBuf = backend.AllocateBuffer(cols);
-            backend.BlockRht128Fp32(xBuf, signsBuf, null, xRotBuf, cols);
-            var xRotGpu = backend.DownloadBuffer(xRotBuf);
-            for (int i = 0; i < cols; i++)
-                Assert.Equal(xRotCpu[i], xRotGpu[i], 4);
+        using var xBuf = backend.AllocateBuffer(x);
+        using var signsBuf = backend.AllocateBuffer(signs);
+        using var xRotBuf = backend.AllocateBuffer(cols);
+        backend.BlockRht128Fp32(xBuf, signsBuf, null, xRotBuf, cols);
+        var xRotGpu = backend.DownloadBuffer(xRotBuf);
+        for (int i = 0; i < cols; i++)
+            Assert.Equal(xRotCpu[i], xRotGpu[i], 4);
 
-            // RMSNorm large-value range-safety check (2e19f would overflow naive FP32 square)
-            var bigX = new float[] { 2e19f, -2e19f, 2e19f, -2e19f };
-            var w = new float[] { 1f, 1f, 1f, 1f };
-            var rmsCpu = new float[4];
-            DequantGemvMoeCpuReference.RmsNormVectorFp32(bigX, w, rmsCpu, 1e-6f);
-            using var bigXBuf = backend.AllocateBuffer(bigX);
-            using var wBuf = backend.AllocateBuffer(w);
-            using var rmsBuf = backend.AllocateBuffer(4);
-            backend.RmsNormVectorFp32(bigXBuf, wBuf, rmsBuf, 4, 1e-6f);
-            var rmsGpu = backend.DownloadBuffer(rmsBuf);
-            for (int i = 0; i < 4; i++)
-                Assert.Equal(rmsCpu[i], rmsGpu[i], 4);
-        }
+        // RMSNorm large-value range-safety check (2e19f would overflow naive FP32 square)
+        var bigX = new float[] { 2e19f, -2e19f, 2e19f, -2e19f };
+        var w = new float[] { 1f, 1f, 1f, 1f };
+        var rmsCpu = new float[4];
+        DequantGemvMoeCpuReference.RmsNormVectorFp32(bigX, w, rmsCpu, 1e-6f);
+        using var bigXBuf = backend.AllocateBuffer(bigX);
+        using var wBuf = backend.AllocateBuffer(w);
+        using var rmsBuf = backend.AllocateBuffer(4);
+        backend.RmsNormVectorFp32(bigXBuf, wBuf, rmsBuf, 4, 1e-6f);
+        var rmsGpu = backend.DownloadBuffer(rmsBuf);
+        for (int i = 0; i < 4; i++)
+            Assert.Equal(rmsCpu[i], rmsGpu[i], 4);
     }
 }

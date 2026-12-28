@@ -301,23 +301,47 @@ fn gemv_lm2_rht128(
 @group(0) @binding(2) var<storage, read_write> y_buf: array<f32>;
 @group(0) @binding(3) var<uniform> pm: Params;
 var<workgroup> smem: array<f32, 256>;
+var<workgroup> sScale: f32;
 var<workgroup> sInvRms: f32;
 
 @compute @workgroup_size(256)
 fn rmsnorm_fp32(@builtin(local_invocation_id) lid: vec3<u32>) {
     let tid = lid.x;
     let dim = u32(pm.a);
-    var sum: f32 = 0.0;
+    let eps = bitcast<f32>(pm.b);
+    var maxAbs: f32 = 0.0;
     var i = tid;
     loop {
         if (i >= dim) { break; }
-        let v = x_buf[i];
-        sum = sum + v * v;
+        maxAbs = max(maxAbs, abs(x_buf[i]));
+        i = i + 256u;
+    }
+    smem[tid] = maxAbs;
+    workgroupBarrier();
+    var off: u32 = 128u;
+    loop {
+        if (off == 0u) { break; }
+        if (tid < off) { smem[tid] = max(smem[tid], smem[tid + off]); }
+        workgroupBarrier();
+        off = off >> 1u;
+    }
+    if (tid == 0u) {
+        sScale = max(smem[0], sqrt(eps));
+    }
+    workgroupBarrier();
+    let scale = sScale;
+    let invScale = select(0.0, 1.0 / scale, scale > 0.0);
+    var sum: f32 = 0.0;
+    i = tid;
+    loop {
+        if (i >= dim) { break; }
+        let s = x_buf[i] * invScale;
+        sum = sum + s * s;
         i = i + 256u;
     }
     smem[tid] = sum;
     workgroupBarrier();
-    var off: u32 = 128u;
+    off = 128u;
     loop {
         if (off == 0u) { break; }
         if (tid < off) { smem[tid] = smem[tid] + smem[tid + off]; }
@@ -325,7 +349,12 @@ fn rmsnorm_fp32(@builtin(local_invocation_id) lid: vec3<u32>) {
         off = off >> 1u;
     }
     if (tid == 0u) {
-        sInvRms = inverseSqrt(smem[0] / f32(dim) + bitcast<f32>(pm.b));
+        if (scale > 0.0) {
+            let epsScaled = sqrt(eps) * invScale;
+            sInvRms = invScale * inverseSqrt(smem[0] / f32(dim) + epsScaled * epsScaled);
+        } else {
+            sInvRms = inverseSqrt(0.0);
+        }
     }
     workgroupBarrier();
     let invRms = sInvRms;

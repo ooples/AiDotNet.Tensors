@@ -283,12 +283,29 @@ __kernel void rmsnorm_fp32(
     float eps)
 {
     __local float smem[256];
+    __local float sScale;
     __local float sInvRms;
     int tid = get_local_id(0);
+    float maxAbs = 0.0f;
+    for (int i = tid; i < dim; i += 256) {
+        maxAbs = fmax(maxAbs, fabs(x[i]));
+    }
+    smem[tid] = maxAbs;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) smem[tid] = fmax(smem[tid], smem[tid + off]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (tid == 0) {
+        sScale = fmax(smem[0], sqrt(eps));
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float scale = sScale;
+    float invScale = scale > 0.0f ? (1.0f / scale) : 0.0f;
     float sum = 0.0f;
     for (int i = tid; i < dim; i += 256) {
-        float v = x[i];
-        sum = fma(v, v, sum);
+        float s = x[i] * invScale;
+        sum = fma(s, s, sum);
     }
     smem[tid] = sum;
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -297,7 +314,12 @@ __kernel void rmsnorm_fp32(
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     if (tid == 0) {
-        sInvRms = rsqrt(smem[0] / (float)dim + eps);
+        if (scale > 0.0f) {
+            float epsScaled = sqrt(eps) * invScale;
+            sInvRms = invScale * rsqrt(smem[0] / (float)dim + epsScaled * epsScaled);
+        } else {
+            sInvRms = rsqrt(0.0f);
+        }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     float invRms = sInvRms;

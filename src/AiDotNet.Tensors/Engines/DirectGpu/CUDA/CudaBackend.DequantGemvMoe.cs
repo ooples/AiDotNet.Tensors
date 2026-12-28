@@ -59,7 +59,7 @@ public sealed partial class CudaBackend
                     }
                     if (module != IntPtr.Zero)
                     {
-                        CudaNativeBindings.cuModuleUnload(module);
+                        UnloadModule(module);
                     }
                     throw;
                 }

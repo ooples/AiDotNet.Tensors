@@ -270,11 +270,28 @@ kernel void rmsnorm_fp32(
     uint tid [[thread_position_in_threadgroup]])
 {
     threadgroup float smem[256];
+    threadgroup float sScale;
     threadgroup float sInvRms;
+    float maxAbs = 0.0f;
+    for (int i = int(tid); i < dim; i += 256) {
+        maxAbs = max(maxAbs, fabs(x[i]));
+    }
+    smem[tid] = maxAbs;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint off = 128; off > 0; off >>= 1) {
+        if (tid < off) smem[tid] = max(smem[tid], smem[tid + off]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) {
+        sScale = max(smem[0], sqrt(eps));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float scale = sScale;
+    float invScale = scale > 0.0f ? (1.0f / scale) : 0.0f;
     float sum = 0.0f;
     for (int i = int(tid); i < dim; i += 256) {
-        float v = x[i];
-        sum = fma(v, v, sum);
+        float s = x[i] * invScale;
+        sum = fma(s, s, sum);
     }
     smem[tid] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -283,7 +300,12 @@ kernel void rmsnorm_fp32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (tid == 0) {
-        sInvRms = rsqrt(smem[0] / float(dim) + eps);
+        if (scale > 0.0f) {
+            float epsScaled = sqrt(eps) * invScale;
+            sInvRms = invScale * rsqrt(smem[0] / float(dim) + epsScaled * epsScaled);
+        } else {
+            sInvRms = rsqrt(0.0f);
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float invRms = sInvRms;

@@ -245,14 +245,33 @@ layout(std430, set = 0, binding = 1) readonly buffer B1 { float w_buf[]; };
 layout(std430, set = 0, binding = 2) writeonly buffer B2 { float y_buf[]; };
 layout(push_constant) uniform Params { int dim; uint epsBits; } pm;
 shared float smem[256];
+shared float sScale;
 shared float sInvRms;
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
+    uint udim = uint(pm.dim);
+    float eps = uintBitsToFloat(pm.epsBits);
+    float maxAbs = 0.0;
+    for (uint i = tid; i < udim; i += 256u) {
+        maxAbs = max(maxAbs, abs(x_buf[i]));
+    }
+    smem[tid] = maxAbs;
+    barrier();
+    for (uint off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) smem[tid] = max(smem[tid], smem[tid + off]);
+        barrier();
+    }
+    if (tid == 0u) {
+        sScale = max(smem[0], sqrt(eps));
+    }
+    barrier();
+    float scale = sScale;
+    float invScale = scale > 0.0 ? (1.0 / scale) : 0.0;
     float sum = 0.0;
-    for (uint i = tid; i < uint(pm.dim); i += 256u) {
-        float v = x_buf[i];
-        sum += v * v;
+    for (uint i = tid; i < udim; i += 256u) {
+        float s = x_buf[i] * invScale;
+        sum += s * s;
     }
     smem[tid] = sum;
     barrier();
@@ -261,11 +280,16 @@ void main() {
         barrier();
     }
     if (tid == 0u) {
-        sInvRms = inversesqrt(smem[0] / float(pm.dim) + uintBitsToFloat(pm.epsBits));
+        if (scale > 0.0) {
+            float epsScaled = sqrt(eps) * invScale;
+            sInvRms = invScale * inversesqrt(smem[0] / float(pm.dim) + epsScaled * epsScaled);
+        } else {
+            sInvRms = inversesqrt(0.0);
+        }
     }
     barrier();
     float invRms = sInvRms;
-    for (uint i = tid; i < uint(pm.dim); i += 256u) {
+    for (uint i = tid; i < udim; i += 256u) {
         y_buf[i] = x_buf[i] * invRms * w_buf[i];
     }
 }
