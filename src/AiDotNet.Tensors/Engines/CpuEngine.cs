@@ -46158,7 +46158,7 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             var resultData = resultLease.Array;
             CpuParallelSettings.ParallelForOrSerial(0, n, (long)n * m,
-                i => numOps.MultiplyScalar(bData.AsSpan(0, m), aData[i], resultData.AsSpan(i * m, m)),
+                i => ScalarOps.Scale(numOps, aData[i], bData.AsSpan(0, m), resultData.AsSpan(i * m, m)),
                 deterministicSafe: true);
         }
 

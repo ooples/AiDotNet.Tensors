@@ -480,6 +480,19 @@ public class ValueMovingOperationTests
                 Assert.Equal(c[i] * d[j], outer[i, j]);
     }
 
+    /// <summary>Octonions do not commute: the first operand has to stay on the left.</summary>
+    [Fact]
+    public void OuterAndKron_KeepTheOrderOfTheFactors()
+    {
+        var first = new Octonion<double>(0, 1, 0, 0, 0, 0, 0, 0);
+        var second = new Octonion<double>(0, 0, 1, 0, 0, 0, 0, 0);
+        Assert.NotEqual(first * second, second * first);
+        var a = new Tensor<Octonion<double>>(new[] { first }, new[] { 1 });
+        var b = new Tensor<Octonion<double>>(new[] { second }, new[] { 1 });
+        Assert.Equal(first * second, Engine.TensorOuter(a, b).ToArray()[0]);
+        Assert.Equal(first * second, Engine.TensorKron(a, b).ToArray()[0]);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

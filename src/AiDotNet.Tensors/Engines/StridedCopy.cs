@@ -179,6 +179,20 @@ internal static class ScalarOps
         return ops.Add(a, b);
     }
 
+    /// <summary>Writes <paramref name="factor"/> times every value, with the factor on the left: for octonions and the like the
+    /// order counts, and <see cref="INumericOperations{T}.MultiplyScalar"/> has the factor on the right.</summary>
+    internal static void Scale<T>(INumericOperations<T> ops, T factor, ReadOnlySpan<T> values, Span<T> destination)
+    {
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+        {
+            ops.MultiplyScalar(values, factor, destination);
+            return;
+        }
+
+        destination.Fill(factor);
+        ops.Multiply(destination, values, destination);
+    }
+
     /// <summary>Whether a product of two numbers is neither infinite nor lost to underflow.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool KeepsRange<T>(INumericOperations<T> ops, T a, T b, T product)

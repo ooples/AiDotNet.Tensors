@@ -1133,7 +1133,7 @@ public partial class CpuEngine
                 bFlat += j * bStrides[k];
             }
             for (int i = 0; i < aRow; i++)
-                ops.MultiplyScalar(bSrc.Slice(bFlat, bRow), aSrc[aFlat + i], dst.Slice(o + i * bRow, bRow));
+                ScalarOps.Scale(ops, aSrc[aFlat + i], bSrc.Slice(bFlat, bRow), dst.Slice(o + i * bRow, bRow));
         }
 
         DifferentiableOps.RecordBinary(
