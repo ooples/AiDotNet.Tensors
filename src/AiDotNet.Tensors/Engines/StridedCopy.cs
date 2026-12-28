@@ -179,6 +179,26 @@ internal static class ScalarOps
         return ops.Add(a, b);
     }
 
+    /// <summary>Whether a product of two numbers is neither infinite nor lost to underflow.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool KeepsRange<T>(INumericOperations<T> ops, T a, T b, T product)
+    {
+        if (typeof(T) == typeof(float))
+        {
+            float size = Math.Abs(Unsafe.As<T, float>(ref product));
+            return size >= 1.17549435E-38f ? size <= float.MaxValue : Unsafe.As<T, float>(ref a) == 0f || Unsafe.As<T, float>(ref b) == 0f;
+        }
+
+        if (typeof(T) == typeof(double))
+        {
+            double size = Math.Abs(Unsafe.As<T, double>(ref product));
+            return size >= 2.2250738585072014E-308 ? size <= double.MaxValue : Unsafe.As<T, double>(ref a) == 0.0 || Unsafe.As<T, double>(ref b) == 0.0;
+        }
+
+        return !ops.IsNaN(product) && !ops.IsInfinity(product)
+            && (!ops.Equals(product, ops.Zero) || ops.Equals(a, ops.Zero) || ops.Equals(b, ops.Zero));
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static T Multiply<T>(INumericOperations<T> ops, T a, T b)
     {

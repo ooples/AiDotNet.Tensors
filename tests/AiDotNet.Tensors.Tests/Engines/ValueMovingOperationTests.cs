@@ -370,6 +370,53 @@ public class ValueMovingOperationTests
         }
     }
 
+    /// <summary>The factors after a value multiply to more, or less, than the number type holds; the gradient does not.</summary>
+    [Fact]
+    public void CumProdGradient_StaysInRangeWhereTheResultDoes()
+    {
+        static T[] Gradient<T>(T[] values, T[] weights)
+        {
+            var x = new Tensor<T>(values, new[] { values.Length });
+            using var tape = new GradientTape<T>();
+            var loss = Engine.ReduceSum(Engine.TensorMultiply(Engine.TensorCumProd(x, 0), new Tensor<T>(weights, new[] { weights.Length })));
+            return tape.ComputeGradients(loss, new[] { x })[x].ToArray();
+        }
+
+        static void Close(double[] expected, double[] actual)
+        {
+            for (int i = 0; i < expected.Length; i++)
+                Assert.True(Math.Abs(actual[i] / expected[i] - 1) < 1e-5, $"{i}: {expected[i]} {actual[i]}");
+        }
+
+        Close(new[] { 1e30, 1e20, 1e-10, 1e-10 },
+            Gradient(new[] { 1e-20f, 1e-10f, 1e20f, 1e20f }, new[] { 1f, 1f, 1f, 1f }).Select(v => (double)v).ToArray());
+        Close(new[] { 1e300, 1e200, 1e-100, 1e-100 },
+            Gradient(new[] { 1e-200, 1e-100, 1e200, 1e200 }, new[] { 1.0, 1.0, 1.0, 1.0 }));
+        // Only the last product counts, so what underflows is the whole of the first gradients.
+        Close(new[] { 1e-30, 1e-20, 1e10, 1e10 },
+            Gradient(new[] { 1e20f, 1e10f, 1e-20f, 1e-20f }, new[] { 0f, 0f, 0f, 1f }).Select(v => (double)v).ToArray());
+    }
+
+    /// <summary>The gradients of one repeated value are added from left to right: here another order overflows.</summary>
+    [Fact]
+    public void PadNdGradient_AddsFromLeftToRight()
+    {
+        var x = new Tensor<float>(new[] { 1f }, new[] { 1 });
+        using var tape = new GradientTape<float>();
+        var padded = Engine.PadNd(x, new[] { 2, 0 }, PadMode.Replicate, 0f);
+        var loss = Engine.ReduceSum(Engine.TensorMultiply(padded, new Tensor<float>(new[] { 3e38f, -3e38f, 3e38f }, new[] { 3 })));
+        Assert.Equal(3e38f, tape.ComputeGradients(loss, new[] { x })[x].ToArray()[0]);
+    }
+
+    [Fact]
+    public void Roll_OfAnEmptyTensorDoesNoWork()
+    {
+        var shape = Enumerable.Repeat(2, 31).ToArray();
+        shape[0] = 0;
+        var rolled = Engine.TensorRoll(new Tensor<float>(shape), Enumerable.Repeat(1, 30).ToArray(), Enumerable.Range(1, 30).ToArray());
+        Assert.Equal(0, rolled.Length);
+    }
+
     [Theory]
     [MemberData(nameof(Shapes))]
     public void ScatterAndTakeAlongDim(int[] shape)

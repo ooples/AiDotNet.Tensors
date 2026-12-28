@@ -521,7 +521,8 @@ public partial class CpuEngine
         if (output.Length == 0) return output;
 
         using var dstLease = output.LeaseArray();
-        var src = ReadOnlyKernelArray.Of(input.ReadFlattened());
+        using var srcLease = input.LeaseReadRealized();
+        var src = ReadOnlyKernelArray.Of(srcLease.Memory);
         var dst = dstLease.Array;
         int rank = input.Rank;
         var srcStride = ComputeRowMajorStrides(input._shape);

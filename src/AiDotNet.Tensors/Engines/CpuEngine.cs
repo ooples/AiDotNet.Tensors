@@ -46150,8 +46150,10 @@ public partial class CpuEngine : ITensorLevelEngine
         var numOps = MathHelper.GetNumericOperations<T>();
         var result = TensorAllocator.Rent<T>(outputShape);
 
-        var aData = ReadOnlyKernelArray.Of(a.ReadFlattened());
-        var bData = ReadOnlyKernelArray.Of(b.ReadFlattened());
+        using var aDataLease = a.LeaseReadRealized();
+        var aData = ReadOnlyKernelArray.Of(aDataLease.Memory);
+        using var bDataLease = b.LeaseReadRealized();
+        var bData = ReadOnlyKernelArray.Of(bDataLease.Memory);
         using (var resultLease = result.LeaseArray())
         {
             var resultData = resultLease.Array;
@@ -53507,8 +53509,9 @@ public partial class CpuEngine : ITensorLevelEngine
             var (first, extents) = PaddedBox(tensor._shape, newShape, padding);
             var srcStrides = ComputeRowMajorStrides(tensor._shape);
             var dstStrides = ComputeRowMajorStrides(newShape);
+            using var sourceLease = tensor.LeaseReadRealized();
             StridedCopy.Copy(
-                ReadOnlyKernelArray.Of(tensor.ReadFlattened()), OffsetOf(first, srcStrides), srcStrides,
+                ReadOnlyKernelArray.Of(sourceLease.Memory), OffsetOf(first, srcStrides), srcStrides,
                 dstLease.Array, OffsetOf(first, dstStrides) + PaddingOffset(padding, dstStrides), dstStrides, extents);
         }
 
@@ -54107,8 +54110,10 @@ public partial class CpuEngine : ITensorLevelEngine
         if (condition.Length < x.Length || y.Length < x.Length)
             throw new IndexOutOfRangeException(
                 $"condition ({condition.Length} values) and y ({y.Length}) must cover the {x.Length} values of x.");
-        var xData = ReadOnlyKernelArray.Of(x.ReadFlattened());
-        var yData = ReadOnlyKernelArray.Of(y.ReadFlattened());
+        using var xDataLease = x.LeaseReadRealized();
+        var xData = ReadOnlyKernelArray.Of(xDataLease.Memory);
+        using var yDataLease = y.LeaseReadRealized();
+        var yData = ReadOnlyKernelArray.Of(yDataLease.Memory);
         using (var resultLease = result.LeaseArray())
         {
             var resultData = resultLease.Array;
@@ -54133,7 +54138,8 @@ public partial class CpuEngine : ITensorLevelEngine
         var result = new Tensor<T>(tensor.Shape.ToArray());
         if (mask.Length < tensor.Length)
             throw new IndexOutOfRangeException($"The mask has {mask.Length} values and the tensor {tensor.Length}.");
-        var tensorData = ReadOnlyKernelArray.Of(tensor.ReadFlattened());
+        using var tensorDataLease = tensor.LeaseReadRealized();
+        var tensorData = ReadOnlyKernelArray.Of(tensorDataLease.Memory);
         using (var resultLease = result.LeaseArray())
         {
             var resultData = resultLease.Array;

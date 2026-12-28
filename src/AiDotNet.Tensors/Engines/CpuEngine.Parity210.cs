@@ -107,7 +107,7 @@ public partial class CpuEngine
             CopyBlocks(axis + 1, from + stay * strides[axis], to, block);
         }
 
-        CopyBlocks(0, 0, 0, shape);
+        if (tensor.Length != 0) CopyBlocks(0, 0, 0, shape);
 
         DifferentiableOps.RecordUnary(
             "TensorRoll", result, tensor,

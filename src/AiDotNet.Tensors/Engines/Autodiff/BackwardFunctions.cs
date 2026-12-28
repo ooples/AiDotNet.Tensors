@@ -5423,9 +5423,10 @@ internal static partial class BackwardFunctions<T>
         var (first, extents) = CpuEngine.PaddedBox(inShape, outShape, padding);
         var inStrides = CpuEngine.ComputeRowMajorStrides(inShape);
         var outStrides = CpuEngine.ComputeRowMajorStrides(outShape);
+        using (var paddedLease = gradOutput.LeaseReadRealized())
         using (var gradLease = inputGrad.LeaseArray())
             StridedCopy.Copy(
-                ReadOnlyKernelArray.Of(gradOutput.ReadFlattened()),
+                ReadOnlyKernelArray.Of(paddedLease.Memory),
                 CpuEngine.OffsetOf(first, outStrides) + CpuEngine.PaddingOffset(padding, outStrides), outStrides,
                 gradLease.Array, CpuEngine.OffsetOf(first, inStrides), inStrides, extents);
         DifferentiableOps.AccumulateGrad(grads, inputs[0], inputGrad, engine);
@@ -5966,7 +5967,8 @@ internal static partial class BackwardFunctions<T>
 
         var gradTensor = TensorPool<T>.RentZeroed(shape);
         var gradSource = TensorPool<T>.RentZeroed(sourceShape);
-        var grad = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
+        using var gradLease = gradOutput.LeaseReadRealized();
+        var grad = ReadOnlyKernelArray.Of(gradLease.Memory);
         using var tensorLease = gradTensor.LeaseArray();
         using var sourceLease = gradSource.LeaseArray();
         Array.Copy(grad, 0, tensorLease.Array, 0, gradOutput.Length);
@@ -5982,7 +5984,8 @@ internal static partial class BackwardFunctions<T>
     {
         var gradTensor = TensorPool<T>.RentZeroed(shape);
         var gradSource = TensorPool<T>.RentZeroed(sourceShape);
-        var grad = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
+        using var gradLease = gradOutput.LeaseReadRealized();
+        var grad = ReadOnlyKernelArray.Of(gradLease.Memory);
         using var tensorLease = gradTensor.LeaseArray();
         using var sourceLease = gradSource.LeaseArray();
         T[] toTensor = tensorLease.Array, toSource = sourceLease.Array;
@@ -6194,7 +6197,8 @@ internal static partial class BackwardFunctions<T>
             return;
         int totalCols = output._shape[1];
         int rowOffset = 0, colOffset = 0;
-        var gradData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
+        using var gradDataLease = gradOutput.LeaseReadRealized();
+        var gradData = ReadOnlyKernelArray.Of(gradDataLease.Memory);
         foreach (var m in inputs)
         {
             int r = m._shape[0], c = m._shape[1];
@@ -6790,10 +6794,14 @@ internal static partial class BackwardFunctions<T>
         var toTensor = tensorGradLease.Span;
         var toMin = minGradLease.Span;
         var toMax = maxGradLease.Span;
-        var values = tensor.ReadFlattened().Span;
-        var minValues = min is null ? default : min.ReadFlattened().Span;
-        var maxValues = max is null ? default : max.ReadFlattened().Span;
-        var grad = gradOutput.ReadFlattened().Span;
+        using var valuesLease = tensor.LeaseReadRealized();
+        using var minLease = (min ?? tensor).LeaseReadRealized();
+        using var maxLease = (max ?? tensor).LeaseReadRealized();
+        using var gradLease = gradOutput.LeaseReadRealized();
+        var values = valuesLease.Memory.Span;
+        var minValues = min is null ? default : minLease.Memory.Span;
+        var maxValues = max is null ? default : maxLease.Memory.Span;
+        var grad = gradLease.Memory.Span;
         for (int i = 0; i < values.Length; i++)
         {
             T v = values[i];
@@ -9983,8 +9991,7 @@ internal static partial class BackwardFunctions<T>
     ///   dy_i/dx_k = y_i / x_k   (for k ≤ i)  — valid only when x_k ≠ 0.
     /// So dL/dx_k = Σ_{i≥k} dL/dy_i · (y_i / x_k).
     /// This v1 implementation routes through a per-axis loop on CPU; it's
-    /// correct but not fast. Zero inputs produce NaN — a caveat matching
-    /// PyTorch's cumprod-backward semantics.
+    /// correct but not fast.
     /// </summary>
     internal static void CumProdBackward(
         Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
@@ -10022,17 +10029,37 @@ internal static partial class BackwardFunctions<T>
         for (int outer = 0; outer < outerSize; outer++)
         {
             int first = outer * axisLen * innerSize;
+            bool inRange = true;
             for (int k = axisLen - 1; k >= 0; k--)
             {
                 int row = first + k * innerSize;
                 if (k == axisLen - 1) dY.Slice(row, innerSize).CopyTo(dX.Slice(row, innerSize));
                 else
                     for (int at = row; at < row + innerSize; at++)
-                        dX[at] = ScalarOps.Add(ops, dY[at], ScalarOps.Multiply(ops, src[at + innerSize], dX[at + innerSize]));
+                    {
+                        T next = dX[at + innerSize], product = ScalarOps.Multiply(ops, src[at + innerSize], next);
+                        inRange &= ScalarOps.KeepsRange(ops, src[at + innerSize], next, product);
+                        dX[at] = ScalarOps.Add(ops, dY[at], product);
+                    }
             }
 
             for (int at = first + innerSize; at < first + axisLen * innerSize; at++)
                 dX[at] = ScalarOps.Multiply(ops, y[at - innerSize], dX[at]);
+
+            // S_k can leave the number range where the gradient itself does not. Then every term is formed on its own: the
+            // product of the other factors, which starts from the prefix and so stays as large as the forward's.
+            if (inRange) continue;
+            for (int at = first; at < first + axisLen * innerSize; at++)
+            {
+                T others = at - first < innerSize ? ops.One : y[at - innerSize], sum = ScalarOps.Multiply(ops, dY[at], others);
+                for (int later = at + innerSize; later < first + axisLen * innerSize; later += innerSize)
+                {
+                    others = ScalarOps.Multiply(ops, others, src[later]);
+                    sum = ScalarOps.Add(ops, sum, ScalarOps.Multiply(ops, dY[later], others));
+                }
+
+                dX[at] = sum;
+            }
         }
 
         if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, grad, engine);
@@ -12076,7 +12103,8 @@ internal static partial class BackwardFunctions<T>
             int corner = 0;
             for (int i = 0; i < rank; i++) corner += before[i] * paddedStrides[i];
             using var target = gradInput.LeaseArray();
-            StridedCopy.Copy(ReadOnlyKernelArray.Of(gradOutput.ReadFlattened()), corner, paddedStrides,
+            using var paddedLease = gradOutput.LeaseReadRealized();
+            StridedCopy.Copy(ReadOnlyKernelArray.Of(paddedLease.Memory), corner, paddedStrides,
                 target.Array, 0, CpuEngine.ComputeRowMajorStrides(input._shape), input._shape);
         }
         else if (gradInput.Length > 0)
@@ -12093,8 +12121,8 @@ internal static partial class BackwardFunctions<T>
                 var from = gout.Slice(row * width, width);
                 var to = gin.Slice(CpuEngine.PadRowOffset(map, gradOutputShape, row), inner);
                 var middle = from.Slice(left, inner);
-                for (int i = 0; i < to.Length; i++) to[i] = ScalarOps.Add(numOps, to[i], middle[i]);
                 for (int i = 0; i < left; i++) to[lastAxis[i]] = ScalarOps.Add(numOps, to[lastAxis[i]], from[i]);
+                for (int i = 0; i < to.Length; i++) to[i] = ScalarOps.Add(numOps, to[i], middle[i]);
                 for (int i = left + inner; i < width; i++) to[lastAxis[i]] = ScalarOps.Add(numOps, to[lastAxis[i]], from[i]);
             }
         }
