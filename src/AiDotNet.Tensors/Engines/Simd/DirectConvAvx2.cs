@@ -177,10 +177,26 @@ internal static partial class DirectConvAvx2
     // Largest output plane SingleImageLargePlaneForward takes: the largest measured (160x160).
     private const int MaxSingleImagePlanePositions = 160 * 160;
 
+    // For stride-two 3x3 encoders that double feature width, keep the same
+    // accumulation order for one image as for a batch. A full 32-channel
+    // tile on the input side and a 16x16 or larger output amortize packing
+    // on these channels. Equal-width and small-plane kernels keep their
+    // existing routes. An explicitly tuned route takes precedence in TryChoose.
+    private static bool SingleImageChannelExpansion(in DirectConvShape shape)
+        => shape.Pass == DirectConvPass.Forward && shape.Batch == 1
+           && shape.KernelHeight == 3 && shape.KernelWidth == 3
+           && shape.StrideH == 2 && shape.StrideW == 2
+           && shape.PadH == 1 && shape.PadW == 1
+           && shape.DilationH == 1 && shape.DilationW == 1
+           && shape.InChannels is >= 32 and <= 128
+           && shape.InChannels % (Block * OutputBlocksPerTile) == 0
+           && shape.OutChannels == 2 * shape.InChannels
+           && shape.Height is >= 32 and <= 128 && shape.Width is >= 32 and <= 128;
+
     public static bool DefaultChoosesDirect(in DirectConvShape shape)
     {
         if (shape.KernelHeight * shape.KernelWidth == 1) return false;
-        bool singleImage = SingleImageLargePlaneForward(shape);
+        bool singleImage = SingleImageLargePlaneForward(shape) || SingleImageChannelExpansion(shape);
         if (shape.Batch < 2 && !singleImage) return false;
         // A partial input-channel block (an image stem) wastes most of the forward tile; measured slower on 32x32
         // (3 channels: 0.30 ms existing, 0.41 direct), so it is left to tuning.
