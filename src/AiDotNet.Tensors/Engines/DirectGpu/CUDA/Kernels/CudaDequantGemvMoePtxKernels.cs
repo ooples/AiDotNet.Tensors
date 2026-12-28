@@ -748,10 +748,15 @@ RMS_FINAL:
     div.rn.f64 %fd4, %fd4, %fd5;
     cvt.f64.f32 %fd6, %f1;
     add.f64 %fd4, %fd4, %fd6;
+    mov.f64 %fd7, 0d0000000000000000;
+    setp.gt.f64 %p4, %fd4, %fd7;
+    mov.f32 %f4, 0f00000000;
+    @!%p4 bra RMS_STORE_INV;
     sqrt.rn.f64 %fd4, %fd4;
     mov.f64 %fd7, 0d3FF0000000000000;
     div.rn.f64 %fd4, %fd7, %fd4;
     cvt.rn.f32.f64 %f4, %fd4;
+RMS_STORE_INV:
     st.shared.f32 [s_invRms], %f4;
 RMS_SYNC2:
     bar.sync 0;

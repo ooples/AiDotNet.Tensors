@@ -297,6 +297,12 @@ public class DequantGemvMoeKernelsTests
             DequantGemvMoeCpuReference.RmsNormVectorFp32(new float[4], new float[4], new float[4], epsilon: -1e-6f));
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             DequantGemvMoeCpuReference.RmsNormVectorFp32(new float[4], new float[4], new float[4], epsilon: float.NaN));
+
+        // Zero-input with epsilon=0 produces deterministic zeros (matching all GPU backends) rather than NaN.
+        var zeroOut = new float[] { 1f, 1f, 1f, 1f };
+        DequantGemvMoeCpuReference.RmsNormVectorFp32(new float[4], new float[] { 1f, 1f, 1f, 1f }, zeroOut, epsilon: 0f);
+        for (int i = 0; i < 4; i++)
+            Assert.Equal(0f, zeroOut[i]);
     }
 
     [SkippableFact]
@@ -345,5 +351,16 @@ public class DequantGemvMoeKernelsTests
         var rmsGpu = backend.DownloadBuffer(rmsBuf);
         for (int i = 0; i < 4; i++)
             Assert.Equal(rmsCpu[i], rmsGpu[i], 4);
+
+        // RMSNorm all-zero input with epsilon=0 must match CPU reference (deterministic zeros, not NaN)
+        var zeroX = new float[4];
+        var zeroCpu = new float[4];
+        DequantGemvMoeCpuReference.RmsNormVectorFp32(zeroX, w, zeroCpu, 0f);
+        using var zeroXBuf = backend.AllocateBuffer(zeroX);
+        using var zeroRmsBuf = backend.AllocateBuffer(4);
+        backend.RmsNormVectorFp32(zeroXBuf, wBuf, zeroRmsBuf, 4, 0f);
+        var zeroGpu = backend.DownloadBuffer(zeroRmsBuf);
+        for (int i = 0; i < 4; i++)
+            Assert.Equal(zeroCpu[i], zeroGpu[i]);
     }
 }

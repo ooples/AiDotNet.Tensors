@@ -282,7 +282,8 @@ extern "C" __global__ void rmsnorm_fp32(
         __syncthreads();
     }
     if (tid == 0) {
-        sInvRms = (float)(1.0 / sqrt(smem[0] / (double)dim + (double)eps));
+        double denom = smem[0] / (double)dim + (double)eps;
+        sInvRms = denom > 0.0 ? (float)(1.0 / sqrt(denom)) : 0.0f;
     }
     __syncthreads();
     float invRms = sInvRms;
