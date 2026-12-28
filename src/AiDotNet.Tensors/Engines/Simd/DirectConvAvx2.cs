@@ -178,10 +178,10 @@ internal static partial class DirectConvAvx2
     private const int MaxSingleImagePlanePositions = 160 * 160;
 
     // For stride-two 3x3 encoders that double feature width, keep the same
-    // accumulation order for one image as for a batch. A full 32-channel
-    // tile on the input side and a 16x16 or larger output amortize packing
-    // on these channels. Equal-width and small-plane kernels keep their
-    // existing routes. An explicitly tuned route takes precedence in TryChoose.
+    // accumulation order for one image as for a batch. Full 32-channel
+    // tiles amortize packing for a 16x16 or larger output. At 8x8 only
+    // 64 and 128 input channels won on both one and two workers.
+    // An explicitly tuned route takes precedence in TryChoose.
     private static bool SingleImageChannelExpansion(in DirectConvShape shape)
         => shape.Pass == DirectConvPass.Forward && shape.Batch == 1
            && shape.KernelHeight == 3 && shape.KernelWidth == 3
@@ -191,7 +191,8 @@ internal static partial class DirectConvAvx2
            && shape.InChannels is >= 32 and <= 128
            && shape.InChannels % (Block * OutputBlocksPerTile) == 0
            && shape.OutChannels == 2 * shape.InChannels
-           && shape.Height is >= 32 and <= 128 && shape.Width is >= 32 and <= 128;
+           && ((shape.Height is >= 32 and <= 128 && shape.Width is >= 32 and <= 128)
+               || (shape.InChannels is 64 or 128 && shape.Height == 16 && shape.Width == 16));
 
     public static bool DefaultChoosesDirect(in DirectConvShape shape)
     {
@@ -801,8 +802,19 @@ internal static partial class DirectConvAvx2
                     // the 8 output lanes of (tap, il) -- the destination vector.
                     float* rows = src + ((long)ob * Block * inChannels + (long)ib * Block) * taps;
                     float* d0 = d;
-                    for (int c0 = 0; c0 < Block * taps; c0 += Block)
-                        TransposeScatter(rows + c0, laneStride, d0, c0, taps, vecStride);
+                    // Expose the constant to the inlined PackedSlot calculation for
+                    // 3x3 filters. This removes a divide per packed vector without
+                    // changing the layout, input order or arithmetic of convolution.
+                    if (taps == 9)
+                    {
+                        for (int c0 = 0; c0 < Block * 9; c0 += Block)
+                            TransposeScatter(rows + c0, laneStride, d0, c0, 9, vecStride);
+                    }
+                    else
+                    {
+                        for (int c0 = 0; c0 < Block * taps; c0 += Block)
+                            TransposeScatter(rows + c0, laneStride, d0, c0, taps, vecStride);
+                    }
                     return;
                 }
                 if (transposeAndFlip && (ib + 1) * Block <= packedIn && taps <= MaxTransposePackTaps)

@@ -29,6 +29,30 @@ public sealed class DirectConvEncoderTests
         Assert.False(DirectConvAvx2.DefaultChoosesDirect(Expansion(256, 32, 32)));
         Assert.False(DirectConvAvx2.DefaultChoosesDirect(Expansion(64, 31, 32)));
         Assert.False(DirectConvAvx2.DefaultChoosesDirect(Expansion(64, 128, 129)));
+        Assert.False(DirectConvAvx2.DefaultChoosesDirect(Expansion(32, 16, 16)));
+        Assert.False(DirectConvAvx2.DefaultChoosesDirect(Expansion(96, 16, 16)));
+        Assert.False(DirectConvAvx2.DefaultChoosesDirect(Expansion(64, 15, 16)));
+        Assert.False(DirectConvAvx2.DefaultChoosesDirect(Expansion(64, 16, 17)));
+    }
+
+    [Fact]
+    public void AnExplicitChoiceCanSelectTheDirectRouteForAnIntermediateWidth()
+    {
+        var shape = Expansion(96, 16, 16);
+        Assert.False(DirectConvAvx2.DefaultChoosesDirect(shape));
+        bool hadPrevious = DirectConvTuning.TryGet(shape, out var previous);
+        try
+        {
+            DirectConvTuning.Activate(shape, new DirectConvConfiguration(DirectConvRoute.Direct, 0));
+            if (DirectConvAvx2.IsEligible(shape))
+                Assert.True(DirectConvAvx2.TryChoose(shape, out _));
+            CheckConvolution(96, 16, 16);
+        }
+        finally
+        {
+            if (hadPrevious) DirectConvTuning.Activate(shape, previous);
+            else DirectConvTuning.Deactivate(shape);
+        }
     }
 
     [Theory]
@@ -36,11 +60,18 @@ public sealed class DirectConvEncoderTests
     [InlineData(64, 48, 33)]
     [InlineData(96, 64, 32)]
     [InlineData(128, 32, 32)]
+    [InlineData(64, 16, 16)]
+    [InlineData(128, 16, 16)]
     public void EncoderConvolutionAgreesWithTheSameImageInsideABatch(int channels, int height, int width)
+    {
+        Assert.True(DirectConvAvx2.DefaultChoosesDirect(Expansion(channels, height, width)));
+        CheckConvolution(channels, height, width);
+    }
+
+    private static void CheckConvolution(int channels, int height, int width)
     {
         var shape = Expansion(channels, height, width);
         var mixed = shape with { Batch = 2 };
-        Assert.True(DirectConvAvx2.DefaultChoosesDirect(shape));
         Assert.True(DirectConvAvx2.DefaultChoosesDirect(mixed));
 
         int n = channels * height * width;
@@ -57,7 +88,12 @@ public sealed class DirectConvEncoderTests
         using var both = cpu.Conv2D(images, kernel, stride: 2, padding: 1);
         Assert.Equal(2 * one.Length, both.Length);
         if (DirectConvAvx2.TryChoose(shape, out _) && DirectConvAvx2.TryChoose(mixed, out _))
+        {
             Assert.Equal(one.ToArray(), both.ToArray().AsSpan(one.Length).ToArray());
+            using var first = new Tensor<float>(rows.AsSpan(0, n).ToArray(), new[] { 1, channels, height, width });
+            using var leading = cpu.Conv2D(first, kernel, stride: 2, padding: 1);
+            Assert.Equal(leading.ToArray(), both.ToArray().AsSpan(0, one.Length).ToArray());
+        }
 
         // Validate independently against the scalar convolution at both edges
         // and an interior position, including partial tiles and zero padding.
