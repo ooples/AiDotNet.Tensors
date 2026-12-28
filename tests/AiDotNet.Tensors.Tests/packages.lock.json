@@ -4,9 +4,9 @@
     ".NETFramework,Version=v4.6.2": {
       "AiDotNet.Native.OneDNN": {
         "type": "Direct",
-        "requested": "[0.156.0, )",
-        "resolved": "0.156.0",
-        "contentHash": "posckcukcrO9WJcpUD3L1iVuUTqxyTceZCGr99TPBcs/a3Veh14vhFKuy/bwnitZ18XltA0X4gKMLz3JXxLqEw=="
+        "requested": "[0.157.1, )",
+        "resolved": "0.157.1",
+        "contentHash": "JFo8MzcdwJPU02wdIKrROruSuLfqN0vFtxMCh5vZRv4CwXKgK6MuIA8vvjysR/urdwImpRry/TxByuGe9Uab9Q=="
       },
       "coverlet.collector": {
         "type": "Direct",
@@ -321,9 +321,9 @@
     ".NETFramework,Version=v4.7.1": {
       "AiDotNet.Native.OneDNN": {
         "type": "Direct",
-        "requested": "[0.156.0, )",
-        "resolved": "0.156.0",
-        "contentHash": "posckcukcrO9WJcpUD3L1iVuUTqxyTceZCGr99TPBcs/a3Veh14vhFKuy/bwnitZ18XltA0X4gKMLz3JXxLqEw=="
+        "requested": "[0.157.1, )",
+        "resolved": "0.157.1",
+        "contentHash": "JFo8MzcdwJPU02wdIKrROruSuLfqN0vFtxMCh5vZRv4CwXKgK6MuIA8vvjysR/urdwImpRry/TxByuGe9Uab9Q=="
       },
       "coverlet.collector": {
         "type": "Direct",
@@ -632,9 +632,9 @@
     "net10.0": {
       "AiDotNet.Native.OneDNN": {
         "type": "Direct",
-        "requested": "[0.156.0, )",
-        "resolved": "0.156.0",
-        "contentHash": "posckcukcrO9WJcpUD3L1iVuUTqxyTceZCGr99TPBcs/a3Veh14vhFKuy/bwnitZ18XltA0X4gKMLz3JXxLqEw=="
+        "requested": "[0.157.1, )",
+        "resolved": "0.157.1",
+        "contentHash": "JFo8MzcdwJPU02wdIKrROruSuLfqN0vFtxMCh5vZRv4CwXKgK6MuIA8vvjysR/urdwImpRry/TxByuGe9Uab9Q=="
       },
       "coverlet.collector": {
         "type": "Direct",
