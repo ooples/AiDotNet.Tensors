@@ -10046,23 +10046,182 @@ internal static partial class BackwardFunctions<T>
             for (int at = first + innerSize; at < first + axisLen * innerSize; at++)
                 dX[at] = ScalarOps.Multiply(ops, y[at - innerSize], dX[at]);
 
-            // S_k can leave the number range where the gradient itself does not. Then every term is formed on its own: the
-            // product of the other factors, which starts from the prefix and so stays as large as the forward's.
+            // S_k can leave the number range where the gradient itself does not. Then every term is formed on its own
+            // with range-scaled products so intermediate factors that cancel out never overflow or underflow.
             if (inRange) continue;
-            for (int at = first; at < first + axisLen * innerSize; at++)
+            if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
             {
-                T others = at - first < innerSize ? ops.One : y[at - innerSize], sum = ScalarOps.Multiply(ops, dY[at], others);
-                for (int later = at + innerSize; later < first + axisLen * innerSize; later += innerSize)
+                CumProdBackwardScaledFallback(src, dY, dX, first, axisLen, innerSize);
+            }
+            else
+            {
+                for (int at = first; at < first + axisLen * innerSize; at++)
                 {
-                    others = ScalarOps.Multiply(ops, others, src[later]);
-                    sum = ScalarOps.Add(ops, sum, ScalarOps.Multiply(ops, dY[later], others));
-                }
+                    T others = at - first < innerSize ? ops.One : y[at - innerSize], sum = ScalarOps.Multiply(ops, dY[at], others);
+                    for (int later = at + innerSize; later < first + axisLen * innerSize; later += innerSize)
+                    {
+                        others = ScalarOps.Multiply(ops, others, src[later]);
+                        sum = ScalarOps.Add(ops, sum, ScalarOps.Multiply(ops, dY[later], others));
+                    }
 
-                dX[at] = sum;
+                    dX[at] = sum;
+                }
             }
         }
 
         if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, grad, engine);
+    }
+
+    private static void CumProdBackwardScaledFallback(
+        ReadOnlySpan<T> src, ReadOnlySpan<T> dY, Span<T> dX,
+        int first, int axisLen, int innerSize)
+    {
+        bool isFloat = typeof(T) == typeof(float);
+        for (int inner = 0; inner < innerSize; inner++)
+        {
+            for (int k = 0; k < axisLen; k++)
+            {
+                double mant = 1.0;
+                int exp = 0;
+                bool hasZero = false;
+                bool hasInf = false;
+                bool hasNaN = false;
+
+                // Multiply prefix factors 0 .. k-1 without relying on potentially overflowed/underflowed y.
+                for (int m = 0; m < k; m++)
+                {
+                    double v = ReadAsDouble(src[first + m * innerSize + inner], isFloat);
+                    MultiplyScaledFactor(v, ref mant, ref exp, ref hasZero, ref hasInf, ref hasNaN);
+                }
+
+                double sum = 0.0;
+                for (int j = k; j < axisLen; j++)
+                {
+                    if (j > k)
+                    {
+                        double v = ReadAsDouble(src[first + j * innerSize + inner], isFloat);
+                        MultiplyScaledFactor(v, ref mant, ref exp, ref hasZero, ref hasInf, ref hasNaN);
+                    }
+
+                    double dy = ReadAsDouble(dY[first + j * innerSize + inner], isFloat);
+                    sum += EvaluateScaledTerm(dy, mant, exp, hasZero, hasInf, hasNaN);
+                }
+
+                int at = first + k * innerSize + inner;
+                dX[at] = WriteFromDouble(sum, isFloat);
+            }
+        }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static double ReadAsDouble(T value, bool isFloat)
+    {
+        if (isFloat) return System.Runtime.CompilerServices.Unsafe.As<T, float>(ref value);
+        return System.Runtime.CompilerServices.Unsafe.As<T, double>(ref value);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static T WriteFromDouble(double value, bool isFloat)
+    {
+        if (isFloat)
+        {
+            float f = (float)value;
+            return System.Runtime.CompilerServices.Unsafe.As<float, T>(ref f);
+        }
+
+        return System.Runtime.CompilerServices.Unsafe.As<double, T>(ref value);
+    }
+
+    private static void MultiplyScaledFactor(
+        double value, ref double mant, ref int exp,
+        ref bool hasZero, ref bool hasInf, ref bool hasNaN)
+    {
+        if (double.IsNaN(value))
+        {
+            hasNaN = true;
+            return;
+        }
+
+        if (double.IsInfinity(value))
+        {
+            hasInf = true;
+            if (value < 0.0) mant = -mant;
+            return;
+        }
+
+        if (value == 0.0)
+        {
+            hasZero = true;
+            return;
+        }
+
+        SplitMantissaExp(value, out double fm, out int fe);
+        mant *= fm;
+        exp += fe;
+        if (Math.Abs(mant) < 0.5)
+        {
+            mant *= 2.0;
+            exp -= 1;
+        }
+    }
+
+    private static double EvaluateScaledTerm(
+        double dy, double mant, int exp,
+        bool hasZero, bool hasInf, bool hasNaN)
+    {
+        if (double.IsNaN(dy) || hasNaN || (hasZero && hasInf))
+            return double.NaN;
+        if (hasInf)
+            return dy * (mant >= 0.0 ? double.PositiveInfinity : double.NegativeInfinity);
+        if (hasZero)
+            return dy * 0.0;
+        if (dy == 0.0)
+            return 0.0;
+        if (double.IsInfinity(dy))
+            return (mant >= 0.0 ? dy : -dy);
+
+        SplitMantissaExp(dy, out double dm, out int de);
+        return ScaleByPowerOfTwo(mant * dm, exp + de);
+    }
+
+    private static void SplitMantissaExp(double value, out double mantissa, out int exponent)
+    {
+        long bits = BitConverter.DoubleToInt64Bits(value);
+        int rawExp = (int)((bits >> 52) & 0x7FFL);
+        if (rawExp == 0)
+        {
+            value *= 18014398509481984.0; // 2^54 normalizes any nonzero FP64 subnormal
+            bits = BitConverter.DoubleToInt64Bits(value);
+            rawExp = (int)((bits >> 52) & 0x7FFL) - 54;
+        }
+
+        exponent = rawExp - 1022;
+        long mantBits = (bits & unchecked((long)0x800FFFFFFFFFFFFFL)) | (1022L << 52);
+        mantissa = BitConverter.Int64BitsToDouble(mantBits);
+    }
+
+    private static double ScaleByPowerOfTwo(double value, int exponent)
+    {
+        if (value == 0.0 || double.IsNaN(value) || double.IsInfinity(value))
+            return value;
+
+        while (exponent > 1022)
+        {
+            value *= BitConverter.Int64BitsToDouble(2045L << 52); // 2^1022
+            exponent -= 1022;
+            if (double.IsInfinity(value)) return value;
+        }
+
+        while (exponent < -1022)
+        {
+            value *= BitConverter.Int64BitsToDouble(1L << 52); // 2^-1022
+            exponent += 1022;
+            if (value == 0.0) return value;
+        }
+
+        if (exponent == 0) return value;
+        double scale = BitConverter.Int64BitsToDouble((long)(exponent + 1023) << 52);
+        return value * scale;
     }
 
     /// <summary>

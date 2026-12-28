@@ -537,4 +537,42 @@ public class ValueMovingOperationTests
         for (int i = 0; i < 2; i++) for (int j = 0; j < 3; j++) Assert.Equal(weights[i, j], grads[a][i, j]);
         for (int i = 0; i < 3; i++) for (int j = 0; j < 2; j++) Assert.Equal(weights[2 + i, 3 + j], grads[b][i, j]);
     }
+
+    [Fact]
+    public void CumProdBackward_FallbackPreservesProductRangeAcrossUnderflowAndOverflow()
+    {
+        // Reverse suffix overflows (1e25 * 1e25 > float.MaxValue) and unscaled forward product of remaining
+        // factors underflows (1e-25 * 1e-25 < float.Epsilon), yet true dX[0] = 1e-25 * 1e-25 * 1e25 * 1e25 = 1f.
+        var xf = new Tensor<float>(new[] { 1e10f, 1e-25f, 1e-25f, 1e25f, 1e25f }, new[] { 5 });
+        var wf = new Tensor<float>(new[] { 0f, 0f, 0f, 0f, 1f }, new[] { 5 });
+        using (var tape = new GradientTape<float>())
+        {
+            var loss = Engine.ReduceSum(Engine.TensorMultiply(Engine.TensorCumProd(xf, 0), wf));
+            var grad = tape.ComputeGradients(loss, new[] { xf })[xf];
+            Assert.InRange(grad[0], 0.99f, 1.01f);
+        }
+
+        // Same cancelling-scale test in double where 1e-200 * 1e-200 underflows FP64 and 1e200 * 1e200 overflows FP64.
+        var xd = new Tensor<double>(new[] { 1e100, 1e-200, 1e-200, 1e200, 1e200 }, new[] { 5 });
+        var wd = new Tensor<double>(new[] { 0.0, 0.0, 0.0, 0.0, 1.0 }, new[] { 5 });
+        using (var tape = new GradientTape<double>())
+        {
+            var loss = Engine.ReduceSum(Engine.TensorMultiply(Engine.TensorCumProd(xd, 0), wd));
+            var grad = tape.ComputeGradients(loss, new[] { xd })[xd];
+            Assert.InRange(grad[0], 0.999999, 1.000001);
+        }
+
+        // Zero input combined with cancelling extreme scales: dX[1] = 1e25 * 1e-25 * 1e-25 * 1e25 = 1f, others 0f.
+        var xz = new Tensor<float>(new[] { 1e25f, 0f, 1e-25f, 1e-25f, 1e25f }, new[] { 5 });
+        using (var tape = new GradientTape<float>())
+        {
+            var loss = Engine.ReduceSum(Engine.TensorMultiply(Engine.TensorCumProd(xz, 0), wf));
+            var grad = tape.ComputeGradients(loss, new[] { xz })[xz];
+            Assert.Equal(0f, grad[0]);
+            Assert.InRange(grad[1], 0.99f, 1.01f);
+            Assert.Equal(0f, grad[2]);
+            Assert.Equal(0f, grad[3]);
+            Assert.Equal(0f, grad[4]);
+        }
+    }
 }
