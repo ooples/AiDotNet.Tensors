@@ -4170,16 +4170,19 @@ internal static partial class BackwardFunctions<T>
     private static bool[]? FindOverwrittenWrites(ReadOnlySpan<int> index, int length, int outer, int count, int inner)
     {
         bool[]? overwritten = null;
-        var seen = new HashSet<int>();
+        int highest = -1;
+        foreach (int position in index) highest = Math.Max(highest, position);
+        // The fibre (from 1) that last wrote each position.
+        var seen = new int[highest + 1];
         for (int fibre = 0; fibre < outer * inner; fibre++)
         {
             int o = fibre / inner, i = fibre % inner;
-            seen.Clear();
             for (int j = count - 1; j >= 0; j--)
             {
                 int flat = (o * count + j) * inner + i;
-                if (!seen.Add(index[flat]))
+                if (seen[index[flat]] == fibre + 1)
                     (overwritten ??= new bool[length])[flat] = true;
+                seen[index[flat]] = fibre + 1;
             }
         }
         return overwritten;
@@ -8818,7 +8821,7 @@ internal static partial class BackwardFunctions<T>
             var scSrc = scSrcLease.Span;
             using var scDstLease = gradInput.LeaseWritable();
             var scDst = scDstLease.Span;
-            for (int i = 0; i < scSrc.Length; i++) scDst[i] = scSrc[i];
+            scSrc.CopyTo(scDst);
         }
         using var gradInputDataLease = gradInput.LeaseArray();
         var gradInputData = gradInputDataLease.Array;
@@ -8829,17 +8832,9 @@ internal static partial class BackwardFunctions<T>
         int outerSize = 1;
         for (int i = 0; i < axis; i++) outerSize *= inputShape[i];
 
-        var numOps = MathHelper.GetNumericOperations<T>();
         for (int outer = 0; outer < outerSize; outer++)
-        {
-            for (int idx = 0; idx < indices.Length; idx++)
-            {
-                int dstIdx = indices[idx];
-                int dstBase = outer * axisSize * innerSize + dstIdx * innerSize;
-                for (int inner = 0; inner < innerSize; inner++)
-                    gradInputData[dstBase + inner] = numOps.Zero;
-            }
-        }
+            foreach (int written in indices)
+                Array.Clear(gradInputData, (outer * axisSize + written) * innerSize, innerSize);
         if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
 
         // dL/dvalues = gather from gradOutput at indices
@@ -8853,11 +8848,9 @@ internal static partial class BackwardFunctions<T>
             int k = indices.Length, rowsBefore = 1, rowsAfter = 1;
             for (int d = 0; d < axis; d++) rowsBefore *= gradValues._shape[d];
             for (int d = axis + 1; d < gradValues.Rank; d++) rowsAfter *= gradValues._shape[d];
-            var zero = MathHelper.GetNumericOperations<T>().Zero;
             for (int outer = 0; outer < rowsBefore; outer++)
                 foreach (int j in overwritten)
-                    for (int inner = 0; inner < rowsAfter; inner++)
-                        gv[(outer * k + j) * rowsAfter + inner] = zero;
+                    gv.Slice((outer * k + j) * rowsAfter, rowsAfter).Clear();
         }
         if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradValues, engine);
     }
@@ -9960,15 +9953,14 @@ internal static partial class BackwardFunctions<T>
         int outerStrideDst = axisLen * innerSize;
         for (int outer = 0; outer < outerSize; outer++)
             for (int i = 0; i < axisLen; i++)
-                for (int inner = 0; inner < innerSize; inner++)
+            {
+                var sum = dst.Slice(outer * outerStrideDst + i * innerSize, innerSize);
+                for (int r = 0; r < repeats; r++)
                 {
-                    T sum = ops.Zero;
-                    int dstPos = outer * outerStrideDst + i * innerSize + inner;
-                    int srcBase = outer * outerStrideSrc + i * repeats * innerSize + inner;
-                    for (int r = 0; r < repeats; r++)
-                        sum = ops.Add(sum, src[srcBase + r * innerSize]);
-                    dst[dstPos] = sum;
+                    var copy = src.Slice(outer * outerStrideSrc + (i * repeats + r) * innerSize, innerSize);
+                    for (int inner = 0; inner < sum.Length; inner++) sum[inner] = ScalarOps.Add(ops, sum[inner], copy[inner]);
                 }
+            }
 
         DifferentiableOps.AccumulateGrad(grads, input, grad, engine);
     }
@@ -10025,19 +10017,23 @@ internal static partial class BackwardFunctions<T>
         int outerSize = 1; for (int k = 0; k < axis; k++) outerSize *= input._shape[k];
         int innerSize = 1; for (int k = axis + 1; k < rank; k++) innerSize *= input._shape[k];
 
+        // dx_k = (x_0 ... x_{k-1}) * S_k with S_k = dy_k + x_{k+1} * S_{k+1}: one pass, and no division, so a zero in the
+        // input gets its gradient too.
         for (int outer = 0; outer < outerSize; outer++)
-            for (int inner = 0; inner < innerSize; inner++)
-                for (int k = 0; k < axisLen; k++)
-                {
-                    int xPos = outer * axisLen * innerSize + k * innerSize + inner;
-                    T acc = ops.Zero;
-                    for (int i = k; i < axisLen; i++)
-                    {
-                        int yPos = outer * axisLen * innerSize + i * innerSize + inner;
-                        acc = ops.Add(acc, ops.Multiply(dY[yPos], ops.Divide(y[yPos], src[xPos])));
-                    }
-                    dX[xPos] = acc;
-                }
+        {
+            int first = outer * axisLen * innerSize;
+            for (int k = axisLen - 1; k >= 0; k--)
+            {
+                int row = first + k * innerSize;
+                if (k == axisLen - 1) dY.Slice(row, innerSize).CopyTo(dX.Slice(row, innerSize));
+                else
+                    for (int at = row; at < row + innerSize; at++)
+                        dX[at] = ScalarOps.Add(ops, dY[at], ScalarOps.Multiply(ops, src[at + innerSize], dX[at + innerSize]));
+            }
+
+            for (int at = first + innerSize; at < first + axisLen * innerSize; at++)
+                dX[at] = ScalarOps.Multiply(ops, y[at - innerSize], dX[at]);
+        }
 
         if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, grad, engine);
     }
@@ -10093,14 +10089,14 @@ internal static partial class BackwardFunctions<T>
                 {
                     int pos = outer * axisLen * innerSize + i * innerSize + inner;
                     var v = src[pos];
-                    bool updates = isMax ? ops.GreaterThan(v, currExt) : ops.LessThan(v, currExt);
+                    bool updates = isMax ? ScalarOps.Greater(ops, v, currExt) : ScalarOps.Less(ops, v, currExt);
                     if (i == 0 || updates)
                     {
                         currExt = v;
                         argExt = i;
                     }
                     int argPos = outer * axisLen * innerSize + argExt * innerSize + inner;
-                    dX[argPos] = ops.Add(dX[argPos], dY[pos]);
+                    dX[argPos] = ScalarOps.Add(ops, dX[argPos], dY[pos]);
                     routeTo?.Add(argPos);
                     routeFrom?.Add(pos);
                 }
@@ -11162,8 +11158,6 @@ internal static partial class BackwardFunctions<T>
         var src = srcLease.Span;
         using var idxLease = indices.Lease();
         var idx = idxLease.Span;
-        var zero = ops.Zero;
-        for (int i = 0; i < dst.Length; i++) dst[i] = zero;
 
         int rank = input.Rank;
         if (dim < 0) dim += rank;
@@ -11179,7 +11173,7 @@ internal static partial class BackwardFunctions<T>
                     int idxPos = outer * idxAxis * innerSize + i * innerSize + inner;
                     int target = idx[idxPos];
                     int dstPos = outer * srcAxis * innerSize + target * innerSize + inner;
-                    dst[dstPos] = ops.Add(dst[dstPos], src[idxPos]);
+                    dst[dstPos] = ScalarOps.Add(ops, dst[dstPos], src[idxPos]);
                 }
 
         DifferentiableOps.AccumulateGrad(grads, input, grad, engine);
@@ -12072,16 +12066,39 @@ internal static partial class BackwardFunctions<T>
 
         var numOps = MathHelper.GetNumericOperations<T>();
         var gradInput = new Tensor<T>(input._shape);
-        var sourceMap = PadNdSourceMap(input._shape, gradOutputShape, pad, mode);
-        using var goutLease = gradOutput.Lease();
-        var gout = goutLease.Span;
-        using var ginLease = gradInput.LeaseWritable();
-        var gin = ginLease.Span;
-        for (int k = 0; k < gout.Length; k++)
+        int rank = input.Rank;
+        var before = new int[rank];
+        for (int i = 0; i < pad.Length / 2; i++) before[rank - 1 - i] = pad[2 * i];
+        if (gradInput.Length > 0 && mode == PadMode.Constant)
         {
-            int inOff = sourceMap[k];
-            if (inOff >= 0) gin[inOff] = numOps.Add(gin[inOff], gout[k]);
+            // Only the box that holds the input reached it.
+            var paddedStrides = CpuEngine.ComputeRowMajorStrides(gradOutputShape);
+            int corner = 0;
+            for (int i = 0; i < rank; i++) corner += before[i] * paddedStrides[i];
+            using var target = gradInput.LeaseArray();
+            StridedCopy.Copy(ReadOnlyKernelArray.Of(gradOutput.ReadFlattened()), corner, paddedStrides,
+                target.Array, 0, CpuEngine.ComputeRowMajorStrides(input._shape), input._shape);
         }
+        else if (gradInput.Length > 0)
+        {
+            var map = CpuEngine.PadSourceOffsets(input._shape, gradOutputShape, before, mode);
+            using var goutLease = gradOutput.Lease();
+            var gout = goutLease.Span;
+            using var ginLease = gradInput.LeaseWritable();
+            var gin = ginLease.Span;
+            int width = gradOutputShape[rank - 1], inner = input._shape[rank - 1], left = before[rank - 1];
+            var lastAxis = map[rank - 1];
+            for (int row = 0; row < gout.Length / width; row++)
+            {
+                var from = gout.Slice(row * width, width);
+                var to = gin.Slice(CpuEngine.PadRowOffset(map, gradOutputShape, row), inner);
+                var middle = from.Slice(left, inner);
+                for (int i = 0; i < to.Length; i++) to[i] = ScalarOps.Add(numOps, to[i], middle[i]);
+                for (int i = 0; i < left; i++) to[lastAxis[i]] = ScalarOps.Add(numOps, to[lastAxis[i]], from[i]);
+                for (int i = left + inner; i < width; i++) to[lastAxis[i]] = ScalarOps.Add(numOps, to[lastAxis[i]], from[i]);
+            }
+        }
+
         DifferentiableOps.AccumulateGrad(grads, input, gradInput, engine);
     }
 

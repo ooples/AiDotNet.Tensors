@@ -325,6 +325,79 @@ public class ValueMovingOperationTests
         }
     }
 
+    /// <summary>The input has zeros, whose own gradient a division by the input would turn into NaN.</summary>
+    [Theory]
+    [MemberData(nameof(Shapes))]
+    public void CumulativeGradients(int[] shape)
+    {
+        var x = Values(shape, v => v < 100 ? 0 : 0.5 + v / 1600);
+        var weights = Values(shape, v => v / 1600, seed: 2);
+        double[] source = x.ToArray(), weight = weights.ToArray();
+        for (int axis = 0; axis < 4; axis++)
+        {
+            int dim = axis, length = shape[dim], step = Size(shape.Skip(dim + 1).ToArray());
+            var product = new double[source.Length];
+            var highest = new double[source.Length];
+            for (int first = 0; first < source.Length; first++)
+            {
+                if (first / step % length != 0) continue;
+                int kept = first;
+                for (int k = 0; k < length; k++)
+                {
+                    int at = first + k * step;
+                    if (source[at] > source[kept]) kept = at;
+                    highest[kept] += weight[at];
+                    double others = 1;
+                    for (int i = 0; i < length; i++)
+                    {
+                        if (i != k) others *= source[first + i * step];
+                        if (i >= k) product[at] += weight[first + i * step] * others;
+                    }
+                }
+            }
+
+            void Same(double[] expected, Func<Tensor<double>, Tensor<double>> run)
+            {
+                using var tape = new GradientTape<double>();
+                var loss = Engine.ReduceSum(Engine.TensorMultiply(run(x), weights));
+                var actual = tape.ComputeGradients(loss, new[] { x })[x].ToArray();
+                for (int i = 0; i < expected.Length; i++)
+                    Assert.True(Math.Abs(expected[i] - actual[i]) <= 1e-9 * (1 + Math.Abs(expected[i])), $"{i}: {expected[i]} {actual[i]}");
+            }
+
+            Same(product, v => Engine.TensorCumProd(v, dim));
+            Same(highest, v => Engine.TensorCumMax(v, dim));
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Shapes))]
+    public void ScatterAndTakeAlongDim(int[] shape)
+    {
+        for (int axis = 0; axis < 4; axis++)
+        {
+            int dim = axis, last = shape[dim] - 1;
+            // The last position is written twice; the second write stays.
+            var rows = new Tensor<int>(new[] { last, 0, last }, new[] { 3 });
+            var part = (int[])shape.Clone();
+            part[dim] = 3;
+            Check(shape, shape, at => at[dim] == 0 || at[dim] == last ? null : at,
+                Op((e, x) => e.Scatter(x, rows, new Tensor<float>(part), dim), (e, x) => e.Scatter(x, rows, new Tensor<double>(part), dim),
+                    (e, x) => e.Scatter(x, rows, new Tensor<int>(part), dim)));
+            Check(part, shape,
+                at => at[dim] == last || at[dim] == 0 ? at.Select((v, k) => k != dim ? v : v == last ? 2 : 1).ToArray() : null,
+                Op((e, x) => e.Scatter(new Tensor<float>(shape), rows, x, dim), (e, x) => e.Scatter(new Tensor<double>(shape), rows, x, dim),
+                    (e, x) => e.Scatter(new Tensor<int>(shape), rows, x, dim)));
+
+            var random = new Random(4);
+            var picks = Enumerable.Range(0, Size(part)).Select(_ => random.Next(shape[dim])).ToArray();
+            var indices = new Tensor<int>(picks, part);
+            Check(shape, part, at => at.Select((v, k) => k == dim ? picks[Flat(at, part)] : v).ToArray(),
+                Op((e, x) => e.TensorTakeAlongDim(x, indices, dim), (e, x) => e.TensorTakeAlongDim(x, indices, dim),
+                    (e, x) => e.TensorTakeAlongDim(x, indices, dim)));
+        }
+    }
+
     [Theory]
     [InlineData(5, 0)]
     [InlineData(5, 2)]
