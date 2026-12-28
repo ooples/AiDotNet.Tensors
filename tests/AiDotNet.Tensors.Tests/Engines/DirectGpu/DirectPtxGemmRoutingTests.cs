@@ -1,10 +1,12 @@
 #if NETCOREAPP
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading.Tasks;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 using AiDotNet.Tensors.Engines.DirectGpu.CUDA.Ptx;
+using AiDotNet.Tensors.Helpers.Autotune;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -119,8 +121,10 @@ public sealed class DirectPtxGemmRoutingTests
         using var backend = RequireAmpereBackend();
         const string cacheVariable = "AIDOTNET_AUTOTUNE_CACHE_PATH";
         string? priorCache = Environment.GetEnvironmentVariable(cacheVariable);
+        string? priorCachePath = AutotuneCache.CachePath;
         string cache = Path.Combine(Path.GetTempPath(), "aidotnet-gemm-route-" + Guid.NewGuid().ToString("N"));
         bool? previous = AiDotNet.Tensors.Helpers.BlasProvider.GetThreadLocalDeterministicMode();
+        AutotuneCache.CachePath = cache;
         Environment.SetEnvironmentVariable(cacheVariable, cache);
         try
         {
@@ -178,7 +182,47 @@ public sealed class DirectPtxGemmRoutingTests
         {
             AiDotNet.Tensors.Helpers.BlasProvider.SetThreadLocalDeterministicMode(previous);
             Environment.SetEnvironmentVariable(cacheVariable, priorCache);
+            AutotuneCache.CachePathOption.SetOrClear(priorCachePath);
             try { Directory.Delete(cache, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    [Fact]
+    public void IsolatedAutotuneCachePath_StartsEmpty_EvenAfterPriorInProcessCachePathAndPopulatedDir()
+    {
+        const string cacheVariable = "AIDOTNET_AUTOTUNE_CACHE_PATH";
+        string? priorEnv = Environment.GetEnvironmentVariable(cacheVariable);
+        string? priorCachePath = AutotuneCache.CachePath;
+        string priorDir = Path.Combine(Path.GetTempPath(), "aidotnet-gemm-route-prior-" + Guid.NewGuid().ToString("N"));
+        string isolatedDir = Path.Combine(Path.GetTempPath(), "aidotnet-gemm-route-iso-" + Guid.NewGuid().ToString("N"));
+        var kernelId = new KernelId("cuda_direct_ptx_gemm_route_test", "isolation_regression");
+        var shape = new ShapeProfile(256, 256, 256);
+        try
+        {
+            // Simulate an earlier test populating a cache directory and then clearing AutotuneCache.CachePath to null
+            // (which pins LegacyEnvironmentOption._set so the deprecated env var alone would no longer override it).
+            AutotuneCache.CachePath = priorDir;
+            AutotuneCache.Store(kernelId, shape, new KernelChoice
+            {
+                Variant = "ptx",
+                Parameters = new Dictionary<string, string> { ["route"] = "ptx" },
+            });
+            Assert.NotNull(AutotuneCache.Lookup(kernelId, shape));
+
+            AutotuneCache.CachePath = null;
+
+            // Isolating via AutotuneCache.CachePath must redirect DefaultCachePath and start empty.
+            AutotuneCache.CachePath = isolatedDir;
+            Environment.SetEnvironmentVariable(cacheVariable, isolatedDir);
+            Assert.Equal(isolatedDir, AutotuneCache.DefaultCachePath);
+            Assert.Null(AutotuneCache.Lookup(kernelId, shape));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(cacheVariable, priorEnv);
+            AutotuneCache.CachePathOption.SetOrClear(priorCachePath);
+            try { Directory.Delete(priorDir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            try { Directory.Delete(isolatedDir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
     }
 
