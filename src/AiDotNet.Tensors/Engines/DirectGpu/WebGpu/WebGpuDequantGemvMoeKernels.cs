@@ -353,7 +353,7 @@ fn rmsnorm_fp32(@builtin(local_invocation_id) lid: vec3<u32>) {
             let epsScaled = sqrt(eps) * invScale;
             sInvRms = invScale * inverseSqrt(smem[0] / f32(dim) + epsScaled * epsScaled);
         } else {
-            sInvRms = inverseSqrt(0.0);
+            sInvRms = 0.0;
         }
     }
     workgroupBarrier();

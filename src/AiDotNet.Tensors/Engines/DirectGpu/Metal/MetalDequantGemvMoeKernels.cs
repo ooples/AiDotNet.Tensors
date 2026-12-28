@@ -304,7 +304,7 @@ kernel void rmsnorm_fp32(
             float epsScaled = sqrt(eps) * invScale;
             sInvRms = invScale * rsqrt(smem[0] / float(dim) + epsScaled * epsScaled);
         } else {
-            sInvRms = rsqrt(0.0f);
+            sInvRms = 0.0f;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

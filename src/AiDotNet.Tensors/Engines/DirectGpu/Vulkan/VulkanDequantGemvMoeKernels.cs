@@ -284,7 +284,7 @@ void main() {
             float epsScaled = sqrt(eps) * invScale;
             sInvRms = invScale * inversesqrt(smem[0] / float(pm.dim) + epsScaled * epsScaled);
         } else {
-            sInvRms = inversesqrt(0.0);
+            sInvRms = 0.0;
         }
     }
     barrier();
