@@ -96,6 +96,79 @@ public sealed class ProgramMaterializationTests
         Assert.Equal(new[] { "TensorPermute", "TensorMultiplyScalar" }, program.Nodes.Select(n => n.Op.Name));
     }
 
+    [Theory]
+    [InlineData(2)]
+    [InlineData(4)]
+    [InlineData(5)]
+    public void ChannelBiasFollowsLiveInputsAndIndependentSavedParameters(int rank)
+    {
+        var cpu = new CpuEngine();
+        using var scope = AiDotNetEngine.PushThreadEngine(cpu);
+        var shape = Enumerable.Repeat(2, rank).ToArray();
+        shape[1] = 3;
+        int length = shape.Aggregate(1, (total, axis) => total * axis);
+        using var x = new Tensor<float>(Enumerable.Range(0, length).Select(v => (float)v).ToArray(), shape);
+        using var bias = new Tensor<float>(new[] { -1f, 0f, 2f }, new[] { 3 });
+        var program = TensorProgram.Trace<float>(t => AiDotNetEngine.Current.TensorChannelBiasAdd(t, bias), x,
+            new TraceOptions { Parameters = new object[] { bias } });
+        Assert.Same(bias, Assert.Single(program.GetParameters<float>()));
+
+        using var file = new MemoryStream();
+        new ProgramPackage(program).Save(file);
+        file.Position = 0;
+        var loaded = ProgramPackage.Load(file).Program;
+        var savedBias = Assert.Single(loaded.GetParameters<float>());
+        Assert.NotSame(bias, savedBias);
+        bias[0] = 7f;
+        savedBias[1] = -3f;
+        Assert.Equal(-1f, savedBias[0]);
+        Assert.Equal(0f, bias[1]);
+
+        using var changed = new Tensor<float>(x.ToArray().Reverse().ToArray(), shape);
+        foreach (var (candidate, weight) in new[] { (program, bias), (loaded, savedBias) })
+        {
+            using var expected = cpu.TensorChannelBiasAdd(changed, weight);
+            using var tape = new GradientTape<float>();
+            using var actual = candidate.Run(changed);
+            Assert.Equal(expected.ToArray(), actual.ToArray());
+            using var loss = cpu.ReduceSum(actual);
+            var gradients = tape.ComputeGradients(loss, new[] { changed, weight });
+            Assert.Equal(Enumerable.Repeat(1f, length), gradients[changed].ToArray());
+            Assert.Equal(Enumerable.Repeat((float)length / 3, 3), gradients[weight].ToArray());
+            // No reshape view of the original parameter may prevent a shared clone.
+            using var clone = (Tensor<float>)weight.CloneShared();
+            Assert.Same(weight.GetLiveBackingArrayIdentityOrNull(), clone.GetLiveBackingArrayIdentityOrNull());
+            clone[0] = 123f;
+            Assert.NotEqual(123f, weight[0]);
+            Assert.NotSame(weight.GetLiveBackingArrayIdentityOrNull(), clone.GetLiveBackingArrayIdentityOrNull());
+        }
+    }
+
+    private sealed class BiasEngine : CpuEngine
+    {
+        internal int Calls { get; private set; }
+        public override Tensor<T> TensorChannelBiasAdd<T>(Tensor<T> input, Tensor<T> bias)
+        {
+            Calls++;
+            return base.TensorChannelBiasAdd(input, bias);
+        }
+    }
+
+    [Fact]
+    public void ChannelBiasPreservesCustomObserversAndNativeDispatch()
+    {
+        var cpu = new BiasEngine();
+        var observer = new Observer();
+        using var scope = AiDotNetEngine.PushThreadEngine(new TracingEngine(cpu, observer));
+        using var x = Input(0);
+        using var bias = new Tensor<float>(new[] { 1f, 2f, 3f }, new[] { 3 });
+        using var y = AiDotNetEngine.Current.TensorChannelBiasAdd(x, bias);
+        Assert.Equal(1f, y[0, 0, 0]);
+        Assert.Equal(8f, y[1, 0, 1]);
+        Assert.Equal(1, cpu.Calls);
+        Assert.Empty(observer.Calls);
+    }
+
     private sealed class Observer : IEngineCallRecorder
     {
         internal readonly List<string> Calls = new();

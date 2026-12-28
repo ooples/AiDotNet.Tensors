@@ -91,9 +91,13 @@ internal sealed class ProgramRecorder : IEngineCallRecorder
     private static readonly AsyncLocal<ProgramRecorder?> InCall = new();
     private readonly int _thread = Environment.CurrentManagedThreadId;
 
+    // Keep engine-internal calls on their normal implementation. Off-thread user
+    // calls still go through the wrapper so it can reject unrecordable data flow.
+    internal bool AcceptsOuterCalls => _enabled && !ReferenceEquals(InCall.Value, this);
+
     public bool TryEnter()
     {
-        if (!_enabled || ReferenceEquals(InCall.Value, this)) return false;
+        if (!AcceptsOuterCalls) return false;
         // Off the tracing thread: not recorded (the generated wrapper then calls OffThread with the arguments).
         if (Environment.CurrentManagedThreadId != _thread) return false;
         if (_depth > 0) return false;
