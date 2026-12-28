@@ -53,7 +53,9 @@ internal static class DequantGemvMoeValidation
         if (rows < 0) throw new ArgumentOutOfRangeException(nameof(rows), "rows must be non-negative.");
         if (cols < 0) throw new ArgumentOutOfRangeException(nameof(cols), "cols must be non-negative.");
         groupsPerRow = 0;
-        if (rows == 0 || cols == 0) return false;
+        if (rows == 0) return false;
+        if (cols == 0)
+            throw new ArgumentOutOfRangeException(nameof(cols), "cols must be positive when rows > 0.");
         if (cols % GroupSize != 0)
             throw new ArgumentException($"cols ({cols}) must be a multiple of {GroupSize}.", nameof(cols));
 

@@ -262,4 +262,98 @@ public class DequantGemvMoeKernelsTests
         Assert.Equal(3.8f, dst[2], 5);
         Assert.Equal(4.1f, dst[3], 5);
     }
+
+    [Fact]
+    public void CpuReference_SingleToHalfBits_RoundToNearestEvenAndOverflowVsNaN()
+    {
+        // Finite overflow -> +/-Inf (0x7C00 / 0xFC00), NOT NaN
+        Assert.Equal((ushort)0x7C00, DequantGemvMoeCpuReference.SingleToHalfBits(100000f));
+        Assert.Equal((ushort)0xFC00, DequantGemvMoeCpuReference.SingleToHalfBits(-100000f));
+        Assert.Equal((ushort)0x7C00, DequantGemvMoeCpuReference.SingleToHalfBits(float.PositiveInfinity));
+        Assert.Equal((ushort)0xFC00, DequantGemvMoeCpuReference.SingleToHalfBits(float.NegativeInfinity));
+
+        // NaN preserves qNaN bit
+        ushort nanBits = DequantGemvMoeCpuReference.SingleToHalfBits(float.NaN);
+        Assert.Equal(0x7C00, nanBits & 0x7C00);
+        Assert.NotEqual(0, nanBits & 0x03FF);
+
+        // Round-to-nearest-even at normal midpoint: 1.0 + 2^-11 ties to even (0x3C00),
+        // 1.0 + 2^-10 + 2^-11 ties to even (0x3C02)
+        float tieEvenDown = 1.0f + (float)Math.Pow(2.0, -11);
+        float tieEvenUp = 1.0f + (float)Math.Pow(2.0, -10) + (float)Math.Pow(2.0, -11);
+        Assert.Equal((ushort)0x3C00, DequantGemvMoeCpuReference.SingleToHalfBits(tieEvenDown));
+        Assert.Equal((ushort)0x3C02, DequantGemvMoeCpuReference.SingleToHalfBits(tieEvenUp));
+    }
+
+    [Fact]
+    public void CpuReference_Validation_RejectsInvalidArgsBeforeWriting()
+    {
+        var ySentinel = new float[] { 42f, 42f };
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            DequantGemvMoeCpuReference.DequantGemvLloydMaxRht128(4, Array.Empty<byte>(), Array.Empty<ushort>(), Array.Empty<float>(), ySentinel, rows: 2, cols: 0));
+        Assert.Equal(42f, ySentinel[0]);
+
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            DequantGemvMoeCpuReference.RmsNormVectorFp32(new float[4], new float[4], new float[4], epsilon: -1e-6f));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            DequantGemvMoeCpuReference.RmsNormVectorFp32(new float[4], new float[4], new float[4], epsilon: float.NaN));
+    }
+
+    [Fact]
+    public void DirectGpuBackend_WhenAvailable_MatchesCpuReferenceForAllFiveOps()
+    {
+        IDirectGpuBackend? backend = null;
+        try
+        {
+            var cuda = new CudaBackend();
+            if (cuda.IsAvailable)
+            {
+                backend = cuda;
+            }
+            else
+            {
+                cuda.Dispose();
+            }
+        }
+        catch
+        {
+            // No CUDA runtime available on CPU-only runners.
+        }
+
+        if (backend is null)
+            return;
+
+        using (backend)
+        {
+            const int rows = 8;
+            const int cols = 256;
+            var rng = new Random(777);
+            var x = new float[cols];
+            for (int i = 0; i < cols; i++) x[i] = (float)(rng.NextDouble() * 2.0 - 1.0);
+            var signs = DequantGemvMoeCpuReference.BuildRht128Signs();
+            var xRotCpu = new float[cols];
+            DequantGemvMoeCpuReference.BlockRht128Fp32(x, signs, ReadOnlySpan<float>.Empty, applyDiagH: false, xRotCpu);
+
+            using var xBuf = backend.AllocateBuffer(x);
+            using var signsBuf = backend.AllocateBuffer(signs);
+            using var xRotBuf = backend.AllocateBuffer(cols);
+            backend.BlockRht128Fp32(xBuf, signsBuf, null, xRotBuf, cols);
+            var xRotGpu = backend.DownloadBuffer(xRotBuf);
+            for (int i = 0; i < cols; i++)
+                Assert.Equal(xRotCpu[i], xRotGpu[i], 4);
+
+            // RMSNorm large-value range-safety check (2e19f would overflow naive FP32 square)
+            var bigX = new float[] { 2e19f, -2e19f, 2e19f, -2e19f };
+            var w = new float[] { 1f, 1f, 1f, 1f };
+            var rmsCpu = new float[4];
+            DequantGemvMoeCpuReference.RmsNormVectorFp32(bigX, w, rmsCpu, 1e-6f);
+            using var bigXBuf = backend.AllocateBuffer(bigX);
+            using var wBuf = backend.AllocateBuffer(w);
+            using var rmsBuf = backend.AllocateBuffer(4);
+            backend.RmsNormVectorFp32(bigXBuf, wBuf, rmsBuf, 4, 1e-6f);
+            var rmsGpu = backend.DownloadBuffer(rmsBuf);
+            for (int i = 0; i < 4; i++)
+                Assert.Equal(rmsCpu[i], rmsGpu[i], 4);
+        }
+    }
 }

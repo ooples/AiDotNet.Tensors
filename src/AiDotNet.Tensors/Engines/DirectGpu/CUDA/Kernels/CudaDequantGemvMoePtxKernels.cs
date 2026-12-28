@@ -687,16 +687,15 @@ LM2_EXIT:
     .param .f32 p_eps
 )
 {
-    .shared .align 16 .f32 warpSums[8];
+    .shared .align 8 .f64 smem[256];
     .shared .align 4 .f32 s_invRms;
     .reg .pred %p<5>;
-    .reg .u32 %r<10>;
+    .reg .u32 %r<12>;
     .reg .u64 %rd<10>;
     .reg .f32 %f<10>;
+    .reg .f64 %fd<8>;
 
     mov.u32 %r0, %tid.x;
-    shr.u32 %r1, %r0, 5;
-    and.b32 %r2, %r0, 31;
 
     ld.param.u64 %rd0, [p_x];
     ld.param.u64 %rd1, [p_w];
@@ -704,60 +703,55 @@ LM2_EXIT:
     ld.param.u32 %r3, [p_dim];
     ld.param.f32 %f1, [p_eps];
 
-    mov.f32 %f0, 0f00000000;
+    mov.f64 %fd0, 0d0000000000000000;
     mov.u32 %r4, %r0;
 RMS_SUM:
     setp.ge.u32 %p0, %r4, %r3;
-    @%p0 bra RMS_WRED;
+    @%p0 bra RMS_STORE;
     mul.wide.u32 %rd3, %r4, 4;
     add.u64 %rd4, %rd0, %rd3;
     ld.global.f32 %f2, [%rd4];
-    fma.rn.f32 %f0, %f2, %f2, %f0;
+    cvt.f64.f32 %fd2, %f2;
+    fma.rn.f64 %fd0, %fd2, %fd2, %fd0;
     add.u32 %r4, %r4, 256;
     bra RMS_SUM;
 
-RMS_WRED:
-    shfl.sync.bfly.b32 %f3, %f0, 16, 0x1f, 0xffffffff;
-    add.f32 %f0, %f0, %f3;
-    shfl.sync.bfly.b32 %f3, %f0, 8, 0x1f, 0xffffffff;
-    add.f32 %f0, %f0, %f3;
-    shfl.sync.bfly.b32 %f3, %f0, 4, 0x1f, 0xffffffff;
-    add.f32 %f0, %f0, %f3;
-    shfl.sync.bfly.b32 %f3, %f0, 2, 0x1f, 0xffffffff;
-    add.f32 %f0, %f0, %f3;
-    shfl.sync.bfly.b32 %f3, %f0, 1, 0x1f, 0xffffffff;
-    add.f32 %f0, %f0, %f3;
-
-    setp.eq.u32 %p1, %r2, 0;
-    @!%p1 bra RMS_SYNC1;
-    mov.u32 %r6, warpSums;
-    shl.b32 %r5, %r1, 2;
+RMS_STORE:
+    mov.u32 %r6, smem;
+    shl.b32 %r5, %r0, 3;
     add.u32 %r7, %r6, %r5;
-    st.shared.f32 [%r7], %f0;
-RMS_SYNC1:
+    st.shared.f64 [%r7], %fd0;
     bar.sync 0;
 
+    mov.u32 %r8, 128;
+RMS_RED:
+    setp.eq.u32 %p1, %r8, 0;
+    @%p1 bra RMS_FINAL;
+    setp.lt.u32 %p2, %r0, %r8;
+    @!%p2 bra RMS_RED_SYNC;
+    shl.b32 %r9, %r8, 3;
+    add.u32 %r10, %r7, %r9;
+    ld.shared.f64 %fd3, [%r7];
+    ld.shared.f64 %fd4, [%r10];
+    add.f64 %fd3, %fd3, %fd4;
+    st.shared.f64 [%r7], %fd3;
+RMS_RED_SYNC:
+    bar.sync 0;
+    shr.u32 %r8, %r8, 1;
+    bra RMS_RED;
+
+RMS_FINAL:
     setp.eq.u32 %p2, %r0, 0;
     @!%p2 bra RMS_SYNC2;
-    ld.shared.f32 %f4, [warpSums + 0];
-    ld.shared.f32 %f5, [warpSums + 4];
-    add.f32 %f4, %f4, %f5;
-    ld.shared.f32 %f5, [warpSums + 8];
-    add.f32 %f4, %f4, %f5;
-    ld.shared.f32 %f5, [warpSums + 12];
-    add.f32 %f4, %f4, %f5;
-    ld.shared.f32 %f5, [warpSums + 16];
-    add.f32 %f4, %f4, %f5;
-    ld.shared.f32 %f5, [warpSums + 20];
-    add.f32 %f4, %f4, %f5;
-    ld.shared.f32 %f5, [warpSums + 24];
-    add.f32 %f4, %f4, %f5;
-    ld.shared.f32 %f5, [warpSums + 28];
-    add.f32 %f4, %f4, %f5;
-    cvt.rn.f32.u32 %f6, %r3;
-    div.rn.f32 %f4, %f4, %f6;
-    add.f32 %f4, %f4, %f1;
-    rsqrt.approx.f32 %f4, %f4;
+    ld.shared.f64 %fd4, [smem];
+    cvt.rn.f64.u32 %fd5, %r3;
+    div.rn.f64 %fd4, %fd4, %fd5;
+    cvt.f64.f32 %fd6, %f1;
+    add.f64 %fd4, %fd4, %fd6;
+    sqrt.rn.f64 %fd4, %fd4;
+    mov.f64 %fd7, 0d3FF0000000000000;
+    div.rn.f64 %fd4, %fd7, %fd4;
+    cvt.rn.f32.f64 %f4, %fd4;
     st.shared.f32 [s_invRms], %f4;
 RMS_SYNC2:
     bar.sync 0;

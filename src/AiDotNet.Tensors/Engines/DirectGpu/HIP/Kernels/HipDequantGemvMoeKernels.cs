@@ -267,13 +267,13 @@ extern "C" __global__ void rmsnorm_fp32(
     int dim,
     float eps)
 {
-    __shared__ float smem[256];
+    __shared__ double smem[256];
     __shared__ float sInvRms;
     int tid = threadIdx.x;
-    float sum = 0.0f;
+    double sum = 0.0;
     for (int i = tid; i < dim; i += 256) {
-        float v = x[i];
-        sum = fmaf(v, v, sum);
+        double v = (double)x[i];
+        sum += v * v;
     }
     smem[tid] = sum;
     __syncthreads();
@@ -282,7 +282,7 @@ extern "C" __global__ void rmsnorm_fp32(
         __syncthreads();
     }
     if (tid == 0) {
-        sInvRms = rsqrtf(smem[0] / (float)dim + eps);
+        sInvRms = (float)(1.0 / sqrt(smem[0] / (double)dim + (double)eps));
     }
     __syncthreads();
     float invRms = sInvRms;

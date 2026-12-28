@@ -19,6 +19,7 @@ public sealed partial class HipBackend
             {
                 if (!_dequantGemvMoeReady)
                 {
+                    ((IThreadContextBackend)this).EnsureContextCurrent();
                     var failure = CompileKernelModule(
                         HipDequantGemvMoeKernels.GetSource(),
                         "dequant_gemv_moe_kernels",

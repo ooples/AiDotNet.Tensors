@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using AiDotNet.Tensors.Engines.DirectGpu.CUDA.Kernels;
@@ -27,11 +28,13 @@ public sealed partial class CudaBackend
                     : CudaDequantGemvMoePtxKernels.PtxSource;
                 byte[] ptxBytes = Encoding.ASCII.GetBytes(ptxText + "\0");
                 IntPtr ptxPtr = Marshal.AllocHGlobal(ptxBytes.Length);
+                IntPtr module = IntPtr.Zero;
+                var registered = new List<(string Name, IntPtr Fn)>();
                 try
                 {
                     Marshal.Copy(ptxBytes, 0, ptxPtr, ptxBytes.Length);
                     CuBlasNative.CheckCudaResult(
-                        CudaNativeBindings.cuModuleLoadData(out IntPtr module, ptxPtr),
+                        CudaNativeBindings.cuModuleLoadData(out module, ptxPtr),
                         "cuModuleLoadData(dequant_gemv_moe_ptx)");
 
                     foreach (var name in CudaDequantGemvMoePtxKernels.GetKernelNames())
@@ -41,10 +44,24 @@ public sealed partial class CudaBackend
                             $"cuModuleGetFunction({name})");
                         _kernelCache[name] = fn;
                         GpuKernelDiagnostics.RegisterKernelName(fn, name);
+                        registered.Add((name, fn));
                     }
 
                     _loadedModules[module] = 0;
                     _dequantGemvMoePtxLoaded = true;
+                }
+                catch
+                {
+                    foreach (var (name, fn) in registered)
+                    {
+                        _kernelCache.TryRemove(name, out IntPtr ignored);
+                        GpuKernelDiagnostics.UnregisterKernelName(fn);
+                    }
+                    if (module != IntPtr.Zero)
+                    {
+                        CudaNativeBindings.cuModuleUnload(module);
+                    }
+                    throw;
                 }
                 finally
                 {
@@ -101,9 +118,17 @@ public sealed partial class CudaBackend
         if (!DequantGemvMoeValidation.ValidateDequantGemv(bits, codes, scalesFp16, xRot, y, rows, cols, out int groupsPerRow))
             return;
 
+        if (((ulong)xRot.Handle.ToInt64() & 15UL) != 0UL)
+            throw new ArgumentException("CUDA dequant-GEMV requires xRot to be 16-byte aligned for ld.global.v4.f32.", nameof(xRot));
+        if (((ulong)scalesFp16.Handle.ToInt64() & 1UL) != 0UL)
+            throw new ArgumentException("CUDA dequant-GEMV requires scalesFp16 to be 2-byte aligned.", nameof(scalesFp16));
+        if (bits == 4 && ((ulong)codes.Handle.ToInt64() & 1UL) != 0UL)
+            throw new ArgumentException("CUDA INT4 dequant-GEMV requires codes to be at least 2-byte aligned.", nameof(codes));
+
+        bool canUseV4 = groupsPerRow % 8 == 0 && ((ulong)codes.Handle.ToInt64() & 15UL) == 0UL;
         string kernelName = bits switch
         {
-            4 => (groupsPerRow % 8 == 0)
+            4 => canUseV4
                 ? CudaDequantGemvMoePtxKernels.GemvLm4V4KernelName
                 : CudaDequantGemvMoePtxKernels.GemvLm4KernelName,
             3 => CudaDequantGemvMoePtxKernels.GemvLm3KernelName,

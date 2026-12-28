@@ -113,11 +113,29 @@ public static class DequantGemvMoeCpuReference
     {
         if (bits != 4 && bits != 3 && bits != 2)
             throw new ArgumentOutOfRangeException(nameof(bits), bits, "Supported bit widths are 4, 3, and 2.");
+        if (rows < 0)
+            throw new ArgumentOutOfRangeException(nameof(rows), "rows must be non-negative.");
+        if (cols < 0)
+            throw new ArgumentOutOfRangeException(nameof(cols), "cols must be non-negative.");
+        if (rows == 0)
+            return;
+        if (cols == 0)
+            throw new ArgumentOutOfRangeException(nameof(cols), "cols must be positive when rows > 0.");
         if (cols % GroupSize != 0)
             throw new ArgumentException($"cols ({cols}) must be a multiple of {GroupSize}.", nameof(cols));
 
         int groupsPerRow = cols / GroupSize;
         int codeBytesPerGroup = bits * 16;
+        long totalGroups = (long)rows * groupsPerRow;
+        long requiredCodes = totalGroups * codeBytesPerGroup;
+        if (codes.Length < requiredCodes)
+            throw new ArgumentException($"codes span too small: {codes.Length} < {requiredCodes}.", nameof(codes));
+        if (scalesFp16Bits.Length < totalGroups)
+            throw new ArgumentException($"scalesFp16Bits span too small: {scalesFp16Bits.Length} < {totalGroups}.", nameof(scalesFp16Bits));
+        if (xRot.Length < cols)
+            throw new ArgumentException($"xRot span too small: {xRot.Length} < {cols}.", nameof(xRot));
+        if (y.Length < rows)
+            throw new ArgumentException($"y span too small: {y.Length} < {rows}.", nameof(y));
 
         for (int r = 0; r < rows; r++)
         {
@@ -181,6 +199,12 @@ public static class DequantGemvMoeCpuReference
         float epsilon = 1e-6f)
     {
         int dim = x.Length;
+        if (float.IsNaN(epsilon) || float.IsInfinity(epsilon) || epsilon < 0f)
+            throw new ArgumentOutOfRangeException(nameof(epsilon), "epsilon must be non-negative and finite.");
+        if (weight.Length < dim)
+            throw new ArgumentException($"weight span too small: {weight.Length} < {dim}.", nameof(weight));
+        if (y.Length < dim)
+            throw new ArgumentException($"y span too small: {y.Length} < {dim}.", nameof(y));
         if (dim == 0) return;
 
         double sumSq = 0.0;
@@ -200,6 +224,10 @@ public static class DequantGemvMoeCpuReference
     public static void SwiGluPairFp32(ReadOnlySpan<float> gate, ReadOnlySpan<float> up, Span<float> output)
     {
         int n = gate.Length;
+        if (up.Length < n)
+            throw new ArgumentException($"up span too small: {up.Length} < {n}.", nameof(up));
+        if (output.Length < n)
+            throw new ArgumentException($"output span too small: {output.Length} < {n}.", nameof(output));
         for (int i = 0; i < n; i++)
         {
             float g = gate[i];
@@ -212,6 +240,8 @@ public static class DequantGemvMoeCpuReference
     public static void MoeWeightedAccumFp32(Span<float> dst, ReadOnlySpan<float> expertOut, float weight)
     {
         int n = dst.Length;
+        if (expertOut.Length < n)
+            throw new ArgumentException($"expertOut span too small: {expertOut.Length} < {n}.", nameof(expertOut));
         for (int i = 0; i < n; i++)
         {
             dst[i] += weight * expertOut[i];
@@ -261,22 +291,53 @@ public static class DequantGemvMoeCpuReference
     {
         uint bits = BitConverter.ToUInt32(BitConverter.GetBytes(value), 0);
         uint sign = (bits >> 16) & 0x8000u;
-        int exp = (int)((bits >> 23) & 0xFFu) - 127 + 15;
+        int rawExp = (int)((bits >> 23) & 0xFFu);
         uint mant = bits & 0x007FFFFFu;
 
+        if (rawExp == 255)
+        {
+            if (mant == 0) return (ushort)(sign | 0x7C00u); // +/-Inf
+            uint qnanPayload = (mant >> 13) | 0x0200u;
+            return (ushort)(sign | 0x7C00u | qnanPayload);
+        }
+
+        int exp = rawExp - 127 + 15;
         if (exp <= 0)
         {
             if (exp < -10) return (ushort)sign;
             mant |= 0x00800000u;
             int shift = 14 - exp;
             uint halfMant = mant >> shift;
+            uint remainder = mant & ((1u << shift) - 1u);
+            uint halfPoint = 1u << (shift - 1);
+            if (remainder > halfPoint || (remainder == halfPoint && (halfMant & 1u) != 0u))
+            {
+                halfMant++;
+            }
             return (ushort)(sign | halfMant);
         }
+
         if (exp >= 31)
         {
-            return (ushort)(sign | 0x7C00u | (mant != 0 ? 0x0200u : 0u));
+            return (ushort)(sign | 0x7C00u); // finite overflow -> +/-Inf
         }
 
-        return (ushort)(sign | ((uint)exp << 10) | (mant >> 13));
+        uint roundedMant = mant >> 13;
+        uint rem = mant & 0x1FFFu;
+        if (rem > 0x1000u || (rem == 0x1000u && (roundedMant & 1u) != 0u))
+        {
+            roundedMant++;
+            if ((roundedMant & 0x0400u) != 0u)
+            {
+                roundedMant = 0;
+                exp++;
+                if (exp >= 31)
+                {
+                    return (ushort)(sign | 0x7C00u);
+                }
+            }
+        }
+
+        return (ushort)(sign | ((uint)exp << 10) | roundedMant);
     }
 }

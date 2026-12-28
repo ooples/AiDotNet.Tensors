@@ -112,9 +112,9 @@ fn gemv_lm4_rht128(
     let subId = tid >> 5u;
     let lane = tid & 31u;
     let row = i32((wgid.x << 2u) + subId);
-    let active = row < pm.a;
+    let rowActive = row < pm.a;
     var acc: f32 = 0.0;
-    if (active) {
+    if (rowActive) {
         let groupsPerRow = u32(pm.b);
         let baseGroup = u32(row) * groupsPerRow;
         for (var g: u32 = 0u; g < groupsPerRow; g = g + 1u) {
@@ -139,7 +139,7 @@ fn gemv_lm4_rht128(
         workgroupBarrier();
         off = off >> 1u;
     }
-    if (active && lane == 0u) { y_out[row] = smem[tid]; }
+    if (rowActive && lane == 0u) { y_out[row] = smem[tid]; }
 }
 """;
 
@@ -159,9 +159,9 @@ fn gemv_lm4_rht128_v4(
     let subId = tid >> 5u;
     let lane = tid & 31u;
     let row = i32((wgid.x << 2u) + subId);
-    let active = row < pm.a;
+    let rowActive = row < pm.a;
     var acc: f32 = 0.0;
-    if (active) {
+    if (rowActive) {
         let groupsPerRow = u32(pm.b);
         let baseGroup = u32(row) * groupsPerRow;
         let subGroup = lane >> 2u;
@@ -192,7 +192,7 @@ fn gemv_lm4_rht128_v4(
         workgroupBarrier();
         off = off >> 1u;
     }
-    if (active && lane == 0u) { y_out[row] = smem[tid]; }
+    if (rowActive && lane == 0u) { y_out[row] = smem[tid]; }
 }
 """;
 
@@ -215,9 +215,9 @@ fn gemv_lm3_rht128(
     let subId = tid >> 5u;
     let lane = tid & 31u;
     let row = i32((wgid.x << 2u) + subId);
-    let active = row < pm.a;
+    let rowActive = row < pm.a;
     var acc: f32 = 0.0;
-    if (active) {
+    if (rowActive) {
         let groupsPerRow = u32(pm.b);
         let baseGroup = u32(row) * groupsPerRow;
         let chunkOff = (lane >> 1u) * 3u;
@@ -244,7 +244,7 @@ fn gemv_lm3_rht128(
         workgroupBarrier();
         off = off >> 1u;
     }
-    if (active && lane == 0u) { y_out[row] = smem[tid]; }
+    if (rowActive && lane == 0u) { y_out[row] = smem[tid]; }
 }
 """;
 
@@ -264,9 +264,9 @@ fn gemv_lm2_rht128(
     let subId = tid >> 5u;
     let lane = tid & 31u;
     let row = i32((wgid.x << 2u) + subId);
-    let active = row < pm.a;
+    let rowActive = row < pm.a;
     var acc: f32 = 0.0;
-    if (active) {
+    if (rowActive) {
         let groupsPerRow = u32(pm.b);
         let baseGroup = u32(row) * groupsPerRow;
         for (var g: u32 = 0u; g < groupsPerRow; g = g + 1u) {
@@ -291,7 +291,7 @@ fn gemv_lm2_rht128(
         workgroupBarrier();
         off = off >> 1u;
     }
-    if (active && lane == 0u) { y_out[row] = smem[tid]; }
+    if (rowActive && lane == 0u) { y_out[row] = smem[tid]; }
 }
 """;
 

@@ -1091,6 +1091,42 @@ public class RecordingGpuBackend : DelegatingGpuBackend, ISparseRoutingBackend
             () => Inner.CausalDepthwiseConv1dSilu(input, weight, output, batch, seqLen, channels, kernelSize));
     }
 
+    internal override void DispatchBlockRht128Fp32(
+        IGpuBuffer x, IGpuBuffer signs, IGpuBuffer? invDiagH, IGpuBuffer xRot, int cols)
+    {
+        var inputs = invDiagH is not null ? new[] { x, signs, invDiagH } : new[] { x, signs };
+        RecordOrExecute(KernelType.ElementWise, inputs, new[] { xRot },
+            () => Inner.BlockRht128Fp32(x, signs, invDiagH, xRot, cols));
+    }
+
+    internal override void DispatchDequantGemvLloydMaxRht128(
+        int bits, IGpuBuffer codes, IGpuBuffer scalesFp16, IGpuBuffer xRot, IGpuBuffer y, int rows, int cols)
+    {
+        RecordOrExecute(KernelType.Gemm, new[] { codes, scalesFp16, xRot }, new[] { y },
+            () => Inner.DequantGemvLloydMaxRht128(bits, codes, scalesFp16, xRot, y, rows, cols));
+    }
+
+    internal override void DispatchRmsNormVectorFp32(
+        IGpuBuffer x, IGpuBuffer weight, IGpuBuffer y, int dim, float epsilon = 1e-6f)
+    {
+        RecordOrExecute(KernelType.Reduction, new[] { x, weight }, new[] { y },
+            () => Inner.RmsNormVectorFp32(x, weight, y, dim, epsilon));
+    }
+
+    internal override void DispatchSwiGluPairFp32(
+        IGpuBuffer gate, IGpuBuffer up, IGpuBuffer output, int length)
+    {
+        RecordOrExecute(KernelType.ElementWise, new[] { gate, up }, new[] { output },
+            () => Inner.SwiGluPairFp32(gate, up, output, length));
+    }
+
+    internal override void DispatchMoeWeightedAccumFp32(
+        IGpuBuffer dst, IGpuBuffer expertOut, float weight, int length)
+    {
+        RecordOrExecute(KernelType.ElementWise, new[] { dst, expertOut }, new[] { dst },
+            () => Inner.MoeWeightedAccumFp32(dst, expertOut, weight, length));
+    }
+
     #endregion
 }
 

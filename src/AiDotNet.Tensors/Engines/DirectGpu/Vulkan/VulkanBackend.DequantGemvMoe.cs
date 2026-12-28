@@ -45,11 +45,12 @@ public sealed unsafe partial class VulkanBackend
         EnsureDequantGemvMoePipelines();
         int numBlocks = cols / DequantGemvMoeValidation.GroupSize;
         int applyDiag = invDiagH is not null ? 1 : 0;
-        TryDispatchConvPoolGlsl(
+        GlslNaryOp(
             VulkanDequantGemvMoeKernels.BlockRht128Fp32,
-            new[] { unchecked((uint)applyDiag), unchecked((uint)numBlocks) },
+            new[] { x, signs, invDiagH ?? x, xRot },
             numBlocks * 128,
-            x, signs, invDiagH ?? x, xRot);
+            new[] { unchecked((uint)applyDiag), unchecked((uint)numBlocks) },
+            workgroupSize: 128);
     }
 
     /// <inheritdoc />
@@ -76,11 +77,12 @@ public sealed unsafe partial class VulkanBackend
         };
 
         int groups = (rows + 3) / 4;
-        TryDispatchConvPoolGlsl(
+        GlslNaryOp(
             shader,
-            new[] { unchecked((uint)rows), unchecked((uint)groupsPerRow) },
+            new[] { codes, scalesFp16, xRot, y },
             groups * 128,
-            codes, scalesFp16, xRot, y);
+            new[] { unchecked((uint)rows), unchecked((uint)groupsPerRow) },
+            workgroupSize: 128);
     }
 
     /// <inheritdoc />

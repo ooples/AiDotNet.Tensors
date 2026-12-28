@@ -79,9 +79,9 @@ void main() {
     uint subId = tid >> 5u;
     uint lane = tid & 31u;
     int row = int((gl_WorkGroupID.x << 2u) + subId);
-    bool active = row < pm.rows;
+    bool rowActive = row < pm.rows;
     float acc = 0.0;
-    if (active) {
+    if (rowActive) {
         uint baseGroup = uint(row) * uint(pm.groupsPerRow);
         for (uint g = 0u; g < uint(pm.groupsPerRow); g++) {
             uint gIdx = baseGroup + g;
@@ -102,7 +102,7 @@ void main() {
         if (lane < off) smem[tid] += smem[tid + off];
         barrier();
     }
-    if (active && lane == 0u) y_out[row] = smem[tid];
+    if (rowActive && lane == 0u) y_out[row] = smem[tid];
 }
 """;
 
@@ -119,9 +119,9 @@ void main() {
     uint subId = tid >> 5u;
     uint lane = tid & 31u;
     int row = int((gl_WorkGroupID.x << 2u) + subId);
-    bool active = row < pm.rows;
+    bool rowActive = row < pm.rows;
     float acc = 0.0;
-    if (active) {
+    if (rowActive) {
         uint baseGroup = uint(row) * uint(pm.groupsPerRow);
         uint subGroup = lane >> 2u;
         for (uint g = 0u; g < uint(pm.groupsPerRow); g += 8u) {
@@ -148,7 +148,7 @@ void main() {
         if (lane < off) smem[tid] += smem[tid + off];
         barrier();
     }
-    if (active && lane == 0u) y_out[row] = smem[tid];
+    if (rowActive && lane == 0u) y_out[row] = smem[tid];
 }
 """;
 
@@ -168,9 +168,9 @@ void main() {
     uint subId = tid >> 5u;
     uint lane = tid & 31u;
     int row = int((gl_WorkGroupID.x << 2u) + subId);
-    bool active = row < pm.rows;
+    bool rowActive = row < pm.rows;
     float acc = 0.0;
-    if (active) {
+    if (rowActive) {
         uint baseGroup = uint(row) * uint(pm.groupsPerRow);
         uint chunkOff = (lane >> 1u) * 3u;
         uint baseShift = (lane & 1u) * 12u;
@@ -193,7 +193,7 @@ void main() {
         if (lane < off) smem[tid] += smem[tid + off];
         barrier();
     }
-    if (active && lane == 0u) y_out[row] = smem[tid];
+    if (rowActive && lane == 0u) y_out[row] = smem[tid];
 }
 """;
 
@@ -210,9 +210,9 @@ void main() {
     uint subId = tid >> 5u;
     uint lane = tid & 31u;
     int row = int((gl_WorkGroupID.x << 2u) + subId);
-    bool active = row < pm.rows;
+    bool rowActive = row < pm.rows;
     float acc = 0.0;
-    if (active) {
+    if (rowActive) {
         uint baseGroup = uint(row) * uint(pm.groupsPerRow);
         for (uint g = 0u; g < uint(pm.groupsPerRow); g++) {
             uint gIdx = baseGroup + g;
@@ -233,7 +233,7 @@ void main() {
         if (lane < off) smem[tid] += smem[tid + off];
         barrier();
     }
-    if (active && lane == 0u) y_out[row] = smem[tid];
+    if (rowActive && lane == 0u) y_out[row] = smem[tid];
 }
 """;
 
