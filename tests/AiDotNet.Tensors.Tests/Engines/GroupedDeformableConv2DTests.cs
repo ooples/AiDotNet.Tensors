@@ -76,6 +76,37 @@ public class GroupedDeformableConv2DTests
 // Finite-difference verification of the grouped backward (double precision for numerical accuracy).
 public class GroupedDeformableConv2DBackwardTests
 {
+    [Theory]
+    [InlineData(1, 8)] // BasicVSR++ alignment
+    [InlineData(3, 2)] // a deformable group crosses a convolution group boundary
+    public void PixelAndChannelPartitionsPreserveAllReductions(int groups, int deformGroups)
+    {
+        var engine = new CpuEngine();
+        const int batch = 2, channels = 24, outputs = 12, height = 9, width = 11;
+        int[] stride = [1, 1], padding = [1, 1], dilation = [1, 1];
+        int[] inputShape = [batch, channels, height, width], kernelShape = [outputs, channels / groups, 3, 3];
+        using var input = Rand(11, 2, inputShape);
+        using var kernel = Rand(19, 1, kernelShape);
+        using var offsets = Rand(23, 1.5, batch, 18 * deformGroups, height, width);
+        using var mask = Rand(29, 1, batch, 9 * deformGroups, height, width);
+        using var gradient = Rand(31, 1, batch, outputs, height, width);
+
+        double[][] Evaluate()
+        {
+            using var y = engine.DeformableConv2DGrouped(input, kernel, offsets, mask, stride, padding, dilation, groups, deformGroups);
+            using var dx = engine.DeformableConv2DGroupedBackwardInput(gradient, input, kernel, offsets, mask, inputShape, stride, padding, dilation, groups, deformGroups);
+            using var dw = engine.DeformableConv2DGroupedBackwardKernel(gradient, input, offsets, mask, kernelShape, stride, padding, dilation, groups, deformGroups);
+            using var dp = engine.DeformableConv2DGroupedBackwardOffset(gradient, input, kernel, offsets, mask, stride, padding, dilation, groups, deformGroups);
+            using var dm = engine.DeformableConv2DGroupedBackwardMask(gradient, input, kernel, offsets, mask, stride, padding, dilation, groups, deformGroups);
+            return [y.ToArray(), dx.ToArray(), dw.ToArray(), dp.ToArray(), dm.ToArray()];
+        }
+
+        double[][] serial;
+        using (AiDotNet.Tensors.Helpers.CpuParallelSettings.EnterParallelRegion()) serial = Evaluate();
+        var parallel = Evaluate();
+        for (int i = 0; i < serial.Length; i++) Assert.Equal(serial[i], parallel[i]);
+    }
+
     private static Tensor<double> Rand(int seed, double scale, params int[] shape)
     {
         int n = 1; foreach (var s in shape) n *= s;
