@@ -468,6 +468,11 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
     /// </summary>
     private Tensor<T> FinalizeContiguousCopy(Tensor<T> result)
     {
+        // TensorProgram traces with gradients off. Record the materialization
+        // before the differentiation guard, only when a new copy was made.
+        if (Engines.AiDotNetEngine.Current.TryGet<Engines.Export.TracingEngine>(out var tracer))
+            tracer.RecordContiguousCopy(this, result);
+
         if (!IsDifferentiableRecordingActive)
             return result;
 

@@ -52,6 +52,37 @@ internal sealed class ProgramRecorder : IEngineCallRecorder
 
     internal int IdOf(object tensor) => Resolve(tensor);
 
+    // Contiguous() is a tensor method. When a caller materializes an engine result
+    // directly, the next op must read a copy of that result on every invocation.
+    // A one-input concatenate is the portable dense copy, including for an offset
+    // view. A reshape can still alias it. Scalars have no axis, so slice the whole
+    // scalar instead. No new wire-format operation is needed.
+    private static readonly int CopyOp = EngineOpCatalog.Ops.Single(op => op.Name == nameof(IEngine.TensorConcatenate)).Index;
+    private static readonly int ScalarCopyOp = EngineOpCatalog.Ops.Single(op => op.Name == nameof(IEngine.TensorSlice)).Index;
+
+    internal void RecordContiguousCopy<T>(Tensor<T> source, Tensor<T> result)
+    {
+        if (!_enabled || (!_ids.TryGetValue(source, out _) && !_parameters.Contains(source))) return;
+        bool scalar = source.Rank == 0;
+        int op = scalar ? ScalarCopyOp : CopyOp;
+        if (!TryEnter())
+        {
+            if (IsOffThread) OffThread(op, new object?[] { source });
+            return;
+        }
+        try
+        {
+            object?[] args = scalar
+                ? new object?[] { source, Array.Empty<int>(), Array.Empty<int>() }
+                : new object?[] { new[] { source }, 0 };
+            Record(op, new[] { typeof(T) }, args, result);
+        }
+        finally
+        {
+            Exit();
+        }
+    }
+
     internal void Stop() => _enabled = false;
 
     // The trace is installed for the tracing thread's execution context, which flows into work the traced function

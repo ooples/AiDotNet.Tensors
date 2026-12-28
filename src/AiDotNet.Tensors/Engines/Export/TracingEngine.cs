@@ -24,4 +24,10 @@ public sealed partial class TracingEngine : IEngineWrapper, IRfftMagnitudeEngine
 
     /// <summary>The engine every call is forwarded to.</summary>
     public IEngine Inner => _inner;
+
+    internal void RecordContiguousCopy<T>(LinearAlgebra.Tensor<T> source, LinearAlgebra.Tensor<T> result)
+    {
+        if (_recorder is ProgramRecorder program)
+            program.RecordContiguousCopy(source, result);
+    }
 }
