@@ -70,6 +70,69 @@ public class ReduceMeanCompiledTests
         }
     }
 
+    [Theory]
+    [InlineData(0, 12, false)]
+    [InlineData(1, 12, true)]
+    [InlineData(2, 12, false)]
+    [InlineData(5, 257, true)]
+    [InlineData(2, 65537, true)]
+    public void ContiguousRowMeansMatchEagerExactlyAndBroadcastTheirGradients(int rows, int width, bool keepDims)
+    {
+        var engine = new CpuEngine();
+        int count = Math.Max(rows, 1);
+        int[] shape = rows == 0 ? new[] { width } : new[] { rows, width };
+        var data = new float[count * width];
+        for (int row = 0; row < count; row++)
+            for (int i = 0; i < width; i++)
+                data[row * width + i] = (float)Math.Sin(.3 * (12 + row + i));
+        var x = new Tensor<float>(data, shape);
+        var eager = engine.ReduceMean(x, new[] { -1 }, keepDims);
+        using var cache = new CompiledModelCache<float>();
+        var prediction = cache.GetOrCompileInference(x, () => engine.ReduceMean(x, new[] { -1 }, keepDims));
+        Assert.Equal(eager.ToArray(), prediction.Execute().ToArray());
+        ICompiledTrainingPlan<float> plan;
+        Tensor<float> means;
+        using (var scope = GraphMode.Enable())
+        {
+            means = engine.ReduceMean(x, new[] { -1 }, keepDims);
+            engine.ReduceSum(means, null);
+            plan = scope.CompileTraining(new[] { x });
+        }
+
+        using (plan)
+        {
+            for (int step = 0; step < 2; step++)
+            {
+                plan.Step();
+                Assert.Equal(eager.Shape.ToArray(), means.Shape.ToArray());
+                Assert.Equal(eager.ToArray(), means.ToArray());
+                var dx = plan.Gradients[0].ToArray();
+                Assert.Equal(data.Length, dx.Length);
+                for (int i = 0; i < dx.Length; i++) Assert.Equal(1f / width, dx[i]);
+            }
+        }
+    }
+
+    [Fact]
+    public void ScalarOutputKeepsTheSameSmallTermsAsOneRowOfABatch()
+    {
+        var engine = new CpuEngine();
+        using var cache = new CompiledModelCache<float>();
+        // Exact sum 4. A float-only left fold loses the unit between the two large terms.
+        var data = new[] { 16777216f, 1f, -16777216f, 3f };
+        foreach (int rows in new[] { 1, 2 })
+        {
+            var values = new float[rows * data.Length];
+            data.CopyTo(values, 0);
+            var x = new Tensor<float>(values, new[] { rows, data.Length, 1 });
+            var plan = cache.GetOrCompileInference(x, () => engine.ReduceMean(x, new[] { 1 }, true));
+            var actual = plan.Execute().ToArray();
+            Assert.Equal(rows, actual.Length);
+            Assert.Equal(1f, actual[0]);
+            if (rows == 2) Assert.Equal(0f, actual[1]);
+        }
+    }
+
     private static void AssertClose(double[] expected, float[] actual, string what)
     {
         Assert.Equal(expected.Length, actual.Length);

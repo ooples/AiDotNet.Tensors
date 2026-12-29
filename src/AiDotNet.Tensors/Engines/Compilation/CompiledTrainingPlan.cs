@@ -14898,7 +14898,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             };
         }
 
-        // Mean forward: pinned SumUnsafe + divide.
+        // Single-output mean, using the same reduction order as the corresponding CPU row kernel.
         // Only applies to full-tensor reductions where the output is a single
         // scalar — the fast path writes one float to cOut[0]. Partial-axis
         // reductions (e.g. ReduceMean over [2,3] for GlobalAveragePool, which
@@ -14916,12 +14916,26 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             var inHandle = PinAndTrack(
                 PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             int len = inp.Length;
+            // A single output can also be one row of a partial-axis reduction.
+            // Captured inference stores [axes, keepDims], compiled float training
+            // stores [outer, axisSize, inner] inside one int array.
+            bool rowMean = step.OpName == "ReduceMean" && inp.IsContiguous &&
+                (step.SavedState is { Length: >= 2 } inference && inference[0] is int[] { Length: 1 }
+                 || step.SavedState is { Length: 1 } training && training[0] is int[] { Length: 3 });
+            bool vector = inp.Rank == 1;
+            float reciprocal = 1f / len;
             return eng =>
             {
                 unsafe
                 {
                     float* pIn = (float*)inHandle.AddrOfPinnedObject();
-                    cOut[0] = SimdKernels.SumUnsafe(pIn, len) / len;
+                    if (rowMean)
+                    {
+                        float sum = SimdKernels.FixedTreeSum(pIn, len);
+                        cOut[0] = vector ? sum / len : sum * reciprocal;
+                    }
+                    else
+                        cOut[0] = SimdKernels.SumUnsafe(pIn, len) / len;
                 }
             };
         }
