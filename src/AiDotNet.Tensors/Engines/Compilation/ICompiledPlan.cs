@@ -482,6 +482,15 @@ public interface ICompiledTrainingPlan<T> : IDisposable
     void SetMaxGradNorm(double maxNorm);
 
     /// <summary>
+    /// Configures element-wise gradient value clipping for the fused training
+    /// path, clamping every trainable-parameter gradient element to
+    /// <c>[-maxValue, +maxValue]</c> before the optimizer update — matching
+    /// PyTorch's <c>torch.nn.utils.clip_grad_value_(params, clip_value)</c>.
+    /// Pass <c>0</c> (the default when this method is never called) to disable.
+    /// </summary>
+    void SetMaxGradValue(double maxValue);
+
+    /// <summary>
     /// Adds <c>strength * parameter</c> to every parameter gradient each step, BEFORE gradient clipping and the
     /// optimizer update (<see cref="GradientRegularizationOrder.RegularizeThenClip"/>). 0 disables it.
     /// </summary>

@@ -347,8 +347,8 @@ public class DoublePlanOptimizerParityTests
     }
 
     [Theory]
-    [InlineData(OptimizerType.LBFGS, 7, 16)]
-    [InlineData(OptimizerType.Adam, 6, 15)]
+    [InlineData(OptimizerType.LBFGS, 9, 18)]
+    [InlineData(OptimizerType.Adam, 8, 17)]
     public async System.Threading.Tasks.Task CheckpointHeaders_IdentifyOnlyDoublePlanWideState(
         OptimizerType type, int stateVersion, int planVersion)
     {

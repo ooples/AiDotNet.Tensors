@@ -34176,6 +34176,65 @@ public partial class CpuEngine : ITensorLevelEngine
             return gradOutput;
         }
 
+        // Validate attentionBias rank 3/4 before dispatching float/double to the parallel TileGemm kernel.
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+        {
+            if (attentionBias is not null)
+            {
+                int biasRank = attentionBias._shape.Length;
+                if (biasRank == 4)
+                {
+                    if (attentionBias._shape[0] != batch || attentionBias._shape[1] != heads ||
+                        attentionBias._shape[2] != seqQ || attentionBias._shape[3] != seqK)
+                        throw new ArgumentException(
+                            $"4D attention bias shape [{string.Join(",", attentionBias._shape)}] must match [batch={batch}, heads={heads}, seqQ={seqQ}, seqK={seqK}].",
+                            nameof(attentionBias));
+                }
+                else if (biasRank == 3)
+                {
+                    if (attentionBias._shape[0] != heads || attentionBias._shape[1] != seqQ || attentionBias._shape[2] != seqK)
+                        throw new ArgumentException(
+                            $"3D attention bias shape [{string.Join(",", attentionBias._shape)}] must match [heads={heads}, seqQ={seqQ}, seqK={seqK}].",
+                            nameof(attentionBias));
+                }
+                else
+                {
+                    throw new ArgumentException(
+                        $"Attention bias must be rank 3 [heads, seqQ, seqK] or rank 4 [batch, heads, seqQ, seqK], got rank {biasRank}.",
+                        nameof(attentionBias));
+                }
+            }
+
+            if (typeof(T) == typeof(float))
+            {
+                var bwd = Autodiff.FlashAttention<float>.BackwardCore(
+                    CastTensorReference<float>(gradOutput), CastTensorReference<float>(query),
+                    CastTensorReference<float>(key), CastTensorReference<float>(value),
+                    CastTensorReference<float>(output), CastTensorReference<float>(softmaxStats),
+                    blockSizeQ: 0, blockSizeKV: 0, scale, isCausal, queryOffset: 0,
+                    CastTensorReference<float>(attentionBias), Autodiff.AttentionDropout.None,
+                    requireCausalWindowWithinKeys: false);
+                gradQuery = CastTensorReference<T>(bwd.GradQuery);
+                gradKey = CastTensorReference<T>(bwd.GradKey);
+                gradValue = CastTensorReference<T>(bwd.GradValue);
+                return gradOutput;
+            }
+            else
+            {
+                var bwd = Autodiff.FlashAttention<double>.BackwardCore(
+                    CastTensorReference<double>(gradOutput), CastTensorReference<double>(query),
+                    CastTensorReference<double>(key), CastTensorReference<double>(value),
+                    CastTensorReference<double>(output), CastTensorReference<double>(softmaxStats),
+                    blockSizeQ: 0, blockSizeKV: 0, scale, isCausal, queryOffset: 0,
+                    CastTensorReference<double>(attentionBias), Autodiff.AttentionDropout.None,
+                    requireCausalWindowWithinKeys: false);
+                gradQuery = CastTensorReference<T>(bwd.GradQuery);
+                gradKey = CastTensorReference<T>(bwd.GradKey);
+                gradValue = CastTensorReference<T>(bwd.GradValue);
+                return gradOutput;
+            }
+        }
+
         T scaleFactor = numOps.FromDouble(scale);
 
         const int BLOCK_Q = 64;
@@ -34876,6 +34935,102 @@ public partial class CpuEngine : ITensorLevelEngine
         int numKVHeads = key._shape[1];
         int seqK = key._shape[2];
         int valueDim = value._shape[3];
+
+        if (typeof(T) == typeof(float))
+        {
+            float scaleF = (float)scale;
+            var qF = ReadableBacking((Tensor<float>)(object)query, out int qOff0);
+            var kF = ReadableBacking((Tensor<float>)(object)key, out int kOff0);
+            var vF = ReadableBacking((Tensor<float>)(object)value, out int vOff0);
+            var wF = ReadableBacking((Tensor<float>)(object)attentionWeights, out int wOff0);
+            var gF = ReadableBacking((Tensor<float>)(object)gradOutput, out int gOff0);
+
+            var dqArr = new float[batch * numQHeads * seqQ * headDim];
+            var dkArr = new float[batch * numKVHeads * seqK * headDim];
+            var dvArr = new float[batch * numKVHeads * seqK * valueDim];
+
+            int br = Math.Min(AttentionCoreQueryBlock, Math.Max(1, seqQ));
+            int bc = Math.Min(AttentionCoreKeyBlock, Math.Max(1, seqK));
+            long work = (long)batch * numQHeads * seqQ * seqK * (2L * headDim + valueDim);
+
+            CpuParallelSettings.ParallelForOrSerial(0, batch * numKVHeads, work, bkv =>
+            {
+                int b = bkv / numKVHeads;
+                int kvh = bkv % numKVHeads;
+
+                int kBase = kOff0 + (b * numKVHeads + kvh) * seqK * headDim;
+                int vBase = vOff0 + (b * numKVHeads + kvh) * seqK * valueDim;
+                int dkBase = (b * numKVHeads + kvh) * seqK * headDim;
+                int dvBase = (b * numKVHeads + kvh) * seqK * valueDim;
+
+                var ws = AttentionScratch.ForThread();
+                float[] vt = ws.Get(0, valueDim * bc);
+                float[] dpBlock = ws.Get(1, br * seqK);
+                float[] dsBlock = ws.Get(2, br * seqK);
+                int vw = System.Numerics.Vector<float>.Count;
+                var vScale = new System.Numerics.Vector<float>(scaleF);
+
+                for (int qLocal = 0; qLocal < numQueriesPerKV; qLocal++)
+                {
+                    int qh = kvh * numQueriesPerKV + qLocal;
+                    if (qh >= numQHeads) break;
+
+                    int qBase = qOff0 + (b * numQHeads + qh) * seqQ * headDim;
+                    int dqBase = (b * numQHeads + qh) * seqQ * headDim;
+                    int gBase = gOff0 + (b * numQHeads + qh) * seqQ * valueDim;
+                    int wBase = wOff0 + (b * numQHeads + qh) * seqQ * seqK;
+
+                    for (int qStart = 0; qStart < seqQ; qStart += br)
+                    {
+                        int qLen = Math.Min(br, seqQ - qStart);
+                        int gTileOff = gBase + qStart * valueDim;
+                        int wTileOff = wBase + qStart * seqK;
+
+                        // dV += W^T @ dO and dP = dO @ V^T tiled over key blocks for L1 locality.
+                        for (int kStart = 0; kStart < seqK; kStart += bc)
+                        {
+                            int kLen = Math.Min(bc, seqK - kStart);
+                            TileGemm(wF, wTileOff + kStart, 1, gF, gTileOff, valueDim,
+                                dvArr, dvBase + kStart * valueDim, valueDim,
+                                kLen, valueDim, qLen, accumulate: true, aStep: seqK);
+
+                            TransposeKeyBlock(vF, vBase + kStart * valueDim, valueDim, vt, valueDim, kLen, bc);
+                            TileGemm(gF, gTileOff, valueDim, vt, 0, bc,
+                                dpBlock, kStart, seqK, qLen, kLen, valueDim, accumulate: false);
+                        }
+
+                        // Softmax backward: dS = W * (dP - dot(W, dP)) * scale
+                        for (int r = 0; r < qLen; r++)
+                        {
+                            int wRowOff = wTileOff + r * seqK;
+                            int rowOff = r * seqK;
+                            float dot = Dot(wF, wRowOff, dpBlock, rowOff, seqK);
+                            var vDot = new System.Numerics.Vector<float>(dot);
+                            int c = 0;
+                            for (; c <= seqK - vw; c += vw)
+                            {
+                                var wv = new System.Numerics.Vector<float>(wF, wRowOff + c);
+                                var dpv = new System.Numerics.Vector<float>(dpBlock, rowOff + c);
+                                (wv * (dpv - vDot) * vScale).CopyTo(dsBlock, rowOff + c);
+                            }
+                            for (; c < seqK; c++)
+                                dsBlock[rowOff + c] = wF[wRowOff + c] * (dpBlock[rowOff + c] - dot) * scaleF;
+                        }
+
+                        // dQ = dS @ K; dK += dS^T @ Q
+                        TileGemm(dsBlock, 0, seqK, kF, kBase, headDim,
+                            dqArr, dqBase + qStart * headDim, headDim, qLen, headDim, seqK, accumulate: false);
+                        TileGemm(dsBlock, 0, 1, qF, qBase + qStart * headDim, headDim,
+                            dkArr, dkBase, headDim, seqK, headDim, qLen, accumulate: true, aStep: seqK);
+                    }
+                }
+            }, deterministicSafe: true);
+
+            gradQuery = (Tensor<T>)(object)new Tensor<float>(dqArr, new[] { batch, numQHeads, seqQ, headDim });
+            gradKey = (Tensor<T>)(object)new Tensor<float>(dkArr, new[] { batch, numKVHeads, seqK, headDim });
+            gradValue = (Tensor<T>)(object)new Tensor<float>(dvArr, new[] { batch, numKVHeads, seqK, valueDim });
+            return gradOutput;
+        }
 
         T scaleFactor = numOps.FromDouble(scale);
 

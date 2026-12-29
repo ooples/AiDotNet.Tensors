@@ -4037,6 +4037,14 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     private double _maxGradNorm;
 
     /// <summary>
+    /// Element-wise gradient value clip threshold. When &gt; 0, every gradient element is clamped to
+    /// <c>[-_maxGradValue, +_maxGradValue]</c> before the optimizer update (PyTorch's
+    /// <c>torch.nn.utils.clip_grad_value_</c>). When 0 (default), no value clipping is applied.
+    /// Configured via <see cref="SetMaxGradValue"/>.
+    /// </summary>
+    private double _maxGradValue;
+
+    /// <summary>
     /// Configures global gradient L2-norm clipping for the fused training
     /// path. The clip is applied across <em>all</em> trainable-parameter
     /// gradients collectively (one global norm), not per-tensor — matching
@@ -4075,7 +4083,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     private void RetireCapturedOptimizerIfIneligible()
     {
         if (_capturedOptimizer is { } captured
-            && (!_l2Regularization.Equals(0f) || !captured.ClipNorm.Equals(_maxGradNorm)
+            && (!_l2Regularization.Equals(0f) || !_maxGradValue.Equals(0.0) || !captured.ClipNorm.Equals(_maxGradNorm)
                 || (_maxGradNorm > 0.0 && captured.ClipPolicy != _nonFiniteGradientPolicy)))
             InvalidateCapturedStepGraph();
     }
@@ -4204,6 +4212,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         _parameterAcceptedUpdates = (long[])source._parameterAcceptedUpdates.Clone();
         SyncCapturedOptimizerStep();
         _maxGradNorm = source._maxGradNorm;
+        _maxGradValue = source._maxGradValue;
         _nonFiniteGradientPolicy = source._nonFiniteGradientPolicy;
         RetireCapturedOptimizerIfIneligible();
         target.Scalars.HypergradientAdjustment = src.Scalars.HypergradientAdjustment;
@@ -4303,6 +4312,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         bool afterClip = _l2Order == GradientRegularizationOrder.ClipThenRegularize;
         if (!afterClip) ApplyL2Regularization();
         var activeGradients = ActiveOptimizerGradients();
+        if (_maxGradValue > 0.0 && !TryClipGradientsByValueGpu(activeGradients, _maxGradValue))
+            ClipGradientsByValue(activeGradients, _maxGradValue);
         if (_maxGradNorm > 0.0 && !TryClipGradientsGlobalL2Gpu(activeGradients, _maxGradNorm))
             ClipGradientsGlobalL2(activeGradients, _maxGradNorm);
         if (afterClip) ApplyL2Regularization();
@@ -4384,6 +4395,112 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         }
         _maxGradNorm = maxNorm;
         RetireCapturedOptimizerIfIneligible();
+    }
+
+    /// <inheritdoc/>
+    public void SetMaxGradValue(double maxValue)
+    {
+        if (double.IsNaN(maxValue) || double.IsInfinity(maxValue) || maxValue < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxValue),
+                maxValue,
+                "Gradient value clip threshold must be finite and non-negative.");
+        }
+        _maxGradValue = maxValue;
+        RetireCapturedOptimizerIfIneligible();
+    }
+
+    private bool TryClipGradientsByValueGpu(Tensor<T>[] gradients, double maxValue)
+    {
+        if (typeof(T) != typeof(float) || !_engine.TryGet<Engines.DirectGpuTensorEngine>(out var engine))
+            return false;
+        using var gpuOp = engine.EnterGpuOp();
+        var backend = engine.GetBackend();
+        if (backend is null) return false;
+        bool capturing = backend is Engines.DirectGpu.IGpuGraphCapture cuda && cuda.IsStreamCapturing();
+        bool anyGpu = false;
+        for (int p = 0; p < gradients.Length; p++)
+        {
+            var grad = gradients[p];
+            if (grad is null || grad.Length == 0) continue;
+            var buf = grad.TryGetGpuBuffer();
+            if (buf is not null && (capturing || grad._gpuBufferVersion == grad.GpuCacheVersion))
+                anyGpu = true;
+            else if (anyGpu)
+                return false;
+        }
+        if (!anyGpu) return false;
+        float hi = (float)maxValue;
+        float lo = -hi;
+        for (int p = 0; p < gradients.Length; p++)
+        {
+            var grad = gradients[p];
+            if (grad is null || grad.Length == 0) continue;
+            var buf = grad.TryGetGpuBuffer();
+            if (buf is null || (!capturing && grad._gpuBufferVersion != grad.GpuCacheVersion))
+                return false;
+            backend.Clamp(buf, buf, lo, hi, grad.Length);
+        }
+        return true;
+    }
+
+    private void ClipGradientsByValue(Tensor<T>[] gradients, double maxValue)
+    {
+        var numOps = MathHelper.GetNumericOperations<T>();
+        T hiT = numOps.FromDouble(maxValue);
+        T loT = numOps.FromDouble(-maxValue);
+        for (int p = 0; p < gradients.Length; p++)
+        {
+            var grad = gradients[p];
+            if (grad is null || grad.Length == 0) continue;
+            using var gLease = grad.LeaseWritable();
+            var span = gLease.Span;
+            if (typeof(T) == typeof(float))
+            {
+                ref float fRef = ref System.Runtime.CompilerServices.Unsafe.As<T, float>(
+                    ref System.Runtime.InteropServices.MemoryMarshal.GetReference(span));
+                float hi = (float)maxValue;
+                float lo = -hi;
+                for (int i = 0; i < span.Length; i++)
+                {
+                    ref float elem = ref System.Runtime.CompilerServices.Unsafe.Add(ref fRef, i);
+                    float v = elem;
+                    if (v > hi) elem = hi;
+                    else if (v < lo) elem = lo;
+                }
+            }
+            else if (typeof(T) == typeof(double))
+            {
+                ref double dRef = ref System.Runtime.CompilerServices.Unsafe.As<T, double>(
+                    ref System.Runtime.InteropServices.MemoryMarshal.GetReference(span));
+                double hi = maxValue;
+                double lo = -hi;
+                for (int i = 0; i < span.Length; i++)
+                {
+                    ref double elem = ref System.Runtime.CompilerServices.Unsafe.Add(ref dRef, i);
+                    double v = elem;
+                    if (v > hi) elem = hi;
+                    else if (v < lo) elem = lo;
+                }
+            }
+            else
+            {
+                ClipSpanByValueGeneric(span, numOps, loT, hiT);
+            }
+            if (grad._gpuBuffer is not null) grad.IncrementVersion();
+        }
+    }
+
+    [AiDotNet.Tensors.Helpers.ScalarKernel("Generic fallback for non-float/double element types; float and double use specialized direct loops.")]
+    private static void ClipSpanByValueGeneric(Span<T> span, AiDotNet.Tensors.Interfaces.INumericOperations<T> numOps, T loT, T hiT)
+    {
+        for (int i = 0; i < span.Length; i++)
+        {
+            T v = span[i];
+            if (numOps.GreaterThan(v, hiT)) span[i] = hiT;
+            else if (numOps.LessThan(v, loT)) span[i] = loT;
+        }
     }
 
     // Gradient checkpointing (Phase 5.3)
@@ -7836,20 +7953,103 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     // a step at a time and never leaves a superseded buffer allocated; owned by _gpuOptimizerBuffers.
     private readonly Dictionary<Engines.DirectGpu.IDirectGpuBackend, Engines.DirectGpu.IGpuBuffer> _lrVelocityScratch
         = new(ReferenceEqualityComparer<Engines.DirectGpu.IDirectGpuBackend>.Instance);
+    private readonly Dictionary<Engines.DirectGpu.IDirectGpuBackend, Engines.DirectGpu.IGpuBuffer> _rmspropScratch
+        = new(ReferenceEqualityComparer<Engines.DirectGpu.IDirectGpuBackend>.Instance);
 
-    // Every path that frees the optimizer's device state goes through here: the scratch cache names a buffer in that list,
-    // and a cached entry left behind handed the next momentum update a released buffer to scale into.
     private void DisposeGpuOptimizerBuffers()
     {
         foreach (var buf in _gpuOptimizerBuffers)
             buf.Dispose();
         _gpuOptimizerBuffers.Clear();
         _lrVelocityScratch.Clear();
+        _rmspropScratch.Clear();
         ReleaseDeviceOptimizerWeights();
         // The optimizer whose bindings these were is gone: nothing may rebind a parameter to them (see
         // UploadHostWrittenParameters) or check them.
         _optimizerGpuParams = null;
         _optimizerGpuBackends = null;
+    }
+
+    private Engines.DirectGpu.IGpuBuffer RmspropScratch(
+        Engines.DirectGpu.IDirectGpuBackend backend,
+        int needed,
+        int[] lengths,
+        Engines.DirectGpu.IGpuBuffer?[] gpuParam,
+        Engines.DirectGpu.IDirectGpuBackend?[] gpuBackends)
+    {
+        if (_rmspropScratch.TryGetValue(backend, out var existing) && existing.Size >= needed)
+            return existing;
+        int capacity = needed;
+        for (int i = 0; i < lengths.Length; i++)
+            if (gpuParam[i] is not null && ReferenceEquals(gpuBackends[i], backend) && lengths[i] > capacity)
+                capacity = lengths[i];
+        var buffer = backend.AllocateBuffer(capacity);
+        _gpuOptimizerBuffers.Add(buffer);
+        _rmspropScratch[backend] = buffer;
+        return buffer;
+    }
+
+    private void ApplyGpuRmspropUpdate(
+        Engines.DirectGpu.IDirectGpuBackend gpuBe,
+        Engines.DirectGpu.IGpuBuffer gpuP,
+        Engines.DirectGpu.IGpuBuffer gradBuf,
+        Engines.DirectGpu.IGpuBuffer? vBuf,
+        Engines.DirectGpu.IGpuBuffer? mBuf,
+        float lr,
+        float rho,
+        float eps,
+        float wd,
+        int len,
+        FusedOptimizerExtras extras,
+        int[] lengths,
+        Engines.DirectGpu.IGpuBuffer?[] gpuParam,
+        Engines.DirectGpu.IDirectGpuBackend?[] gpuBackends)
+    {
+        if (vBuf is null)
+            throw new InvalidOperationException("RMSprop mean-square buffer was not initialized.");
+        float rmspropMomentum = extras.EffectiveRmspropMomentum;
+        if (!extras.EpsilonInsideRoot && rmspropMomentum == 0f)
+        {
+            gpuBe.RmspropUpdate(gpuP, gradBuf, vBuf, lr, rho, eps, wd, len);
+            return;
+        }
+        var gBuf = gradBuf;
+        if (wd != 0f)
+        {
+            gBuf = LearningRateVelocityScratch(gpuBe, len, lengths, gpuParam, gpuBackends);
+            gpuBe.AddScaled(gradBuf, gpuP, gBuf, 1f, wd, len);
+        }
+        var scratch = RmspropScratch(gpuBe, len, lengths, gpuParam, gpuBackends);
+        gpuBe.Multiply(gBuf, gBuf, scratch, len);
+        gpuBe.AddScaled(vBuf, scratch, vBuf, rho, 1f - rho, len);
+        if (extras.EpsilonInsideRoot)
+        {
+            gpuBe.AddScalar(vBuf, scratch, eps, len);
+            gpuBe.Sqrt(scratch, scratch, len);
+        }
+        else
+        {
+            gpuBe.Sqrt(vBuf, scratch, len);
+            gpuBe.AddScalar(scratch, scratch, eps, len);
+        }
+        gpuBe.Divide(gBuf, scratch, scratch, len);
+        if (rmspropMomentum == 0f)
+        {
+            gpuBe.AddScaled(gpuP, scratch, gpuP, 1f, -lr, len);
+            return;
+        }
+        if (mBuf is null)
+            throw new InvalidOperationException("RMSprop momentum buffer was not initialized.");
+        if (extras.VelocityIncludesLearningRate)
+        {
+            gpuBe.AddScaled(mBuf, scratch, mBuf, rmspropMomentum, lr, len);
+            gpuBe.Subtract(gpuP, mBuf, gpuP, len);
+        }
+        else
+        {
+            gpuBe.AddScaled(mBuf, scratch, mBuf, rmspropMomentum, 1f, len);
+            gpuBe.AddScaled(gpuP, mBuf, gpuP, 1f, -lr, len);
+        }
     }
 
     // The persistent weight buffers this plan's device optimizer updates in place, held in the engine
@@ -8121,7 +8321,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 or OptimizerType.HypergradientSGD or OptimizerType.DAdaptationSGD
                 or OptimizerType.ConjugateGradient  // m[p] = d, the conjugate direction
                 or OptimizerType.ScheduleFreeSGD    // m[p] = z (SGD trajectory)
-                or OptimizerType.ADMM;              // m[p] = z (split variable)
+                or OptimizerType.ADMM               // m[p] = z (split variable)
+                || (optimizerType == OptimizerType.RMSprop && extras.EffectiveRmspropMomentum != 0f);
             bool needsSecondMoment = optimizerType is OptimizerType.Adam or OptimizerType.AdamW
                 or OptimizerType.RMSprop or OptimizerType.Nadam or OptimizerType.AMSGrad
                 or OptimizerType.Adagrad
@@ -8224,8 +8425,11 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     }
                     if (needsSecondMoment)
                     {
-                        gpuV[p] = AllocateGpuOptimizerState(paramBackend, lengths[p]);
-                        _gpuOptimizerBuffers.Add(gpuV[p]!);
+                        var vBuf = AllocateGpuOptimizerState(paramBackend, lengths[p]);
+                        if (optimizerType == OptimizerType.RMSprop && extras.InitialMeanSquare != 0f && lengths[p] > 0)
+                            paramBackend.Fill(vBuf, extras.InitialMeanSquare, lengths[p]);
+                        gpuV[p] = vBuf;
+                        _gpuOptimizerBuffers.Add(vBuf);
                     }
                     if (needsThirdState)
                     {
@@ -8295,6 +8499,10 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             {
                 m[p] = needsMomentum ? TensorArena.RentPersistentZeroed<float>(lengths[p]) : Array.Empty<float>();
                 v[p] = needsSecondMoment ? TensorArena.RentPersistentZeroed<float>(lengths[p]) : Array.Empty<float>();
+                if (optimizerType == OptimizerType.RMSprop && extras.InitialMeanSquare != 0f)
+                {
+                    for (int i = 0; i < lengths[p]; i++) v[p][i] = extras.InitialMeanSquare;
+                }
                 mB[p] = Array.Empty<ushort>();
                 vB[p] = Array.Empty<ushort>();
                 mQuant[p] = Array.Empty<byte>();
@@ -9088,8 +9296,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                                     lr, b1, b2, epsVal, wd, parameterStep, len);
                                 break;
                             case OptimizerType.RMSprop:
-                                gpuBe.RmspropUpdate(gpuP, gradBuf, gpuV[p]!,
-                                    lr, b2, epsVal, wd, len);
+                                ApplyGpuRmspropUpdate(gpuBe, gpuP, gradBuf, gpuV[p], gpuM[p],
+                                    lr, b2, epsVal, wd, len, extras, lengths, gpuParam, gpuBackends);
                                 break;
                             case OptimizerType.Adagrad:
                                 gpuBe.AdagradUpdate(gpuP, gradBuf, gpuV[p]!,
@@ -9278,7 +9486,11 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                         case OptimizerType.RMSprop:
                             if (wd != 0f)
                                 for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
-                            FusedOptimizer.RMSpropUpdateSimd(pParam, pGrad, pV, len, lr, b2, epsVal);
+                            if (extras.EpsilonInsideRoot || extras.EffectiveRmspropMomentum != 0f)
+                                FusedOptimizer.RMSpropUpdateSimd(pParam, pGrad, pV, pM, len, lr, b2, epsVal,
+                                    extras.EffectiveRmspropMomentum, extras.EpsilonInsideRoot, extras.VelocityIncludesLearningRate);
+                            else
+                                FusedOptimizer.RMSpropUpdateSimd(pParam, pGrad, pV, len, lr, b2, epsVal);
                             break;
                         case OptimizerType.Adagrad:
                             if (wd != 0f)
@@ -9384,7 +9596,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             double clipNorm = _maxGradNorm;
             var clipPolicy = _nonFiniteGradientPolicy;
             if ((optType != OptimizerType.SGD && optType != OptimizerType.Adam && optType != OptimizerType.AdamW)
-                || paramCount == 0 || !_l2Regularization.Equals(0f))
+                || paramCount == 0 || !_l2Regularization.Equals(0f) || !_maxGradValue.Equals(0.0))
                 return null;
             // A fused cross-entropy flags out-of-range device labels in a word on the device (the uncaptured update
             // validates it on the host before it writes). The captured update reads that word as a gate, so a step with
@@ -9676,7 +9888,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 or OptimizerType.RAdam or OptimizerType.LAMB
                 or OptimizerType.LARS or OptimizerType.ASGD or OptimizerType.Rprop
                 or OptimizerType.HypergradientSGD or OptimizerType.DAdaptationSGD
-                or OptimizerType.ADMM;
+                or OptimizerType.ADMM
+                || (slotType == OptimizerType.RMSprop && extras.EffectiveRmspropMomentum != 0f);
             bool needsSecondMoment = slotType is OptimizerType.Adam or OptimizerType.AdamW
                 or OptimizerType.RMSprop or OptimizerType.Nadam or OptimizerType.AMSGrad
                 or OptimizerType.Adagrad
@@ -9763,8 +9976,11 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                     }
                     if (needsSecondMoment)
                     {
-                        gpuV[p] = AllocateGpuOptimizerState(paramBackend, lengths[p]);
-                        _gpuOptimizerBuffers.Add(gpuV[p]!);
+                        var vBuf = AllocateGpuOptimizerState(paramBackend, lengths[p]);
+                        if (slotType == OptimizerType.RMSprop && extras.InitialMeanSquare != 0f && lengths[p] > 0)
+                            paramBackend.Fill(vBuf, extras.InitialMeanSquare, lengths[p]);
+                        gpuV[p] = vBuf;
+                        _gpuOptimizerBuffers.Add(vBuf);
                     }
                     if (needsThirdState)
                     {
@@ -9827,6 +10043,10 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             {
                 m[p] = needsMomentum ? TensorArena.RentPersistentZeroed<float>(lengths[p]) : Array.Empty<float>();
                 v[p] = needsSecondMoment ? TensorArena.RentPersistentZeroed<float>(lengths[p]) : Array.Empty<float>();
+                if (slotType == OptimizerType.RMSprop && extras.InitialMeanSquare != 0f)
+                {
+                    for (int i = 0; i < lengths[p]; i++) v[p][i] = extras.InitialMeanSquare;
+                }
                 mB[p] = Array.Empty<ushort>();
                 vB[p] = Array.Empty<ushort>();
                 mQuant[p] = Array.Empty<byte>();
@@ -10022,8 +10242,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                                     lr, b1, b2, epsVal, wd, parameterStep, len);
                                 break;
                             case OptimizerType.RMSprop:
-                                gpuBe.RmspropUpdate(gpuP, gradBuf, gpuV[p]!,
-                                    lr, b2, epsVal, wd, len);
+                                ApplyGpuRmspropUpdate(gpuBe, gpuP, gradBuf, gpuV[p], gpuM[p],
+                                    lr, b2, epsVal, wd, len, extras, lengths, gpuParam, gpuBackends);
                                 break;
                             case OptimizerType.Adagrad:
                                 gpuBe.AdagradUpdate(gpuP, gradBuf, gpuV[p]!,
@@ -10180,7 +10400,11 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                         case OptimizerType.RMSprop:
                             if (wd != 0f)
                                 for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
-                            FusedOptimizer.RMSpropUpdateSimd(pParam, pGrad, pV, len, lr, b2, epsVal);
+                            if (extras.EpsilonInsideRoot || extras.EffectiveRmspropMomentum != 0f)
+                                FusedOptimizer.RMSpropUpdateSimd(pParam, pGrad, pV, pM, len, lr, b2, epsVal,
+                                    extras.EffectiveRmspropMomentum, extras.EpsilonInsideRoot, extras.VelocityIncludesLearningRate);
+                            else
+                                FusedOptimizer.RMSpropUpdateSimd(pParam, pGrad, pV, len, lr, b2, epsVal);
                             break;
                         case OptimizerType.Adagrad:
                             if (wd != 0f)
@@ -10328,7 +10552,11 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             case OptimizerType.RMSprop:
                 if (wd != 0)
                     for (int i = 0; i < len; i++) pGrad[i] += wd * pParam[i];
-                FusedOptimizer.RMSpropUpdateSimd(pParam, pGrad, pV, len, lr, b2, epsVal);
+                if (extras.EpsilonInsideRoot || extras.EffectiveRmspropMomentum != 0f)
+                    FusedOptimizer.RMSpropUpdateSimd(pParam, pGrad, pV, pM, len, lr, b2, epsVal,
+                        extras.EffectiveRmspropMomentum, extras.EpsilonInsideRoot, extras.VelocityIncludesLearningRate);
+                else
+                    FusedOptimizer.RMSpropUpdateSimd(pParam, pGrad, pV, len, lr, b2, epsVal);
                 break;
             case OptimizerType.Adagrad:
                 if (wd != 0)
@@ -10461,7 +10689,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 or OptimizerType.LARS or OptimizerType.ASGD or OptimizerType.Rprop
                 or OptimizerType.HypergradientSGD or OptimizerType.DAdaptationSGD
                 or OptimizerType.ConjugateGradient or OptimizerType.ScheduleFreeSGD
-                or OptimizerType.ADMM;
+                or OptimizerType.ADMM
+                || (optimizerType == OptimizerType.RMSprop && extras.EffectiveRmspropMomentum != 0f);
             bool needsSecondMoment = optimizerType is OptimizerType.Adam or OptimizerType.AdamW
                 or OptimizerType.RMSprop or OptimizerType.Nadam or OptimizerType.AMSGrad
                 or OptimizerType.Adagrad
@@ -10471,6 +10700,11 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
 
             m[p] = needsMomentum ? TensorArena.RentPersistentZeroed<double>(lengths[p]) : Array.Empty<double>();
             v[p] = needsSecondMoment ? TensorArena.RentPersistentZeroed<double>(lengths[p]) : Array.Empty<double>();
+            if (optimizerType == OptimizerType.RMSprop && extras.InitialMeanSquare != 0f)
+            {
+                double initMs = extras.InitialMeanSquare;
+                for (int i = 0; i < lengths[p]; i++) v[p][i] = initMs;
+            }
             vMax[p] = optimizerType is OptimizerType.AMSGrad or OptimizerType.AdaDelta or OptimizerType.FTRL ? TensorArena.RentPersistentZeroed<double>(lengths[p]) : Array.Empty<double>();
         }
 
@@ -10656,7 +10890,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 or OptimizerType.RAdam or OptimizerType.LAMB
                 or OptimizerType.LARS or OptimizerType.ASGD or OptimizerType.Rprop
                 or OptimizerType.HypergradientSGD or OptimizerType.DAdaptationSGD
-                or OptimizerType.ADMM;
+                or OptimizerType.ADMM
+                || (slotType == OptimizerType.RMSprop && extras.EffectiveRmspropMomentum != 0f);
             bool needsSecondMoment = slotType is OptimizerType.Adam or OptimizerType.AdamW
                 or OptimizerType.RMSprop or OptimizerType.Nadam or OptimizerType.AMSGrad
                 or OptimizerType.Adagrad
@@ -10666,6 +10901,11 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
 
             m[p] = needsMomentum ? TensorArena.RentPersistentZeroed<double>(lengths[p]) : Array.Empty<double>();
             v[p] = needsSecondMoment ? TensorArena.RentPersistentZeroed<double>(lengths[p]) : Array.Empty<double>();
+            if (slotType == OptimizerType.RMSprop && extras.InitialMeanSquare != 0f)
+            {
+                double initMs = extras.InitialMeanSquare;
+                for (int i = 0; i < lengths[p]; i++) v[p][i] = initMs;
+            }
             vMax[p] = slotType is OptimizerType.AMSGrad or OptimizerType.AdaDelta or OptimizerType.FTRL ? TensorArena.RentPersistentZeroed<double>(lengths[p]) : Array.Empty<double>();
         }
 
@@ -10791,6 +11031,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             Int8MomentBlockSize = rt.Int8MomentBlockSize,
             Int8MinQuantizedLength = rt.Int8MinQuantizedLength,
             MaxGradNorm = _maxGradNorm,
+            MaxGradValue = _maxGradValue,
             Extras = CloneFusedOptimizerExtras(rt.Extras),
             Schedules = schedules,
             ParamToGroup = rt.ParamToGroup is null ? null : (int[])rt.ParamToGroup.Clone(),
@@ -10858,6 +11099,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         var previousBlockSize = _int8MomentBlockSize;
         var previousMinQuantizedLength = _int8MinQuantizedLength;
         var previousMaxGradNorm = _maxGradNorm;
+        var previousMaxGradValue = _maxGradValue;
         try
         {
             RestoreFusedOptimizerCheckpointCore(checkpoint, liveSchedules);
@@ -10879,6 +11121,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 _int8MomentBlockSize = previousBlockSize;
                 _int8MinQuantizedLength = previousMinQuantizedLength;
                 _maxGradNorm = previousMaxGradNorm;
+                _maxGradValue = previousMaxGradValue;
             }
 
             // A defined-but-unsupported optimizer keeps its NotSupportedException contract; anything else is a
@@ -10933,6 +11176,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         _int8MomentBlockSize = checkpoint.Int8MomentBlockSize;
         _int8MinQuantizedLength = checkpoint.Int8MinQuantizedLength;
         _maxGradNorm = checkpoint.MaxGradNorm;
+        _maxGradValue = checkpoint.MaxGradValue;
         RetireCapturedOptimizerIfIneligible();
 
         var schedules = new LrSchedule[checkpoint.Schedules.Length];
@@ -11272,6 +11516,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             AmsgradExactBeta2 = extras.AmsgradExactBeta2,
             DecoupledWeightDecay = extras.DecoupledWeightDecay,
             VelocityIncludesLearningRate = extras.VelocityIncludesLearningRate,
+            InitialMeanSquare = extras.InitialMeanSquare,
+            EpsilonInsideRoot = extras.EpsilonInsideRoot,
+            HasExplicitMomentum = extras.HasExplicitMomentum,
         };
 
     private static float[]? CopyNonEmpty(float[][]? arrays, int index)
@@ -11397,6 +11644,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             version = reader.ReadInt32();
             if (version != DoublePlanOptimizerStateVersion
                 && version != OptimizerStateVersion
+                && version != PreRmspropDoublePlanOptimizerStateVersion
+                && version != PreRmspropOptimizerStateVersion
                 && version != PreEnrollmentOptimizerStateVersion
                 && version != NoVelocityFlagOptimizerStateVersion
                 && version != SingleHyperparameterOptimizerStateVersion)
@@ -11406,7 +11655,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 reader,
                 doubleHyperparameters: version >= NoVelocityFlagOptimizerStateVersion,
                 hasVelocityIncludesLearningRate: version >= PreEnrollmentOptimizerStateVersion,
-                hasEnrollmentMetadata: version >= OptimizerStateVersion,
+                hasEnrollmentMetadata: version >= PreRmspropOptimizerStateVersion,
+                hasRmspropAndGradValueClip: version >= OptimizerStateVersion,
                 expectedParameterLengths: expectedLengths);
         }
         catch (EndOfStreamException ex)
@@ -11416,9 +11666,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
 
         if (checkpoint is null)
             throw new InvalidDataException("Compiled optimizer state payload contains no optimizer.");
-        if (version == DoublePlanOptimizerStateVersion && checkpoint.DoublePlan is null)
+        if ((version == DoublePlanOptimizerStateVersion || version == PreRmspropDoublePlanOptimizerStateVersion) && checkpoint.DoublePlan is null)
             throw new InvalidDataException("The optimizer state header requires double plan-wide state.");
-        if (version < OptimizerStateVersion)
+        if (version < PreRmspropOptimizerStateVersion)
         {
             if (RequiresFixedActiveDomain(checkpoint.OptimizerType) || !_graphGradientMembership.All(static active => active))
                 throw new InvalidDataException(
@@ -11436,10 +11686,12 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     // 4: beta1, beta2, epsilon and weight decay became double (format 11).
     // 5: the extras gained VelocityIncludesLearningRate (format 14).
     // 6: per-parameter accepted-update ages and fixed coupled-optimizer enrollment domain.
-    // Versions 3-5 remain readable for uncoupled full-enrollment plans; coupled or partial-enrollment plans require v6.
-    // Use the new header only for marker 2. Older readers can still load all other checkpoints.
-    private const int DoublePlanOptimizerStateVersion = 7;
-    private const int OptimizerStateVersion = 6;
+    // 7: double plan-wide state (marker 2).
+    // 8/9: MaxGradValue and TF-RMSProp extras (InitialMeanSquare, EpsilonInsideRoot; format 17/18).
+    private const int DoublePlanOptimizerStateVersion = 9;
+    private const int OptimizerStateVersion = 8;
+    private const int PreRmspropDoublePlanOptimizerStateVersion = 7;
+    private const int PreRmspropOptimizerStateVersion = 6;
     private const int PreEnrollmentOptimizerStateVersion = 5;
     private const int NoVelocityFlagOptimizerStateVersion = 4;
     private const int SingleHyperparameterOptimizerStateVersion = 3;

@@ -285,6 +285,7 @@ internal sealed class FusedOptimizerCheckpoint
     public int Int8MomentBlockSize { get; set; }
     public int Int8MinQuantizedLength { get; set; }
     public double MaxGradNorm { get; set; }
+    public double MaxGradValue { get; set; }
     public FusedOptimizerExtras Extras { get; set; } = new FusedOptimizerExtras();
     public FusedLrScheduleCheckpoint[] Schedules { get; set; } = System.Array.Empty<FusedLrScheduleCheckpoint>();
     public int[]? ParamToGroup { get; set; }
