@@ -98,6 +98,39 @@ public sealed class PackedWeightCacheBoundTests
         }
         finally { SimdGemm.PackedWeightCacheBudgetBytes = saved; GC.KeepAlive(b); }
     }
+
+    [Theory]
+    [InlineData(4, 768, 3072)] // SAM-HQ’s first divergent feed-forward layer after reload
+    [InlineData(4, 3072, 768)]
+    [InlineData(4, 32, 32)]
+    [InlineData(1, 513, 179)]
+    [InlineData(16, 768, 192)]
+    [InlineData(65, 768, 193)]
+    public void Admission_does_not_change_the_product_of_equal_weights(int m, int k, int n)
+    {
+        var a = Rand(21, m * k);
+        var source = Rand(22, k * n);
+        var restored = (float[])source.Clone();
+        var before = new float[m * n];
+        var after = Rand(23, m * n); // Verify overwrite semantics too.
+        long saved = SimdGemm.PackedWeightCacheBudgetBytes;
+        try
+        {
+            SimdGemm.SgemmWithCachedB(a, source, before, m, k, n);
+            long held = SimdGemm.PackedWeightCacheBytes;
+            SimdGemm.PackedWeightCacheBudgetBytes = 0;
+            SimdGemm.SgemmWithCachedB(a, restored, after, m, k, n);
+            Assert.True(SimdGemm.PackedWeightCacheBytes <= held);
+            Assert.Equal(before, after);
+            AssertDirectSum(a, restored, after, m, k, n);
+        }
+        finally
+        {
+            SimdGemm.PackedWeightCacheBudgetBytes = saved;
+            GC.KeepAlive(source);
+            GC.KeepAlive(restored);
+        }
+    }
     [Fact]
     public void Concurrent_first_uses_admit_no_more_than_the_budget()
     {

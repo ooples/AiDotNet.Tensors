@@ -903,13 +903,11 @@ internal static partial class SimdGemm
 
         // Cache-eligibility gate: if n > Nc, the outer loop iterates jc multiple
         // times and our single-jc assumption breaks. Also skip when this machine
-        // cannot run the packed kernels at all (see PackedKernelsSupported), and
-        // when the weight's packed copy is not cached and the cache cannot admit it
-        // (see PackedWeightCacheBudgetBytes): the standard route packs B per call.
+        // cannot run the packed kernels at all (see PackedKernelsSupported).
         // AVX-512 hosts take this path too: the gate once also skipped it there for "the AVX-512 kernel's layout",
         // but SgemmAddInternal never runs an AVX-512 kernel, so it only cost those hosts the cached B pack and the
         // direct small/medium kernels below (the same AVX2 kernels every AVX-512 CPU runs).
-        if (n > Nc || !PackedKernelsSupported || !PackedCacheHoldsOrAdmits(b, k, n, m))
+        if (n > Nc || !PackedKernelsSupported)
         {
             c.Clear();
             SgemmAddInternal(a, k, false, b.AsSpan(), n, false, c, m, k, n,
@@ -945,6 +943,16 @@ internal static partial class SimdGemm
         }
 
         c.Clear();
+        if (!PackedCacheHoldsOrAdmits(b, k, n, m))
+        {
+            // A reopened model can reach this branch even though its original weights
+            // fit in the cache. Match the cached kernel's Kc panels, FMA reduction
+            // and panel summation exactly. The general dispatcher can use a different
+            // reduction order. SgemmTiled only rents scratch for the current panels.
+            SgemmTiled(a, k, false, b.AsSpan(), n, false, c, m, k, n, UseParallelGemm);
+            return;
+        }
+
         int expectedMc = ChooseAdaptiveMc(m, k, n);
         var cached = GetOrBuildPrePackedB(b, k, n, m, expectedMc);
 
