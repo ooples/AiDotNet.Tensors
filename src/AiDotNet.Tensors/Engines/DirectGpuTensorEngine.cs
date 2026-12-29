@@ -35115,8 +35115,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             result = gpuResult;
             return true;
         }
-        catch
+        catch (Exception ex)
         {
+            GpuLaunchProbe.OnFallback(opName, ex);
+            if (ThrowOnGpuKernelFallback) throw;
             result = null;
             return false;
         }

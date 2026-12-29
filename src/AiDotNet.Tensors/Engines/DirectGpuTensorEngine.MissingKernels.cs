@@ -11500,7 +11500,7 @@ public partial class DirectGpuTensorEngine
     // Single-kernel fused GLU-family backward on all 6 GPU backends when gating the last axis in float32,
     // with on-device decomposed fallback for non-last-axis or non-float, and CPU fallback under tape/GraphMode.
     private bool TryDispatchFusedGluBackward<T>(
-        Tensor<T> gradOutput, Tensor<T> input, int actualDim,
+        string opName, Tensor<T> gradOutput, Tensor<T> input, int actualDim,
         Action<IGpuBatchExecution, IGpuBuffer, IGpuBuffer, IGpuBuffer, int, int> kernel,
         out Tensor<T>? result)
     {
@@ -11523,8 +11523,10 @@ public partial class DirectGpuTensorEngine
                 output => kernel(batch, go, gi, output, outerSize, halfDim));
             return true;
         }
-        catch
+        catch (Exception ex)
         {
+            GpuLaunchProbe.OnFallback(opName, ex);
+            if (ThrowOnGpuKernelFallback) throw;
             result = null;
             return false;
         }
@@ -11539,7 +11541,7 @@ public partial class DirectGpuTensorEngine
             result = null;
             return false;
         }
-        if (TryDispatchFusedGluBackward(gradOutput, input, actualDim,
+        if (TryDispatchFusedGluBackward("GLUBackward", gradOutput, input, actualDim,
             static (b, go, gi, output, outer, half) => b.GluBackward(go, gi, output, outer, half), out result))
             return true;
         int half = input.Shape._dims[actualDim] / 2;
@@ -11566,7 +11568,7 @@ public partial class DirectGpuTensorEngine
             result = null;
             return false;
         }
-        if (TryDispatchFusedGluBackward(gradOutput, input, actualDim,
+        if (TryDispatchFusedGluBackward("SwiGLUBackward", gradOutput, input, actualDim,
             static (b, go, gi, output, outer, half) => b.SwiGluBackward(go, gi, output, outer, half), out result))
             return true;
         int half = input.Shape._dims[actualDim] / 2;
@@ -11595,7 +11597,7 @@ public partial class DirectGpuTensorEngine
             result = null;
             return false;
         }
-        if (TryDispatchFusedGluBackward(gradOutput, input, actualDim,
+        if (TryDispatchFusedGluBackward("ReGLUBackward", gradOutput, input, actualDim,
             static (b, go, gi, output, outer, half) => b.ReGluBackward(go, gi, output, outer, half), out result))
             return true;
         int half = input.Shape._dims[actualDim] / 2;
@@ -11619,7 +11621,7 @@ public partial class DirectGpuTensorEngine
             result = null;
             return false;
         }
-        if (TryDispatchFusedGluBackward(gradOutput, input, actualDim,
+        if (TryDispatchFusedGluBackward("GeGLUBackward", gradOutput, input, actualDim,
             static (b, go, gi, output, outer, half) => b.GeGluBackward(go, gi, output, outer, half), out result))
             return true;
         int half = input.Shape._dims[actualDim] / 2;
