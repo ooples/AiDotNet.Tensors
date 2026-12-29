@@ -1,4 +1,4 @@
-﻿#pragma warning disable CS0618 // SimdGemm.Sgemm/Dgemm (no-trans shims) are [Obsolete] — internal call sites pending migration to BlasManaged.Gemm<T> in later K tasks.
+#pragma warning disable CS0618 // SimdGemm.Sgemm/Dgemm (no-trans shims) are [Obsolete] — internal call sites pending migration to BlasManaged.Gemm<T> in later K tasks.
 using System;
 using System.Buffers;
 using System.Runtime.CompilerServices;
@@ -5618,12 +5618,8 @@ public partial class CpuEngine : ITensorLevelEngine
             return;
         }
 
-        // Double fast path for last-axis softmax (innerSize == 1). Used by
-        // every attention layer's QKᵀ softmax and every classifier head
-        // when running fp64. Inline 3-pass max / exp-sum / normalize per
-        // row avoids the generic Softmax() fallback's per-element numOps
-        // virtual dispatch + intermediate allocation + CopyTo. Parallel
-        // across rows for cache locality and core saturation.
+        // Graph replay must use the same exponential and reduction order as eager Softmax.
+        // A scalar Math.Exp loop here changes FP64 attention outputs even with identical logits.
         if (typeof(T) == typeof(double) && innerSize == 1)
         {
             using var inputDataKeep12 = new KeepAliveScope(input);
@@ -5637,22 +5633,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 int axisSz = axisSize;
                 int outerSz = outerSize;
                 Action<int> rowKernel = [MethodImpl(Hot)] (row) =>
-                {
-                    double* rIn = pIn + row * axisSz;
-                    double* rOut = pOut + row * axisSz;
-                    double max = rIn[0];
-                    for (int i = 1; i < axisSz; i++)
-                        if (rIn[i] > max) max = rIn[i];
-                    double sum = 0;
-                    for (int i = 0; i < axisSz; i++)
-                    {
-                        double e = Math.Exp(rIn[i] - max);
-                        rOut[i] = e;
-                        sum += e;
-                    }
-                    double inv = 1.0 / sum;
-                    for (int i = 0; i < axisSz; i++) rOut[i] *= inv;
-                };
+                    SimdKernels.SoftmaxRowDoubleUnsafe(pIn + row * axisSz, pOut + row * axisSz, axisSz);
                 // Route through CpuParallelSettings so the loop respects the
                 // configured MaxDegreeOfParallelism and falls back to serial
                 // for small inputs (skipping ThreadPool dispatch overhead).
