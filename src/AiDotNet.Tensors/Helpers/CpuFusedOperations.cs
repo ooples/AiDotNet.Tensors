@@ -2611,14 +2611,14 @@ public static class CpuFusedOperations
                 int b = idx / outFeat;
                 int j = idx - b * outFeat;
                 FusedSparseLinearOneRow(inArr, sparseRowOffsets, sparseColIndices,
-                    valArr, biasArr, outArr, b, j, inFeat, outFeat, activation, activationFn);
+                    valArr, biasArr, outArr, batch, b, j, inFeat, outFeat, activation, activationFn);
             });
         }
         else
         {
             for (int b = 0; b < batch; b++)
                 FusedSparseLinearProcessRow(inArr, sparseRowOffsets, sparseColIndices,
-                    valArr, biasArr, outArr, b, inFeat, outFeat, activation, activationFn);
+                    valArr, biasArr, outArr, batch, b, inFeat, outFeat, activation, activationFn);
         }
     }
 
@@ -2626,7 +2626,7 @@ public static class CpuFusedOperations
     private static void FusedSparseLinearProcessRow(
         float[] input, int[] rowOffsets, int[] colIndices, float[] values,
         float[]? bias, float[] output,
-        int batchIdx, int inFeat, int outFeat, FusedActivationType activation, Func<float, float>? activationFn)
+        int batch, int batchIdx, int inFeat, int outFeat, FusedActivationType activation, Func<float, float>? activationFn)
     {
         int inputBase = batchIdx * inFeat;
         int outputBase = batchIdx * outFeat;
@@ -2642,12 +2642,7 @@ public static class CpuFusedOperations
         {
             int start = Unsafe.Add(ref rowRef, j);
             int end = Unsafe.Add(ref rowRef, j + 1);
-            float sum = 0f;
-            for (int p = start; p < end; p++)
-            {
-                int col = Unsafe.Add(ref colRef, p);
-                sum = AccumulateSparse(Unsafe.Add(ref inRef, inputBase + col), Unsafe.Add(ref valRef, p), sum);
-            }
+            float sum = SparseDot(ref inRef, ref colRef, ref valRef, inputBase, start, end, batch);
             if (hasBias && bias is not null) sum += bias[j];
             if (activationFn is not null)
                 sum = activationFn(sum);
@@ -2661,7 +2656,7 @@ public static class CpuFusedOperations
     private static void FusedSparseLinearOneRow(
         float[] input, int[] rowOffsets, int[] colIndices, float[] values,
         float[]? bias, float[] output,
-        int batchIdx, int j, int inFeat, int outFeat, FusedActivationType activation, Func<float, float>? activationFn)
+        int batch, int batchIdx, int j, int inFeat, int outFeat, FusedActivationType activation, Func<float, float>? activationFn)
     {
         int inputBase = batchIdx * inFeat;
         int outputBase = batchIdx * outFeat;
@@ -2670,12 +2665,7 @@ public static class CpuFusedOperations
         ref float valRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(values.AsSpan());
         int start = rowOffsets[j];
         int end = rowOffsets[j + 1];
-        float sum = 0f;
-        for (int p = start; p < end; p++)
-        {
-            int col = Unsafe.Add(ref colRef, p);
-            sum = AccumulateSparse(Unsafe.Add(ref inRef, inputBase + col), Unsafe.Add(ref valRef, p), sum);
-        }
+        float sum = SparseDot(ref inRef, ref colRef, ref valRef, inputBase, start, end, batch);
         if (bias is not null) sum += bias[j];
         if (activationFn is not null)
             sum = activationFn(sum);
@@ -2686,15 +2676,45 @@ public static class CpuFusedOperations
 
     // Match the dense GEMM that the sparse rewrite replaces. In particular, rounding
     // the product before adding it changes bilinear interpolation near cancellation.
-    // As in SimdGemm.SgemmScalar, the bias goes on the completed product.
+    // The caller applies the bias after the completed product, as in eager execution.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static float AccumulateSparse(float value, float weight, float sum)
+    private static float SparseDot(ref float input, ref int columns, ref float values,
+        int inputBase, int start, int end, int batch)
     {
+        // BlasManaged's scalar FP32 microkernel widens the entire dot product.
+        if (!System.Numerics.Vector.IsHardwareAccelerated && batch >= CpuEngine.BlasManagedParallelMinM)
+        {
+            double wide = 0;
+            for (int p = start; p < end; p++)
+            {
+                int col = Unsafe.Add(ref columns, p);
+                wide += (double)Unsafe.Add(ref input, inputBase + col) * Unsafe.Add(ref values, p);
+            }
+            return (float)wide;
+        }
+
 #if NET5_0_OR_GREATER
-        return MathF.FusedMultiplyAdd(value, weight, sum);
-#else
-        return sum + value * weight;
+        // SimdGemm's portable Vector<float> path uses separate rounding.
+        // Its scalar fallback, x86 FMA and ARM64 BLAS kernels fuse the update.
+        bool fuse = (Avx2.IsSupported && Fma.IsSupported) || !System.Numerics.Vector.IsHardwareAccelerated;
+#if NET8_0_OR_GREATER
+        if (System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported)
+            fuse = batch >= CpuEngine.BlasManagedParallelMinM;
 #endif
+#endif
+        float sum = 0f;
+        for (int p = start; p < end; p++)
+        {
+            int col = Unsafe.Add(ref columns, p);
+            float value = Unsafe.Add(ref input, inputBase + col);
+            float weight = Unsafe.Add(ref values, p);
+#if NET5_0_OR_GREATER
+            sum = fuse ? MathF.FusedMultiplyAdd(value, weight, sum) : sum + value * weight;
+#else
+            sum += value * weight;
+#endif
+        }
+        return sum;
     }
 
     #endregion

@@ -15440,6 +15440,10 @@ public partial class CpuEngine : ITensorLevelEngine
     // wins. Calibrated from the GFLOP/s-vs-M crossover; env-overridable.
     private static int _cachedBMaxM => CpuEngineOptions.CachedBMaxM;
 
+    // Fused sparse projections also need the dense matmul cutover to select
+    // the same accumulator on platforms without hardware FMA.
+    internal const int BlasManagedParallelMinM = 64;
+
     // Opt-in head-to-head (AIDOTNET_ONEDNN_GEMM=1): route float 2D matmul through
     // oneDNN's JIT'd dnnl_sgemm (shape-specialized brgemm microkernel, the MKL-
     // class reference) instead of the managed SimdGemm kernel. Lets us measure
@@ -15584,7 +15588,6 @@ public partial class CpuEngine : ITensorLevelEngine
             // C element is one thread's full-K reduction, no cross-thread accumulation).
             // Below the floor the parallel-dispatch overhead dominates the tiny per-row work, so the
             // legacy single-pass kernel stays faster — keep it for m < BlasManagedParallelMinM.
-            const int BlasManagedParallelMinM = 64;
 #if NET5_0_OR_GREATER
             // Column-panel direct GEMM where it wins (SimdGemm.PrefersParallelN; here m rows, n the inner
             // dimension, p the output columns): [256x256]·[256x256] 157 µs via the packed path below
