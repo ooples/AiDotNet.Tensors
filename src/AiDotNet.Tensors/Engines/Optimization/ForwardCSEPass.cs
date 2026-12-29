@@ -35,8 +35,8 @@ internal sealed class ForwardCSEPass : ICpuOptimizationPass
             long hash = ComputeStepHash(step);
 
             if (computed.TryGetValue(hash, out var found)
-                && InputsMatch(step, found.Step)
-                && !StorageRewrittenSince(result, found.Index, found.Step.OutputBuffer))
+                && ExpressionsMatch(step, found.Step)
+                && !StorageRewrittenSince(result, found.Index, found.Step))
             {
                 var existing = found.Step;
                 // This step computes the same thing as an existing step.
@@ -97,24 +97,47 @@ internal sealed class ForwardCSEPass : ICpuOptimizationPass
     /// result (measured: a recomputed matmul copied from storage memory planning had donated to a step in between).
     /// The copy is only valid when no step after the source writes its storage.
     /// </summary>
-    private static bool StorageRewrittenSince<T>(List<CompiledStep<T>> scheduled, int sourceIndex, Tensor<T> source)
+    private static bool StorageRewrittenSince<T>(List<CompiledStep<T>> scheduled, int sourceIndex, CompiledStep<T> source)
     {
         for (int i = sourceIndex + 1; i < scheduled.Count; i++)
         {
             var written = scheduled[i].OutputBuffer;
-            if (ReferenceEquals(written, source) || ReferenceEquals(written._storage, source._storage)) return true;
+            if (SharesStorage(written, source.OutputBuffer)) return true;
+            foreach (var input in source.Inputs)
+                if (SharesStorage(written, input)) return true;
         }
         return false;
     }
 
-    private static bool InputsMatch<T>(CompiledStep<T> a, CompiledStep<T> b)
+    private static bool SharesStorage<T>(Tensor<T> a, Tensor<T> b) =>
+        ReferenceEquals(a, b) || ReferenceEquals(a._storage, b._storage);
+
+    private static bool ExpressionsMatch<T>(CompiledStep<T> a, CompiledStep<T> b)
     {
-        if (a.Inputs.Length != b.Inputs.Length) return false;
+        if (a.ReplaysHostState || b.ReplaysHostState || a.OpName != b.OpName
+            || a.OutputBuffer.Layout != b.OutputBuffer.Layout
+            || !a.OutputBuffer._shape.AsSpan().SequenceEqual(b.OutputBuffer._shape)
+            || a.Inputs.Length != b.Inputs.Length) return false;
         for (int i = 0; i < a.Inputs.Length; i++)
         {
-            if (!ReferenceEquals(a.Inputs[i], b.Inputs[i]))
+            if (!ReferenceEquals(a.Inputs[i], b.Inputs[i]) || SharesStorage(a.Inputs[i], a.OutputBuffer)
+                || SharesStorage(b.Inputs[i], b.OutputBuffer))
                 return false;
         }
+        if (ReferenceEquals(a.SavedState, b.SavedState)) return true;
+        if (a.SavedState is null || b.SavedState is null || a.SavedState.Length != b.SavedState.Length) return false;
+        for (int i = 0; i < a.SavedState.Length; i++)
+            if (!SameArgument(a.SavedState[i], b.SavedState[i])) return false;
         return true;
     }
+
+    // A matching hash only nominates a candidate. Distinct values (including
+    // signed zeros) must retain their own computation even if their hashes agree.
+    private static bool SameArgument(object? a, object? b) => (a, b) switch
+    {
+        (float x, float y) => System.Runtime.CompilerServices.Unsafe.As<float, int>(ref x)
+            == System.Runtime.CompilerServices.Unsafe.As<float, int>(ref y),
+        (double x, double y) => BitConverter.DoubleToInt64Bits(x) == BitConverter.DoubleToInt64Bits(y),
+        _ => object.Equals(a, b)
+    };
 }

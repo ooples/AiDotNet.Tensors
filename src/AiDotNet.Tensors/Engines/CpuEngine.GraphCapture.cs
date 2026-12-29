@@ -35,6 +35,19 @@ public partial class CpuEngine
         Tensor<T> input,
         Func<IEngine, Tensor<T>> execute,
         [CallerMemberName] string operationName = "")
+        => CaptureUnaryComparison(input, execute, null, operationName);
+
+    // A scalar lives in the replay closure, not in the list of tensor inputs.
+    // Record it too, so common subexpression elimination can distinguish masks
+    // computed from the same logits at different thresholds.
+    private Tensor<T> CaptureScalarComparison<T>(
+        Tensor<T> input, T threshold, Func<IEngine, Tensor<T>> execute,
+        [CallerMemberName] string operationName = "")
+        => CaptureUnaryComparison(input, execute,
+            new[] { (object?)threshold ?? throw new ArgumentNullException(nameof(threshold)) }, operationName);
+
+    private Tensor<T> CaptureUnaryComparison<T>(
+        Tensor<T> input, Func<IEngine, Tensor<T>> execute, object[]? savedState, string operationName)
     {
         var scope = GraphMode.Current
             ?? throw new InvalidOperationException("Comparison capture requires an active graph scope.");
@@ -50,7 +63,7 @@ public partial class CpuEngine
             {
                 Tensor<T> result = execute(engine);
                 DirectGpuTensorEngine.CopyResultInto(engine, result, output);
-            });
+            }, savedState: savedState);
     }
 
     /// <summary>

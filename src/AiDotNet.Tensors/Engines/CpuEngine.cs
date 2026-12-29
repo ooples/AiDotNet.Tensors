@@ -7369,8 +7369,8 @@ public partial class CpuEngine : ITensorLevelEngine
     {
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
         if (GraphMode.IsActive)
-            return CaptureComparisonKernel(
-                tensor, engine => engine.TensorEquals(tensor, value));
+            return CaptureScalarComparison(
+                tensor, value, engine => engine.TensorEquals(tensor, value));
         var tensorOrig = tensor;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!tensor.IsContiguous) tensor = tensor.Contiguous();
 
@@ -7423,8 +7423,8 @@ public partial class CpuEngine : ITensorLevelEngine
     {
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
         if (GraphMode.IsActive)
-            return CaptureComparisonKernel(
-                tensor, engine => engine.TensorNotEquals(tensor, value));
+            return CaptureScalarComparison(
+                tensor, value, engine => engine.TensorNotEquals(tensor, value));
         var tensorOrig = tensor;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!tensor.IsContiguous) tensor = tensor.Contiguous();
 
@@ -7508,8 +7508,8 @@ public partial class CpuEngine : ITensorLevelEngine
     {
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
         if (GraphMode.IsActive)
-            return CaptureComparisonKernel(
-                tensor, engine => engine.TensorGreaterThan(tensor, value));
+            return CaptureScalarComparison(
+                tensor, value, engine => engine.TensorGreaterThan(tensor, value));
         var tensorOrig = tensor;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!tensor.IsContiguous) tensor = tensor.Contiguous();
 
@@ -7562,8 +7562,8 @@ public partial class CpuEngine : ITensorLevelEngine
     {
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
         if (GraphMode.IsActive)
-            return CaptureComparisonKernel(
-                tensor, engine => engine.TensorLessThan(tensor, value));
+            return CaptureScalarComparison(
+                tensor, value, engine => engine.TensorLessThan(tensor, value));
         var tensorOrig = tensor;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!tensor.IsContiguous) tensor = tensor.Contiguous();
 
