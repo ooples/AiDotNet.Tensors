@@ -481,48 +481,20 @@ public partial class CpuEngine
             return false;
 
         int rows = input.Length / fs;
-        if (xOff == 0 && gOff == 0 && bOff == 0 && oOff == 0)
+        // Arena placement must not change the reduction order or the normalization arithmetic.
+        var meanScratch = t_lnMeanScratch;
+        if (meanScratch is null || meanScratch.Length < rows)
         {
-            var meanScratch = t_lnMeanScratch;
-            if (meanScratch is null || meanScratch.Length < rows)
-            {
-                meanScratch = new float[rows];
-                t_lnMeanScratch = meanScratch;
-            }
-            var varScratch = t_lnVarScratch;
-            if (varScratch is null || varScratch.Length < rows)
-            {
-                varScratch = new float[rows];
-                t_lnVarScratch = varScratch;
-            }
-            ProcessBatchesSimd(xArr, gArr, bArr, oArr, meanScratch, varScratch, rows, fs, epsilon);
-            output.IncrementVersion();
-            return true;
+            meanScratch = new float[rows];
+            t_lnMeanScratch = meanScratch;
         }
-
-        float invFs = 1f / fs;
-        CpuParallelSettings.ParallelForOrSerial(0, rows, input.Length, [MethodImpl(Hot)] (r) =>
+        var varScratch = t_lnVarScratch;
+        if (varScratch is null || varScratch.Length < rows)
         {
-            int xr = xOff + r * fs;
-            int yr = oOff + r * fs;
-            float sum = 0f;
-            for (int f = 0; f < fs; f++)
-                sum += xArr[xr + f];
-            float mean = sum * invFs;
-            float sumSq = 0f;
-            for (int f = 0; f < fs; f++)
-            {
-                float diff = xArr[xr + f] - mean;
-                sumSq += diff * diff;
-            }
-#if NET8_0_OR_GREATER
-            float invStd = 1f / MathF.Sqrt(sumSq * invFs + epsilon);
-#else
-            float invStd = 1f / (float)Math.Sqrt(sumSq * invFs + epsilon);
-#endif
-            for (int f = 0; f < fs; f++)
-                oArr[yr + f] = gArr[gOff + f] * ((xArr[xr + f] - mean) * invStd) + bArr[bOff + f];
-        });
+            varScratch = new float[rows];
+            t_lnVarScratch = varScratch;
+        }
+        ProcessBatchesSimd(xArr, gArr, bArr, oArr, meanScratch, varScratch, rows, fs, epsilon, xOff, gOff, bOff, oOff);
         output.IncrementVersion();
         return true;
     }

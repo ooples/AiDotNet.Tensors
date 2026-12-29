@@ -14825,6 +14825,34 @@ public partial class CpuEngine : ITensorLevelEngine
     // Work (M*N*K) at which TensorMatMulTransposed's float path hands the product to the packed BLAS.
     private const long MatMulTransposedBlasMinWork = 1L << 24;
 
+    // Eager and captured execution must dispatch to the same kernel for identical
+    // inputs. Packed BLAS and the managed dot products round differently.
+    private static void MatMulTransposedFloat(int M, int N, int K,
+        [ReadOnlyOperand] float[] aRaw, int aOff, [ReadOnlyOperand] float[] bRaw, int bOff, float[] rRaw, int rOff)
+    {
+        // Sgemm(a, lda, transA, b, ldb, transB, c, m, k, n).
+        // a is [M,K] row-major (lda=K, transA=false). b is stored
+        // [N,K] row-major (lda for b = K, transB=true so the kernel
+        // treats it as Kᵀ-major and contracts over K).
+        // Large products take the parallel packed BLAS first: a tied LM head's logits [1024,512]·[49152,512]ᵀ ran
+        // 592 ms through SimdGemm vs PyTorch's 207 ms (3990X).
+        // A few rows against a tall B stay on SimdGemm's skinny A·Bᵀ kernel (one dot product per output): the packed
+        // BLAS ran one whisper-tiny row against its [51865, 384] table in 51 ms against 4 ms for A·B pre-transposed.
+        if ((long)M * N * K >= MatMulTransposedBlasMinWork
+            && !AiDotNet.Tensors.Engines.Simd.SimdGemm.QualifiesForSkinnyTransB(false, true, M, K, N))
+            BlasProvider.GemmEx(M, N, K, aRaw, aOff, K, false, bRaw, bOff, K, true, rRaw, rOff, N);
+        else
+        {
+            AiDotNet.Tensors.Engines.Simd.SimdGemm.Sgemm(
+                new ReadOnlySpan<float>(aRaw, aOff, M * K),
+                lda: K, transA: false,
+                new ReadOnlySpan<float>(bRaw, bOff, N * K),
+                ldb: K, transB: true,
+                new Span<float>(rRaw, rOff, M * N),
+                M, K, N);
+        }
+    }
+
     // C = A·Bᵀ written into a dense host destination (A [M,K], B stored [N,K]), float and double, rank 2 only.
     private static bool TryMatMulTransposedIntoHost<T>(IEngine engine, Tensor<T> a, Tensor<T> b, Tensor<T> destination)
     {
@@ -14840,7 +14868,7 @@ public partial class CpuEngine : ITensorLevelEngine
             var bData = ((Tensor<float>)(object)b).GetReadOnlyLiveBackingArrayAllowingPaddingOrNull();
             var cData = ((Tensor<float>)(object)destination).GetLiveBackingArrayAllowingPaddingOrNull();
             if (aData is null || bData is null || cData is null) return false;
-            Helpers.BlasProvider.GemmEx(m, n, k, aData, 0, k, false, bData, 0, k, true, cData, 0, n);
+            MatMulTransposedFloat(m, n, k, aData, 0, bData, 0, cData, 0);
             return true;
         }
         if (typeof(T) == typeof(double))
@@ -14925,25 +14953,7 @@ public partial class CpuEngine : ITensorLevelEngine
             var bRaw = (float[])(object)ReadOnlyKernelArray.Of(b._storage.ReadMemory());
             var rRaw = (float[])(object)result._storage.GetDataArray();
             int aOff = a._storageOffset, bOff = b._storageOffset, rOff = result._storageOffset;
-            // Sgemm(a, lda, transA, b, ldb, transB, c, m, k, n).
-            // a is [M,K] row-major (lda=K, transA=false). b is stored
-            // [N,K] row-major (lda for b = K, transB=true so the kernel
-            // treats it as Kᵀ-major and contracts over K).
-            // Large products take the parallel packed BLAS first: a tied LM head's logits [1024,512]·[49152,512]ᵀ ran
-            // 592 ms through SimdGemm vs PyTorch's 207 ms (3990X).
-            // A few rows against a tall B stay on SimdGemm's skinny A·Bᵀ kernel (one dot product per output): the packed
-            // BLAS ran one whisper-tiny row against its [51865, 384] table in 51 ms against 4 ms for A·B pre-transposed.
-            if ((long)M * N * K >= MatMulTransposedBlasMinWork
-                && !AiDotNet.Tensors.Engines.Simd.SimdGemm.QualifiesForSkinnyTransB(false, true, M, K, N))
-                BlasProvider.GemmEx(M, N, K, aRaw, aOff, K, false, bRaw, bOff, K, true, rRaw, rOff, N);
-            else
-            AiDotNet.Tensors.Engines.Simd.SimdGemm.Sgemm(
-                new ReadOnlySpan<float>(aRaw, aOff, M * K),
-                lda: K, transA: false,
-                new ReadOnlySpan<float>(bRaw, bOff, N * K),
-                ldb: K, transB: true,
-                new Span<float>(rRaw, rOff, M * N),
-                M, K, N);
+            MatMulTransposedFloat(M, N, K, aRaw, aOff, bRaw, bOff, rRaw, rOff);
             // Register the transpose-aware backward — the standard
             // MatMulBackward assumes C = A·B and emits wrong gradients
             // for the C = A·Bᵀ contract this method computes.
@@ -29570,14 +29580,9 @@ public partial class CpuEngine : ITensorLevelEngine
     private static void ProcessBatchesSimd(
         [ReadOnlyOperand] float[] fInput, [ReadOnlyOperand] float[] fGamma, [ReadOnlyOperand] float[] fBeta,
         float[] fOutput, float[] fMean, float[] fVar,
-        int batchSize, int fs, float fEps)
+        int batchSize, int fs, float fEps, int xOff = 0, int gOff = 0, int bOff = 0, int oOff = 0)
     {
-#if NET5_0_OR_GREATER
-        bool useSimd = System.Runtime.Intrinsics.X86.Avx.IsSupported
-                    && System.Runtime.Intrinsics.X86.Fma.IsSupported;
-#else
-        bool useSimd = false;
-#endif
+        SelectLayerNormKernel(batchSize, fs, out bool useSimd, out bool fusedFs64);
         // Serial below the parallel break-even. The old 50K threshold was far too
         // low: a transformer LayerNorm at [B*seq, d] = [1024, 64] = 65 536 elements
         // is only ~25 µs of single-pass SIMD work, but dispatching its 1024 tiny rows
@@ -29588,16 +29593,12 @@ public partial class CpuEngine : ITensorLevelEngine
         // Raised to 512K elements so small/medium LayerNorms (transformers at modest
         // batch×seq) stay serial; large ones (BERT-scale, millions of elements, where
         // serial is ms and dwarfs the wakeup) still parallelize. Env-tunable.
-        // Enable the register-resident single-pass fs=64 fast path only for batch
-        // sizes where it is profiled to win (see _lnFusedFs64MaxBatch). fs==64 is the
-        // common transformer/LSTM hidden width; the path requires the AVX2 branch.
-        bool fusedFs64 = useSimd && _layerNormFusedFs64Enabled && fs == 64 && batchSize <= _lnFusedFs64MaxBatch;
 
         long lnWork = (long)batchSize * fs;
         if (lnWork < _lnParallelMinWork && batchSize < _lnParallelMinRows)
         {
             for (int b = 0; b < batchSize; b++)
-                ProcessRow(fInput, fGamma, fBeta, fOutput, fMean, fVar, b, fs, fEps, useSimd, fusedFs64);
+                ProcessRow(fInput, fGamma, fBeta, fOutput, out fMean[b], out fVar[b], b, fs, fEps, useSimd, fusedFs64, xOff, gOff, bOff, oOff);
         }
         else
         {
@@ -29616,7 +29617,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 int start = c * chunkSize;
                 int end = Math.Min(start + chunkSize, totalBatch);
                 for (int b = start; b < end; b++)
-                    ProcessRow(fInput, fGamma, fBeta, fOutput, fMean, fVar, b, fs, fEps, useSimd, fusedFs64);
+                    ProcessRow(fInput, fGamma, fBeta, fOutput, out fMean[b], out fVar[b], b, fs, fEps, useSimd, fusedFs64, xOff, gOff, bOff, oOff);
             });
         }
     }
@@ -29640,8 +29641,16 @@ public partial class CpuEngine : ITensorLevelEngine
     /// </para>
     /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void ShiftedMoments(float shift, float shiftedSum, float shiftedSumSq, int count, out float mean, out float variance)
+    private static void ShiftedMoments(float shift, float shiftedSum, float shiftedSumSq, ReadOnlySpan<float> row, out float mean, out float variance)
     {
+        // A far-out first value can overflow the shifted sum of squares even
+        // when the population variance is representable in single precision.
+        if (float.IsInfinity(shiftedSumSq) || float.IsNaN(shiftedSumSq))
+        {
+            DoubleMoments(row, out mean, out variance);
+            return;
+        }
+        int count = row.Length;
         float shiftedMean = shiftedSum / count;
         mean = shift + shiftedMean;
         variance = shiftedSumSq / count - shiftedMean * shiftedMean;
@@ -29649,11 +29658,59 @@ public partial class CpuEngine : ITensorLevelEngine
         if (variance < 0f) variance = 0f;
     }
 
+    private static void DoubleMoments(ReadOnlySpan<float> row, out float mean, out float variance)
+    {
+        double sum = 0;
+        foreach (float value in row) sum += value;
+        double center = sum / row.Length;
+        double sumSq = 0;
+        foreach (float value in row)
+        {
+            double delta = value - center;
+            sumSq += delta * delta;
+        }
+        mean = (float)center;
+        variance = (float)(sumSq / row.Length);
+    }
+
+    private static void SelectLayerNormKernel(int rows, int cols, out bool useSimd, out bool fusedFs64)
+    {
+#if NET5_0_OR_GREATER
+        useSimd = Avx.IsSupported && Fma.IsSupported;
+#else
+        useSimd = false;
+#endif
+        // Enable the register-resident single-pass fs=64 fast path only for batch
+        // sizes where it is profiled to win (see _lnFusedFs64MaxBatch). fs==64 is the
+        // common transformer/LSTM hidden width; the path requires the AVX2 branch.
+        fusedFs64 = useSimd && _layerNormFusedFs64Enabled && cols == 64 && rows <= _lnFusedFs64MaxBatch;
+    }
+
+    // Residual fusion must use the same reduction, affine arithmetic and SIMD selection
+    // as Add followed by LayerNorm. The output row holds the sum until normalization.
+    internal static void NormalizeResidualRows(
+        ReadOnlySpan<float> input, ReadOnlySpan<float> residual,
+        ReadOnlySpan<float> gamma, ReadOnlySpan<float> beta, Span<float> output,
+        Span<float> means, Span<float> invStds, int rows, int cols, float epsilon)
+    {
+        SelectLayerNormKernel(rows, cols, out bool useSimd, out bool fusedFs64);
+        for (int r = 0; r < rows; r++)
+        {
+            int offset = r * cols;
+            var row = output.Slice(offset, cols);
+            SimdKernels.VectorAdd(input.Slice(offset, cols), residual.Slice(offset, cols), row);
+            ProcessRow(row, gamma, beta, row, out float mean, out float variance,
+                0, cols, epsilon, useSimd, fusedFs64, 0, 0, 0, 0);
+            if (!means.IsEmpty) means[r] = mean;
+            if (!invStds.IsEmpty) invStds[r] = 1f / (float)Math.Sqrt(variance + epsilon);
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
     private static void ProcessRow(
-        [ReadOnlyOperand] float[] fInput, [ReadOnlyOperand] float[] fGamma, [ReadOnlyOperand] float[] fBeta,
-        float[] fOutput, float[] fMean, float[] fVar,
-        int b, int fs, float fEps, bool useSimd, bool fusedFs64 = false)
+        ReadOnlySpan<float> fInput, ReadOnlySpan<float> fGamma, ReadOnlySpan<float> fBeta,
+        Span<float> fOutput, out float rowMean, out float rowVariance,
+        int b, int fs, float fEps, bool useSimd, bool fusedFs64, int xOff, int gOff, int bOff, int oOff)
     {
         int off = b * fs;
         float m, v2;
@@ -29668,7 +29725,7 @@ public partial class CpuEngine : ITensorLevelEngine
             // Pass 1 (fused): sum AND sum-of-squares, 16 floats/op, of the row SHIFTED by its first
             // element (see ShiftedVariance below - the unshifted E[x^2] - E[x]^2 cancels away every
             // significant digit once the row's mean is large next to its spread).
-            float shift512 = fInput[off];
+            float shift512 = fInput[xOff + off];
             var vShift512 = System.Runtime.Intrinsics.Vector512.Create(shift512);
             var vSum512 = System.Runtime.Intrinsics.Vector512<float>.Zero;
             var vSumSq512 = System.Runtime.Intrinsics.Vector512<float>.Zero;
@@ -29677,7 +29734,7 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 var v = System.Runtime.Intrinsics.X86.Avx512F.Subtract(
                     System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector512<float>>(
-                        ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f512])),
+                        ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref MemoryMarshal.GetReference(fInput.Slice(xOff + off + f512)))),
                     vShift512);
                 vSum512 = System.Runtime.Intrinsics.X86.Avx512F.Add(vSum512, v);
                 vSumSq512 = System.Runtime.Intrinsics.X86.Avx512F.FusedMultiplyAdd(v, v, vSumSq512);
@@ -29690,13 +29747,13 @@ public partial class CpuEngine : ITensorLevelEngine
                 System.Runtime.Intrinsics.X86.Avx.Add(vSumSq512.GetLower(), vSumSq512.GetUpper()));
             for (; f512 < fs; f512++)
             {
-                float x = fInput[off + f512] - shift512;
+                float x = fInput[xOff + off + f512] - shift512;
                 sum512 += x;
                 sumSq512 += x * x;
             }
-            ShiftedMoments(shift512, sum512, sumSq512, fs, out m, out v2);
-            fMean[b] = m;
-            fVar[b] = v2;
+            ShiftedMoments(shift512, sum512, sumSq512, fInput.Slice(xOff + off, fs), out m, out v2);
+            rowMean = m;
+            rowVariance = v2;
 
             // Pass 2: 16-wide transform: (in - m) * invStd * gamma + beta.
             float invStd512 = 1f / MathF.Sqrt(v2 + fEps);
@@ -29706,19 +29763,19 @@ public partial class CpuEngine : ITensorLevelEngine
             for (; f512 + 16 <= fs; f512 += 16)
             {
                 var v = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector512<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f512]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref MemoryMarshal.GetReference(fInput.Slice(xOff + off + f512))));
                 var vG = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector512<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[f512]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref MemoryMarshal.GetReference(fGamma.Slice(gOff + f512))));
                 var vB = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector512<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[f512]));
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref MemoryMarshal.GetReference(fBeta.Slice(bOff + f512))));
                 var d = System.Runtime.Intrinsics.X86.Avx512F.Subtract(v, vMNeg512);
                 var scaled = System.Runtime.Intrinsics.X86.Avx512F.Multiply(d, vInvStd512);
                 var final = System.Runtime.Intrinsics.X86.Avx512F.FusedMultiplyAdd(scaled, vG, vB);
                 System.Runtime.CompilerServices.Unsafe.WriteUnaligned(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + f512]), final);
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + f512]), final);
             }
             for (; f512 < fs; f512++)
-                fOutput[off + f512] = (fInput[off + f512] - m) * invStd512 * fGamma[f512] + fBeta[f512];
+                fOutput[oOff + off + f512] = (fInput[xOff + off + f512] - m) * invStd512 * fGamma[gOff + f512] + fBeta[bOff + f512];
             return;
         }
 #endif
@@ -29756,26 +29813,18 @@ public partial class CpuEngine : ITensorLevelEngine
             if (fusedFs64)
             {
                 // Load all 8 input vectors once.
-                var v0 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off]));
-                var v1 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + 8]));
-                var v2v = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + 16]));
-                var v3 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + 24]));
-                var v4 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + 32]));
-                var v5 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + 40]));
-                var v6 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + 48]));
-                var v7 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + 56]));
+                var v0 = SimdKernels.ReadVector256(fInput, xOff + off);
+                var v1 = SimdKernels.ReadVector256(fInput, xOff + off + 8);
+                var v2v = SimdKernels.ReadVector256(fInput, xOff + off + 16);
+                var v3 = SimdKernels.ReadVector256(fInput, xOff + off + 24);
+                var v4 = SimdKernels.ReadVector256(fInput, xOff + off + 32);
+                var v5 = SimdKernels.ReadVector256(fInput, xOff + off + 40);
+                var v6 = SimdKernels.ReadVector256(fInput, xOff + off + 48);
+                var v7 = SimdKernels.ReadVector256(fInput, xOff + off + 56);
 
                 // Pass 1: 4-way unrolled fused sum + sumSq across the 8 vectors, shifted by the row's
                 // first element (see ShiftedMoments). v0..v7 stay unshifted for pass 2.
-                float shift_ = fInput[off];
+                float shift_ = fInput[xOff + off];
                 var vShift_ = System.Runtime.Intrinsics.Vector256.Create(shift_);
                 var u0 = System.Runtime.Intrinsics.X86.Avx.Subtract(v0, vShift_);
                 var u1 = System.Runtime.Intrinsics.X86.Avx.Subtract(v1, vShift_);
@@ -29803,9 +29852,9 @@ public partial class CpuEngine : ITensorLevelEngine
 
                 float sum_ = SimdKernels.HorizontalSum(vSum_);
                 float sumSq_ = SimdKernels.HorizontalSum(vSumSq_);
-                ShiftedMoments(shift_, sum_, sumSq_, 64, out m, out v2);
-                fMean[b] = m;
-                fVar[b] = v2;
+                ShiftedMoments(shift_, sum_, sumSq_, fInput.Slice(xOff + off, fs), out m, out v2);
+                rowMean = m;
+                rowVariance = v2;
 
                 float invStd_ = 1f / MathF.Sqrt(v2 + fEps);
                 var vInvStd_ = System.Runtime.Intrinsics.Vector256.Create(invStd_);
@@ -29831,32 +29880,32 @@ public partial class CpuEngine : ITensorLevelEngine
                 d6 = System.Runtime.Intrinsics.X86.Avx.Multiply(d6, vInvStd_);
                 d7 = System.Runtime.Intrinsics.X86.Avx.Multiply(d7, vInvStd_);
 
-                var vG0 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[0]));
-                var vG1 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[8]));
-                var vG2 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[16]));
-                var vG3 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[24]));
-                var vG4 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[32]));
-                var vG5 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[40]));
-                var vG6 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[48]));
-                var vG7 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[56]));
+                var vG0 = SimdKernels.ReadVector256(fGamma, gOff + 0);
+                var vG1 = SimdKernels.ReadVector256(fGamma, gOff + 8);
+                var vG2 = SimdKernels.ReadVector256(fGamma, gOff + 16);
+                var vG3 = SimdKernels.ReadVector256(fGamma, gOff + 24);
+                var vG4 = SimdKernels.ReadVector256(fGamma, gOff + 32);
+                var vG5 = SimdKernels.ReadVector256(fGamma, gOff + 40);
+                var vG6 = SimdKernels.ReadVector256(fGamma, gOff + 48);
+                var vG7 = SimdKernels.ReadVector256(fGamma, gOff + 56);
 
-                var vB0 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[0]));
-                var vB1 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[8]));
-                var vB2 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[16]));
-                var vB3 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[24]));
-                var vB4 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[32]));
-                var vB5 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[40]));
-                var vB6 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[48]));
-                var vB7 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[56]));
+                var vB0 = SimdKernels.ReadVector256(fBeta, bOff + 0);
+                var vB1 = SimdKernels.ReadVector256(fBeta, bOff + 8);
+                var vB2 = SimdKernels.ReadVector256(fBeta, bOff + 16);
+                var vB3 = SimdKernels.ReadVector256(fBeta, bOff + 24);
+                var vB4 = SimdKernels.ReadVector256(fBeta, bOff + 32);
+                var vB5 = SimdKernels.ReadVector256(fBeta, bOff + 40);
+                var vB6 = SimdKernels.ReadVector256(fBeta, bOff + 48);
+                var vB7 = SimdKernels.ReadVector256(fBeta, bOff + 56);
 
-                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off]),      System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d0, vG0, vB0));
-                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + 8]),  System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d1, vG1, vB1));
-                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + 16]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d2, vG2, vB2));
-                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + 24]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d3, vG3, vB3));
-                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + 32]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d4, vG4, vB4));
-                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + 40]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d5, vG5, vB5));
-                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + 48]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d6, vG6, vB6));
-                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + 56]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d7, vG7, vB7));
+                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off]),      System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d0, vG0, vB0));
+                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + 8]),  System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d1, vG1, vB1));
+                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + 16]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d2, vG2, vB2));
+                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + 24]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d3, vG3, vB3));
+                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + 32]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d4, vG4, vB4));
+                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + 40]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d5, vG5, vB5));
+                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + 48]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d6, vG6, vB6));
+                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + 56]), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d7, vG7, vB7));
                 return;
             }
 
@@ -29873,7 +29922,7 @@ public partial class CpuEngine : ITensorLevelEngine
             // both FMA ports — 1.5–2× speedup on this pass alone for fs >= 32.
             //
             // Every value is accumulated SHIFTED by the row's first element (see ShiftedMoments).
-            float shift = fInput[off];
+            float shift = fInput[xOff + off];
             var vShift = System.Runtime.Intrinsics.Vector256.Create(shift);
             var vSum0 = System.Runtime.Intrinsics.Vector256<float>.Zero;
             var vSum1 = System.Runtime.Intrinsics.Vector256<float>.Zero;
@@ -29887,14 +29936,10 @@ public partial class CpuEngine : ITensorLevelEngine
             int fs32 = fs & ~31;
             for (; f < fs32; f += 32)
             {
-                var v0 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f])), vShift);
-                var v1 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f + 8])), vShift);
-                var v2v = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f + 16])), vShift);
-                var v3 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f + 24])), vShift);
+                var v0 = System.Runtime.Intrinsics.X86.Avx.Subtract(SimdKernels.ReadVector256(fInput, xOff + off + f), vShift);
+                var v1 = System.Runtime.Intrinsics.X86.Avx.Subtract(SimdKernels.ReadVector256(fInput, xOff + off + f + 8), vShift);
+                var v2v = System.Runtime.Intrinsics.X86.Avx.Subtract(SimdKernels.ReadVector256(fInput, xOff + off + f + 16), vShift);
+                var v3 = System.Runtime.Intrinsics.X86.Avx.Subtract(SimdKernels.ReadVector256(fInput, xOff + off + f + 24), vShift);
                 vSum0 = System.Runtime.Intrinsics.X86.Avx.Add(vSum0, v0);
                 vSum1 = System.Runtime.Intrinsics.X86.Avx.Add(vSum1, v1);
                 vSum2 = System.Runtime.Intrinsics.X86.Avx.Add(vSum2, v2v);
@@ -29907,8 +29952,7 @@ public partial class CpuEngine : ITensorLevelEngine
             // Tail: handle remaining 8-vector chunks with a single accumulator.
             for (; f + 8 <= fs; f += 8)
             {
-                var v = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f])), vShift);
+                var v = System.Runtime.Intrinsics.X86.Avx.Subtract(SimdKernels.ReadVector256(fInput, xOff + off + f), vShift);
                 vSum0 = System.Runtime.Intrinsics.X86.Avx.Add(vSum0, v);
                 vSumSq0 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(v, v, vSumSq0);
             }
@@ -29923,13 +29967,13 @@ public partial class CpuEngine : ITensorLevelEngine
             float sumSq = SimdKernels.HorizontalSum(vSumSq);
             for (; f < fs; f++)
             {
-                float x = fInput[off + f] - shift;
+                float x = fInput[xOff + off + f] - shift;
                 sum += x;
                 sumSq += x * x;
             }
-            ShiftedMoments(shift, sum, sumSq, fs, out m, out v2);
-            fMean[b] = m;
-            fVar[b] = v2;
+            ShiftedMoments(shift, sum, sumSq, fInput.Slice(xOff + off, fs), out m, out v2);
+            rowMean = m;
+            rowVariance = v2;
 
             // Pass 2: SIMD transform: out = (in - m) * invStd * gamma + beta.
             // 4-way unrolled for the same OoO-saturation reason as pass 1 —
@@ -29942,30 +29986,18 @@ public partial class CpuEngine : ITensorLevelEngine
             int fs2_32 = fs & ~31;
             for (; f < fs2_32; f += 32)
             {
-                var v0 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f]));
-                var v1 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f + 8]));
-                var v2v = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f + 16]));
-                var v3 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f + 24]));
-                var vG0 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[f]));
-                var vG1 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[f + 8]));
-                var vG2 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[f + 16]));
-                var vG3 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[f + 24]));
-                var vB0 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[f]));
-                var vB1 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[f + 8]));
-                var vB2 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[f + 16]));
-                var vB3 = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[f + 24]));
+                var v0 = SimdKernels.ReadVector256(fInput, xOff + off + f);
+                var v1 = SimdKernels.ReadVector256(fInput, xOff + off + f + 8);
+                var v2v = SimdKernels.ReadVector256(fInput, xOff + off + f + 16);
+                var v3 = SimdKernels.ReadVector256(fInput, xOff + off + f + 24);
+                var vG0 = SimdKernels.ReadVector256(fGamma, gOff + f);
+                var vG1 = SimdKernels.ReadVector256(fGamma, gOff + f + 8);
+                var vG2 = SimdKernels.ReadVector256(fGamma, gOff + f + 16);
+                var vG3 = SimdKernels.ReadVector256(fGamma, gOff + f + 24);
+                var vB0 = SimdKernels.ReadVector256(fBeta, bOff + f);
+                var vB1 = SimdKernels.ReadVector256(fBeta, bOff + f + 8);
+                var vB2 = SimdKernels.ReadVector256(fBeta, bOff + f + 16);
+                var vB3 = SimdKernels.ReadVector256(fBeta, bOff + f + 24);
                 var d0 = System.Runtime.Intrinsics.X86.Avx.Subtract(v0, vMNeg);
                 var d1 = System.Runtime.Intrinsics.X86.Avx.Subtract(v1, vMNeg);
                 var d2 = System.Runtime.Intrinsics.X86.Avx.Subtract(v2v, vMNeg);
@@ -29979,31 +30011,28 @@ public partial class CpuEngine : ITensorLevelEngine
                 var f2 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(s2, vG2, vB2);
                 var f3 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(s3, vG3, vB3);
                 System.Runtime.CompilerServices.Unsafe.WriteUnaligned(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + f]), f0);
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + f]), f0);
                 System.Runtime.CompilerServices.Unsafe.WriteUnaligned(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + f + 8]), f1);
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + f + 8]), f1);
                 System.Runtime.CompilerServices.Unsafe.WriteUnaligned(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + f + 16]), f2);
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + f + 16]), f2);
                 System.Runtime.CompilerServices.Unsafe.WriteUnaligned(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + f + 24]), f3);
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + f + 24]), f3);
             }
             // Tail: handle remaining 8-vector chunks.
             for (; f + 8 <= fs; f += 8)
             {
-                var v = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fInput[off + f]));
-                var vG = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fGamma[f]));
-                var vB = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector256<float>>(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fBeta[f]));
+                var v = SimdKernels.ReadVector256(fInput, xOff + off + f);
+                var vG = SimdKernels.ReadVector256(fGamma, gOff + f);
+                var vB = SimdKernels.ReadVector256(fBeta, bOff + f);
                 var d = System.Runtime.Intrinsics.X86.Avx.Subtract(v, vMNeg);
                 var scaled = System.Runtime.Intrinsics.X86.Avx.Multiply(d, vInvStd);
                 var final = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(scaled, vG, vB);
                 System.Runtime.CompilerServices.Unsafe.WriteUnaligned(
-                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[off + f]), final);
+                    ref System.Runtime.CompilerServices.Unsafe.As<float, byte>(ref fOutput[oOff + off + f]), final);
             }
             for (; f < fs; f++)
-                fOutput[off + f] = (fInput[off + f] - m) * invStd * fGamma[f] + fBeta[f];
+                fOutput[oOff + off + f] = (fInput[xOff + off + f] - m) * invStd * fGamma[gOff + f] + fBeta[bOff + f];
             return;
         }
 #endif
@@ -30013,22 +30042,12 @@ public partial class CpuEngine : ITensorLevelEngine
         // normalized output 0.0019 off where the input's own precision allows 0.0017. The SIMD paths above shift by
         // the row's first element instead; here double accumulation costs nothing measurable.
         {
-            double sum = 0d;
-            for (int f = 0; f < fs; f++) sum += fInput[off + f];
-            double meanD = sum / fs;
-            m = (float)meanD;
-            fMean[b] = m;
-            double sumSq = 0d;
-            for (int f = 0; f < fs; f++)
-            {
-                double d = fInput[off + f] - meanD;
-                sumSq += d * d;
-            }
-            v2 = (float)(sumSq / fs);
-            fVar[b] = v2;
+            DoubleMoments(fInput.Slice(xOff + off, fs), out m, out v2);
+            rowMean = m;
+            rowVariance = v2;
             float invStd = 1f / MathF.Sqrt(v2 + fEps);
             for (int f = 0; f < fs; f++)
-                fOutput[off + f] = (fInput[off + f] - m) * invStd * fGamma[f] + fBeta[f];
+                fOutput[oOff + off + f] = (fInput[xOff + off + f] - m) * invStd * fGamma[gOff + f] + fBeta[bOff + f];
         }
     }
 

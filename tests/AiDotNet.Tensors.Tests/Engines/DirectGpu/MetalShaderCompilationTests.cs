@@ -126,6 +126,7 @@ public sealed class MetalShaderCompilationTests
         yield return ("Int32", () => MetalInt32Kernels.Source, false);
         yield return ("Packed", () => GpuPackedKernelSource.MetalLibrary, false);
         yield return ("GeneralLossAndIndex", () => MetalGeneralLossAndIndexKernels.GetSource(), true);
+        yield return ("DequantGemvMoeKernels", () => MetalDequantGemvMoeKernels.GetSource(), true);
     }
 
     internal static string? FindCompiler()
