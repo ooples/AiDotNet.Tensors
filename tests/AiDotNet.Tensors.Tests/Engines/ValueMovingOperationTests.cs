@@ -650,5 +650,22 @@ public class ValueMovingOperationTests
         Assert.InRange(gradf[1], 0.99e20f, 1.01e20f);
         Assert.InRange(gradf[2], 0.99e-10f, 1.01e-10f);
         Assert.InRange(gradf[3], 0.99e-10f, 1.01e-10f);
+
+        // Ordinary in-range CreateGraph path stays O(len) in recorded tape entries rather than O(len^2).
+        const int longLen = 128;
+        var onesData = new double[longLen];
+        for (int i = 0; i < longLen; i++) onesData[i] = 1.0;
+        var xLong = new Tensor<double>(onesData, new[] { longLen });
+        using var longTape = new GradientTape<double>(new GradientTapeOptions { Persistent = true });
+        var yLong = Engine.TensorCumProd(xLong, 0);
+        var lossLong = Engine.ReduceSum(yLong);
+        int entriesBefore = longTape.EntryCount;
+        var gradLong = longTape.ComputeGradients(lossLong, new[] { xLong }, createGraph: true)[xLong];
+        int recordedOps = longTape.EntryCount - entriesBefore;
+        // Linear path records ~6 * longLen ops (narrow + suffix mul/add + prefix mul + concat);
+        // the O(len^2) expansion would record > 16,000 ops for len = 128.
+        Assert.True(recordedOps < longLen * 10, $"Expected linear create-graph recording, got {recordedOps} entries for len={longLen}.");
+        Assert.Equal((double)longLen, gradLong[0], 9);
+        Assert.Equal(1.0, gradLong[longLen - 1], 9);
     }
 }

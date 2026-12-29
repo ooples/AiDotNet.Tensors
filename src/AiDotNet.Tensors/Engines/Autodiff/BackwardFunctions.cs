@@ -10024,17 +10024,38 @@ internal static partial class BackwardFunctions<T>
                 }
 
                 var dxSlices = new Tensor<T>[len];
-                for (int k = 0; k < len; k++)
+                if (CumProdSuffixStaysInRange(input, output, gradOutput, cumAxis))
                 {
-                    Tensor<T>? others = k == 0 ? null : engine.TensorNarrow(output, cumAxis, k - 1, 1);
-                    Tensor<T> acc = others is null ? gSlices[k] : engine.TensorMultiply(gSlices[k], others);
-                    for (int j = k + 1; j < len; j++)
-                    {
-                        others = others is null ? xSlices[j] : engine.TensorMultiply(others, xSlices[j]);
-                        acc = engine.TensorAdd(acc, engine.TensorMultiply(gSlices[j], others));
-                    }
+                    // Ordinary in-range inputs: linear O(len) recorded recurrence
+                    // dx_k = output[k-1] * S_k with S_k = g_k + x_{k+1} * S_{k+1}.
+                    // Avoids division by x (preserving zero-input gradients and higher-order connectivity)
+                    // while keeping tape entries and intermediate tensors O(len) instead of O(len^2).
+                    var suffix = new Tensor<T>[len];
+                    suffix[len - 1] = gSlices[len - 1];
+                    for (int k = len - 2; k >= 0; k--)
+                        suffix[k] = engine.TensorAdd(gSlices[k], engine.TensorMultiply(xSlices[k + 1], suffix[k + 1]));
 
-                    dxSlices[k] = acc;
+                    dxSlices[0] = suffix[0];
+                    for (int k = 1; k < len; k++)
+                        dxSlices[k] = engine.TensorMultiply(engine.TensorNarrow(output, cumAxis, k - 1, 1), suffix[k]);
+                }
+                else
+                {
+                    // Range-safe fallback when suffix intermediates overflow or underflow while the
+                    // true gradient stays in range: build each dx_k left-to-right from output[k-1]
+                    // so tiny prefixes cancel huge trailing factors before overflow.
+                    for (int k = 0; k < len; k++)
+                    {
+                        Tensor<T>? others = k == 0 ? null : engine.TensorNarrow(output, cumAxis, k - 1, 1);
+                        Tensor<T> acc = others is null ? gSlices[k] : engine.TensorMultiply(gSlices[k], others);
+                        for (int j = k + 1; j < len; j++)
+                        {
+                            others = others is null ? xSlices[j] : engine.TensorMultiply(others, xSlices[j]);
+                            acc = engine.TensorAdd(acc, engine.TensorMultiply(gSlices[j], others));
+                        }
+
+                        dxSlices[k] = acc;
+                    }
                 }
 
                 recorded = engine.TensorConcatenate(dxSlices, cumAxis);
@@ -10115,6 +10136,68 @@ internal static partial class BackwardFunctions<T>
         }
 
         if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, grad, engine);
+    }
+
+    private static bool CumProdSuffixStaysInRange(Tensor<T> input, Tensor<T> output, Tensor<T> gradOutput, int axis)
+    {
+        var ops = MathHelper.GetNumericOperations<T>();
+        int rank = input.Rank;
+        int axisLen = input._shape[axis];
+        int outerSize = 1; for (int k = 0; k < axis; k++) outerSize *= input._shape[k];
+        int innerSize = 1; for (int k = axis + 1; k < rank; k++) innerSize *= input._shape[k];
+        if (outerSize == 0 || innerSize == 0) return true;
+
+        using var srcLease = input.Lease();
+        var src = srcLease.Span;
+        using var yLease = output.Lease();
+        var y = yLease.Span;
+        using var dYLease = gradOutput.Lease();
+        var dY = dYLease.Span;
+
+        var s = new T[innerSize];
+        try
+        {
+            for (int outer = 0; outer < outerSize; outer++)
+            {
+                int first = outer * axisLen * innerSize;
+                int lastRow = first + (axisLen - 1) * innerSize;
+                dY.Slice(lastRow, innerSize).CopyTo(s);
+                for (int i = 0; i < innerSize; i++)
+                {
+                    T prefix = y[lastRow - innerSize + i];
+                    T gLast = dY[lastRow + i];
+                    T dxLast = ScalarOps.Multiply(ops, prefix, gLast);
+                    if (!ScalarOps.KeepsRange(ops, prefix, gLast, dxLast)) return false;
+                }
+
+                for (int k = axisLen - 2; k >= 0; k--)
+                {
+                    int row = first + k * innerSize;
+                    for (int i = 0; i < innerSize; i++)
+                    {
+                        T xNext = src[row + innerSize + i];
+                        T next = s[i];
+                        T product = ScalarOps.Multiply(ops, xNext, next);
+                        if (!ScalarOps.KeepsRange(ops, xNext, next, product)) return false;
+                        T sum = ScalarOps.Add(ops, dY[row + i], product);
+                        if (!KeepsAddRange(ops, dY[row + i], product, sum)) return false;
+                        s[i] = sum;
+                        if (k > 0)
+                        {
+                            T prefix = y[row - innerSize + i];
+                            T dx = ScalarOps.Multiply(ops, prefix, sum);
+                            if (!ScalarOps.KeepsRange(ops, prefix, sum, dx)) return false;
+                        }
+                    }
+                }
+            }
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
+
+        return true;
     }
 
     private static bool KeepsAddRange(INumericOperations<T> ops, T a, T b, T sum)
