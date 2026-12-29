@@ -766,6 +766,14 @@ public partial class CpuEngine
     private sealed record BinaryDerivatives(
         Func<double, double, double, double>? WithRespectToA, Func<double, double, double, double>? WithRespectToB);
 
+    // The recorded derivative identifies our exact CPU erf. No other special
+    // function or user-defined backward can opt into its storage assumptions.
+    internal static bool IsErfBackward<T>(BackwardFunction<T>? backward, object[]? state)
+        => backward == SpecialBackward<T>.Unary && HasErfDerivative<T>(state);
+
+    private static bool HasErfDerivative<T>(object[]? state)
+        => state is { Length: 2 } && state[1] is Func<IEngine, Tensor<T>, Tensor<T>, Tensor<T>> rule && rule == DErf<T>;
+
     /// <summary>Backward passes of the element-wise ops above, from their derivatives.</summary>
     private static class SpecialBackward<T>
     {
@@ -783,7 +791,15 @@ public partial class CpuEngine
             var x = inputs[0].IsContiguous ? inputs[0] : inputs[0].Contiguous();
             var y = output.IsContiguous ? output : output.Contiguous();
             var dy = gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous();
-            var gx = new Tensor<T>(x._shape);
+            // The first compiled contribution may fill the accumulator directly.
+            // The erf derivative depends only on x. Its pooled output is never
+            // needed as an operand, and the target must overlap neither x nor dy.
+            var direct = HasErfDerivative<T>(savedState) && !gradOutput.IsSparse
+                && engine.Unwrap().GetType() == typeof(CpuEngine)
+                && DifferentiableOps.IsGradientRequired(inputs[0])
+                ? DifferentiableOps.TryGetDirectGradTarget(grads, inputs[0], engine, out _, gradOutput, firstWriteOnly: true)
+                : null;
+            var gx = direct ?? new Tensor<T>(x._shape);
             using var xsLease = x.Lease();
             var xs = xsLease.Span;
             using var ysLease = y.Lease();
@@ -794,7 +810,8 @@ public partial class CpuEngine
             var dst = dstLease.Span;
             for (int i = 0; i < dst.Length; i++)
                 dst[i] = ops.FromDouble(ops.ToDouble(gs[i]) * derivative(ops.ToDouble(xs[i]), ops.ToDouble(ys[i])));
-            if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gx, engine);
+            if (direct is not null) direct.IncrementVersion();
+            else if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gx, engine);
         }
 
         public static void Binary(Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,

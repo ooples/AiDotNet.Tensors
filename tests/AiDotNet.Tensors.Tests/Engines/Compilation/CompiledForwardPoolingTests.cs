@@ -37,7 +37,32 @@ public class CompiledForwardPoolingTests
 
     private sealed class CustomCpu : CpuEngine { }
 
-    private static (float[] Values, int Count) RunScalarChain(CpuEngine cpu, bool pooling, bool retain)
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ExactErfReplayPreservesGradientsAndRejectsRetainedOrSharedOutputs(bool halfFirst)
+    {
+        var reference = RunScalarChain(new CpuEngine(), false, false, halfFirst);
+        var pooled = RunScalarChain(new CpuEngine(), true, false, halfFirst);
+        var retained = RunScalarChain(new CpuEngine(), true, false, halfFirst, retainErf: true);
+        // Four layers, each reusing two scale outputs, the offset and erf.
+        // Retaining erf also prevents its offset from replaying a retained source.
+        Assert.Equal(16, pooled.Count);
+        Assert.Equal(8, retained.Count);
+        Assert.Equal(reference.Values, pooled.Values);
+        Assert.Equal(reference.Values, retained.Values);
+
+        var shared = RunScalarChain(new CpuEngine(), true, false, halfFirst, sharedErf: true);
+        var sharedReference = RunScalarChain(new CpuEngine(), false, false, halfFirst, sharedErf: true);
+        // A second reader protects erf itself. Both scales and the offset
+        // can still replay because their sources live throughout backward.
+        Assert.Equal(12, shared.Count);
+        Assert.Equal(sharedReference.Values, shared.Values);
+        Assert.NotEqual(reference.Values[0], shared.Values[0]);
+    }
+
+    private static (float[] Values, int Count) RunScalarChain(CpuEngine cpu, bool pooling, bool retain,
+        bool halfFirst = false, bool retainErf = false, bool sharedErf = false)
     {
         using var context = AiDotNetEngine.PushThreadEngine(cpu);
         string? previous = Environment.GetEnvironmentVariable("AIDOTNET_COMPILED_FORWARD_POOL");
@@ -52,9 +77,12 @@ public class CompiledForwardPoolingTests
                 var x = cpu.TensorAdd(input, parameter);
                 for (int layer = 0; layer < 4; layer++)
                 {
+                    var half = halfFirst ? cpu.TensorMultiplyScalar(x, 0.5f) : null;
                     var scaled = cpu.TensorMultiplyScalar(x, (float)(1 / Math.Sqrt(2)));
-                    var offset = cpu.TensorAddScalar(cpu.TensorErf(scaled), 1f);
-                    var half = cpu.TensorMultiplyScalar(x, 0.5f);
+                    var erf = cpu.TensorErf(scaled);
+                    if (retainErf) GradientRecording.RetainOutput(erf);
+                    var offset = cpu.TensorAddScalar(erf, 1f);
+                    half ??= cpu.TensorMultiplyScalar(x, 0.5f);
                     if (retain)
                     {
                         GradientRecording.RetainOutput(scaled);
@@ -62,6 +90,7 @@ public class CompiledForwardPoolingTests
                         GradientRecording.RetainOutput(half);
                     }
                     x = cpu.TensorAdd(x, cpu.TensorMultiply(half, offset));
+                    if (sharedErf) x = cpu.TensorAdd(x, erf);
                 }
                 cpu.ReduceSum(x, null);
                 plan = scope.CompileTraining(new[] { parameter });
