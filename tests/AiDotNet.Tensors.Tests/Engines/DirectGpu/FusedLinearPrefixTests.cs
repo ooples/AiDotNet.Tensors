@@ -70,9 +70,39 @@ public sealed class FusedLinearPrefixTests
         var expectedShape = shape.Take(shape.Length - 1).Append(output).ToArray();
         Assert.Equal(expectedShape, direct.Shape.ToArray());
         Assert.Equal(expectedShape, resident.Shape.ToArray());
+        Assert.True(resident.IsGpuResident);
         Assert.Equal(example.Expected, cpu.ToArray());
         Assert.Equal(example.Expected, direct.ToArray());
         Assert.Equal(example.Expected, resident.ToArray());
+    }
+
+    [SkippableTheory]
+    [InlineData(new[] { 0, Input }, 4)]
+    [InlineData(new[] { 2, 0, Input }, 4)]
+    [InlineData(new[] { 2, 3, Input }, 0)]
+    [InlineData(new[] { Input }, 0)]
+    public void GpuEmptyProjectionRetainsOwnedStorageForDeviceViews(int[] shape, int output)
+    {
+        using var engine = new DirectGpuTensorEngine();
+        Skip.IfNot(engine.IsGpuAvailable, "No GPU backend is available.");
+        using var input = new Tensor<float>(shape);
+        using var weights = new Tensor<float>(new[] { Input, output });
+        using var result = engine.FusedLinearGpu(input, weights, null, FusedActivationType.None);
+        Assert.Equal(shape.Take(shape.Length - 1).Append(output).ToArray(), result.Shape.ToArray());
+        Assert.True(result.IsGpuResident);
+        Assert.Equal(0, result.Length);
+
+        using (var peer = engine.FusedLinearGpu(input, weights, null, FusedActivationType.None))
+            Assert.NotSame(result.Buffer, peer.Buffer);
+
+        using (var view = engine.ReshapeGpu(result, new[] { 0, 4 }))
+        {
+            Assert.True(view.IsGpuResident);
+            Assert.Same(result.Buffer, view.Buffer);
+            Assert.Equal(new[] { 0, 4 }, view.Shape.ToArray());
+            Assert.Empty(view.ToArray());
+        }
+        Assert.Empty(result.ToArray());
     }
 
     [SkippableFact]

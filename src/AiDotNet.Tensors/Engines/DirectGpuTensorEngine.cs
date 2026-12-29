@@ -11528,7 +11528,14 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (inputFeatures == 0)
             throw new ArgumentException("An on-device projection needs a positive input width.", nameof(weights));
         var resultShape = LinearProjectionShape(input, inputFeatures, outputFeatures, out int batchSize);
-        if (batchSize == 0 || outputFeatures == 0) return new Tensor<T>(resultShape);
+        if (batchSize == 0 || outputFeatures == 0)
+        {
+            // A zero-element launch is invalid on some backends. Keep the logical shape empty, but
+            // give the result its own device storage for consumers such as ReshapeGpu. A shared
+            // zero scalar belongs to the backend and must never escape as a caller-owned result.
+            var storage = backend.AllocateBuffer(new float[1]);
+            return Tensor<T>.FromGpuBuffer(backend, storage, resultShape, GpuTensorRole.Activation, ownsBuffer: true);
+        }
 
         // Upload input to GPU (activations are not cached persistently)
         using var inputBuffer = GetOrAllocateBuffer(backend, input);
