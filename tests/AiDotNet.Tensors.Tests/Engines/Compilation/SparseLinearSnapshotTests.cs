@@ -97,6 +97,61 @@ public class SparseLinearSnapshotTests
     }
 
     [Fact]
+    public void SparseProjection_UnsortedRowsPreserveDuplicateEntryOrder()
+    {
+        const float large = 18014398509481984f;
+        int[] columns = { 2, 2, 1, 2, 3, 1, 3, 3 };
+        using var sparse = new Tensor<float>(new[] { large, -large, 1f, 2f, large, 1f, 1f, -large }, new[] { 8 });
+        using var x = new Tensor<float>(new[] { 1f, 1f, 1f, 1f }, new[] { 1, 4 });
+        using var actual = new Tensor<float>(new[] { 1, 2 });
+        AiDotNet.Tensors.Helpers.CpuFusedOperations.FusedSparseLinear(
+            x, new[] { 0, 4, 8 }, columns, sparse, null, FusedActivationType.None, actual);
+        Assert.Equal(new[] { 2f, 0f }, actual.ToArray());
+    }
+
+    [Fact]
+    public void SparseProjection_UnsortedColumnsStayInTheirDensePanelsWithoutMutatingCsr()
+    {
+        var restoreMinWork = SaveOption(CpuEngineOptions.GemmParallelMinWorkOption);
+        var restoreChunk = SaveOption(CpuEngineOptions.GemmMinFmasPerChunkOption);
+        try
+        {
+            CpuEngineOptions.GemmParallelMinWork = 4194304;
+            CpuEngineOptions.GemmMinFmasPerChunk = 4194304;
+            const int rows = 63, width = 1033, outputs = 129;
+            // Columns 0 and 1 cancel in the first slice. Moving column 1 into the
+            // second slice swallows both unit terms, even with double accumulation.
+            const float large = 18014398509481984f;
+            int[] columns = { 5, 0, 516, 1, 517, 8, 9 };
+            float[] values = { 7f, large, 1f, -large, 1f, -4f, 3f };
+            var offsets = Enumerable.Repeat(columns.Length, outputs + 1).ToArray();
+            offsets[0] = 0;
+            offsets[1] = 1;
+            offsets[2] = 1;
+            offsets[3] = 5;
+            var inputColumns = columns.ToArray();
+            using var sparse = new Tensor<float>(values.ToArray(), new[] { values.Length });
+            using var x = new Tensor<float>(Enumerable.Repeat(1f, rows * width).ToArray(), new[] { rows, width });
+            using var weights = new Tensor<float>(new[] { width, outputs });
+            for (int j = 0; j < outputs; j++)
+                for (int p = offsets[j]; p < offsets[j + 1]; p++)
+                    weights[columns[p], j] = values[p];
+            using var expected = new CpuEngine().TensorMatMul(x, weights);
+            using var actual = new Tensor<float>(new[] { rows, outputs });
+            AiDotNet.Tensors.Helpers.CpuFusedOperations.FusedSparseLinear(x, offsets, inputColumns, sparse, null, FusedActivationType.None, actual);
+            Assert.Equal(2f, expected[0, 2]);
+            Assert.Equal(expected.ToArray(), actual.ToArray());
+            Assert.Equal(columns, inputColumns);
+            Assert.Equal(values, sparse.ToArray());
+        }
+        finally
+        {
+            restoreMinWork();
+            restoreChunk();
+        }
+    }
+
+    [Fact]
     public void SparseProjection_SplitKChoosesPanelDepthForEachSlice()
     {
         var restoreMinWork = SaveOption(CpuEngineOptions.GemmParallelMinWorkOption);

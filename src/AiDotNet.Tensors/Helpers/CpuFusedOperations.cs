@@ -2508,7 +2508,8 @@ public static class CpuFusedOperations
     /// <paramref name="sparseColIndices"/> / <paramref name="sparseValues"/>
     /// for output row <c>j</c>; <c>sparseRowOffsets[out]</c> equals total nnz.</param>
     /// <param name="sparseColIndices">Column indices into the input feature
-    /// axis, length nnz. Each <c>sparseColIndices[p] ∈ [0, in)</c>.</param>
+    /// axis, length nnz. Each <c>sparseColIndices[p] ∈ [0, in)</c>. Rows may be
+    /// unsorted. Entries are accumulated in column order, retaining input order for ties.</param>
     /// <param name="sparseValues">Non-zero weight values, length nnz.</param>
     /// <param name="bias">Optional bias of length out. <c>null</c> = no bias.</param>
     /// <param name="activation">Fused activation applied after the bias add.</param>
@@ -2573,15 +2574,27 @@ public static class CpuFusedOperations
         var outArr = output.GetDataArrayForWrite() as float[]
             ?? throw new InvalidOperationException("output data array missing.");
 
-        // Validate column indices once up front. Per-element validation in
-        // the inner loop would defeat the SIMD/parallelism we want.
-        for (int p = 0; p < nnz; p++)
+        // The reduction walks K panels in column order. Compiled CSR already has
+        // that order. Check caller-supplied rows in the existing validation pass.
+        var sourceColumns = sparseColIndices;
+        var sourceValues = valArr;
+        for (int j = 0; j < outFeat; j++)
         {
-            int col = sparseColIndices[p];
-            if ((uint)col >= (uint)inFeat)
-                throw new ArgumentException(
-                    $"sparseColIndices[{p}] = {col} out of range [0, {inFeat}).",
-                    nameof(sparseColIndices));
+            int start = sparseRowOffsets[j], end = sparseRowOffsets[j + 1];
+            int previous = -1;
+            bool unsorted = false;
+            for (int p = start; p < end; p++)
+            {
+                int col = sourceColumns[p];
+                if ((uint)col >= (uint)inFeat)
+                    throw new ArgumentException(
+                        $"sparseColIndices[{p}] = {col} out of range [0, {inFeat}).",
+                        nameof(sparseColIndices));
+                unsorted |= col < previous;
+                previous = col;
+            }
+            if (unsorted)
+                OrderSparseRow(sourceColumns, sourceValues, start, end, nnz, ref sparseColIndices, ref valArr);
         }
 
         // OCP: resolve the activation delegate ONCE via the existing
@@ -2620,6 +2633,33 @@ public static class CpuFusedOperations
             for (int b = 0; b < batch; b++)
                 FusedSparseLinearProcessRow(inArr, sparseRowOffsets, sparseColIndices,
                     valArr, biasArr, outArr, reduction, b, inFeat, outFeat, activation, activationFn);
+        }
+    }
+
+    // Use the destination column buffer as an indirect sort, preserving the original
+    // order of duplicate entries. Allocate the two private arrays only on first inversion.
+    private static void OrderSparseRow(int[] sourceColumns, float[] sourceValues,
+        int start, int end, int nnz, ref int[] columns, ref float[] values)
+    {
+        if (ReferenceEquals(sourceColumns, columns))
+        {
+            columns = new int[nnz];
+            values = new float[nnz];
+            Array.Copy(sourceColumns, columns, nnz);
+            Array.Copy(sourceValues, values, nnz);
+        }
+
+        for (int p = start; p < end; p++) columns[p] = p;
+        Array.Sort(columns, start, end - start, System.Collections.Generic.Comparer<int>.Create((a, b) =>
+        {
+            int comparison = sourceColumns[a].CompareTo(sourceColumns[b]);
+            return comparison != 0 ? comparison : a.CompareTo(b);
+        }));
+        for (int p = start; p < end; p++)
+        {
+            int index = columns[p];
+            columns[p] = sourceColumns[index];
+            values[p] = sourceValues[index];
         }
     }
 
