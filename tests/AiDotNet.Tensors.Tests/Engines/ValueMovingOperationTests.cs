@@ -574,5 +574,59 @@ public class ValueMovingOperationTests
             Assert.Equal(0f, grad[3]);
             Assert.Equal(0f, grad[4]);
         }
+
+        // Suffix addition overflow: x = [1e-20, 0, 1], dY = [0, 2e38, 2e38] -> dX = [0, 4e18, 0].
+        var xAdd = new Tensor<float>(new[] { 1e-20f, 0f, 1f }, new[] { 3 });
+        var wAdd = new Tensor<float>(new[] { 0f, 2e38f, 2e38f }, new[] { 3 });
+        using (var tape = new GradientTape<float>())
+        {
+            var loss = Engine.ReduceSum(Engine.TensorMultiply(Engine.TensorCumProd(xAdd, 0), wAdd));
+            var grad = tape.ComputeGradients(loss, new[] { xAdd })[xAdd];
+            Assert.Equal(0f, grad[0]);
+            Assert.InRange(grad[1], 3.9e18f, 4.1e18f);
+            Assert.Equal(0f, grad[2]);
+        }
+
+        // Cancelling huge terms (+1e418 and -1e418) in the scaled fallback: exact dX[0] = -3.3e38 + 4e38 = 7e37.
+        var xCancelData = new float[13];
+        xCancelData[0] = 1f;
+        for (int i = 1; i <= 11; i++) xCancelData[i] = 1e38f;
+        xCancelData[12] = 1f;
+        var wCancelData = new float[13];
+        wCancelData[0] = -3.3e38f;
+        wCancelData[1] = 4f;
+        wCancelData[11] = 1f;
+        wCancelData[12] = -1f;
+        var xCancel = new Tensor<float>(xCancelData, new[] { 13 });
+        var wCancel = new Tensor<float>(wCancelData, new[] { 13 });
+        using (var tape = new GradientTape<float>())
+        {
+            var loss = Engine.ReduceSum(Engine.TensorMultiply(Engine.TensorCumProd(xCancel, 0), wCancel));
+            var grad = tape.ComputeGradients(loss, new[] { xCancel })[xCancel];
+            Assert.True(float.IsFinite(grad[0]));
+            Assert.InRange(grad[0], 6.5e37f, 7.5e37f);
+        }
+    }
+
+    [Fact]
+    public void CumProdBackward_CreateGraph_HandlesZeroInputsWithoutDivision()
+    {
+        var x = new Tensor<double>(new[] { 2.0, 0.0, 3.0 }, new[] { 3 });
+        var w = new Tensor<double>(new[] { 1.0, 1.0, 1.0 }, new[] { 3 });
+        using var tape = new GradientTape<double>(new GradientTapeOptions { Persistent = true });
+        var y = Engine.TensorCumProd(x, 0);
+        var loss = Engine.ReduceSum(Engine.TensorMultiply(y, w));
+        var firstGrad = tape.ComputeGradients(loss, new[] { x }, createGraph: true)[x];
+
+        Assert.Equal(1.0, firstGrad[0], 9);
+        Assert.Equal(8.0, firstGrad[1], 9);
+        Assert.Equal(0.0, firstGrad[2], 9);
+
+        // Second-order derivative of dx[1] = x0 * (1 + x2) wrt x: d/dx0 = 4, d/dx1 = 0, d/dx2 = 2.
+        var sel = new Tensor<double>(new[] { 0.0, 1.0, 0.0 }, new[] { 3 });
+        var secondGrad = tape.ComputeGradients(Engine.ReduceSum(Engine.TensorMultiply(firstGrad, sel)), new[] { x })[x];
+        Assert.Equal(4.0, secondGrad[0], 9);
+        Assert.Equal(0.0, secondGrad[1], 9);
+        Assert.Equal(2.0, secondGrad[2], 9);
     }
 }

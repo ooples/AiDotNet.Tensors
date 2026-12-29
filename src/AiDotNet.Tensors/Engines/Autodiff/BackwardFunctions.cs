@@ -9998,16 +9998,45 @@ internal static partial class BackwardFunctions<T>
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
         int axis = (int)savedState[0];
+        var input = inputs[0];
         if (CreatesGraph)
         {
-            // dx_k = Σ_{i≥k} g_i·y_i / x_k as recorded ops (the kernel below's formula), differentiable in g and x.
-            int cumAxis = axis < 0 ? axis + inputs[0].Rank : axis;
-            var recorded = engine.TensorDivide(ReverseCumSum(engine, engine.TensorMultiply(gradOutput, output), cumAxis), inputs[0]);
-            if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], recorded, engine);
+            // dx_k = (x_0 ... x_{k-1}) * S_k with S_k = g_k + x_{k+1} * S_{k+1}: no division by x,
+            // so zero inputs stay finite and higher-order derivatives remain exact.
+            int cumAxis = axis < 0 ? axis + input.Rank : axis;
+            int len = input._shape[cumAxis];
+            Tensor<T> recorded;
+            if (len <= 1)
+            {
+                recorded = gradOutput;
+            }
+            else
+            {
+                var xSlices = new Tensor<T>[len];
+                var gSlices = new Tensor<T>[len];
+                for (int k = 0; k < len; k++)
+                {
+                    xSlices[k] = engine.TensorNarrow(input, cumAxis, k, 1);
+                    gSlices[k] = engine.TensorNarrow(gradOutput, cumAxis, k, 1);
+                }
+
+                var suffix = new Tensor<T>[len];
+                suffix[len - 1] = gSlices[len - 1];
+                for (int k = len - 2; k >= 0; k--)
+                    suffix[k] = engine.TensorAdd(gSlices[k], engine.TensorMultiply(xSlices[k + 1], suffix[k + 1]));
+
+                var dxSlices = new Tensor<T>[len];
+                dxSlices[0] = suffix[0];
+                for (int k = 1; k < len; k++)
+                    dxSlices[k] = engine.TensorMultiply(engine.TensorNarrow(output, cumAxis, k - 1, 1), suffix[k]);
+
+                recorded = engine.TensorConcatenate(dxSlices, cumAxis);
+            }
+
+            if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, recorded, engine);
             return;
         }
         var ops = MathHelper.GetNumericOperations<T>();
-        var input = inputs[0];
         var grad = new Tensor<T>(input._shape);
         using var srcLease = input.Lease();
         var src = srcLease.Span;
@@ -10039,7 +10068,9 @@ internal static partial class BackwardFunctions<T>
                     {
                         T next = dX[at + innerSize], product = ScalarOps.Multiply(ops, src[at + innerSize], next);
                         inRange &= ScalarOps.KeepsRange(ops, src[at + innerSize], next, product);
-                        dX[at] = ScalarOps.Add(ops, dY[at], product);
+                        T sum = ScalarOps.Add(ops, dY[at], product);
+                        inRange &= ScalarOps.KeepsRange(ops, dY[at], product, sum);
+                        dX[at] = sum;
                     }
             }
 
@@ -10072,43 +10103,75 @@ internal static partial class BackwardFunctions<T>
         if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, grad, engine);
     }
 
+    private struct ScaledProductState
+    {
+        internal double Mant;
+        internal int Exp;
+        internal bool HasZero;
+        internal bool HasInf;
+        internal bool HasNaN;
+
+        internal static ScaledProductState One => new() { Mant = 1.0 };
+    }
+
+    private readonly struct ScaledTerm
+    {
+        internal readonly double Mant;
+        internal readonly int Exp;
+
+        internal ScaledTerm(double mant, int exp)
+        {
+            Mant = mant;
+            Exp = exp;
+        }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static bool IsExactZero(double value) => (BitConverter.DoubleToInt64Bits(value) & long.MaxValue) == 0L;
+
     private static void CumProdBackwardScaledFallback(
         ReadOnlySpan<T> src, ReadOnlySpan<T> dY, Span<T> dX,
         int first, int axisLen, int innerSize)
     {
         bool isFloat = typeof(T) == typeof(float);
+        var terms = new List<ScaledTerm>(axisLen);
         for (int inner = 0; inner < innerSize; inner++)
         {
             for (int k = 0; k < axisLen; k++)
             {
-                double mant = 1.0;
-                int exp = 0;
-                bool hasZero = false;
-                bool hasInf = false;
-                bool hasNaN = false;
+                var state = ScaledProductState.One;
 
                 // Multiply prefix factors 0 .. k-1 without relying on potentially overflowed/underflowed y.
                 for (int m = 0; m < k; m++)
                 {
                     double v = ReadAsDouble(src[first + m * innerSize + inner], isFloat);
-                    MultiplyScaledFactor(v, ref mant, ref exp, ref hasZero, ref hasInf, ref hasNaN);
+                    MultiplyScaledFactor(v, ref state);
                 }
 
-                double sum = 0.0;
+                terms.Clear();
+                bool sumNaN = false;
+                bool hasPosInf = false;
+                bool hasNegInf = false;
                 for (int j = k; j < axisLen; j++)
                 {
                     if (j > k)
                     {
                         double v = ReadAsDouble(src[first + j * innerSize + inner], isFloat);
-                        MultiplyScaledFactor(v, ref mant, ref exp, ref hasZero, ref hasInf, ref hasNaN);
+                        MultiplyScaledFactor(v, ref state);
                     }
 
                     double dy = ReadAsDouble(dY[first + j * innerSize + inner], isFloat);
-                    sum += EvaluateScaledTerm(dy, mant, exp, hasZero, hasInf, hasNaN);
+                    AddScaledTerm(dy, in state, terms, ref sumNaN, ref hasPosInf, ref hasNegInf);
                 }
 
+                double result;
+                if (sumNaN || (hasPosInf && hasNegInf)) result = double.NaN;
+                else if (hasPosInf) result = double.PositiveInfinity;
+                else if (hasNegInf) result = double.NegativeInfinity;
+                else result = SumScaledTerms(terms);
+
                 int at = first + k * innerSize + inner;
-                dX[at] = WriteFromDouble(sum, isFloat);
+                dX[at] = WriteFromDouble(result, isFloat);
             }
         }
     }
@@ -10132,56 +10195,135 @@ internal static partial class BackwardFunctions<T>
         return System.Runtime.CompilerServices.Unsafe.As<double, T>(ref value);
     }
 
-    private static void MultiplyScaledFactor(
-        double value, ref double mant, ref int exp,
-        ref bool hasZero, ref bool hasInf, ref bool hasNaN)
+    private static void MultiplyScaledFactor(double value, ref ScaledProductState state)
     {
         if (double.IsNaN(value))
         {
-            hasNaN = true;
+            state.HasNaN = true;
             return;
         }
 
         if (double.IsInfinity(value))
         {
-            hasInf = true;
-            if (value < 0.0) mant = -mant;
+            state.HasInf = true;
+            if (value < 0.0) state.Mant = -state.Mant;
             return;
         }
 
-        if (value == 0.0)
+        if (IsExactZero(value))
         {
-            hasZero = true;
+            state.HasZero = true;
             return;
         }
 
         SplitMantissaExp(value, out double fm, out int fe);
-        mant *= fm;
-        exp += fe;
-        if (Math.Abs(mant) < 0.5)
+        state.Mant *= fm;
+        state.Exp += fe;
+        if (Math.Abs(state.Mant) < 0.5)
         {
-            mant *= 2.0;
-            exp -= 1;
+            state.Mant *= 2.0;
+            state.Exp -= 1;
         }
     }
 
-    private static double EvaluateScaledTerm(
-        double dy, double mant, int exp,
-        bool hasZero, bool hasInf, bool hasNaN)
+    private static void AddScaledTerm(
+        double dy, in ScaledProductState state, List<ScaledTerm> terms,
+        ref bool sumNaN, ref bool hasPosInf, ref bool hasNegInf)
     {
-        if (double.IsNaN(dy) || hasNaN || (hasZero && hasInf))
-            return double.NaN;
-        if (hasInf)
-            return dy * (mant >= 0.0 ? double.PositiveInfinity : double.NegativeInfinity);
-        if (hasZero)
-            return dy * 0.0;
-        if (dy == 0.0)
-            return 0.0;
+        if (double.IsNaN(dy) || state.HasNaN || (state.HasZero && state.HasInf))
+        {
+            sumNaN = true;
+            return;
+        }
+
+        if (state.HasInf)
+        {
+            if (IsExactZero(dy))
+            {
+                sumNaN = true;
+                return;
+            }
+
+            bool positive = (dy > 0.0) == (state.Mant >= 0.0);
+            if (positive) hasPosInf = true;
+            else hasNegInf = true;
+            return;
+        }
+
+        if (state.HasZero)
+        {
+            if (double.IsInfinity(dy)) sumNaN = true;
+            return;
+        }
+
+        if (IsExactZero(dy))
+            return;
+
         if (double.IsInfinity(dy))
-            return (mant >= 0.0 ? dy : -dy);
+        {
+            bool positive = (dy > 0.0) == (state.Mant >= 0.0);
+            if (positive) hasPosInf = true;
+            else hasNegInf = true;
+            return;
+        }
 
         SplitMantissaExp(dy, out double dm, out int de);
-        return ScaleByPowerOfTwo(mant * dm, exp + de);
+        double prodMant = state.Mant * dm;
+        int prodExp = state.Exp + de;
+        if (Math.Abs(prodMant) < 0.5)
+        {
+            prodMant *= 2.0;
+            prodExp -= 1;
+        }
+
+        terms.Add(new ScaledTerm(prodMant, prodExp));
+    }
+
+    private static double SumScaledTerms(List<ScaledTerm> terms)
+    {
+        if (terms.Count == 0) return 0.0;
+
+        // Sort descending by exponent so large cancelling terms (e.g., +1e418 and -1e418) combine and
+        // cancel cleanly before smaller terms are added, without overflowing ordinary FP64 intermediates.
+        terms.Sort(static (a, b) => b.Exp.CompareTo(a.Exp));
+
+        var acc = new List<ScaledTerm>(terms.Count);
+        for (int i = 0; i < terms.Count; i++)
+        {
+            var cur = terms[i];
+            while (acc.Count > 0)
+            {
+                var top = acc[acc.Count - 1];
+                int diff = top.Exp - cur.Exp;
+                if (diff > 54) break;
+
+                acc.RemoveAt(acc.Count - 1);
+                double scaledCur = diff == 0 ? cur.Mant : ScaleByPowerOfTwo(cur.Mant, -diff);
+                double combined = top.Mant + scaledCur;
+                if (IsExactZero(combined))
+                {
+                    cur = default;
+                    break;
+                }
+
+                SplitMantissaExp(combined, out double cm, out int ce);
+                cur = new ScaledTerm(cm, top.Exp + ce);
+            }
+
+            if (!IsExactZero(cur.Mant)) acc.Add(cur);
+        }
+
+        if (acc.Count == 0) return 0.0;
+        int topExp = acc[0].Exp;
+        double total = 0.0;
+        for (int i = 0; i < acc.Count; i++)
+        {
+            int shift = acc[i].Exp - topExp;
+            if (shift < -1074) break;
+            total += ScaleByPowerOfTwo(acc[i].Mant, shift);
+        }
+
+        return ScaleByPowerOfTwo(total, topExp);
     }
 
     private static void SplitMantissaExp(double value, out double mantissa, out int exponent)
@@ -10202,7 +10344,7 @@ internal static partial class BackwardFunctions<T>
 
     private static double ScaleByPowerOfTwo(double value, int exponent)
     {
-        if (value == 0.0 || double.IsNaN(value) || double.IsInfinity(value))
+        if (IsExactZero(value) || double.IsNaN(value) || double.IsInfinity(value))
             return value;
 
         while (exponent > 1022)
@@ -10216,7 +10358,7 @@ internal static partial class BackwardFunctions<T>
         {
             value *= BitConverter.Int64BitsToDouble(1L << 52); // 2^-1022
             exponent += 1022;
-            if (value == 0.0) return value;
+            if (IsExactZero(value)) return value;
         }
 
         if (exponent == 0) return value;
