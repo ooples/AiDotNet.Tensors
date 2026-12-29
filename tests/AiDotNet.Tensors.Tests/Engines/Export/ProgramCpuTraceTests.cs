@@ -89,6 +89,45 @@ public sealed class ProgramCpuTraceTests
         Assert.Equal(expected.ToArray(), plan.Execute().ToArray());
     }
 
+    [Fact]
+    public void ACompiledCpuChainReleasesItsInteriorEvenWhenOffsetReplayIsRequired()
+    {
+        var cpu = new CpuEngine();
+        using var context = AiDotNetEngine.PushThreadEngine(cpu);
+        using var matrix = new Tensor<float>(Enumerable.Range(-8, 16).Select(i => i * 0.25f).ToArray(), new[] { 4, 4 });
+        using var offset = matrix.CreateNarrowView(0, 1, 4, recordAutodiff: false);
+        using var scale = new Tensor<float>(Enumerable.Repeat(2f, 12).ToArray(), new[] { 3, 4 });
+        Assert.NotEqual(0, offset._storageOffset);
+        var (chain, intermediate) = CompileOffsetChain(cpu, offset, scale);
+        using var actual = new Tensor<float>(new[] { 3, 4 });
+        for (int trial = 0; trial < 2; trial++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            Assert.False(intermediate.TryGetTarget(out _));
+            using var expected = cpu.TensorNegate(cpu.Swish(cpu.TensorAddScalar(cpu.TensorMultiply(offset, scale), 0.25f)));
+            chain.Execute(cpu, actual);
+            Assert.Equal(expected.ToArray(), actual.ToArray());
+            matrix[1, 0] = 1.5f;
+            scale[2, 2] = -3f;
+        }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static (LazyNode<float>, WeakReference<Tensor<float>>) CompileOffsetChain(
+        CpuEngine cpu, Tensor<float> offset, Tensor<float> scale)
+    {
+        using var scope = GraphMode.EnableInference();
+        var product = cpu.TensorMultiply(offset, scale);
+        var interior = cpu.TensorAddScalar(product, 0.25f);
+        _ = cpu.TensorNegate(cpu.Swish(interior));
+        var compiled = new LazyGraphCompiler(forTraining: false).Compile(scope.Nodes);
+        var chain = Assert.IsType<LazyNode<float>>(Assert.Single(compiled));
+        Assert.Equal("FusedElementwiseChain", chain.OpName);
+        return (chain, new WeakReference<Tensor<float>>(interior));
+    }
+
     private sealed class GpuCapabilityProbe : CpuEngine
     {
         public override bool SupportsGpu => true;
