@@ -3617,6 +3617,38 @@ public interface IDirectGpuBackend : IGpuDevice
     void CausalDepthwiseConv1dSilu(IGpuBuffer input, IGpuBuffer weight, IGpuBuffer output,
         int batch, int seqLen, int channels, int kernelSize);
 
+    /// <summary>
+    /// Applies a normalized Block-128 Fast Walsh-Hadamard Transform (<c>block_rht128_fp32</c>) to
+    /// <paramref name="x"/> using <paramref name="signs"/> and optional diagonal scaling <paramref name="invDiagH"/>,
+    /// writing the rotated vector to <paramref name="xRot"/>.
+    /// </summary>
+    void BlockRht128Fp32(IGpuBuffer x, IGpuBuffer signs, IGpuBuffer? invDiagH, IGpuBuffer xRot, int cols);
+
+    /// <summary>
+    /// Computes fused Gaussian Lloyd-Max 4-, 3-, or 2-bit Dequant-GEMV (<c>y = W_quant * xRot</c>) over
+    /// 128-element groups with per-group FP16 scales (<c>gemv_lm4_rht128</c> / <c>gemv_lm4_rht128_v4</c>,
+    /// <c>gemv_lm3_rht128</c>, <c>gemv_lm2_rht128</c>).
+    /// </summary>
+    void DequantGemvLloydMaxRht128(int bits, IGpuBuffer codes, IGpuBuffer scalesFp16, IGpuBuffer xRot,
+        IGpuBuffer y, int rows, int cols);
+
+    /// <summary>
+    /// Computes single-vector FP32 RMSNorm (<c>rmsnorm_fp32</c>):
+    /// <c>y[i] = x[i] * weight[i] / sqrt(mean(x^2) + epsilon)</c>.
+    /// </summary>
+    void RmsNormVectorFp32(IGpuBuffer x, IGpuBuffer weight, IGpuBuffer y, int dim, float epsilon = 1e-6f);
+
+    /// <summary>
+    /// Computes fused paired FP32 SwiGLU (<c>swiglu_fp32</c>): <c>output[i] = SiLU(gate[i]) * up[i]</c>.
+    /// </summary>
+    void SwiGluPairFp32(IGpuBuffer gate, IGpuBuffer up, IGpuBuffer output, int length);
+
+    /// <summary>
+    /// Computes in-place MoE weighted expert accumulation (<c>moe_weighted_accum_fp32</c>):
+    /// <c>dst[i] += weight * expertOut[i]</c>.
+    /// </summary>
+    void MoeWeightedAccumFp32(IGpuBuffer dst, IGpuBuffer expertOut, float weight, int length);
+
     #endregion
 
     #region Mixed-Precision Capability Discovery (Issue #337)
