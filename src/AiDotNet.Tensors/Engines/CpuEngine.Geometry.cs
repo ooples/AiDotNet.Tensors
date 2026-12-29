@@ -520,53 +520,66 @@ public partial class CpuEngine
         var output = new Tensor<T>(outShape);
         if (output.Length == 0) return output;
 
-        using var srcLease = input.Lease();
-        var src = srcLease.Span;
-        using var dstLease = output.LeaseWritable();
-        var dst = dstLease.Span;
-        var ops = MathHelper.GetNumericOperations<T>();
-        T fill = mode == PadMode.Constant ? value : ops.Zero;
+        using var dstLease = output.LeaseArray();
+        using var srcLease = input.LeaseReadRealized();
+        var src = ReadOnlyKernelArray.Of(srcLease.Memory);
+        var dst = dstLease.Array;
+        int rank = input.Rank;
+        var srcStride = ComputeRowMajorStrides(input._shape);
+        var dstStride = ComputeRowMajorStrides(outShape);
 
-        // Compute strides for both src and dst in row-major order.
-        var srcStride = new int[input.Rank];
-        var dstStride = new int[input.Rank];
-        srcStride[input.Rank - 1] = 1;
-        dstStride[input.Rank - 1] = 1;
-        for (int i = input.Rank - 2; i >= 0; i--)
+        if (mode == PadMode.Constant)
         {
-            srcStride[i] = srcStride[i + 1] * input._shape[i + 1];
-            dstStride[i] = dstStride[i + 1] * outShape[i + 1];
+            dst.AsSpan(0, output.Length).Fill(value);
+            StridedCopy.Copy(src, 0, srcStride, dst, OffsetOf(before, dstStride), dstStride, input._shape);
+            return output;
         }
 
-        // Iterate output linearly, map each output index back to source
-        // via the padding mode. Any axis where the mapped index is
-        // out-of-range triggers the constant fill (for Constant mode) or
-        // boundary arithmetic for the other modes.
-        var outIdx = new int[input.Rank];
-        for (int k = 0; k < output.Length; k++)
+        // Every axis maps on its own, so a row needs one offset, and only its padding is looked up value by value.
+        var map = PadSourceOffsets(input._shape, outShape, before, mode);
+        int width = outShape[rank - 1], inner = input._shape[rank - 1], left = before[rank - 1];
+        var lastAxis = map[rank - 1];
+        CpuParallelSettings.ParallelForOrSerial(0, output.Length / width, output.Length, row =>
         {
-            int tmp = k;
-            for (int i = input.Rank - 1; i >= 0; i--)
-            {
-                outIdx[i] = tmp % outShape[i];
-                tmp /= outShape[i];
-            }
-            int srcOff = 0;
-            bool inBounds = true;
-            for (int i = 0; i < input.Rank; i++)
-            {
-                int local = outIdx[i] - before[i];
-                int extent = input._shape[i];
-                if (local < 0 || local >= extent)
-                {
-                    if (mode == PadMode.Constant) { inBounds = false; break; }
-                    local = MapBoundary(local, extent, mode);
-                }
-                srcOff += local * srcStride[i];
-            }
-            dst[k] = inBounds ? src[srcOff] : fill;
-        }
+            int from = PadRowOffset(map, outShape, row), to = row * width;
+            for (int i = 0; i < left; i++) dst[to + i] = src[from + lastAxis[i]];
+            Array.Copy(src, from, dst, to + left, inner);
+            for (int i = left + inner; i < width; i++) dst[to + i] = src[from + lastAxis[i]];
+        }, deterministicSafe: true);
+
         return output;
+    }
+
+    /// <summary>For every axis, the source offset each output position reads (only for the modes that repeat values).</summary>
+    internal static int[][] PadSourceOffsets(int[] shape, int[] paddedShape, int[] before, PadMode mode)
+    {
+        var strides = ComputeRowMajorStrides(shape);
+        var map = new int[shape.Length][];
+        for (int axis = 0; axis < shape.Length; axis++)
+        {
+            map[axis] = new int[paddedShape[axis]];
+            for (int i = 0; i < map[axis].Length; i++)
+            {
+                int local = i - before[axis];
+                if (local < 0 || local >= shape[axis]) local = MapBoundary(local, shape[axis], mode);
+                map[axis][i] = local * strides[axis];
+            }
+        }
+
+        return map;
+    }
+
+    /// <summary>The source offset of the first value of an output row, padding of the last axis left out.</summary>
+    internal static int PadRowOffset(int[][] map, int[] paddedShape, int row)
+    {
+        int offset = 0;
+        for (int axis = map.Length - 2; axis >= 0; axis--)
+        {
+            offset += map[axis][row % paddedShape[axis]];
+            row /= paddedShape[axis];
+        }
+
+        return offset;
     }
 
     private static int MapBoundary(int idx, int extent, PadMode mode)
