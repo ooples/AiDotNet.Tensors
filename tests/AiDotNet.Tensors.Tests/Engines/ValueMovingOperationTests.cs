@@ -664,8 +664,34 @@ public class ValueMovingOperationTests
         int recordedOps = longTape.EntryCount - entriesBefore;
         // Linear path records ~6 * longLen ops (narrow + suffix mul/add + prefix mul + concat);
         // the O(len^2) expansion would record > 16,000 ops for len = 128.
+        Assert.True(recordedOps >= longLen, $"Expected create-graph recording to attach ops, got {recordedOps} entries for len={longLen}.");
         Assert.True(recordedOps < longLen * 10, $"Expected linear create-graph recording, got {recordedOps} entries for len={longLen}.");
         Assert.Equal((double)longLen, gradLong[0], 9);
         Assert.Equal(1.0, gradLong[longLen - 1], 9);
+
+        // Verify higher-order connectivity on the linear long path: d(gradLong[0])/d(xLong[1]) = longLen - 1 = 127.
+        var selLongData = new double[longLen];
+        selLongData[0] = 1.0;
+        var selLong = new Tensor<double>(selLongData, new[] { longLen });
+        var secondGradLong = longTape.ComputeGradients(Engine.ReduceSum(Engine.TensorMultiply(gradLong, selLong)), new[] { xLong })[xLong];
+        Assert.Equal((double)(longLen - 1), secondGradLong[1], 9);
+
+        // Extreme-magnitude float CreateGraph fallback: [1e-30, 1, 1e38, 1e38] with upstream [0, 0, 0, 1e-30]
+        // has representable dX[1] ~= 1e16 without intermediate overflow to Infinity.
+        var xExtreme = new Tensor<float>(new[] { 1e-30f, 1f, 1e38f, 1e38f }, new[] { 4 });
+        var wExtreme = new Tensor<float>(new[] { 0f, 0f, 0f, 1e-30f }, new[] { 4 });
+        using var extremeTape = new GradientTape<float>(new GradientTapeOptions { Persistent = true });
+        var yExtreme = Engine.TensorCumProd(xExtreme, 0);
+        var gradExtreme = extremeTape.ComputeGradients(Engine.ReduceSum(Engine.TensorMultiply(yExtreme, wExtreme)), new[] { xExtreme }, createGraph: true)[xExtreme];
+        Assert.InRange(gradExtreme[1], 0.99e16f, 1.01e16f);
+
+        // Extreme-magnitude decimal fallback: [0.01, 0.1, 1e5, 1e25] with upstream [0, 0, 1e24, 0]
+        // has representable dX[0] = 1e28 without throwing OverflowException.
+        var xDec = new Tensor<decimal>(new[] { 0.01m, 0.1m, 1e5m, 1e25m }, new[] { 4 });
+        var wDec = new Tensor<decimal>(new[] { 0m, 0m, 1e24m, 0m }, new[] { 4 });
+        using var decTape = new GradientTape<decimal>();
+        var yDec = Engine.TensorCumProd(xDec, 0);
+        var gradDec = decTape.ComputeGradients(Engine.ReduceSum(Engine.TensorMultiply(yDec, wDec)), new[] { xDec })[xDec];
+        Assert.Equal(1e28m, gradDec[0]);
     }
 }
