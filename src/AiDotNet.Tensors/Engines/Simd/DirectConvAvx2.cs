@@ -176,6 +176,13 @@ internal static partial class DirectConvAvx2
 
     // Largest output plane SingleImageLargePlaneForward takes: the largest measured (160x160).
     private const int MaxSingleImagePlanePositions = 160 * 160;
+    private const int MinExpansionChannels = 32;
+    private const int MaxExpansionChannels = 128;
+    private const int MinExpansionSide = 32;
+    private const int MaxExpansionSide = 128;
+    private const int SmallExpansionSide = 16;
+    private const int SmallExpansionNarrowChannels = 64;
+    private const int SmallExpansionWideChannels = 128;
 
     // For stride-two 3x3 encoders that double feature width, keep the same
     // accumulation order for one image as for a batch. Full 32-channel
@@ -188,11 +195,13 @@ internal static partial class DirectConvAvx2
            && shape.StrideH == 2 && shape.StrideW == 2
            && shape.PadH == 1 && shape.PadW == 1
            && shape.DilationH == 1 && shape.DilationW == 1
-           && shape.InChannels is >= 32 and <= 128
+           && shape.InChannels is >= MinExpansionChannels and <= MaxExpansionChannels
            && shape.InChannels % (Block * OutputBlocksPerTile) == 0
            && shape.OutChannels == 2 * shape.InChannels
-           && ((shape.Height is >= 32 and <= 128 && shape.Width is >= 32 and <= 128)
-               || (shape.InChannels is 64 or 128 && shape.Height == 16 && shape.Width == 16));
+           && ((shape.Height is >= MinExpansionSide and <= MaxExpansionSide
+                && shape.Width is >= MinExpansionSide and <= MaxExpansionSide)
+               || (shape.InChannels is SmallExpansionNarrowChannels or SmallExpansionWideChannels
+                   && shape.Height == SmallExpansionSide && shape.Width == SmallExpansionSide));
 
     public static bool DefaultChoosesDirect(in DirectConvShape shape)
     {

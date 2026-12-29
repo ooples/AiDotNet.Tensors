@@ -1,6 +1,7 @@
 using System;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
 
@@ -217,6 +218,13 @@ public class MambaScanTests
                 return Array.ConvertAll(inputs, input => grads[input].ToArray());
             }
             var expected = Gradients();
+            // Force a single slot to reuse the partial buffers across all waves and batch rows.
+            using (CpuParallelSettings.EnterParallelRegion())
+            {
+                Assert.True(CpuParallelSettings.IsInParallelRegion);
+                var nested = Gradients();
+                for (int i = 0; i < inputs.Length; i++) Assert.Equal(expected[i], nested[i]);
+            }
             for (int repeat = 0; repeat < 8; repeat++)
             {
                 var actual = Gradients();

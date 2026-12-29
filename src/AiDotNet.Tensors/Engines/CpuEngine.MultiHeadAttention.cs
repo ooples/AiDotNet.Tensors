@@ -821,7 +821,8 @@ public partial class CpuEngine
         int scoff = 3 * seq * dHead;
         // Query rows are independent. Bound the score workspace per worker and keep the
         // complete key axis so the softmax and both dot products retain their reduction order.
-        int tileRows = Math.Min(seq, 128);
+        const int MaxScoreRowsPerWorker = 128;
+        int tileRows = Math.Min(seq, MaxScoreRowsPerWorker);
         int scratchLen = checked(scoff + tileRows * seq);
         var pool = ArrayPool<double>.Shared;
 

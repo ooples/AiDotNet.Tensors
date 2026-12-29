@@ -40,19 +40,7 @@ public sealed class DirectConvEncoderTests
     {
         var shape = Expansion(96, 16, 16);
         Assert.False(DirectConvAvx2.DefaultChoosesDirect(shape));
-        bool hadPrevious = DirectConvTuning.TryGet(shape, out var previous);
-        try
-        {
-            DirectConvTuning.Activate(shape, new DirectConvConfiguration(DirectConvRoute.Direct, 0));
-            if (DirectConvAvx2.IsEligible(shape))
-                Assert.True(DirectConvAvx2.TryChoose(shape, out _));
-            CheckConvolution(96, 16, 16);
-        }
-        finally
-        {
-            if (hadPrevious) DirectConvTuning.Activate(shape, previous);
-            else DirectConvTuning.Deactivate(shape);
-        }
+        CheckConvolution(96, 16, 16, explicitlyTuned: true);
     }
 
     [Theory]
@@ -68,12 +56,51 @@ public sealed class DirectConvEncoderTests
         CheckConvolution(channels, height, width);
     }
 
-    private static void CheckConvolution(int channels, int height, int width)
+    [SkippableTheory]
+    [InlineData(32, 32, 32, false)]
+    [InlineData(64, 48, 33, false)]
+    [InlineData(96, 64, 32, false)]
+    [InlineData(128, 32, 32, false)]
+    [InlineData(64, 16, 16, false)]
+    [InlineData(128, 16, 16, false)]
+    [InlineData(96, 16, 16, true)]
+    public void TunedDirectBatchKeepsBothImagesBitExact(int channels, int height, int width, bool explicitlyTuned)
+    {
+        Skip.IfNot(DirectConvAvx2.IsSupported, "The direct kernel requires AVX2 and FMA.");
+        CheckConvolution(channels, height, width, explicitlyTuned, tuneBatch: true);
+    }
+
+    private static void CheckConvolution(int channels, int height, int width, bool explicitlyTuned = false, bool tuneBatch = false)
     {
         var shape = Expansion(channels, height, width);
         var mixed = shape with { Batch = 2 };
         Assert.True(DirectConvAvx2.DefaultChoosesDirect(mixed));
+        bool hadSingle = DirectConvTuning.TryGet(shape, out var singleChoice);
+        bool hadMixed = DirectConvTuning.TryGet(mixed, out var mixedChoice);
+        try
+        {
+            if (explicitlyTuned)
+                DirectConvTuning.Activate(shape, new DirectConvConfiguration(DirectConvRoute.Direct, 0));
+            else
+                DirectConvTuning.Deactivate(shape);
+            if (tuneBatch) DirectConvTuning.Activate(mixed, new DirectConvConfiguration(DirectConvRoute.Direct, 1));
+            else DirectConvTuning.Deactivate(mixed);
+            Assert.Equal(DirectConvAvx2.IsSupported, DirectConvAvx2.TryChoose(shape, out _));
+            Assert.Equal(DirectConvAvx2.IsSupported, DirectConvAvx2.TryChoose(mixed, out int tasks));
+            if (tuneBatch) Assert.Equal(1, tasks);
+            CheckOutputs(channels, height, width, shape);
+        }
+        finally
+        {
+            if (hadSingle) DirectConvTuning.Activate(shape, singleChoice);
+            else DirectConvTuning.Deactivate(shape);
+            if (hadMixed) DirectConvTuning.Activate(mixed, mixedChoice);
+            else DirectConvTuning.Deactivate(mixed);
+        }
+    }
 
+    private static void CheckOutputs(int channels, int height, int width, DirectConvShape shape)
+    {
         int n = channels * height * width;
         var rng = new Random(401);
         var rows = new float[2 * n];
@@ -87,7 +114,7 @@ public sealed class DirectConvEncoderTests
         using var one = cpu.Conv2D(isolated, kernel, stride: 2, padding: 1);
         using var both = cpu.Conv2D(images, kernel, stride: 2, padding: 1);
         Assert.Equal(2 * one.Length, both.Length);
-        if (DirectConvAvx2.TryChoose(shape, out _) && DirectConvAvx2.TryChoose(mixed, out _))
+        if (DirectConvAvx2.IsSupported)
         {
             Assert.Equal(one.ToArray(), both.ToArray().AsSpan(one.Length).ToArray());
             using var first = new Tensor<float>(rows.AsSpan(0, n).ToArray(), new[] { 1, channels, height, width });

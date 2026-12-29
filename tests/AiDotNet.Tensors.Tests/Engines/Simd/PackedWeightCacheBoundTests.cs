@@ -1,6 +1,7 @@
 #if NET5_0_OR_GREATER
 // The packed-weight cache is part of the .NET 5+ SIMD GEMM (SimdGemm's packed kernels); .NET Framework has no cache.
 using System;
+using System.Runtime.Intrinsics.X86;
 using AiDotNet.Tensors.Engines.Simd;
 using Xunit;
 
@@ -119,10 +120,18 @@ public sealed class PackedWeightCacheBoundTests
         long saved = SimdGemm.PackedWeightCacheBudgetBytes;
         try
         {
+            long weightBytes = SimdGemm.PrePackedBBytes(k, n, m);
+            SimdGemm.PackedWeightCacheBudgetBytes = checked(SimdGemm.PackedWeightCacheBytes + 4 * weightBytes + 4);
+            int initialCalls = SimdGemm.CachedBTiledCallsOnThisThread;
             SimdGemm.SgemmWithCachedB(a, source, before, m, k, n);
+            int admittedCalls = SimdGemm.CachedBTiledCallsOnThisThread;
+            // Each test shape fits one packed column panel. Portable hosts use the general dispatcher.
+            int expectedCalls = Avx2.IsSupported && Fma.IsSupported ? 1 : 0;
+            Assert.Equal(expectedCalls, admittedCalls - initialCalls);
             long held = SimdGemm.PackedWeightCacheBytes;
             SimdGemm.PackedWeightCacheBudgetBytes = 0;
             SimdGemm.SgemmWithCachedB(a, restored, after, m, k, n);
+            Assert.Equal(admittedCalls, SimdGemm.CachedBTiledCallsOnThisThread);
             Assert.True(SimdGemm.PackedWeightCacheBytes <= held);
             Assert.Equal(before, after);
             AssertDirectSum(a, restored, after, m, k, n);

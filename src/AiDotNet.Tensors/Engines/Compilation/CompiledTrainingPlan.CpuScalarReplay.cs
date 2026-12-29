@@ -9,6 +9,8 @@ namespace AiDotNet.Tensors.Engines.Compilation;
 
 internal sealed partial class CompiledTrainingPlan<T>
 {
+    private const int MinScalarPooledLength = 16384;
+
     // A scalar add or multiply needs neither x nor y for its own derivative. When its
     // only reader needs y for the derivative, keeping y until backward costs an
     // activation per layer. Recompute it with the original recorded delegate just
@@ -26,7 +28,7 @@ internal sealed partial class CompiledTrainingPlan<T>
             int index = pair.Value;
             var output = pair.Key;
             var step = steps[index];
-            if (output.Length < 16384 || step.Inputs.Length != 1 || step.SavedState is not { Length: 1 }
+            if (output.Length < MinScalarPooledLength || step.Inputs.Length != 1 || step.SavedState is not { Length: 1 }
                 || step.SavedState[0] is not T || step.CheckpointSegment >= 0 || step.ReplaysHostState
                 || step.RecordedUnderNoGrad || step.DifferentiableInputIndices is not null || fusedAway.Contains(index)
                 || (step.BackwardFn != BackwardFunctions<T>.MultiplyScalarBackward && step.BackwardFn != BackwardFunctions<T>.AddScalarBackward)

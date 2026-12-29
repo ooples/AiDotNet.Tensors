@@ -184,6 +184,7 @@ public partial class CpuEngine
     /// row and output region, with an ordered reduction for the shared dB/dC gradients).
     /// </summary>
     private const int MambaDiGrain = 4;
+    private const int MambaMaxBackwardGroups = 64;
 
     // dB and dC sum across channels. A lock prevents lost updates but leaves the order of
     // floating-point additions up to the scheduler. Partition channels independently of
@@ -193,9 +194,9 @@ public partial class CpuEngine
         Action<int, int, int, T[], T[]> accumulate, Action<int, T[], T[]> merge)
     {
         if (batch <= 0 || innerDim <= 0) return;
-        // At most 64 logical groups bound the partial-reduction work for wide layers.
+        // A fixed maximum number of logical groups bound the partial-reduction work for wide layers.
         // A small machine processes them in waves so scratch space scales with its workers.
-        int width = Math.Max(MambaDiGrain, 1 + (innerDim - 1) / 64);
+        int width = Math.Max(MambaDiGrain, 1 + (innerDim - 1) / MambaMaxBackwardGroups);
         int groups = 1 + (innerDim - 1) / width;
         int slots = CpuParallelSettings.IsInParallelRegion ? 1 :
             Math.Min(groups, Math.Max(1, CpuParallelSettings.MaxDegreeOfParallelism));
