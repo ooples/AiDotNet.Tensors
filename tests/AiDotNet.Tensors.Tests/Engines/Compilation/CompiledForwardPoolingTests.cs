@@ -17,6 +17,78 @@ namespace AiDotNet.Tensors.Tests.Engines.Compilation;
 [Collection("CompilationGlobalState")]
 public class CompiledForwardPoolingTests
 {
+    [Fact]
+    public void ScalarActivationsShareForwardStorageAndRebuildBothOperandsBeforeEveryGradient()
+    {
+        var reference = RunScalarChain(new CpuEngine(), pooling: false, retain: false);
+        var pooled = RunScalarChain(new CpuEngine(), pooling: true, retain: false);
+        Assert.Equal(0, reference.Count);
+        Assert.True(pooled.Count >= 6, "The repeated scalar activations must exercise actual storage reuse.");
+        Assert.Equal(reference.Values, pooled.Values);
+        Assert.NotEqual(reference.Values[0], reference.Values[reference.Values.Length / 3]);
+
+        var retained = RunScalarChain(new CpuEngine(), pooling: true, retain: true);
+        Assert.Equal(0, retained.Count);
+        Assert.Equal(reference.Values, retained.Values);
+        var custom = RunScalarChain(new CustomCpu(), pooling: true, retain: false);
+        Assert.Equal(0, custom.Count);
+        Assert.Equal(reference.Values, custom.Values);
+    }
+
+    private sealed class CustomCpu : CpuEngine { }
+
+    private static (float[] Values, int Count) RunScalarChain(CpuEngine cpu, bool pooling, bool retain)
+    {
+        using var context = AiDotNetEngine.PushThreadEngine(cpu);
+        string? previous = Environment.GetEnvironmentVariable("AIDOTNET_COMPILED_FORWARD_POOL");
+        Environment.SetEnvironmentVariable("AIDOTNET_COMPILED_FORWARD_POOL", pooling ? "1" : "0");
+        try
+        {
+            using var input = Filled(new[] { 2, 8192 }, 451, 0.6f);
+            using var parameter = Filled(new[] { 2, 8192 }, 937, 0.5f);
+            CompiledTrainingPlan<float> plan;
+            using (var scope = GraphMode.EnableTraining(new[] { parameter }))
+            {
+                var x = cpu.TensorAdd(input, parameter);
+                for (int layer = 0; layer < 4; layer++)
+                {
+                    var scaled = cpu.TensorMultiplyScalar(x, (float)(1 / Math.Sqrt(2)));
+                    var offset = cpu.TensorAddScalar(cpu.TensorErf(scaled), 1f);
+                    var half = cpu.TensorMultiplyScalar(x, 0.5f);
+                    if (retain)
+                    {
+                        GradientRecording.RetainOutput(scaled);
+                        GradientRecording.RetainOutput(offset);
+                        GradientRecording.RetainOutput(half);
+                    }
+                    x = cpu.TensorAdd(x, cpu.TensorMultiply(half, offset));
+                }
+                cpu.ReduceSum(x, null);
+                plan = scope.CompileTraining(new[] { parameter });
+            }
+            using (plan)
+            {
+                var values = new float[3 * (2 * input.Length + 1)];
+                plan.ConfigureOptimizer(OptimizerType.SGD, learningRate: 0.002f);
+                for (int step = 0; step < 3; step++)
+                {
+                    GC.Collect();
+                    int position = step * (2 * input.Length + 1);
+                    values[position] = plan.Step()[0];
+                    var gradient = parameter.Grad;
+                    Assert.NotNull(gradient);
+                    gradient.ToArray().CopyTo(values, position + 1);
+                    parameter.ToArray().CopyTo(values, position + 1 + input.Length);
+                }
+                return (values, plan.PooledForwardOutputCount);
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("AIDOTNET_COMPILED_FORWARD_POOL", previous);
+        }
+    }
+
     private static Tensor<float> Filled(int[] shape, int seed, float scale)
     {
         var rng = new Random(seed);
