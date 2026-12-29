@@ -7470,6 +7470,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var bOrig = b;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!b.IsContiguous) b = b.Contiguous();
         var numOps = MathHelper.GetNumericOperations<T>();
+        T one = numOps.One, zero = numOps.Zero;
         var result = AutoTensorCache.RentOrAllocate<T>(a._shape);
         using var srcALease = a.Lease();
         var srcA = srcALease.Span;
@@ -7479,7 +7480,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var dest = destLease.Span;
 
         for (int i = 0; i < srcA.Length; i++)
-            dest[i] = numOps.GreaterThan(srcA[i], srcB[i]) ? numOps.One : numOps.Zero;
+            dest[i] = ScalarOps.Greater(numOps, srcA[i], srcB[i]) ? one : zero;
 
         return result;
     }
@@ -7495,6 +7496,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (!tensor.IsContiguous) tensor = tensor.Contiguous();
 
         var numOps = MathHelper.GetNumericOperations<T>();
+        T one = numOps.One, zero = numOps.Zero;
         var result = AutoTensorCache.RentOrAllocate<T>(tensor._shape);
         using var srcLease = tensor.Lease();
         var src = srcLease.Span;
@@ -7502,7 +7504,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var dest = destLease.Span;
 
         for (int i = 0; i < src.Length; i++)
-            dest[i] = numOps.GreaterThan(src[i], value) ? numOps.One : numOps.Zero;
+            dest[i] = ScalarOps.Greater(numOps, src[i], value) ? one : zero;
 
         return result;
     }
@@ -7524,6 +7526,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var bOrig = b;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!b.IsContiguous) b = b.Contiguous();
         var numOps = MathHelper.GetNumericOperations<T>();
+        T one = numOps.One, zero = numOps.Zero;
         var result = AutoTensorCache.RentOrAllocate<T>(a._shape);
         using var srcALease = a.Lease();
         var srcA = srcALease.Span;
@@ -7533,7 +7536,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var dest = destLease.Span;
 
         for (int i = 0; i < srcA.Length; i++)
-            dest[i] = numOps.LessThan(srcA[i], srcB[i]) ? numOps.One : numOps.Zero;
+            dest[i] = ScalarOps.Less(numOps, srcA[i], srcB[i]) ? one : zero;
 
         return result;
     }
@@ -7549,6 +7552,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (!tensor.IsContiguous) tensor = tensor.Contiguous();
 
         var numOps = MathHelper.GetNumericOperations<T>();
+        T one = numOps.One, zero = numOps.Zero;
         var result = AutoTensorCache.RentOrAllocate<T>(tensor._shape);
         using var srcLease = tensor.Lease();
         var src = srcLease.Span;
@@ -7556,7 +7560,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var dest = destLease.Span;
 
         for (int i = 0; i < src.Length; i++)
-            dest[i] = numOps.LessThan(src[i], value) ? numOps.One : numOps.Zero;
+            dest[i] = ScalarOps.Less(numOps, src[i], value) ? one : zero;
 
         return result;
     }
@@ -38957,35 +38961,27 @@ public partial class CpuEngine : ITensorLevelEngine
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
 
-        for (int b = 0; b < batch; b++)
+        CpuParallelSettings.ParallelForOrSerial(0, batch * colChannels, result.Length, row =>
         {
-            int batchInputOffset = b * channels * height * width;
-            int batchOutputOffset = b * colChannels * colLength;
-
-            for (int c = 0; c < channels; c++)
+            int b = row / colChannels, colRow = row - b * colChannels;
+            int kj = colRow % kW, ki = colRow / kW % kH, c = colRow / (kH * kW);
+            int plane = (b * channels + c) * height * width;
+            var (from, to) = PatchRange(outW, sW, kj - pW, width);
+            for (int oh = 0; oh < outH; oh++)
             {
-                for (int ki = 0; ki < kH; ki++)
+                int ih = oh * sH + ki - pH, line = row * colLength + oh * outW;
+                if (ih < 0 || ih >= height)
                 {
-                    for (int kj = 0; kj < kW; kj++)
-                    {
-                        int colRow = (c * kH + ki) * kW + kj;
-                        for (int oh = 0; oh < outH; oh++)
-                        {
-                            int ih = oh * sH + ki - pH;
-                            for (int ow = 0; ow < outW; ow++)
-                            {
-                                int iw = ow * sW + kj - pW;
-                                int colIdx = batchOutputOffset + colRow * colLength + oh * outW + ow;
-                                if (ih >= 0 && ih < height && iw >= 0 && iw < width)
-                                    resultData[colIdx] = inputData[batchInputOffset + c * height * width + ih * width + iw];
-                                else
-                                    resultData[colIdx] = numOps.Zero;
-                            }
-                        }
-                    }
+                    resultData.AsSpan(line, outW).Fill(numOps.Zero);
+                    continue;
                 }
+
+                resultData.AsSpan(line, from).Fill(numOps.Zero);
+                int source = plane + ih * width + kj - pW;
+                for (int ow = from; ow < to; ow++) resultData[line + ow] = inputData[source + ow * sW];
+                resultData.AsSpan(line + to, outW - to).Fill(numOps.Zero);
             }
-        }
+        }, deterministicSafe: true);
 
         if (GradientTape<T>.Current is not null)
             DifferentiableOps.RecordUnary("Unfold", result, originalUnfoldInput, BackwardFunctions<T>.UnfoldBackward,
@@ -39057,39 +39053,30 @@ public partial class CpuEngine : ITensorLevelEngine
         var resultData = resultDataLease.Array;
 
         // Initialize to zero
-        for (int i = 0; i < result.Length; i++)
-            resultData[i] = numOps.Zero;
-
-        for (int b = 0; b < batch; b++)
+        // Patches overlap only inside one plane, so the planes are independent and each adds in a fixed order.
+        CpuParallelSettings.ParallelForOrSerial(0, batch * channels, input.Length, planeIndex =>
         {
-            int batchInputOffset = b * colChannels * colLength;
-            int batchOutputOffset = b * channels * outH * outW;
-
-            for (int c = 0; c < channels; c++)
+            int b = planeIndex / channels, c = planeIndex - b * channels;
+            int plane = planeIndex * outH * outW;
+            resultData.AsSpan(plane, outH * outW).Fill(numOps.Zero);
+            for (int kernel = 0; kernel < kernelElements; kernel++)
             {
-                for (int ki = 0; ki < kH; ki++)
+                int ki = kernel / kW, kj = kernel % kW;
+                int column = (b * colChannels + c * kernelElements + kernel) * colLength;
+                var (from, to) = PatchRange(unfoldW, sW, kj - pW, outW);
+                for (int oh = 0; oh < unfoldH; oh++)
                 {
-                    for (int kj = 0; kj < kW; kj++)
+                    int ih = oh * sH + ki - pH, line = column + oh * unfoldW;
+                    if (ih < 0 || ih >= outH) continue;
+                    int target = plane + ih * outW + kj - pW;
+                    for (int ow = from; ow < to; ow++)
                     {
-                        int colRow = (c * kH + ki) * kW + kj;
-                        for (int oh = 0; oh < unfoldH; oh++)
-                        {
-                            int ih = oh * sH + ki - pH;
-                            for (int ow = 0; ow < unfoldW; ow++)
-                            {
-                                int iw = ow * sW + kj - pW;
-                                if (ih >= 0 && ih < outH && iw >= 0 && iw < outW)
-                                {
-                                    int colIdx = batchInputOffset + colRow * colLength + oh * unfoldW + ow;
-                                    int outIdx = batchOutputOffset + c * outH * outW + ih * outW + iw;
-                                    resultData[outIdx] = numOps.Add(resultData[outIdx], inputData[colIdx]);
-                                }
-                            }
-                        }
+                        ref T sum = ref resultData[target + ow * sW];
+                        sum = ScalarOps.Add(numOps, sum, inputData[line + ow]);
                     }
                 }
             }
-        }
+        }, deterministicSafe: true);
 
         if (GradientTape<T>.Current is not null)
             DifferentiableOps.RecordUnary("Fold", result, originalFoldInput, BackwardFunctions<T>.FoldBackward,
@@ -41990,31 +41977,18 @@ public partial class CpuEngine : ITensorLevelEngine
         using var resultDataLease = result.LeaseArray();
         var resultData = resultDataLease.Array;
 
-        int totalWork = outerSize * innerSize;
-        if (totalWork > 1)
+        // The running sum of a whole row at a time: each row is the row before it plus its own values.
+        CpuParallelSettings.ParallelForOrSerial(0, axisSize == 0 ? 0 : outerSize, tensor.Length, outer =>
         {
-            CpuParallelSettings.ParallelForOrSerial(0, totalWork, totalWork, flatIdx =>
+            int start = outer * axisSize * innerSize;
+            numOps.AddScalar(tensorData.AsSpan(start, innerSize), numOps.Zero, resultData.AsSpan(start, innerSize));
+            for (int a = 1; a < axisSize; a++)
             {
-                int outer = flatIdx / innerSize;
-                int inner = flatIdx % innerSize;
-                T cumSum = numOps.Zero;
-                for (int a = 0; a < axisSize; a++)
-                {
-                    int srcIdx = (outer * axisSize + a) * innerSize + inner;
-                    cumSum = numOps.Add(cumSum, tensorData[srcIdx]);
-                    resultData[srcIdx] = cumSum;
-                }
-            });
-        }
-        else
-        {
-            T cumSum = numOps.Zero;
-            for (int a = 0; a < axisSize; a++)
-            {
-                cumSum = numOps.Add(cumSum, tensorData[a]);
-                resultData[a] = cumSum;
+                int row = start + a * innerSize;
+                numOps.Add(resultData.AsSpan(row - innerSize, innerSize), tensorData.AsSpan(row, innerSize),
+                    resultData.AsSpan(row, innerSize));
             }
-        }
+        }, deterministicSafe: true);
 
         DifferentiableOps.RecordUnary("TensorCumSum", result, tensorOrig, BackwardFunctions<T>.CumSumBackward, new object[] { axis });
         if (AutoTracer.ShouldRecord) { var c = tensorOrig; var ca = axis; AutoTracer.RecordOp("TensorCumSum", result, eng => eng.TensorCumSum(c, ca)); }
@@ -42926,13 +42900,14 @@ public partial class CpuEngine : ITensorLevelEngine
         var numOps = MathHelper.GetNumericOperations<T>();
         var result = TensorAllocator.Rent<T>([size, size]);
 
+        using var maskLease = result.LeaseArray();
         for (int i = 0; i < size; i++)
         {
-            for (int j = 0; j < size; j++)
-            {
-                bool inMask = upper ? (j >= i + diagonal) : (j <= i + diagonal);
-                result[i, j] = inMask ? numOps.One : numOps.Zero;
-            }
+            // The row's first `split` values are on one side of the diagonal, the rest on the other.
+            int split = (int)Math.Max(0L, Math.Min(size, upper ? (long)i + diagonal : (long)i + diagonal + 1));
+            var row = maskLease.Array.AsSpan(i * size, size);
+            row.Slice(0, split).Fill(upper ? numOps.Zero : numOps.One);
+            row.Slice(split).Fill(upper ? numOps.One : numOps.Zero);
         }
 
         return result;
@@ -44823,12 +44798,8 @@ public partial class CpuEngine : ITensorLevelEngine
             int outerSize = 1;
             for (int i = 0; i < axis; i++) outerSize *= newShape[i];
 
-            for (int outer = 0; outer < outerSize; outer++)
-            {
-                int srcOffset = outer * sliceSize;
-                int dstOffset = (outer * numTensors + t) * sliceSize;
-                Array.Copy(tensorData, srcOffset, resultData, dstOffset, sliceSize);
-            }
+            StridedCopy.Copy(tensorData, 0, new[] { sliceSize, 1 },
+                resultData, t * sliceSize, new[] { numTensors * sliceSize, 1 }, new[] { outerSize, sliceSize });
         });
 
         DifferentiableOps.RecordIfActive("TensorStack", result, tensors,
@@ -46176,13 +46147,16 @@ public partial class CpuEngine : ITensorLevelEngine
         var numOps = MathHelper.GetNumericOperations<T>();
         var result = TensorAllocator.Rent<T>(outputShape);
 
-        for (int i = 0; i < n; i++)
+        using var aDataLease = a.LeaseReadRealized();
+        var aData = ReadOnlyKernelArray.Of(aDataLease.Memory);
+        using var bDataLease = b.LeaseReadRealized();
+        var bData = ReadOnlyKernelArray.Of(bDataLease.Memory);
+        using (var resultLease = result.LeaseArray())
         {
-            T aVal = a[i];
-            for (int j = 0; j < m; j++)
-            {
-                result[i, j] = numOps.Multiply(aVal, b[j]);
-            }
+            var resultData = resultLease.Array;
+            CpuParallelSettings.ParallelForOrSerial(0, n, (long)n * m,
+                i => ScalarOps.Scale(numOps, aData[i], bData.AsSpan(0, m), resultData.AsSpan(i * m, m)),
+                deterministicSafe: true);
         }
 
         DifferentiableOps.RecordBinary("TensorOuter", result, a, b, BackwardFunctions<T>.OuterProductBackward);
@@ -53516,7 +53490,6 @@ public partial class CpuEngine : ITensorLevelEngine
 
         { var ac = AutoTracer.TryGetCompiledPlan<T>("ConstantPad", tensor._shape); if (ac is not null) return ac.Execute(); }
 
-        var numOps = MathHelper.GetNumericOperations<T>();
         int rank = tensor.Rank;
         // Padding is [before_last, after_last, before_second_last, after_second_last, ...]
         var newShape = tensor._shape.ToArray();
@@ -53527,53 +53500,18 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         var result = AutoTensorCache.RentOrAllocate<T>(newShape);
 
-        // Float fast path for 2D constant pad: single pass with Array.Copy per row
-        if (typeof(T) == typeof(float) && rank == 2 && padding.Length >= 4 && tensor.IsContiguous)
+        using (var dstLease = result.LeaseArray())
         {
-            float fVal = value is not null ? (float)(object)value : 0f;
-            using var srcArrLease = tensor.LeaseReadMemory();
-            var srcArr = (float[])(object)ReadOnlyKernelArray.Of(srcArrLease.Memory);
-            using var dstArrLease = result.LeaseArray();
-            var dstArr = (float[])(object)dstArrLease.Array;
-            int srcRows = tensor._shape[0], srcCols = tensor._shape[1];
-            int padLeft = padding[0], padRight = padding[1];
-            int padTop = padding[2], padBottom = padding[3];
-            int dstCols = newShape[1];
+            dstLease.Array.AsSpan(0, result.Length).Fill(value);
+            var (first, extents) = PaddedBox(tensor._shape, newShape, padding);
+            var srcStrides = ComputeRowMajorStrides(tensor._shape);
+            var dstStrides = ComputeRowMajorStrides(newShape);
+            using var sourceLease = tensor.LeaseReadRealized();
+            StridedCopy.Copy(
+                ReadOnlyKernelArray.Of(sourceLease.Memory), OffsetOf(first, srcStrides), srcStrides,
+                dstLease.Array, OffsetOf(first, dstStrides) + PaddingOffset(padding, dstStrides), dstStrides, extents);
+        }
 
-            // Fill entire output with pad value
-            if (fVal == 0f)
-                Array.Clear(dstArr, 0, result.Length);
-            else
-                for (int i = 0; i < result.Length; i++) dstArr[i] = fVal;
-
-            // Copy source rows into padded positions
-            for (int r = 0; r < srcRows; r++)
-                Array.Copy(srcArr, r * srcCols, dstArr, (r + padTop) * dstCols + padLeft, srcCols);
-        }
-        else if (typeof(T) == typeof(double) && rank == 2 && padding.Length >= 4 && tensor.IsContiguous)
-        {
-            double dVal = value is not null ? (double)(object)value : 0.0;
-            using var srcArrLease = tensor.LeaseReadMemory();
-            var srcArr = (double[])(object)ReadOnlyKernelArray.Of(srcArrLease.Memory);
-            using var dstArrLease = result.LeaseArray();
-            var dstArr = (double[])(object)dstArrLease.Array;
-            int srcRows = tensor._shape[0], srcCols = tensor._shape[1];
-            int padLeft = padding[0];
-            int padTop = padding[2];
-            int dstCols = newShape[1];
-            if (dVal == 0.0)
-                Array.Clear(dstArr, 0, result.Length);
-            else
-                for (int i = 0; i < result.Length; i++) dstArr[i] = dVal;
-            for (int r = 0; r < srcRows; r++)
-                Array.Copy(srcArr, r * srcCols, dstArr, (r + padTop) * dstCols + padLeft, srcCols);
-        }
-        else
-        {
-            result.Fill(value);
-            // Copy original data
-            CopyTensorRegion(tensor, result, padding, rank);
-        }
         DifferentiableOps.RecordUnary("ConstantPad", result, tensor, BackwardFunctions<T>.ConstantPadBackward,
             savedState: new object[] { padding });
         AutoTracer.RecordOp("ConstantPad", result, eng => eng.TensorConstantPad(tensor, padding, value));
@@ -54165,10 +54103,23 @@ public partial class CpuEngine : ITensorLevelEngine
 
         { var ac = AutoTracer.TryGetCompiledPlan<T>("Where", x._shape); if (ac is not null) return ac.Execute(); }
 
-        var numOps = MathHelper.GetNumericOperations<T>();
         var result = new Tensor<T>(x.Shape.ToArray());
-        for (int i = 0; i < x.Length; i++)
-            result[i] = condition[i] ? x[i] : y[i];
+        if (condition.Length < x.Length || y.Length < x.Length)
+            throw new IndexOutOfRangeException(
+                $"condition ({condition.Length} values) and y ({y.Length}) must cover the {x.Length} values of x.");
+        using var xDataLease = x.LeaseReadRealized();
+        var xData = ReadOnlyKernelArray.Of(xDataLease.Memory);
+        using var yDataLease = y.LeaseReadRealized();
+        var yData = ReadOnlyKernelArray.Of(yDataLease.Memory);
+        using (var resultLease = result.LeaseArray())
+        {
+            var resultData = resultLease.Array;
+            CpuParallelSettings.ParallelForChunks(x.Length, 32768, (start, count) =>
+            {
+                for (int i = start; i < start + count; i++) resultData[i] = condition[i] ? xData[i] : yData[i];
+            });
+        }
+
         DifferentiableOps.RecordBinary("Where", result, x, y,
             BackwardFunctions<T>.WhereBackward, savedState: new object[] { condition });
         AutoTracer.RecordOp("Where", result, eng => eng.TensorWhere(condition, x, y));
@@ -54182,8 +54133,19 @@ public partial class CpuEngine : ITensorLevelEngine
         if (TryRecordCompiledOp("TensorMaskedFill", new Tensor<T>?[] { tensor }, e => e.TensorMaskedFill(tensor, mask, value), out var compiledNode))
             return compiledNode;
         var result = new Tensor<T>(tensor.Shape.ToArray());
-        for (int i = 0; i < tensor.Length; i++)
-            result[i] = mask[i] ? value : tensor[i];
+        if (mask.Length < tensor.Length)
+            throw new IndexOutOfRangeException($"The mask has {mask.Length} values and the tensor {tensor.Length}.");
+        using var tensorDataLease = tensor.LeaseReadRealized();
+        var tensorData = ReadOnlyKernelArray.Of(tensorDataLease.Memory);
+        using (var resultLease = result.LeaseArray())
+        {
+            var resultData = resultLease.Array;
+            CpuParallelSettings.ParallelForChunks(tensor.Length, 32768, (start, count) =>
+            {
+                for (int i = start; i < start + count; i++) resultData[i] = mask[i] ? value : tensorData[i];
+            });
+        }
+
         DifferentiableOps.RecordUnary("MaskedFill", result, tensor,
             BackwardFunctions<T>.MaskedFillBackward, savedState: new object[] { mask });
         return result;
@@ -54232,43 +54194,49 @@ public partial class CpuEngine : ITensorLevelEngine
         return output;
     }
 
-    [MethodImpl(Hot)]
-    private static void CopyTensorRegion<T>(Tensor<T> src, Tensor<T> dst, int[] padding, int rank)
+    /// <summary>
+    /// The part of an unpadded tensor that lies inside the padded one: its first position and extent per axis. That is all
+    /// of it, unless a negative amount crops an axis.
+    /// </summary>
+    internal static (int[] First, int[] Extents) PaddedBox(int[] shape, int[] paddedShape, int[] padding)
     {
-        var srcData = ReadOnlyKernelArray.Of(src.ReadFlattened());
-        using var dstDataLease = dst.LeaseArray();
-        var dstData = dstDataLease.Array;
-        var srcShape = src._shape;
-        var dstShape = dst._shape;
-
-        for (int i = 0; i < src.Length; i++)
+        var first = new int[shape.Length];
+        var extents = (int[])shape.Clone();
+        for (int i = 0; i < padding.Length / 2 && i < shape.Length; i++)
         {
-            var srcIndices = new int[rank];
-            int remaining = i;
-            for (int d = rank - 1; d >= 0; d--)
-            {
-                srcIndices[d] = remaining % srcShape[d];
-                remaining /= srcShape[d];
-            }
-
-            var dstIndices = new int[rank];
-            for (int d = 0; d < rank; d++)
-            {
-                int padDimIdx = rank - 1 - d;
-                int padBefore = padDimIdx < padding.Length / 2 ? padding[2 * padDimIdx] : 0;
-                dstIndices[d] = srcIndices[d] + padBefore;
-            }
-
-            int dstFlat = 0;
-            int stride = 1;
-            for (int d = rank - 1; d >= 0; d--)
-            {
-                dstFlat += dstIndices[d] * stride;
-                stride *= dstShape[d];
-            }
-
-            dstData[dstFlat] = srcData[i];
+            int axis = shape.Length - 1 - i, before = padding[2 * i];
+            first[axis] = Math.Max(0, -before);
+            extents[axis] = Math.Min(shape[axis], paddedShape[axis] - before) - first[axis];
         }
+
+        return (first, extents);
+    }
+
+    /// <summary>How far the amounts before each axis move a value in the padded buffer.</summary>
+    internal static int PaddingOffset(int[] padding, int[] paddedStrides)
+    {
+        int offset = 0;
+        for (int i = 0; i < padding.Length / 2 && i < paddedStrides.Length; i++)
+            offset += padding[2 * i] * paddedStrides[paddedStrides.Length - 1 - i];
+        return offset;
+    }
+
+    /// <summary>The patches [From, To) whose column <c>patch * stride + shift</c> lies inside the image.</summary>
+    private static (int From, int To) PatchRange(int patches, int stride, int shift, int width)
+    {
+        long s = stride;
+        long from = shift >= 0 ? 0L : (-(long)shift + s - 1L) / s;
+        long to = shift >= width ? 0L : ((long)width - 1L - shift) / s + 1L;
+        long clampedFrom = Math.Max(0L, Math.Min(from, patches));
+        long clampedTo = Math.Max(clampedFrom, Math.Min(to, patches));
+        return ((int)clampedFrom, (int)clampedTo);
+    }
+
+    internal static int OffsetOf(int[] position, int[] strides)
+    {
+        int offset = 0;
+        for (int i = 0; i < position.Length; i++) offset += position[i] * strides[i];
+        return offset;
     }
 
     // ═══════════════════════════════════════════════════════════════════

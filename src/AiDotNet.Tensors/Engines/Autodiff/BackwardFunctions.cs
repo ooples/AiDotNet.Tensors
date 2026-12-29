@@ -4163,6 +4163,9 @@ internal static partial class BackwardFunctions<T>
         return new Tensor<T>(mask, (int[])shape.Clone());
     }
 
+    private const int DenseScatterIndexFloor = 1024;
+    private const int SparseScatterIndexToWriteRatio = 4;
+
     /// <summary>
     /// Marks each index entry that a later entry of its fibre overwrites (walking each fibre from its last write back);
     /// null when no fibre repeats an index.
@@ -4170,16 +4173,40 @@ internal static partial class BackwardFunctions<T>
     private static bool[]? FindOverwrittenWrites(ReadOnlySpan<int> index, int length, int outer, int count, int inner)
     {
         bool[]? overwritten = null;
-        var seen = new HashSet<int>();
+        int highest = -1;
+        foreach (int position in index) highest = Math.Max(highest, position);
+        if (highest < 0) return null;
+
+        // Keep duplicate-detection storage proportional to writes for sparse scatters (e.g. length=1, highest=10M),
+        // while keeping the fast dense array for dense index ranges.
+        if (highest > DenseScatterIndexFloor && (long)highest + 1 > (long)length * SparseScatterIndexToWriteRatio)
+        {
+            var seenSparse = new HashSet<int>();
+            for (int fibre = 0; fibre < outer * inner; fibre++)
+            {
+                seenSparse.Clear();
+                int o = fibre / inner, i = fibre % inner;
+                for (int j = count - 1; j >= 0; j--)
+                {
+                    int flat = (o * count + j) * inner + i;
+                    if (!seenSparse.Add(index[flat]))
+                        (overwritten ??= new bool[length])[flat] = true;
+                }
+            }
+            return overwritten;
+        }
+
+        // The fibre (from 1) that last wrote each position.
+        var seen = new int[highest + 1];
         for (int fibre = 0; fibre < outer * inner; fibre++)
         {
             int o = fibre / inner, i = fibre % inner;
-            seen.Clear();
             for (int j = count - 1; j >= 0; j--)
             {
                 int flat = (o * count + j) * inner + i;
-                if (!seen.Add(index[flat]))
+                if (seen[index[flat]] == fibre + 1)
                     (overwritten ??= new bool[length])[flat] = true;
+                seen[index[flat]] = fibre + 1;
             }
         }
         return overwritten;
@@ -5415,40 +5442,17 @@ internal static partial class BackwardFunctions<T>
         var inputGrad = TensorPool<T>.RentZeroed(inShape);
         var outShape = gradOutput._shape;
 
-        int totalSrc = inputs[0].Length;
-        for (int flat = 0; flat < totalSrc; flat++)
-        {
-            int remaining = flat;
-            var coords = new int[inShape.Length];
-            for (int d = inShape.Length - 1; d >= 0; d--)
-            {
-                coords[d] = remaining % inShape[d];
-                remaining /= inShape[d];
-            }
-            int dstIdx = 0;
-            int stride = 1;
-            for (int d = inShape.Length - 1; d >= 0; d--)
-            {
-                // TensorConstantPad follows the PyTorch convention:
-                // [before_last, after_last, before_second_last, after_second_last, ...].
-                // Convert the source dimension back to that last-axis-first pair index.
-                // The old d*2 lookup interpreted padding from axis zero forward, so it was
-                // accidentally correct only when every padded axis used the same values.
-                int paddingAxis = inShape.Length - 1 - d;
-                // Forward applies only complete (before, after) pairs, i.e.
-                // padding.Length / 2 of them. Testing paddingAxis * 2 against the
-                // raw length instead accepts a dangling odd entry: forward padding
-                // [1] pads nothing, while this would shift the source coordinate by
-                // one and read the wrong gradient.
-                int padBefore = paddingAxis < padding.Length / 2
-                    ? padding[paddingAxis * 2]
-                    : 0;
-                dstIdx += (coords[d] + padBefore) * stride;
-                stride *= outShape[d];
-            }
-            if (dstIdx < gradOutput.Length)
-                inputGrad[flat] = gradOutput[dstIdx];
-        }
+        // The gradient is the box of the padded one that the values were copied to. Only complete (before, after) pairs
+        // count, last axis first, as in the forward.
+        var (first, extents) = CpuEngine.PaddedBox(inShape, outShape, padding);
+        var inStrides = CpuEngine.ComputeRowMajorStrides(inShape);
+        var outStrides = CpuEngine.ComputeRowMajorStrides(outShape);
+        using (var paddedLease = gradOutput.LeaseReadRealized())
+        using (var gradLease = inputGrad.LeaseArray())
+            StridedCopy.Copy(
+                ReadOnlyKernelArray.Of(paddedLease.Memory),
+                CpuEngine.OffsetOf(first, outStrides) + CpuEngine.PaddingOffset(padding, outStrides), outStrides,
+                gradLease.Array, CpuEngine.OffsetOf(first, inStrides), inStrides, extents);
         DifferentiableOps.AccumulateGrad(grads, inputs[0], inputGrad, engine);
     }
 
@@ -5975,6 +5979,62 @@ internal static partial class BackwardFunctions<T>
         return zeroCount == 0 ? prodNonZero / factor : 0.0;
     }
 
+    // The gradients of a write over [start, start + length) of one axis: the written source gets that range, and the
+    // tensor it was written into keeps everything else.
+    private static (Tensor<T> Tensor, Tensor<T> Source) SplitWrittenRange(
+        Tensor<T> gradOutput, int[] shape, int[] sourceShape, int dim, int start, int length)
+    {
+        int outer = 1, inner = 1;
+        for (int k = 0; k < dim; k++) outer *= shape[k];
+        for (int k = dim + 1; k < shape.Length; k++) inner *= shape[k];
+        int[] full = { shape[dim] * inner, 1 }, range = { outer, length * inner };
+
+        var gradTensor = TensorPool<T>.RentZeroed(shape);
+        var gradSource = TensorPool<T>.RentZeroed(sourceShape);
+        using var gradLease = gradOutput.LeaseReadRealized();
+        var grad = ReadOnlyKernelArray.Of(gradLease.Memory);
+        using var tensorLease = gradTensor.LeaseArray();
+        using var sourceLease = gradSource.LeaseArray();
+        Array.Copy(grad, 0, tensorLease.Array, 0, gradOutput.Length);
+        StridedCopy.Fill(MathHelper.GetNumericOperations<T>().Zero, tensorLease.Array, start * inner, full, range);
+        StridedCopy.Copy(grad, start * inner, full, sourceLease.Array, 0, new[] { length * inner, 1 }, range);
+        return (gradTensor, gradSource);
+    }
+
+    // The gradients of a write to single flat positions. A write that adds passes the whole gradient on to both; one that
+    // replaces takes it from the tensor, and of several writes to one position only the last gets it.
+    private static (Tensor<T> Tensor, Tensor<T> Source) SplitWrittenPositions(
+        Tensor<T> gradOutput, int[] shape, int[] sourceShape, int[] positions, bool accumulate)
+    {
+        var gradTensor = TensorPool<T>.RentZeroed(shape);
+        var gradSource = TensorPool<T>.RentZeroed(sourceShape);
+        using var gradLease = gradOutput.LeaseReadRealized();
+        var grad = ReadOnlyKernelArray.Of(gradLease.Memory);
+        using var tensorLease = gradTensor.LeaseArray();
+        using var sourceLease = gradSource.LeaseArray();
+        T[] toTensor = tensorLease.Array, toSource = sourceLease.Array;
+        Array.Copy(grad, 0, toTensor, 0, gradOutput.Length);
+        if (accumulate)
+        {
+            for (int i = 0; i < positions.Length; i++) toSource[i] = grad[positions[i]];
+            return (gradTensor, gradSource);
+        }
+
+        T zero = MathHelper.GetNumericOperations<T>().Zero;
+        var taken = System.Buffers.ArrayPool<bool>.Shared.Rent(gradOutput.Length);
+        Array.Clear(taken, 0, gradOutput.Length);
+        for (int i = positions.Length - 1; i >= 0; i--)
+        {
+            int position = positions[i];
+            toSource[i] = taken[position] ? zero : grad[position];
+            toTensor[position] = zero;
+            taken[position] = true;
+        }
+
+        System.Buffers.ArrayPool<bool>.Shared.Return(taken);
+        return (gradTensor, gradSource);
+    }
+
     /// <summary>
     /// SelectScatter backward: the output is the destination tensor with ONE slice along
     /// <c>dim</c> replaced by <c>source</c>.
@@ -5997,25 +6057,7 @@ internal static partial class BackwardFunctions<T>
         var tensor = inputs[0];
         var source = inputs[1];
         var shape = tensor._shape;
-        int rank = shape.Length;
-        int axisSize = shape[dim];
-
-        var gradTensor = TensorPool<T>.RentZeroed(shape);
-        for (int i = 0; i < gradOutput.Length; i++) gradTensor[i] = gradOutput[i];
-        var gradSource = TensorPool<T>.RentZeroed(source._shape);
-
-        var numOps = MathHelper.GetNumericOperations<T>();
-        int outerSize = 1; for (int k = 0; k < dim; k++) outerSize *= shape[k];
-        int innerSize = 1; for (int k = dim + 1; k < rank; k++) innerSize *= shape[k];
-
-        for (int outer = 0; outer < outerSize; outer++)
-            for (int inner = 0; inner < innerSize; inner++)
-            {
-                int dstPos = outer * axisSize * innerSize + index * innerSize + inner;
-                int srcPos = outer * innerSize + inner;
-                gradSource[srcPos] = gradOutput[dstPos];
-                gradTensor[dstPos] = numOps.Zero;
-            }
+        var (gradTensor, gradSource) = SplitWrittenRange(gradOutput, shape, source._shape, dim, index, 1);
 
         if (DifferentiableOps.IsGradientRequired(tensor)) DifferentiableOps.AccumulateGrad(grads, tensor, gradTensor, engine);
         if (DifferentiableOps.IsGradientRequired(source)) DifferentiableOps.AccumulateGrad(grads, source, gradSource, engine);
@@ -6052,26 +6094,7 @@ internal static partial class BackwardFunctions<T>
         var tensor = inputs[0];
         var source = inputs[1];
         var shape = tensor._shape;
-        int rank = shape.Length;
-        int dstAxis = shape[dim];
-
-        var gradTensor = TensorPool<T>.RentZeroed(shape);
-        for (int i = 0; i < gradOutput.Length; i++) gradTensor[i] = gradOutput[i];
-        var gradSource = TensorPool<T>.RentZeroed(source._shape);
-
-        var numOps = MathHelper.GetNumericOperations<T>();
-        int outerSize = 1; for (int k = 0; k < dim; k++) outerSize *= shape[k];
-        int innerSize = 1; for (int k = dim + 1; k < rank; k++) innerSize *= shape[k];
-
-        for (int outer = 0; outer < outerSize; outer++)
-            for (int i = 0; i < length; i++)
-                for (int inner = 0; inner < innerSize; inner++)
-                {
-                    int dstPos = outer * dstAxis * innerSize + (start + i) * innerSize + inner;
-                    int srcPos = outer * length * innerSize + i * innerSize + inner;
-                    gradSource[srcPos] = gradOutput[dstPos];
-                    gradTensor[dstPos] = numOps.Zero;
-                }
+        var (gradTensor, gradSource) = SplitWrittenRange(gradOutput, shape, source._shape, dim, start, length);
 
         if (DifferentiableOps.IsGradientRequired(tensor)) DifferentiableOps.AccumulateGrad(grads, tensor, gradTensor, engine);
         if (DifferentiableOps.IsGradientRequired(source)) DifferentiableOps.AccumulateGrad(grads, source, gradSource, engine);
@@ -6134,29 +6157,8 @@ internal static partial class BackwardFunctions<T>
                 SparseMap(gradOutput, (int[])source._shape.Clone(), srcTo.ToArray(), srcFrom.ToArray(), null), engine);
             return;
         }
-        var numOps = MathHelper.GetNumericOperations<T>();
 
-        var gradTensor = TensorPool<T>.RentZeroed(tensor._shape);
-        for (int i = 0; i < gradOutput.Length; i++) gradTensor[i] = gradOutput[i];
-        var gradSource = TensorPool<T>.RentZeroed(source._shape);
-
-        if (accumulate)
-        {
-            // output = tensor + (scattered source): both keep the full gradient.
-            for (int i = 0; i < positions.Length; i++)
-                gradSource[i] = gradOutput[positions[i]];
-        }
-        else
-        {
-            var winner = new Dictionary<int, int>(positions.Length);
-            for (int i = 0; i < positions.Length; i++) winner[positions[i]] = i;
-            for (int i = 0; i < positions.Length; i++)
-            {
-                int pos = positions[i];
-                gradTensor[pos] = numOps.Zero;
-                gradSource[i] = winner[pos] == i ? gradOutput[pos] : numOps.Zero;
-            }
-        }
+        var (gradTensor, gradSource) = SplitWrittenPositions(gradOutput, tensor._shape, source._shape, positions, accumulate);
 
         if (DifferentiableOps.IsGradientRequired(tensor)) DifferentiableOps.AccumulateGrad(grads, tensor, gradTensor, engine);
         if (DifferentiableOps.IsGradientRequired(source)) DifferentiableOps.AccumulateGrad(grads, source, gradSource, engine);
@@ -6184,22 +6186,7 @@ internal static partial class BackwardFunctions<T>
 
         var tensor = inputs[0];
         var source = inputs[1];
-        var numOps = MathHelper.GetNumericOperations<T>();
-
-        var gradTensor = TensorPool<T>.RentZeroed(tensor._shape);
-        for (int i = 0; i < gradOutput.Length; i++) gradTensor[i] = gradOutput[i];
-        var gradSource = TensorPool<T>.RentZeroed(source._shape);
-
-        // Last write to each position wins, matching the forward's sequential overwrite.
-        var winner = new Dictionary<int, int>(indices.Length);
-        for (int i = 0; i < indices.Length; i++) winner[indices[i]] = i;
-
-        for (int i = 0; i < indices.Length; i++)
-        {
-            int pos = indices[i];
-            gradTensor[pos] = numOps.Zero;
-            gradSource[i] = winner[pos] == i ? gradOutput[pos] : numOps.Zero;
-        }
+        var (gradTensor, gradSource) = SplitWrittenPositions(gradOutput, tensor._shape, source._shape, indices, accumulate: false);
 
         if (DifferentiableOps.IsGradientRequired(tensor)) DifferentiableOps.AccumulateGrad(grads, tensor, gradTensor, engine);
         if (DifferentiableOps.IsGradientRequired(source)) DifferentiableOps.AccumulateGrad(grads, source, gradSource, engine);
@@ -6234,13 +6221,15 @@ internal static partial class BackwardFunctions<T>
             return;
         int totalCols = output._shape[1];
         int rowOffset = 0, colOffset = 0;
+        using var gradDataLease = gradOutput.LeaseReadRealized();
+        var gradData = ReadOnlyKernelArray.Of(gradDataLease.Memory);
         foreach (var m in inputs)
         {
             int r = m._shape[0], c = m._shape[1];
             var gradM = TensorPool<T>.RentZeroed(m._shape);
-            for (int i = 0; i < r; i++)
-                for (int j = 0; j < c; j++)
-                    gradM[i * c + j] = gradOutput[(rowOffset + i) * totalCols + (colOffset + j)];
+            using (var gradLease = gradM.LeaseArray())
+                StridedCopy.Copy(gradData, rowOffset * totalCols + colOffset, new[] { totalCols, 1 },
+                    gradLease.Array, 0, new[] { c, 1 }, new[] { r, c });
             DifferentiableOps.AccumulateGrad(grads, m, gradM, engine);
             rowOffset += r;
             colOffset += c;
@@ -6822,28 +6811,43 @@ internal static partial class BackwardFunctions<T>
 
         int rank = shape.Length;
         var idx = new int[rank];
-        int n = tensor.Length;
-        for (int i = 0; i < n; i++)
+        bool broadcasts = minStrides is not null || maxStrides is not null;
+        using var tensorGradLease = gradTensor.LeaseWritable();
+        using var minGradLease = (gradMin ?? gradTensor).LeaseWritable();
+        using var maxGradLease = (gradMax ?? gradTensor).LeaseWritable();
+        var toTensor = tensorGradLease.Span;
+        var toMin = minGradLease.Span;
+        var toMax = maxGradLease.Span;
+        using var valuesLease = tensor.LeaseReadRealized();
+        using var minLease = (min ?? tensor).LeaseReadRealized();
+        using var maxLease = (max ?? tensor).LeaseReadRealized();
+        using var gradLease = gradOutput.LeaseReadRealized();
+        var values = valuesLease.Memory.Span;
+        var minValues = min is null ? default : minLease.Memory.Span;
+        var maxValues = max is null ? default : maxLease.Memory.Span;
+        var grad = gradLease.Memory.Span;
+        for (int i = 0; i < values.Length; i++)
         {
-            T v = tensor[i];
+            T v = values[i];
             int target = 0;                 // 0 = tensor, 1 = min, 2 = max
             int mIdx = 0, xIdx = 0;
 
             if (min is not null)
             {
                 mIdx = minStrides == null ? i : BroadcastLookupLocal(idx, minStrides);
-                if (numOps.LessThan(v, min[mIdx])) { v = min[mIdx]; target = 1; }
+                if (ScalarOps.Less(numOps, v, minValues[mIdx])) { v = minValues[mIdx]; target = 1; }
             }
             if (max is not null)
             {
                 xIdx = maxStrides == null ? i : BroadcastLookupLocal(idx, maxStrides);
-                if (numOps.GreaterThan(v, max[xIdx])) { target = 2; }
+                if (ScalarOps.Greater(numOps, v, maxValues[xIdx])) { target = 2; }
             }
 
-            T g = gradOutput[i];
-            if (target == 0) gradTensor[i] = numOps.Add(gradTensor[i], g);
-            else if (target == 1) gradMin![mIdx] = numOps.Add(gradMin[mIdx], g);
-            else gradMax![xIdx] = numOps.Add(gradMax[xIdx], g);
+            T g = grad[i];
+            if (target == 0) toTensor[i] = ScalarOps.Add(numOps, toTensor[i], g);
+            else if (target == 1) toMin[mIdx] = ScalarOps.Add(numOps, toMin[mIdx], g);
+            else toMax[xIdx] = ScalarOps.Add(numOps, toMax[xIdx], g);
+            if (!broadcasts) continue;
 
             for (int k = rank - 1; k >= 0; k--)
             {
@@ -8849,7 +8853,7 @@ internal static partial class BackwardFunctions<T>
             var scSrc = scSrcLease.Span;
             using var scDstLease = gradInput.LeaseWritable();
             var scDst = scDstLease.Span;
-            for (int i = 0; i < scSrc.Length; i++) scDst[i] = scSrc[i];
+            scSrc.CopyTo(scDst);
         }
         using var gradInputDataLease = gradInput.LeaseArray();
         var gradInputData = gradInputDataLease.Array;
@@ -8860,17 +8864,10 @@ internal static partial class BackwardFunctions<T>
         int outerSize = 1;
         for (int i = 0; i < axis; i++) outerSize *= inputShape[i];
 
-        var numOps = MathHelper.GetNumericOperations<T>();
+        var ops = MathHelper.GetNumericOperations<T>();
         for (int outer = 0; outer < outerSize; outer++)
-        {
-            for (int idx = 0; idx < indices.Length; idx++)
-            {
-                int dstIdx = indices[idx];
-                int dstBase = outer * axisSize * innerSize + dstIdx * innerSize;
-                for (int inner = 0; inner < innerSize; inner++)
-                    gradInputData[dstBase + inner] = numOps.Zero;
-            }
-        }
+            foreach (int written in indices)
+                gradInputData.AsSpan((outer * axisSize + written) * innerSize, innerSize).Fill(ops.Zero);
         if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
 
         // dL/dvalues = gather from gradOutput at indices
@@ -8884,11 +8881,9 @@ internal static partial class BackwardFunctions<T>
             int k = indices.Length, rowsBefore = 1, rowsAfter = 1;
             for (int d = 0; d < axis; d++) rowsBefore *= gradValues._shape[d];
             for (int d = axis + 1; d < gradValues.Rank; d++) rowsAfter *= gradValues._shape[d];
-            var zero = MathHelper.GetNumericOperations<T>().Zero;
             for (int outer = 0; outer < rowsBefore; outer++)
                 foreach (int j in overwritten)
-                    for (int inner = 0; inner < rowsAfter; inner++)
-                        gv[(outer * k + j) * rowsAfter + inner] = zero;
+                    gv.Slice((outer * k + j) * rowsAfter, rowsAfter).Fill(ops.Zero);
         }
         if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradValues, engine);
     }
@@ -9986,20 +9981,20 @@ internal static partial class BackwardFunctions<T>
         var src = srcLease.Span;
         using var dstLease = grad.LeaseWritable();
         var dst = dstLease.Span;
+        if (!typeof(T).IsValueType) dst.Fill(ops.Zero);
 
         int outerStrideSrc = axisLen * repeats * innerSize;
         int outerStrideDst = axisLen * innerSize;
         for (int outer = 0; outer < outerSize; outer++)
             for (int i = 0; i < axisLen; i++)
-                for (int inner = 0; inner < innerSize; inner++)
+            {
+                var sum = dst.Slice(outer * outerStrideDst + i * innerSize, innerSize);
+                for (int r = 0; r < repeats; r++)
                 {
-                    T sum = ops.Zero;
-                    int dstPos = outer * outerStrideDst + i * innerSize + inner;
-                    int srcBase = outer * outerStrideSrc + i * repeats * innerSize + inner;
-                    for (int r = 0; r < repeats; r++)
-                        sum = ops.Add(sum, src[srcBase + r * innerSize]);
-                    dst[dstPos] = sum;
+                    var copy = src.Slice(outer * outerStrideSrc + (i * repeats + r) * innerSize, innerSize);
+                    for (int inner = 0; inner < sum.Length; inner++) sum[inner] = ScalarOps.Add(ops, sum[inner], copy[inner]);
                 }
+            }
 
         DifferentiableOps.AccumulateGrad(grads, input, grad, engine);
     }
@@ -10022,24 +10017,68 @@ internal static partial class BackwardFunctions<T>
     ///   dy_i/dx_k = y_i / x_k   (for k ≤ i)  — valid only when x_k ≠ 0.
     /// So dL/dx_k = Σ_{i≥k} dL/dy_i · (y_i / x_k).
     /// This v1 implementation routes through a per-axis loop on CPU; it's
-    /// correct but not fast. Zero inputs produce NaN — a caveat matching
-    /// PyTorch's cumprod-backward semantics.
+    /// correct but not fast.
     /// </summary>
     internal static void CumProdBackward(
         Tensor<T> gradOutput, Tensor<T>[] inputs, Tensor<T> output,
         object[] savedState, IEngine engine, Dictionary<Tensor<T>, Tensor<T>> grads)
     {
         int axis = (int)savedState[0];
+        var input = inputs[0];
         if (CreatesGraph)
         {
-            // dx_k = Σ_{i≥k} g_i·y_i / x_k as recorded ops (the kernel below's formula), differentiable in g and x.
-            int cumAxis = axis < 0 ? axis + inputs[0].Rank : axis;
-            var recorded = engine.TensorDivide(ReverseCumSum(engine, engine.TensorMultiply(gradOutput, output), cumAxis), inputs[0]);
-            if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], recorded, engine);
+            // Build each dx_k = Σ_{j>=k} g_j * (∏_{m<=j, m!=k} x_m) from left to right starting at the
+            // forward prefix output[k-1] so tiny prefixes cancel huge trailing factors before overflow
+            // and zero inputs never trigger a division by zero.
+            int cumAxis = axis < 0 ? axis + input.Rank : axis;
+            int len = input._shape[cumAxis];
+            Tensor<T> recorded;
+            if (len <= 1)
+            {
+                recorded = gradOutput;
+            }
+            else
+            {
+                var xSlices = new Tensor<T>[len];
+                var gSlices = new Tensor<T>[len];
+                for (int k = 0; k < len; k++)
+                {
+                    xSlices[k] = engine.TensorNarrow(input, cumAxis, k, 1);
+                    gSlices[k] = engine.TensorNarrow(gradOutput, cumAxis, k, 1);
+                }
+
+                var dxSlices = new Tensor<T>[len];
+                if (CumProdSuffixStaysInRange(input, output, gradOutput, cumAxis))
+                {
+                    // Ordinary in-range inputs: linear O(len) recorded recurrence
+                    // dx_k = output[k-1] * S_k with S_k = g_k + x_{k+1} * S_{k+1}.
+                    // Avoids division by x (preserving zero-input gradients and higher-order connectivity)
+                    // while keeping tape entries and intermediate tensors O(len) instead of O(len^2).
+                    var suffix = new Tensor<T>[len];
+                    suffix[len - 1] = gSlices[len - 1];
+                    for (int k = len - 2; k >= 0; k--)
+                        suffix[k] = engine.TensorAdd(gSlices[k], engine.TensorMultiply(xSlices[k + 1], suffix[k + 1]));
+
+                    dxSlices[0] = suffix[0];
+                    for (int k = 1; k < len; k++)
+                        dxSlices[k] = engine.TensorMultiply(engine.TensorNarrow(output, cumAxis, k - 1, 1), suffix[k]);
+                }
+                else if (typeof(T) == typeof(float) || typeof(T) == typeof(double) || typeof(T) == typeof(decimal))
+                {
+                    CumProdBackwardCreateGraphScaledFallback(xSlices, gSlices, dxSlices, engine);
+                }
+                else
+                {
+                    CumProdBackwardCreateGraphGenericFallback(xSlices, gSlices, output, cumAxis, dxSlices, engine);
+                }
+
+                recorded = engine.TensorConcatenate(dxSlices, cumAxis);
+            }
+
+            if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, recorded, engine);
             return;
         }
         var ops = MathHelper.GetNumericOperations<T>();
-        var input = inputs[0];
         var grad = new Tensor<T>(input._shape);
         using var srcLease = input.Lease();
         var src = srcLease.Span;
@@ -10056,21 +10095,854 @@ internal static partial class BackwardFunctions<T>
         int outerSize = 1; for (int k = 0; k < axis; k++) outerSize *= input._shape[k];
         int innerSize = 1; for (int k = axis + 1; k < rank; k++) innerSize *= input._shape[k];
 
+        // dx_k = (x_0 ... x_{k-1}) * S_k with S_k = dy_k + x_{k+1} * S_{k+1}: one pass, and no division, so a zero in the
+        // input gets its gradient too.
         for (int outer = 0; outer < outerSize; outer++)
-            for (int inner = 0; inner < innerSize; inner++)
-                for (int k = 0; k < axisLen; k++)
+        {
+            int first = outer * axisLen * innerSize;
+            bool inRange = true;
+            try
+            {
+                for (int k = axisLen - 1; k >= 0; k--)
                 {
-                    int xPos = outer * axisLen * innerSize + k * innerSize + inner;
-                    T acc = ops.Zero;
-                    for (int i = k; i < axisLen; i++)
-                    {
-                        int yPos = outer * axisLen * innerSize + i * innerSize + inner;
-                        acc = ops.Add(acc, ops.Multiply(dY[yPos], ops.Divide(y[yPos], src[xPos])));
-                    }
-                    dX[xPos] = acc;
+                    int row = first + k * innerSize;
+                    if (k == axisLen - 1) dY.Slice(row, innerSize).CopyTo(dX.Slice(row, innerSize));
+                    else
+                        for (int at = row; at < row + innerSize; at++)
+                        {
+                            T next = dX[at + innerSize], product = ScalarOps.Multiply(ops, src[at + innerSize], next);
+                            inRange &= ScalarOps.KeepsRange(ops, src[at + innerSize], next, product);
+                            T sum = ScalarOps.Add(ops, dY[at], product);
+                            inRange &= KeepsAddRange(ops, dY[at], product, sum);
+                            dX[at] = sum;
+                        }
                 }
 
+                for (int at = first + innerSize; at < first + axisLen * innerSize; at++)
+                    dX[at] = ScalarOps.Multiply(ops, y[at - innerSize], dX[at]);
+            }
+            catch (OverflowException)
+            {
+                inRange = false;
+            }
+
+            // S_k can leave the number range where the gradient itself does not. Then every term is formed on its own
+            // with range-scaled products so intermediate factors that cancel out never overflow or underflow.
+            if (inRange) continue;
+            if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            {
+                CumProdBackwardScaledFallback(src, dY, dX, first, axisLen, innerSize);
+            }
+            else if (typeof(T) == typeof(decimal))
+            {
+                CumProdBackwardDecimalFallback(src, dY, dX, first, axisLen, innerSize);
+            }
+            else
+            {
+                for (int at = first; at < first + axisLen * innerSize; at++)
+                {
+                    T others = at - first < innerSize ? ops.One : y[at - innerSize], sum = ScalarOps.Multiply(ops, dY[at], others);
+                    for (int later = at + innerSize; later < first + axisLen * innerSize; later += innerSize)
+                    {
+                        others = ScalarOps.Multiply(ops, others, src[later]);
+                        sum = ScalarOps.Add(ops, sum, ScalarOps.Multiply(ops, dY[later], others));
+                    }
+
+                    dX[at] = sum;
+                }
+            }
+        }
+
         if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, grad, engine);
+    }
+
+    private static bool CumProdSuffixStaysInRange(Tensor<T> input, Tensor<T> output, Tensor<T> gradOutput, int axis)
+    {
+        var ops = MathHelper.GetNumericOperations<T>();
+        int rank = input.Rank;
+        int axisLen = input._shape[axis];
+        int outerSize = 1; for (int k = 0; k < axis; k++) outerSize *= input._shape[k];
+        int innerSize = 1; for (int k = axis + 1; k < rank; k++) innerSize *= input._shape[k];
+        if (outerSize == 0 || innerSize == 0) return true;
+
+        using var srcLease = input.Lease();
+        var src = srcLease.Span;
+        using var yLease = output.Lease();
+        var y = yLease.Span;
+        using var dYLease = gradOutput.Lease();
+        var dY = dYLease.Span;
+
+        var s = new T[innerSize];
+        try
+        {
+            for (int outer = 0; outer < outerSize; outer++)
+            {
+                int first = outer * axisLen * innerSize;
+                int lastRow = first + (axisLen - 1) * innerSize;
+                dY.Slice(lastRow, innerSize).CopyTo(s);
+                for (int i = 0; i < innerSize; i++)
+                {
+                    T prefix = y[lastRow - innerSize + i];
+                    T gLast = dY[lastRow + i];
+                    T dxLast = ScalarOps.Multiply(ops, prefix, gLast);
+                    if (!ScalarOps.KeepsRange(ops, prefix, gLast, dxLast)) return false;
+                }
+
+                for (int k = axisLen - 2; k >= 0; k--)
+                {
+                    int row = first + k * innerSize;
+                    for (int i = 0; i < innerSize; i++)
+                    {
+                        T xNext = src[row + innerSize + i];
+                        T next = s[i];
+                        T product = ScalarOps.Multiply(ops, xNext, next);
+                        if (!ScalarOps.KeepsRange(ops, xNext, next, product)) return false;
+                        T sum = ScalarOps.Add(ops, dY[row + i], product);
+                        if (!KeepsAddRange(ops, dY[row + i], product, sum)) return false;
+                        s[i] = sum;
+                        if (k > 0)
+                        {
+                            T prefix = y[row - innerSize + i];
+                            T dx = ScalarOps.Multiply(ops, prefix, sum);
+                            if (!ScalarOps.KeepsRange(ops, prefix, sum, dx)) return false;
+                        }
+                    }
+                }
+            }
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool KeepsAddRange(INumericOperations<T> ops, T a, T b, T sum)
+    {
+        // Addition can cancel nonzero operands to exact zero without underflow; only overflow to Inf/NaN leaves range.
+        if (typeof(T) == typeof(float))
+        {
+            float af = System.Runtime.CompilerServices.Unsafe.As<T, float>(ref a);
+            float bf = System.Runtime.CompilerServices.Unsafe.As<T, float>(ref b);
+            float sf = System.Runtime.CompilerServices.Unsafe.As<T, float>(ref sum);
+            bool inputsFinite = !float.IsNaN(af) && !float.IsInfinity(af) && !float.IsNaN(bf) && !float.IsInfinity(bf);
+            return !inputsFinite || (!float.IsNaN(sf) && !float.IsInfinity(sf));
+        }
+
+        if (typeof(T) == typeof(double))
+        {
+            double ad = System.Runtime.CompilerServices.Unsafe.As<T, double>(ref a);
+            double bd = System.Runtime.CompilerServices.Unsafe.As<T, double>(ref b);
+            double sd = System.Runtime.CompilerServices.Unsafe.As<T, double>(ref sum);
+            bool inputsFinite = !double.IsNaN(ad) && !double.IsInfinity(ad) && !double.IsNaN(bd) && !double.IsInfinity(bd);
+            return !inputsFinite || (!double.IsNaN(sd) && !double.IsInfinity(sd));
+        }
+
+        return true;
+    }
+
+    private struct ScaledProductState
+    {
+        internal double Mant;
+        internal int Exp;
+        internal bool HasZero;
+        internal bool HasInf;
+        internal bool HasNaN;
+
+        internal static ScaledProductState One => new() { Mant = 1.0 };
+    }
+
+    private struct ScaledSumState
+    {
+        internal bool SumNaN;
+        internal bool HasPosInf;
+        internal bool HasNegInf;
+    }
+
+    private readonly struct ScaledTerm
+    {
+        internal readonly double Mant;
+        internal readonly int Exp;
+
+        internal ScaledTerm(double mant, int exp)
+        {
+            Mant = mant;
+            Exp = exp;
+        }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static bool IsExactZero(double value) => (BitConverter.DoubleToInt64Bits(value) & long.MaxValue) == 0L;
+
+    private static void CumProdBackwardCreateGraphGenericFallback(
+        Tensor<T>[] xSlices, Tensor<T>[] gSlices, Tensor<T> output, int cumAxis,
+        Tensor<T>[] dxSlices, IEngine engine)
+    {
+        int len = xSlices.Length;
+        for (int k = 0; k < len; k++)
+        {
+            Tensor<T>? others = k == 0 ? null : engine.TensorNarrow(output, cumAxis, k - 1, 1);
+            Tensor<T> acc = others is null ? gSlices[k] : engine.TensorMultiply(gSlices[k], others);
+            for (int j = k + 1; j < len; j++)
+            {
+                others = others is null ? xSlices[j] : engine.TensorMultiply(others, xSlices[j]);
+                acc = engine.TensorAdd(acc, engine.TensorMultiply(gSlices[j], others));
+            }
+
+            dxSlices[k] = acc;
+        }
+    }
+
+    private static void CumProdBackwardCreateGraphScaledFallback(
+        Tensor<T>[] xSlices, Tensor<T>[] gSlices, Tensor<T>[] dxSlices, IEngine engine)
+    {
+        // Normalize each slice by exact base-2 (float/double) or base-10 (decimal) constants,
+        // renormalize after every product so mantissas stay bounded (preventing overflow on long axes),
+        // and restore each term's net exponent in bounded finite steps so 0 * Inf never produces NaN
+        // and higher-order derivatives wrt upstream gradients remain fully connected.
+        int len = xSlices.Length;
+        bool isDecimal = typeof(T) == typeof(decimal);
+        var xScaled = new Tensor<T>[len];
+        var gScaled = new Tensor<T>[len];
+        var xExps = new int[len][];
+        var gExps = new int[len][];
+        for (int m = 0; m < len; m++)
+        {
+            xScaled[m] = NormalizeSlice(xSlices[m], isDecimal, engine, out xExps[m]);
+            gScaled[m] = NormalizeSlice(gSlices[m], isDecimal, engine, out gExps[m]);
+        }
+
+        int sliceLen = xExps[0].Length;
+        int[] sliceShape = (int[])xSlices[0]._shape.Clone();
+
+        var scaledPrefix = new Tensor<T>?[len];
+        var prefixExps = new int[len][];
+        prefixExps[0] = new int[sliceLen];
+        Tensor<T>? runningPrefix = null;
+        int[] runningExp = new int[sliceLen];
+        for (int k = 1; k < len; k++)
+        {
+            if (runningPrefix is null)
+            {
+                runningPrefix = xScaled[0];
+                runningExp = (int[])xExps[0].Clone();
+            }
+            else
+            {
+                var prod = engine.TensorMultiply(runningPrefix, xScaled[k - 1]);
+                runningPrefix = NormalizeSlice(prod, isDecimal, engine, out var deltaExp);
+                runningExp = AddExponents(runningExp, xExps[k - 1], deltaExp);
+            }
+
+            scaledPrefix[k] = runningPrefix;
+            prefixExps[k] = runningExp;
+        }
+
+        for (int k = 0; k < len; k++)
+        {
+            Tensor<T>? others = scaledPrefix[k];
+            int[] othersExp = (int[])prefixExps[k].Clone();
+            Tensor<T> acc = ScaleScaledTerm(others, gScaled[k], othersExp, gExps[k], sliceShape, isDecimal, engine);
+
+            for (int j = k + 1; j < len; j++)
+            {
+                if (others is null)
+                {
+                    others = xScaled[j];
+                    othersExp = (int[])xExps[j].Clone();
+                }
+                else
+                {
+                    var prod = engine.TensorMultiply(others, xScaled[j]);
+                    others = NormalizeSlice(prod, isDecimal, engine, out var deltaExp);
+                    othersExp = AddExponents(othersExp, xExps[j], deltaExp);
+                }
+
+                var term = ScaleScaledTerm(others, gScaled[j], othersExp, gExps[j], sliceShape, isDecimal, engine);
+                acc = engine.TensorAdd(acc, term);
+            }
+
+            dxSlices[k] = acc;
+        }
+    }
+
+    private static int[] AddExponents(int[] a, int[] b, int[] c)
+    {
+        int n = a.Length;
+        var sum = new int[n];
+        for (int i = 0; i < n; i++) sum[i] = a[i] + b[i] + c[i];
+        return sum;
+    }
+
+    private static Tensor<T> ScaleScaledTerm(
+        Tensor<T>? others, Tensor<T> gScaled, int[] othersExp, int[] gExp,
+        int[] shape, bool isDecimal, IEngine engine)
+    {
+        Tensor<T> term = others is null ? gScaled : engine.TensorMultiply(gScaled, others);
+        int n = othersExp.Length;
+        var remaining = new int[n];
+        bool anyNonZero = false;
+        for (int i = 0; i < n; i++)
+        {
+            int net = othersExp[i] + gExp[i];
+            remaining[i] = net;
+            if (net != 0) anyNonZero = true;
+        }
+
+        if (!anyNonZero) return term;
+
+        // Apply net exponent in bounded finite nonzero steps so 0 * Inf never occurs and
+        // higher-order gradient edges remain intact.
+        int stepLimit = isDecimal ? 14 : (typeof(T) == typeof(float) ? 64 : 512);
+        while (true)
+        {
+            bool stillRemaining = false;
+            var stepData = new T[n];
+            for (int i = 0; i < n; i++)
+            {
+                int rem = remaining[i];
+                int step = rem > stepLimit ? stepLimit : (rem < -stepLimit ? -stepLimit : rem);
+                remaining[i] = rem - step;
+                if (remaining[i] != 0) stillRemaining = true;
+                stepData[i] = MakeRadixPower(step, isDecimal);
+            }
+
+            term = engine.TensorMultiply(term, new Tensor<T>(stepData, (int[])shape.Clone()));
+            if (!stillRemaining) break;
+        }
+
+        return term;
+    }
+
+    private static T MakeRadixPower(int exp, bool isDecimal)
+    {
+        if (isDecimal)
+        {
+            decimal d = ScaleDecimalPow10(1m, exp);
+            return System.Runtime.CompilerServices.Unsafe.As<decimal, T>(ref d);
+        }
+
+        double factor = Math.Pow(2.0, exp);
+        if (typeof(T) == typeof(float))
+        {
+            float f = (float)factor;
+            return System.Runtime.CompilerServices.Unsafe.As<float, T>(ref f);
+        }
+
+        return System.Runtime.CompilerServices.Unsafe.As<double, T>(ref factor);
+    }
+
+    private static Tensor<T> NormalizeSlice(Tensor<T> slice, bool isDecimal, IEngine engine, out int[] exponents)
+    {
+        if (isDecimal) return NormalizeSliceByPow10(slice, engine, out exponents);
+        return NormalizeSliceByPow2(slice, engine, out exponents);
+    }
+
+    private static Tensor<T> NormalizeSliceByPow10(Tensor<T> slice, IEngine engine, out int[] exponents)
+    {
+        using var lease = slice.Lease();
+        var span = lease.Span;
+        int n = span.Length;
+        exponents = new int[n];
+        var invScale = new T[n];
+        var ops = MathHelper.GetNumericOperations<T>();
+
+        for (int i = 0; i < n; i++)
+        {
+            T raw = span[i];
+            decimal val = System.Runtime.CompilerServices.Unsafe.As<T, decimal>(ref raw);
+            if (val == 0m)
+            {
+                exponents[i] = 0;
+                invScale[i] = ops.One;
+                continue;
+            }
+
+            NormalizeDecimal(val, out _, out int exp10);
+            int negExp = exp10 > 28 ? -28 : (exp10 < -28 ? 28 : -exp10);
+            exponents[i] = -negExp;
+            decimal factor = ScaleDecimalPow10(1m, negExp);
+            invScale[i] = System.Runtime.CompilerServices.Unsafe.As<decimal, T>(ref factor);
+        }
+
+        return engine.TensorMultiply(slice, new Tensor<T>(invScale, (int[])slice._shape.Clone()));
+    }
+
+    private static Tensor<T> NormalizeSliceByPow2(Tensor<T> slice, IEngine engine, out int[] exponents)
+    {
+        bool isFloat = typeof(T) == typeof(float);
+        using var lease = slice.Lease();
+        var span = lease.Span;
+        int n = span.Length;
+        exponents = new int[n];
+        var invScale = new T[n];
+        var ops = MathHelper.GetNumericOperations<T>();
+
+        for (int i = 0; i < n; i++)
+        {
+            T raw = span[i];
+            double val = isFloat
+                ? System.Runtime.CompilerServices.Unsafe.As<T, float>(ref raw)
+                : System.Runtime.CompilerServices.Unsafe.As<T, double>(ref raw);
+            if (IsExactZero(val) || double.IsNaN(val) || double.IsInfinity(val))
+            {
+                exponents[i] = 0;
+                invScale[i] = ops.One;
+                continue;
+            }
+
+            double abs = Math.Abs(val);
+            int exp;
+            long bits = BitConverter.DoubleToInt64Bits(abs);
+            int rawExp = (int)((bits >> 52) & 0x7FFL);
+            if (rawExp == 0)
+            {
+                // Subnormal double: multiply by 2^54 to normalize, then extract exponent.
+                double norm = abs * 18014398509481984.0;
+                long normBits = BitConverter.DoubleToInt64Bits(norm);
+                exp = (int)((normBits >> 52) & 0x7FFL) - 1023 - 54;
+            }
+            else
+            {
+                exp = rawExp - 1023;
+            }
+
+            // Clamp inverse exponent so 2^(-exp) itself never overflows/underflows in T.
+            int minInv = isFloat ? -126 : -1022;
+            int maxInv = isFloat ? 127 : 1023;
+            int negExp = -exp;
+            if (negExp < minInv) negExp = minInv;
+            else if (negExp > maxInv) negExp = maxInv;
+            exp = -negExp;
+
+            exponents[i] = exp;
+            double factor = Math.Pow(2.0, negExp);
+            if (isFloat)
+            {
+                float f = (float)factor;
+                invScale[i] = System.Runtime.CompilerServices.Unsafe.As<float, T>(ref f);
+            }
+            else
+            {
+                invScale[i] = System.Runtime.CompilerServices.Unsafe.As<double, T>(ref factor);
+            }
+        }
+
+        var scaleTensor = new Tensor<T>(invScale, (int[])slice._shape.Clone());
+        return engine.TensorMultiply(slice, scaleTensor);
+    }
+
+    private static void NormalizeDecimal(decimal value, out decimal mant, out int exp10)
+    {
+        if (value == 0m)
+        {
+            mant = 0m;
+            exp10 = 0;
+            return;
+        }
+
+        decimal abs = value < 0m ? -value : value;
+        exp10 = 0;
+        while (abs >= 10m)
+        {
+            abs /= 10m;
+            exp10++;
+        }
+
+        while (abs < 1m)
+        {
+            abs *= 10m;
+            exp10--;
+        }
+
+        mant = value < 0m ? -abs : abs;
+    }
+
+    private static decimal ScaleDecimalPow10(decimal mant, int exp10)
+    {
+        if (mant == 0m) return 0m;
+        decimal result = mant;
+        while (exp10 > 0)
+        {
+            int step = Math.Min(exp10, 9);
+            decimal factor = 1m;
+            for (int i = 0; i < step; i++) factor *= 10m;
+            result *= factor;
+            exp10 -= step;
+        }
+
+        while (exp10 < 0)
+        {
+            int step = Math.Min(-exp10, 9);
+            decimal factor = 1m;
+            for (int i = 0; i < step; i++) factor *= 10m;
+            result /= factor;
+            exp10 += step;
+            if (result == 0m) break;
+        }
+
+        return result;
+    }
+
+    private static decimal SumScaledDecimalTerms(List<(decimal Mant, int Exp10)> terms)
+    {
+        if (terms.Count == 0) return 0m;
+        int maxExp = int.MinValue;
+        for (int i = 0; i < terms.Count; i++)
+        {
+            if (terms[i].Exp10 > maxExp) maxExp = terms[i].Exp10;
+        }
+
+        // Accumulate all terms aligned to maxExp (keeping mantissas near [1, 10) so intermediate
+        // cancelling terms above 7.9e28 never overflow before the final sum is rescaled).
+        decimal accMant = 0m;
+        int accExp = maxExp;
+        for (int i = 0; i < terms.Count; i++)
+        {
+            int shift = terms[i].Exp10 - accExp;
+            if (shift < -28) continue;
+            decimal aligned = ScaleDecimalPow10(terms[i].Mant, shift);
+            // Guard against accMant growing near decimal.MaxValue across many terms.
+            if (Math.Abs(accMant) > 1e20m)
+            {
+                NormalizeDecimal(accMant, out accMant, out int delta);
+                accExp += delta;
+                aligned = ScaleDecimalPow10(aligned, -delta);
+            }
+
+            accMant += aligned;
+        }
+
+        if (accMant == 0m) return 0m;
+        NormalizeDecimal(accMant, out decimal finalMant, out int finalDelta);
+        return ScaleDecimalPow10(finalMant, accExp + finalDelta);
+    }
+
+    private static void CumProdBackwardDecimalFallback(
+        ReadOnlySpan<T> src, ReadOnlySpan<T> dY, Span<T> dX,
+        int first, int axisLen, int innerSize)
+    {
+        var xMant = new decimal[axisLen];
+        var xExp = new int[axisLen];
+        var xZero = new bool[axisLen];
+        var prefixMant = new decimal[axisLen];
+        var prefixExp = new int[axisLen];
+        var prefixZero = new bool[axisLen];
+        var terms = new List<(decimal Mant, int Exp10)>(axisLen);
+
+        for (int inner = 0; inner < innerSize; inner++)
+        {
+            for (int m = 0; m < axisLen; m++)
+            {
+                T raw = src[first + m * innerSize + inner];
+                decimal val = System.Runtime.CompilerServices.Unsafe.As<T, decimal>(ref raw);
+                xZero[m] = val == 0m;
+                NormalizeDecimal(val, out xMant[m], out xExp[m]);
+            }
+
+            // Build running prefix products once per fibre in O(axisLen).
+            decimal pMant = 1m;
+            int pExp = 0;
+            bool pZero = false;
+            for (int k = 0; k < axisLen; k++)
+            {
+                prefixMant[k] = pMant;
+                prefixExp[k] = pExp;
+                prefixZero[k] = pZero;
+                if (xZero[k])
+                {
+                    pZero = true;
+                    pMant = 0m;
+                    pExp = 0;
+                }
+                else if (!pZero)
+                {
+                    pMant *= xMant[k];
+                    pExp += xExp[k];
+                    NormalizeDecimal(pMant, out pMant, out int delta);
+                    pExp += delta;
+                }
+            }
+
+            // For each k, advance the omitted-factor product incrementally across j >= k in O(axisLen^2) total.
+            for (int k = 0; k < axisLen; k++)
+            {
+                terms.Clear();
+                decimal othersMant = prefixMant[k];
+                int othersExp = prefixExp[k];
+                bool othersZero = prefixZero[k];
+
+                for (int j = k; j < axisLen; j++)
+                {
+                    if (j > k)
+                    {
+                        if (xZero[j])
+                        {
+                            othersZero = true;
+                            othersMant = 0m;
+                            othersExp = 0;
+                        }
+                        else if (!othersZero)
+                        {
+                            othersMant *= xMant[j];
+                            othersExp += xExp[j];
+                            NormalizeDecimal(othersMant, out othersMant, out int delta);
+                            othersExp += delta;
+                        }
+                    }
+
+                    if (othersZero) break;
+
+                    T rawG = dY[first + j * innerSize + inner];
+                    decimal gVal = System.Runtime.CompilerServices.Unsafe.As<T, decimal>(ref rawG);
+                    if (gVal == 0m) continue;
+
+                    NormalizeDecimal(gVal, out decimal gMant, out int gExp);
+                    decimal termMant = othersMant * gMant;
+                    int termExp = othersExp + gExp;
+                    NormalizeDecimal(termMant, out termMant, out int termDelta);
+                    terms.Add((termMant, termExp + termDelta));
+                }
+
+                decimal sum = SumScaledDecimalTerms(terms);
+                dX[first + k * innerSize + inner] = System.Runtime.CompilerServices.Unsafe.As<decimal, T>(ref sum);
+            }
+        }
+    }
+
+    private static void CumProdBackwardScaledFallback(
+        ReadOnlySpan<T> src, ReadOnlySpan<T> dY, Span<T> dX,
+        int first, int axisLen, int innerSize)
+    {
+        bool isFloat = typeof(T) == typeof(float);
+        var terms = new List<ScaledTerm>(axisLen);
+        for (int inner = 0; inner < innerSize; inner++)
+        {
+            for (int k = 0; k < axisLen; k++)
+            {
+                var state = ScaledProductState.One;
+
+                // Multiply prefix factors 0 .. k-1 without relying on potentially overflowed/underflowed y.
+                for (int m = 0; m < k; m++)
+                {
+                    double v = ReadAsDouble(src[first + m * innerSize + inner], isFloat);
+                    MultiplyScaledFactor(v, ref state);
+                }
+
+                terms.Clear();
+                ScaledSumState sumState = default;
+                for (int j = k; j < axisLen; j++)
+                {
+                    if (j > k)
+                    {
+                        double v = ReadAsDouble(src[first + j * innerSize + inner], isFloat);
+                        MultiplyScaledFactor(v, ref state);
+                    }
+
+                    double dy = ReadAsDouble(dY[first + j * innerSize + inner], isFloat);
+                    AddScaledTerm(dy, in state, terms, ref sumState);
+                }
+
+                double result;
+                if (sumState.SumNaN || (sumState.HasPosInf && sumState.HasNegInf)) result = double.NaN;
+                else if (sumState.HasPosInf) result = double.PositiveInfinity;
+                else if (sumState.HasNegInf) result = double.NegativeInfinity;
+                else result = SumScaledTerms(terms);
+
+                int at = first + k * innerSize + inner;
+                dX[at] = WriteFromDouble(result, isFloat);
+            }
+        }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static double ReadAsDouble(T value, bool isFloat)
+    {
+        if (isFloat) return System.Runtime.CompilerServices.Unsafe.As<T, float>(ref value);
+        return System.Runtime.CompilerServices.Unsafe.As<T, double>(ref value);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static T WriteFromDouble(double value, bool isFloat)
+    {
+        if (isFloat)
+        {
+            float f = (float)value;
+            return System.Runtime.CompilerServices.Unsafe.As<float, T>(ref f);
+        }
+
+        return System.Runtime.CompilerServices.Unsafe.As<double, T>(ref value);
+    }
+
+    private static void MultiplyScaledFactor(double value, ref ScaledProductState state)
+    {
+        if (double.IsNaN(value))
+        {
+            state.HasNaN = true;
+            return;
+        }
+
+        if (double.IsInfinity(value))
+        {
+            state.HasInf = true;
+            if (value < 0.0) state.Mant = -state.Mant;
+            return;
+        }
+
+        if (IsExactZero(value))
+        {
+            state.HasZero = true;
+            return;
+        }
+
+        SplitMantissaExp(value, out double fm, out int fe);
+        state.Mant *= fm;
+        state.Exp += fe;
+        if (Math.Abs(state.Mant) < 0.5)
+        {
+            state.Mant *= 2.0;
+            state.Exp -= 1;
+        }
+    }
+
+    private static void AddScaledTerm(
+        double dy, in ScaledProductState state, List<ScaledTerm> terms, ref ScaledSumState sumState)
+    {
+        if (double.IsNaN(dy) || state.HasNaN || (state.HasZero && state.HasInf))
+        {
+            sumState.SumNaN = true;
+            return;
+        }
+
+        if (state.HasInf)
+        {
+            if (IsExactZero(dy))
+            {
+                sumState.SumNaN = true;
+                return;
+            }
+
+            bool positive = (dy > 0.0) == (state.Mant >= 0.0);
+            if (positive) sumState.HasPosInf = true;
+            else sumState.HasNegInf = true;
+            return;
+        }
+
+        if (state.HasZero)
+        {
+            if (double.IsInfinity(dy)) sumState.SumNaN = true;
+            return;
+        }
+
+        if (IsExactZero(dy))
+            return;
+
+        if (double.IsInfinity(dy))
+        {
+            bool positive = (dy > 0.0) == (state.Mant >= 0.0);
+            if (positive) sumState.HasPosInf = true;
+            else sumState.HasNegInf = true;
+            return;
+        }
+
+        SplitMantissaExp(dy, out double dm, out int de);
+        double prodMant = state.Mant * dm;
+        int prodExp = state.Exp + de;
+        if (Math.Abs(prodMant) < 0.5)
+        {
+            prodMant *= 2.0;
+            prodExp -= 1;
+        }
+
+        terms.Add(new ScaledTerm(prodMant, prodExp));
+    }
+
+    private static double SumScaledTerms(List<ScaledTerm> terms)
+    {
+        if (terms.Count == 0) return 0.0;
+
+        // Sort descending by exponent so large cancelling terms (e.g., +1e418 and -1e418) combine and
+        // cancel cleanly before smaller terms are added, without overflowing ordinary FP64 intermediates.
+        terms.Sort(static (a, b) => b.Exp.CompareTo(a.Exp));
+
+        var acc = new List<ScaledTerm>(terms.Count);
+        for (int i = 0; i < terms.Count; i++)
+        {
+            var cur = terms[i];
+            while (acc.Count > 0)
+            {
+                var top = acc[acc.Count - 1];
+                int diff = top.Exp - cur.Exp;
+                if (diff > 54) break;
+
+                acc.RemoveAt(acc.Count - 1);
+                double scaledCur = diff == 0 ? cur.Mant : ScaleByPowerOfTwo(cur.Mant, -diff);
+                double combined = top.Mant + scaledCur;
+                if (IsExactZero(combined))
+                {
+                    cur = default;
+                    break;
+                }
+
+                SplitMantissaExp(combined, out double cm, out int ce);
+                cur = new ScaledTerm(cm, top.Exp + ce);
+            }
+
+            if (!IsExactZero(cur.Mant)) acc.Add(cur);
+        }
+
+        if (acc.Count == 0) return 0.0;
+        int topExp = acc[0].Exp;
+        double total = 0.0;
+        for (int i = 0; i < acc.Count; i++)
+        {
+            int shift = acc[i].Exp - topExp;
+            if (shift < -1074) break;
+            total += ScaleByPowerOfTwo(acc[i].Mant, shift);
+        }
+
+        return ScaleByPowerOfTwo(total, topExp);
+    }
+
+    private static void SplitMantissaExp(double value, out double mantissa, out int exponent)
+    {
+        long bits = BitConverter.DoubleToInt64Bits(value);
+        int rawExp = (int)((bits >> 52) & 0x7FFL);
+        if (rawExp == 0)
+        {
+            value *= 18014398509481984.0; // 2^54 normalizes any nonzero FP64 subnormal
+            bits = BitConverter.DoubleToInt64Bits(value);
+            rawExp = (int)((bits >> 52) & 0x7FFL) - 54;
+        }
+
+        exponent = rawExp - 1022;
+        long mantBits = (bits & unchecked((long)0x800FFFFFFFFFFFFFL)) | (1022L << 52);
+        mantissa = BitConverter.Int64BitsToDouble(mantBits);
+    }
+
+    private static double ScaleByPowerOfTwo(double value, int exponent)
+    {
+        if (IsExactZero(value) || double.IsNaN(value) || double.IsInfinity(value))
+            return value;
+
+        while (exponent > 1022)
+        {
+            value *= BitConverter.Int64BitsToDouble(2045L << 52); // 2^1022
+            exponent -= 1022;
+            if (double.IsInfinity(value)) return value;
+        }
+
+        while (exponent < -1022)
+        {
+            value *= BitConverter.Int64BitsToDouble(1L << 52); // 2^-1022
+            exponent += 1022;
+            if (IsExactZero(value)) return value;
+        }
+
+        if (exponent == 0) return value;
+        double scale = BitConverter.Int64BitsToDouble((long)(exponent + 1023) << 52);
+        return value * scale;
     }
 
     /// <summary>
@@ -10124,14 +10996,14 @@ internal static partial class BackwardFunctions<T>
                 {
                     int pos = outer * axisLen * innerSize + i * innerSize + inner;
                     var v = src[pos];
-                    bool updates = isMax ? ops.GreaterThan(v, currExt) : ops.LessThan(v, currExt);
+                    bool updates = isMax ? ScalarOps.Greater(ops, v, currExt) : ScalarOps.Less(ops, v, currExt);
                     if (i == 0 || updates)
                     {
                         currExt = v;
                         argExt = i;
                     }
                     int argPos = outer * axisLen * innerSize + argExt * innerSize + inner;
-                    dX[argPos] = ops.Add(dX[argPos], dY[pos]);
+                    dX[argPos] = ScalarOps.Add(ops, dX[argPos], dY[pos]);
                     routeTo?.Add(argPos);
                     routeFrom?.Add(pos);
                 }
@@ -11189,12 +12061,11 @@ internal static partial class BackwardFunctions<T>
         var grad = new Tensor<T>(input._shape);
         using var dstLease = grad.LeaseWritable();
         var dst = dstLease.Span;
+        if (!typeof(T).IsValueType) dst.Fill(ops.Zero);
         using var srcLease = gradOutput.Lease();
         var src = srcLease.Span;
         using var idxLease = indices.Lease();
         var idx = idxLease.Span;
-        var zero = ops.Zero;
-        for (int i = 0; i < dst.Length; i++) dst[i] = zero;
 
         int rank = input.Rank;
         if (dim < 0) dim += rank;
@@ -11210,7 +12081,7 @@ internal static partial class BackwardFunctions<T>
                     int idxPos = outer * idxAxis * innerSize + i * innerSize + inner;
                     int target = idx[idxPos];
                     int dstPos = outer * srcAxis * innerSize + target * innerSize + inner;
-                    dst[dstPos] = ops.Add(dst[dstPos], src[idxPos]);
+                    dst[dstPos] = ScalarOps.Add(ops, dst[dstPos], src[idxPos]);
                 }
 
         DifferentiableOps.AccumulateGrad(grads, input, grad, engine);
@@ -12103,16 +12974,40 @@ internal static partial class BackwardFunctions<T>
 
         var numOps = MathHelper.GetNumericOperations<T>();
         var gradInput = new Tensor<T>(input._shape);
-        var sourceMap = PadNdSourceMap(input._shape, gradOutputShape, pad, mode);
-        using var goutLease = gradOutput.Lease();
-        var gout = goutLease.Span;
-        using var ginLease = gradInput.LeaseWritable();
-        var gin = ginLease.Span;
-        for (int k = 0; k < gout.Length; k++)
+        int rank = input.Rank;
+        var before = new int[rank];
+        for (int i = 0; i < pad.Length / 2; i++) before[rank - 1 - i] = pad[2 * i];
+        if (gradInput.Length > 0 && mode == PadMode.Constant)
         {
-            int inOff = sourceMap[k];
-            if (inOff >= 0) gin[inOff] = numOps.Add(gin[inOff], gout[k]);
+            // Only the box that holds the input reached it.
+            var paddedStrides = CpuEngine.ComputeRowMajorStrides(gradOutputShape);
+            int corner = 0;
+            for (int i = 0; i < rank; i++) corner += before[i] * paddedStrides[i];
+            using var target = gradInput.LeaseArray();
+            using var paddedLease = gradOutput.LeaseReadRealized();
+            StridedCopy.Copy(ReadOnlyKernelArray.Of(paddedLease.Memory), corner, paddedStrides,
+                target.Array, 0, CpuEngine.ComputeRowMajorStrides(input._shape), input._shape);
         }
+        else if (gradInput.Length > 0)
+        {
+            var map = CpuEngine.PadSourceOffsets(input._shape, gradOutputShape, before, mode);
+            using var goutLease = gradOutput.Lease();
+            var gout = goutLease.Span;
+            using var ginLease = gradInput.LeaseWritable();
+            var gin = ginLease.Span;
+            int width = gradOutputShape[rank - 1], inner = input._shape[rank - 1], left = before[rank - 1];
+            var lastAxis = map[rank - 1];
+            for (int row = 0; row < gout.Length / width; row++)
+            {
+                var from = gout.Slice(row * width, width);
+                var to = gin.Slice(CpuEngine.PadRowOffset(map, gradOutputShape, row), inner);
+                var middle = from.Slice(left, inner);
+                for (int i = 0; i < left; i++) to[lastAxis[i]] = ScalarOps.Add(numOps, to[lastAxis[i]], from[i]);
+                for (int i = 0; i < to.Length; i++) to[i] = ScalarOps.Add(numOps, to[i], middle[i]);
+                for (int i = left + inner; i < width; i++) to[lastAxis[i]] = ScalarOps.Add(numOps, to[lastAxis[i]], from[i]);
+            }
+        }
+
         DifferentiableOps.AccumulateGrad(grads, input, gradInput, engine);
     }
 
