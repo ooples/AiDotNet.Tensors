@@ -1839,16 +1839,19 @@ public static partial class BlasManaged
     private static (int Mr, int Nr) PickMicrokernelTile<T>() where T : unmanaged =>
         PickMicrokernelTile<T>(Helpers.BlasProvider.IsDeterministicMode);
 
-    // The scalar packed FP32 kernel writes a rounded result after each K panel.
-    // Unaligned rows and columns use the streaming kernel over all of K instead.
-    internal static (int Rows, int Columns, int Depth) ScalarProjectionPanels(int m, int k, int n)
+    // Both scalar and portable 4x4 FP32 kernels accumulate in double. Vector<T>
+    // acceleration alone does not identify the selected GEMM implementation
+    // (in particular on .NET Framework). Null denotes a native FP32 reduction.
+    // A zero depth means the streaming path rounds only after the complete dot.
+    internal static (int Rows, int Columns, int Depth)? WideProjectionPanels(int m, int k, int n)
     {
-        if (Dispatcher.SelectStrategy<float>(m, n, k, default) == PackingMode.ForceStreaming)
-            return default;
         var (mr, nr) = PickMicrokernelTile<float>();
+        if (mr != 4 || nr != 4) return null;
+        if (Dispatcher.SelectStrategy<float>(m, n, k, default) == PackingMode.ForceStreaming)
+            return (0, 0, 0);
         int rows = m - m % mr;
         int columns = n - n % nr;
-        if (rows == 0 || columns == 0) return default;
+        if (rows == 0 || columns == 0) return (0, 0, 0);
         var panels = AutotuneDispatcher.Decide<float>(rows, columns, k, false, false,
             mr, nr, Environment.ProcessorCount, Helpers.BlasProvider.IsDeterministicMode,
             false, PackingMode.DisableAutotune);

@@ -38,6 +38,8 @@ public class SparseLinearSnapshotTests
     [Theory]
     [InlineData(3, 19, 13)]
     [InlineData(11, 767, 19)]
+    [InlineData(63, 767, 19)]
+    [InlineData(64, 767, 19)]
     [InlineData(67, 767, 19)]
     [InlineData(47, 1537, 43)]
     public void SparseProjection_PreservesDensePanelAndTailRounding(int rows, int width, int outputs)

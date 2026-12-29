@@ -2688,8 +2688,11 @@ public static class CpuFusedOperations
         {
             (Fuse, PanelDepth, Slices) = SimdGemm.SparseProjectionReduction(batch, input, output);
             InputWidth = input;
-            Wide = !System.Numerics.Vector.IsHardwareAccelerated && batch >= CpuEngine.BlasManagedParallelMinM;
-            ScalarPanels = Wide ? Engines.BlasManaged.BlasManaged.ScalarProjectionPanels(batch, input, output) : default;
+            var panels = batch >= CpuEngine.BlasManagedParallelMinM
+                ? Engines.BlasManaged.BlasManaged.WideProjectionPanels(batch, input, output)
+                : null;
+            Wide = panels.HasValue;
+            ScalarPanels = panels.GetValueOrDefault();
         }
     }
 
