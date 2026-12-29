@@ -4163,6 +4163,9 @@ internal static partial class BackwardFunctions<T>
         return new Tensor<T>(mask, (int[])shape.Clone());
     }
 
+    private const int DenseScatterIndexFloor = 1024;
+    private const int SparseScatterIndexToWriteRatio = 4;
+
     /// <summary>
     /// Marks each index entry that a later entry of its fibre overwrites (walking each fibre from its last write back);
     /// null when no fibre repeats an index.
@@ -4176,7 +4179,7 @@ internal static partial class BackwardFunctions<T>
 
         // Keep duplicate-detection storage proportional to writes for sparse scatters (e.g. length=1, highest=10M),
         // while keeping the fast dense array for dense index ranges.
-        if (highest > 1024 && (long)highest + 1 > (long)length * 4)
+        if (highest > DenseScatterIndexFloor && (long)highest + 1 > (long)length * SparseScatterIndexToWriteRatio)
         {
             var seenSparse = new HashSet<int>();
             for (int fibre = 0; fibre < outer * inner; fibre++)
@@ -10060,80 +10063,13 @@ internal static partial class BackwardFunctions<T>
                     for (int k = 1; k < len; k++)
                         dxSlices[k] = engine.TensorMultiply(engine.TensorNarrow(output, cumAxis, k - 1, 1), suffix[k]);
                 }
-                else if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+                else if (typeof(T) == typeof(float) || typeof(T) == typeof(double) || typeof(T) == typeof(decimal))
                 {
-                    // Range-safe recorded fallback for float/double: normalize each slice by exact
-                    // power-of-two constants (zero binary rounding error, full higher-order tape connectivity)
-                    // and track integer exponents separately so extreme intermediate magnitudes cancel before
-                    // rescaling each term to its final representable range.
-                    var xScaled = new Tensor<T>[len];
-                    var gScaled = new Tensor<T>[len];
-                    var xExps = new int[len][];
-                    var gExps = new int[len][];
-                    var gZeros = new bool[len][];
-                    for (int m = 0; m < len; m++)
-                    {
-                        xScaled[m] = NormalizeSliceByPow2(xSlices[m], engine, out xExps[m], out _);
-                        gScaled[m] = NormalizeSliceByPow2(gSlices[m], engine, out gExps[m], out gZeros[m]);
-                    }
-
-                    int sliceLen = xExps[0].Length;
-                    int[] sliceShape = (int[])xSlices[0]._shape.Clone();
-                    var prefixExps = new int[len + 1][];
-                    prefixExps[0] = new int[sliceLen];
-                    for (int m = 0; m < len; m++)
-                    {
-                        var nextExp = new int[sliceLen];
-                        var prevExp = prefixExps[m];
-                        var curExp = xExps[m];
-                        for (int idx = 0; idx < sliceLen; idx++)
-                            nextExp[idx] = prevExp[idx] + curExp[idx];
-                        prefixExps[m + 1] = nextExp;
-                    }
-
-                    // Build scaled prefix products for k = 0..len-1.
-                    var scaledPrefix = new Tensor<T>?[len];
-                    Tensor<T>? runningPrefix = null;
-                    for (int k = 1; k < len; k++)
-                    {
-                        runningPrefix = runningPrefix is null ? xScaled[0] : engine.TensorMultiply(runningPrefix, xScaled[k - 1]);
-                        scaledPrefix[k] = runningPrefix;
-                    }
-
-                    for (int k = 0; k < len; k++)
-                    {
-                        Tensor<T>? others = scaledPrefix[k];
-                        var termScale = BuildPow2ScaleTensor(prefixExps[k], null, gExps[k], gZeros[k], sliceShape);
-                        Tensor<T> acc = others is null
-                            ? engine.TensorMultiply(gScaled[k], termScale)
-                            : engine.TensorMultiply(engine.TensorMultiply(gScaled[k], others), termScale);
-
-                        for (int j = k + 1; j < len; j++)
-                        {
-                            others = others is null ? xScaled[j] : engine.TensorMultiply(others, xScaled[j]);
-                            var stepScale = BuildPow2ScaleTensor(prefixExps[j + 1], xExps[k], gExps[j], gZeros[j], sliceShape);
-                            var term = engine.TensorMultiply(engine.TensorMultiply(gScaled[j], others), stepScale);
-                            acc = engine.TensorAdd(acc, term);
-                        }
-
-                        dxSlices[k] = acc;
-                    }
+                    CumProdBackwardCreateGraphScaledFallback(xSlices, gSlices, dxSlices, engine);
                 }
                 else
                 {
-                    // Range-safe fallback for non-floating types.
-                    for (int k = 0; k < len; k++)
-                    {
-                        Tensor<T>? others = k == 0 ? null : engine.TensorNarrow(output, cumAxis, k - 1, 1);
-                        Tensor<T> acc = others is null ? gSlices[k] : engine.TensorMultiply(gSlices[k], others);
-                        for (int j = k + 1; j < len; j++)
-                        {
-                            others = others is null ? xSlices[j] : engine.TensorMultiply(others, xSlices[j]);
-                            acc = engine.TensorAdd(acc, engine.TensorMultiply(gSlices[j], others));
-                        }
-
-                        dxSlices[k] = acc;
-                    }
+                    CumProdBackwardCreateGraphGenericFallback(xSlices, gSlices, output, cumAxis, dxSlices, engine);
                 }
 
                 recorded = engine.TensorConcatenate(dxSlices, cumAxis);
@@ -10339,14 +10275,207 @@ internal static partial class BackwardFunctions<T>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     private static bool IsExactZero(double value) => (BitConverter.DoubleToInt64Bits(value) & long.MaxValue) == 0L;
 
-    private static Tensor<T> NormalizeSliceByPow2(Tensor<T> slice, IEngine engine, out int[] exponents, out bool[] isZero)
+    private static void CumProdBackwardCreateGraphGenericFallback(
+        Tensor<T>[] xSlices, Tensor<T>[] gSlices, Tensor<T> output, int cumAxis,
+        Tensor<T>[] dxSlices, IEngine engine)
+    {
+        int len = xSlices.Length;
+        for (int k = 0; k < len; k++)
+        {
+            Tensor<T>? others = k == 0 ? null : engine.TensorNarrow(output, cumAxis, k - 1, 1);
+            Tensor<T> acc = others is null ? gSlices[k] : engine.TensorMultiply(gSlices[k], others);
+            for (int j = k + 1; j < len; j++)
+            {
+                others = others is null ? xSlices[j] : engine.TensorMultiply(others, xSlices[j]);
+                acc = engine.TensorAdd(acc, engine.TensorMultiply(gSlices[j], others));
+            }
+
+            dxSlices[k] = acc;
+        }
+    }
+
+    private static void CumProdBackwardCreateGraphScaledFallback(
+        Tensor<T>[] xSlices, Tensor<T>[] gSlices, Tensor<T>[] dxSlices, IEngine engine)
+    {
+        // Normalize each slice by exact base-2 (float/double) or base-10 (decimal) constants,
+        // renormalize after every product so mantissas stay bounded (preventing overflow on long axes),
+        // and restore each term's net exponent in bounded finite steps so 0 * Inf never produces NaN
+        // and higher-order derivatives wrt upstream gradients remain fully connected.
+        int len = xSlices.Length;
+        bool isDecimal = typeof(T) == typeof(decimal);
+        var xScaled = new Tensor<T>[len];
+        var gScaled = new Tensor<T>[len];
+        var xExps = new int[len][];
+        var gExps = new int[len][];
+        for (int m = 0; m < len; m++)
+        {
+            xScaled[m] = NormalizeSlice(xSlices[m], isDecimal, engine, out xExps[m]);
+            gScaled[m] = NormalizeSlice(gSlices[m], isDecimal, engine, out gExps[m]);
+        }
+
+        int sliceLen = xExps[0].Length;
+        int[] sliceShape = (int[])xSlices[0]._shape.Clone();
+
+        var scaledPrefix = new Tensor<T>?[len];
+        var prefixExps = new int[len][];
+        prefixExps[0] = new int[sliceLen];
+        Tensor<T>? runningPrefix = null;
+        int[] runningExp = new int[sliceLen];
+        for (int k = 1; k < len; k++)
+        {
+            if (runningPrefix is null)
+            {
+                runningPrefix = xScaled[0];
+                runningExp = (int[])xExps[0].Clone();
+            }
+            else
+            {
+                var prod = engine.TensorMultiply(runningPrefix, xScaled[k - 1]);
+                runningPrefix = NormalizeSlice(prod, isDecimal, engine, out var deltaExp);
+                runningExp = AddExponents(runningExp, xExps[k - 1], deltaExp);
+            }
+
+            scaledPrefix[k] = runningPrefix;
+            prefixExps[k] = runningExp;
+        }
+
+        for (int k = 0; k < len; k++)
+        {
+            Tensor<T>? others = scaledPrefix[k];
+            int[] othersExp = (int[])prefixExps[k].Clone();
+            Tensor<T> acc = ScaleScaledTerm(others, gScaled[k], othersExp, gExps[k], sliceShape, isDecimal, engine);
+
+            for (int j = k + 1; j < len; j++)
+            {
+                if (others is null)
+                {
+                    others = xScaled[j];
+                    othersExp = (int[])xExps[j].Clone();
+                }
+                else
+                {
+                    var prod = engine.TensorMultiply(others, xScaled[j]);
+                    others = NormalizeSlice(prod, isDecimal, engine, out var deltaExp);
+                    othersExp = AddExponents(othersExp, xExps[j], deltaExp);
+                }
+
+                var term = ScaleScaledTerm(others, gScaled[j], othersExp, gExps[j], sliceShape, isDecimal, engine);
+                acc = engine.TensorAdd(acc, term);
+            }
+
+            dxSlices[k] = acc;
+        }
+    }
+
+    private static int[] AddExponents(int[] a, int[] b, int[] c)
+    {
+        int n = a.Length;
+        var sum = new int[n];
+        for (int i = 0; i < n; i++) sum[i] = a[i] + b[i] + c[i];
+        return sum;
+    }
+
+    private static Tensor<T> ScaleScaledTerm(
+        Tensor<T>? others, Tensor<T> gScaled, int[] othersExp, int[] gExp,
+        int[] shape, bool isDecimal, IEngine engine)
+    {
+        Tensor<T> term = others is null ? gScaled : engine.TensorMultiply(gScaled, others);
+        int n = othersExp.Length;
+        var remaining = new int[n];
+        bool anyNonZero = false;
+        for (int i = 0; i < n; i++)
+        {
+            int net = othersExp[i] + gExp[i];
+            remaining[i] = net;
+            if (net != 0) anyNonZero = true;
+        }
+
+        if (!anyNonZero) return term;
+
+        // Apply net exponent in bounded finite nonzero steps so 0 * Inf never occurs and
+        // higher-order gradient edges remain intact.
+        int stepLimit = isDecimal ? 14 : (typeof(T) == typeof(float) ? 64 : 512);
+        while (true)
+        {
+            bool stillRemaining = false;
+            var stepData = new T[n];
+            for (int i = 0; i < n; i++)
+            {
+                int rem = remaining[i];
+                int step = rem > stepLimit ? stepLimit : (rem < -stepLimit ? -stepLimit : rem);
+                remaining[i] = rem - step;
+                if (remaining[i] != 0) stillRemaining = true;
+                stepData[i] = MakeRadixPower(step, isDecimal);
+            }
+
+            term = engine.TensorMultiply(term, new Tensor<T>(stepData, (int[])shape.Clone()));
+            if (!stillRemaining) break;
+        }
+
+        return term;
+    }
+
+    private static T MakeRadixPower(int exp, bool isDecimal)
+    {
+        if (isDecimal)
+        {
+            decimal d = ScaleDecimalPow10(1m, exp);
+            return System.Runtime.CompilerServices.Unsafe.As<decimal, T>(ref d);
+        }
+
+        double factor = Math.Pow(2.0, exp);
+        if (typeof(T) == typeof(float))
+        {
+            float f = (float)factor;
+            return System.Runtime.CompilerServices.Unsafe.As<float, T>(ref f);
+        }
+
+        return System.Runtime.CompilerServices.Unsafe.As<double, T>(ref factor);
+    }
+
+    private static Tensor<T> NormalizeSlice(Tensor<T> slice, bool isDecimal, IEngine engine, out int[] exponents)
+    {
+        if (isDecimal) return NormalizeSliceByPow10(slice, engine, out exponents);
+        return NormalizeSliceByPow2(slice, engine, out exponents);
+    }
+
+    private static Tensor<T> NormalizeSliceByPow10(Tensor<T> slice, IEngine engine, out int[] exponents)
+    {
+        using var lease = slice.Lease();
+        var span = lease.Span;
+        int n = span.Length;
+        exponents = new int[n];
+        var invScale = new T[n];
+        var ops = MathHelper.GetNumericOperations<T>();
+
+        for (int i = 0; i < n; i++)
+        {
+            T raw = span[i];
+            decimal val = System.Runtime.CompilerServices.Unsafe.As<T, decimal>(ref raw);
+            if (val == 0m)
+            {
+                exponents[i] = 0;
+                invScale[i] = ops.One;
+                continue;
+            }
+
+            NormalizeDecimal(val, out _, out int exp10);
+            int negExp = exp10 > 28 ? -28 : (exp10 < -28 ? 28 : -exp10);
+            exponents[i] = -negExp;
+            decimal factor = ScaleDecimalPow10(1m, negExp);
+            invScale[i] = System.Runtime.CompilerServices.Unsafe.As<decimal, T>(ref factor);
+        }
+
+        return engine.TensorMultiply(slice, new Tensor<T>(invScale, (int[])slice._shape.Clone()));
+    }
+
+    private static Tensor<T> NormalizeSliceByPow2(Tensor<T> slice, IEngine engine, out int[] exponents)
     {
         bool isFloat = typeof(T) == typeof(float);
         using var lease = slice.Lease();
         var span = lease.Span;
         int n = span.Length;
         exponents = new int[n];
-        isZero = new bool[n];
         var invScale = new T[n];
         var ops = MathHelper.GetNumericOperations<T>();
 
@@ -10356,14 +10485,7 @@ internal static partial class BackwardFunctions<T>
             double val = isFloat
                 ? System.Runtime.CompilerServices.Unsafe.As<T, float>(ref raw)
                 : System.Runtime.CompilerServices.Unsafe.As<T, double>(ref raw);
-            if (IsExactZero(val))
-            {
-                isZero[i] = true;
-                exponents[i] = 0;
-                invScale[i] = ops.One;
-                continue;
-            }
-            if (double.IsNaN(val) || double.IsInfinity(val))
+            if (IsExactZero(val) || double.IsNaN(val) || double.IsInfinity(val))
             {
                 exponents[i] = 0;
                 invScale[i] = ops.One;
@@ -10409,41 +10531,6 @@ internal static partial class BackwardFunctions<T>
 
         var scaleTensor = new Tensor<T>(invScale, (int[])slice._shape.Clone());
         return engine.TensorMultiply(slice, scaleTensor);
-    }
-
-    private static Tensor<T> BuildPow2ScaleTensor(int[] prefixExp, int[]? excludeExp, int[] gExp, bool[] gZero, int[] shape)
-    {
-        bool isFloat = typeof(T) == typeof(float);
-        int maxFiniteExp = isFloat ? 127 : 1023;
-        int n = prefixExp.Length;
-        var data = new T[n];
-        for (int i = 0; i < n; i++)
-        {
-            int netExp = prefixExp[i] - (excludeExp is null ? 0 : excludeExp[i]) + gExp[i];
-            double factor;
-            if (gZero[i] && netExp > maxFiniteExp)
-            {
-                // Avoid 0 * +Infinity = NaN when an upstream gradient entry is exact zero.
-                factor = 0.0;
-            }
-            else
-            {
-                factor = netExp > 1023
-                    ? double.PositiveInfinity
-                    : (netExp < -1074 ? 0.0 : Math.Pow(2.0, netExp));
-            }
-            if (isFloat)
-            {
-                float f = (float)factor;
-                data[i] = System.Runtime.CompilerServices.Unsafe.As<float, T>(ref f);
-            }
-            else
-            {
-                data[i] = System.Runtime.CompilerServices.Unsafe.As<double, T>(ref factor);
-            }
-        }
-
-        return new Tensor<T>(data, (int[])shape.Clone());
     }
 
     private static void NormalizeDecimal(decimal value, out decimal mant, out int exp10)
@@ -10498,6 +10585,40 @@ internal static partial class BackwardFunctions<T>
         return result;
     }
 
+    private static decimal SumScaledDecimalTerms(List<(decimal Mant, int Exp10)> terms)
+    {
+        if (terms.Count == 0) return 0m;
+        int maxExp = int.MinValue;
+        for (int i = 0; i < terms.Count; i++)
+        {
+            if (terms[i].Exp10 > maxExp) maxExp = terms[i].Exp10;
+        }
+
+        // Accumulate all terms aligned to maxExp (keeping mantissas near [1, 10) so intermediate
+        // cancelling terms above 7.9e28 never overflow before the final sum is rescaled).
+        decimal accMant = 0m;
+        int accExp = maxExp;
+        for (int i = 0; i < terms.Count; i++)
+        {
+            int shift = terms[i].Exp10 - accExp;
+            if (shift < -28) continue;
+            decimal aligned = ScaleDecimalPow10(terms[i].Mant, shift);
+            // Guard against accMant growing near decimal.MaxValue across many terms.
+            if (Math.Abs(accMant) > 1e20m)
+            {
+                NormalizeDecimal(accMant, out accMant, out int delta);
+                accExp += delta;
+                aligned = ScaleDecimalPow10(aligned, -delta);
+            }
+
+            accMant += aligned;
+        }
+
+        if (accMant == 0m) return 0m;
+        NormalizeDecimal(accMant, out decimal finalMant, out int finalDelta);
+        return ScaleDecimalPow10(finalMant, accExp + finalDelta);
+    }
+
     private static void CumProdBackwardDecimalFallback(
         ReadOnlySpan<T> src, ReadOnlySpan<T> dY, Span<T> dX,
         int first, int axisLen, int innerSize)
@@ -10505,6 +10626,10 @@ internal static partial class BackwardFunctions<T>
         var xMant = new decimal[axisLen];
         var xExp = new int[axisLen];
         var xZero = new bool[axisLen];
+        var prefixMant = new decimal[axisLen];
+        var prefixExp = new int[axisLen];
+        var prefixZero = new bool[axisLen];
+        var terms = new List<(decimal Mant, int Exp10)>(axisLen);
 
         for (int inner = 0; inner < innerSize; inner++)
         {
@@ -10516,40 +10641,72 @@ internal static partial class BackwardFunctions<T>
                 NormalizeDecimal(val, out xMant[m], out xExp[m]);
             }
 
+            // Build running prefix products once per fibre in O(axisLen).
+            decimal pMant = 1m;
+            int pExp = 0;
+            bool pZero = false;
             for (int k = 0; k < axisLen; k++)
             {
-                decimal acc = 0m;
+                prefixMant[k] = pMant;
+                prefixExp[k] = pExp;
+                prefixZero[k] = pZero;
+                if (xZero[k])
+                {
+                    pZero = true;
+                    pMant = 0m;
+                    pExp = 0;
+                }
+                else if (!pZero)
+                {
+                    pMant *= xMant[k];
+                    pExp += xExp[k];
+                    NormalizeDecimal(pMant, out pMant, out int delta);
+                    pExp += delta;
+                }
+            }
+
+            // For each k, advance the omitted-factor product incrementally across j >= k in O(axisLen^2) total.
+            for (int k = 0; k < axisLen; k++)
+            {
+                terms.Clear();
+                decimal othersMant = prefixMant[k];
+                int othersExp = prefixExp[k];
+                bool othersZero = prefixZero[k];
+
                 for (int j = k; j < axisLen; j++)
                 {
+                    if (j > k)
+                    {
+                        if (xZero[j])
+                        {
+                            othersZero = true;
+                            othersMant = 0m;
+                            othersExp = 0;
+                        }
+                        else if (!othersZero)
+                        {
+                            othersMant *= xMant[j];
+                            othersExp += xExp[j];
+                            NormalizeDecimal(othersMant, out othersMant, out int delta);
+                            othersExp += delta;
+                        }
+                    }
+
+                    if (othersZero) break;
+
                     T rawG = dY[first + j * innerSize + inner];
                     decimal gVal = System.Runtime.CompilerServices.Unsafe.As<T, decimal>(ref rawG);
                     if (gVal == 0m) continue;
 
-                    bool anyZero = false;
-                    for (int m = 0; m <= j; m++)
-                    {
-                        if (m != k && xZero[m])
-                        {
-                            anyZero = true;
-                            break;
-                        }
-                    }
-                    if (anyZero) continue;
-
-                    NormalizeDecimal(gVal, out decimal prodMant, out int prodExp);
-                    for (int m = 0; m <= j; m++)
-                    {
-                        if (m == k) continue;
-                        prodMant *= xMant[m];
-                        prodExp += xExp[m];
-                        NormalizeDecimal(prodMant, out prodMant, out int deltaExp);
-                        prodExp += deltaExp;
-                    }
-
-                    acc += ScaleDecimalPow10(prodMant, prodExp);
+                    NormalizeDecimal(gVal, out decimal gMant, out int gExp);
+                    decimal termMant = othersMant * gMant;
+                    int termExp = othersExp + gExp;
+                    NormalizeDecimal(termMant, out termMant, out int termDelta);
+                    terms.Add((termMant, termExp + termDelta));
                 }
 
-                dX[first + k * innerSize + inner] = System.Runtime.CompilerServices.Unsafe.As<decimal, T>(ref acc);
+                decimal sum = SumScaledDecimalTerms(terms);
+                dX[first + k * innerSize + inner] = System.Runtime.CompilerServices.Unsafe.As<decimal, T>(ref sum);
             }
         }
     }

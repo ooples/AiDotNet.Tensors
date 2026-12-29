@@ -677,13 +677,52 @@ public class ValueMovingOperationTests
         Assert.Equal((double)(longLen - 1), secondGradLong[1], 9);
 
         // Extreme-magnitude float CreateGraph fallback: [1e-30, 1, 1e38, 1e38] with upstream [0, 0, 0, 1e-30]
-        // has representable dX[1] ~= 1e16 without intermediate overflow to Infinity.
+        // has representable dX[1] ~= 1e16 without intermediate overflow to Infinity, AND stays connected for 2nd order.
         var xExtreme = new Tensor<float>(new[] { 1e-30f, 1f, 1e38f, 1e38f }, new[] { 4 });
         var wExtreme = new Tensor<float>(new[] { 0f, 0f, 0f, 1e-30f }, new[] { 4 });
         using var extremeTape = new GradientTape<float>(new GradientTapeOptions { Persistent = true });
         var yExtreme = Engine.TensorCumProd(xExtreme, 0);
         var gradExtreme = extremeTape.ComputeGradients(Engine.ReduceSum(Engine.TensorMultiply(yExtreme, wExtreme)), new[] { xExtreme }, createGraph: true)[xExtreme];
         Assert.InRange(gradExtreme[1], 0.99e16f, 1.01e16f);
+        // Second derivative of gradExtreme[1] = w[3] * x[0] * x[2] * x[3] wrt x[2] is w[3] * x[0] * x[3] = 1e-22.
+        var selExtreme = new Tensor<float>(new[] { 0f, 1f, 0f, 0f }, new[] { 4 });
+        var secondExtreme = extremeTape.ComputeGradients(Engine.ReduceSum(Engine.TensorMultiply(gradExtreme, selExtreme)), new[] { xExtreme })[xExtreme];
+        Assert.InRange(secondExtreme[2], 0.99e-22f, 1.01e-22f);
+
+        // Zero-product preservation under large exponent in float CreateGraph fallback:
+        // [0, 0, 2^100, 2^100] with upstream [1, 1, 1, 1] -> [1, 0, 0, 0] (no 0 * Inf = NaN).
+        float p100 = (float)Math.Pow(2.0, 100);
+        var xZeroLarge = new Tensor<float>(new[] { 0f, 0f, p100, p100 }, new[] { 4 });
+        var wZeroLarge = new Tensor<float>(new[] { 1f, 1f, 1f, 1f }, new[] { 4 });
+        using var zlTape = new GradientTape<float>(new GradientTapeOptions { Persistent = true });
+        var yZeroLarge = Engine.TensorCumProd(xZeroLarge, 0);
+        var gradZeroLarge = zlTape.ComputeGradients(Engine.ReduceSum(Engine.TensorMultiply(yZeroLarge, wZeroLarge)), new[] { xZeroLarge }, createGraph: true)[xZeroLarge];
+        Assert.Equal(1f, gradZeroLarge[0]);
+        Assert.Equal(0f, gradZeroLarge[1]);
+        Assert.Equal(0f, gradZeroLarge[2]);
+        Assert.Equal(0f, gradZeroLarge[3]);
+
+        // Higher-order derivative wrt zero-valued upstream weight w[3] stays connected:
+        // x=[1, 1e-30, 1e30, 1e30], w=[0, 1e-30, 0, 0] -> d(1e-30 * dX[1])/dw[3] = 1e30.
+        var xWeightConn = new Tensor<float>(new[] { 1f, 1e-30f, 1e30f, 1e30f }, new[] { 4 });
+        var wWeightConn = new Tensor<float>(new[] { 0f, 1e-30f, 0f, 0f }, new[] { 4 });
+        using var wcTape = new GradientTape<float>(new GradientTapeOptions { Persistent = true });
+        var yWeightConn = Engine.TensorCumProd(xWeightConn, 0);
+        var gradWeightConn = wcTape.ComputeGradients(Engine.ReduceSum(Engine.TensorMultiply(yWeightConn, wWeightConn)), new[] { xWeightConn }, createGraph: true)[xWeightConn];
+        var selWc = new Tensor<float>(new[] { 0f, 1e-30f, 0f, 0f }, new[] { 4 });
+        var dW = wcTape.ComputeGradients(Engine.ReduceSum(Engine.TensorMultiply(gradWeightConn, selWc)), new[] { wWeightConn })[wWeightConn];
+        Assert.InRange(dW[3], 0.98e30f, 1.02e30f);
+
+        // Long float axis renormalization in CreateGraph fallback: 320 * 0.75f stays finite (dX[0] ~= 4).
+        var x320Data = new float[320];
+        var w320Data = new float[320];
+        for (int i = 0; i < 320; i++) { x320Data[i] = 0.75f; w320Data[i] = 1f; }
+        var x320 = new Tensor<float>(x320Data, new[] { 320 });
+        var w320 = new Tensor<float>(w320Data, new[] { 320 });
+        using var tape320 = new GradientTape<float>(new GradientTapeOptions { Persistent = true });
+        var y320 = Engine.TensorCumProd(x320, 0);
+        var grad320 = tape320.ComputeGradients(Engine.ReduceSum(Engine.TensorMultiply(y320, w320)), new[] { x320 }, createGraph: true)[x320];
+        Assert.InRange(grad320[0], 3.99f, 4.01f);
 
         // Extreme-magnitude decimal fallback: [0.01, 0.1, 1e5, 1e25] with upstream [0, 0, 1e24, 0]
         // has representable dX[0] = 1e28 without throwing OverflowException.
@@ -693,5 +732,24 @@ public class ValueMovingOperationTests
         var yDec = Engine.TensorCumProd(xDec, 0);
         var gradDec = decTape.ComputeGradients(Engine.ReduceSum(Engine.TensorMultiply(yDec, wDec)), new[] { xDec })[xDec];
         Assert.Equal(1e28m, gradDec[0]);
+
+        // Cancelling out-of-range decimal terms: x=[1e-20, 1, 1e15], g=[0, -5e28, 1e14] -> dX[0] = 5e28.
+        var xDecCancel = new Tensor<decimal>(new[] { 1e-20m, 1m, 1e15m }, new[] { 3 });
+        var wDecCancel = new Tensor<decimal>(new[] { 0m, -5e28m, 1e14m }, new[] { 3 });
+        using var decCancelTape = new GradientTape<decimal>();
+        var yDecCancel = Engine.TensorCumProd(xDecCancel, 0);
+        var gradDecCancel = decCancelTape.ComputeGradients(Engine.ReduceSum(Engine.TensorMultiply(yDecCancel, wDecCancel)), new[] { xDecCancel })[xDecCancel];
+        Assert.Equal(5e28m, gradDecCancel[0]);
+
+        // Decimal CreateGraph fallback: x=[0.1, 0.1, 1e15, 1e15], g=[0, 0, 0, 0.1] -> [1e28, 1e28, 1e12, 1e12].
+        var xDecGraph = new Tensor<decimal>(new[] { 0.1m, 0.1m, 1e15m, 1e15m }, new[] { 4 });
+        var wDecGraph = new Tensor<decimal>(new[] { 0m, 0m, 0m, 0.1m }, new[] { 4 });
+        using var decGraphTape = new GradientTape<decimal>(new GradientTapeOptions { Persistent = true });
+        var yDecGraph = Engine.TensorCumProd(xDecGraph, 0);
+        var gradDecGraph = decGraphTape.ComputeGradients(Engine.ReduceSum(Engine.TensorMultiply(yDecGraph, wDecGraph)), new[] { xDecGraph }, createGraph: true)[xDecGraph];
+        Assert.Equal(1e28m, gradDecGraph[0]);
+        Assert.Equal(1e28m, gradDecGraph[1]);
+        Assert.Equal(1e12m, gradDecGraph[2]);
+        Assert.Equal(1e12m, gradDecGraph[3]);
     }
 }
