@@ -2438,9 +2438,12 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             // can bind backing arrays during specialization. A missing buffer
             // then would leave the plan reading a different array at replay.
             // Read the storage directly so no recorded operation runs here.
-            foreach (var step in steps)
-                if (step.OutputBuffer.HasDeferredHostStorage)
-                    _ = step.OutputBuffer._storage.GetVector().AsSpanUnmarked().Length;
+            for (int i = 0; i < steps.Count; i++)
+            {
+                var buffer = steps[i].OutputBuffer;
+                if (buffer.HasDeferredHostStorage)
+                    _ = buffer._storage.GetVector().AsSpanUnmarked().Length;
+            }
         }
         Tensor<T>[] stateTensors = Array.Empty<Tensor<T>>();
         if (stateUpdates is { Count: > 0 })

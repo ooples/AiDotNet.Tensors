@@ -189,19 +189,24 @@ internal static partial class DirectConvAvx2
     // tiles amortize packing for a 16x16 or larger output. At 8x8 only
     // 64 and 128 input channels won on both one and two workers.
     // An explicitly tuned route takes precedence in TryChoose.
-    private static bool SingleImageChannelExpansion(in DirectConvShape shape)
-        => shape.Pass == DirectConvPass.Forward && shape.Batch == 1
-           && shape.KernelHeight == 3 && shape.KernelWidth == 3
+    private static bool IsStrideTwoEncoder(in DirectConvShape shape)
+        => shape.KernelHeight == 3 && shape.KernelWidth == 3
            && shape.StrideH == 2 && shape.StrideW == 2
            && shape.PadH == 1 && shape.PadW == 1
-           && shape.DilationH == 1 && shape.DilationW == 1
+           && shape.DilationH == 1 && shape.DilationW == 1;
+
+    private static bool SingleImageChannelExpansion(in DirectConvShape shape)
+        => shape.Pass == DirectConvPass.Forward && shape.Batch == 1
+           && IsStrideTwoEncoder(shape) && HasExpansionPlane(shape)
            && shape.InChannels is >= MinExpansionChannels and <= MaxExpansionChannels
            && shape.InChannels % (Block * OutputBlocksPerTile) == 0
-           && shape.OutChannels == 2 * shape.InChannels
-           && ((shape.Height is >= MinExpansionSide and <= MaxExpansionSide
-                && shape.Width is >= MinExpansionSide and <= MaxExpansionSide)
-               || (shape.InChannels is SmallExpansionNarrowChannels or SmallExpansionWideChannels
-                   && shape.Height == SmallExpansionSide && shape.Width == SmallExpansionSide));
+           && shape.OutChannels == 2 * shape.InChannels;
+
+    private static bool HasExpansionPlane(in DirectConvShape shape)
+        => (shape.Height is >= MinExpansionSide and <= MaxExpansionSide
+            && shape.Width is >= MinExpansionSide and <= MaxExpansionSide)
+           || (shape.InChannels is SmallExpansionNarrowChannels or SmallExpansionWideChannels
+               && shape.Height == SmallExpansionSide && shape.Width == SmallExpansionSide);
 
     public static bool DefaultChoosesDirect(in DirectConvShape shape)
     {

@@ -57,27 +57,26 @@ internal sealed partial class CompiledTrainingPlan<T>
         }
 
         int count = 0;
-        foreach (var group in candidates.Values)
+        foreach (var slot in SharedSlots(candidates))
         {
-            if (group.Count < 2) continue;
-            foreach (var slot in DisjointIntervals(group))
+            var array = NewHostScratchArray(steps[slot[0].Start].OutputBuffer.Length);
+            foreach (var (start, end) in slot)
             {
-                if (slot.Count < 2) continue;
-                var array = NewHostScratchArray(steps[slot[0].Start].OutputBuffer.Length);
-                foreach (var (start, end) in slot)
-                {
-                    var output = steps[start].OutputBuffer;
-                    using (var view = Tensor<T>.FromMemory(new Memory<T>(array), (int[])output._shape.Clone()))
-                        output.RebindStorageFrom(view);
-                    pooled.Add(output);
-                    if (!refresh.TryGetValue(end, out var replay)) refresh.Add(end, replay = new List<CompiledStep<T>>(2));
-                    replay.Add(steps[start]);
-                    count++;
-                }
+                var output = steps[start].OutputBuffer;
+                using (var view = Tensor<T>.FromMemory(new Memory<T>(array), (int[])output._shape.Clone()))
+                    output.RebindStorageFrom(view);
+                pooled.Add(output);
+                if (!refresh.TryGetValue(end, out var replay)) refresh.Add(end, replay = new List<CompiledStep<T>>(2));
+                replay.Add(steps[start]);
+                count++;
             }
         }
         return count + PoolErfChainOutputs(steps, readers, unsafeTensors, storageUsers, fusedAway, pooled, refresh);
     }
+
+    private static IEnumerable<List<(int Start, int End)>> SharedSlots(
+        Dictionary<int, List<(int Start, int End)>> byLength) =>
+        byLength.Values.Where(group => group.Count > 1).SelectMany(DisjointIntervals).Where(slot => slot.Count > 1);
 
     private static List<List<(int Start, int End)>> DisjointIntervals(List<(int Start, int End)> group)
     {
@@ -137,9 +136,8 @@ internal sealed partial class CompiledTrainingPlan<T>
         int count = 0;
         // The scheduler can interleave the two branches with independent ops.
         // Assign the storage by actual producer and consumer, never by adjacency.
-        foreach (var group in byLength.Values.Where(g => g.Count > 1).SelectMany(DisjointIntervals))
+        foreach (var group in SharedSlots(byLength))
         {
-            if (group.Count < 2) continue;
             var array = NewHostScratchArray(steps[group[0].Start].OutputBuffer.Length);
             foreach (var (index, product) in group)
             {

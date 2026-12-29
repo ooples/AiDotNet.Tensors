@@ -899,7 +899,9 @@ public partial class CpuEngine
                                 scratch[rowOff + j] = e;
                                 sumExp += e;
                             }
-                            double inv = sumExp != 0d ? 1d / sumExp : 0d;
+                            // All-masked rows have already continued. A finite row
+                            // includes exp(maxVal - maxVal), so its sum is at least one.
+                            double inv = 1d / sumExp;
                             for (int j = 0; j < seq; j++) scratch[rowOff + j] *= inv;
                         }
 

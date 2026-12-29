@@ -2631,20 +2631,16 @@ public static class CpuFusedOperations
     {
         int inputBase = batchIdx * inFeat;
         int outputBase = batchIdx * outFeat;
-        ref float inRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(input.AsSpan());
         ref int rowRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(rowOffsets.AsSpan());
-        ref int colRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(colIndices.AsSpan());
-        ref float valRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(values.AsSpan());
         ref float outRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(output.AsSpan());
-        bool hasBias = bias is not null;
         bool isRelu = activation == FusedActivationType.ReLU;
 
         for (int j = 0; j < outFeat; j++)
         {
             int start = Unsafe.Add(ref rowRef, j);
             int end = Unsafe.Add(ref rowRef, j + 1);
-            float sum = SparseDot(ref inRef, ref colRef, ref valRef, inputBase, start, end, reduction, batchIdx, j);
-            if (hasBias && bias is not null) sum += bias[j];
+            float sum = SparseDot(input, colIndices, values, inputBase, start, end, reduction, batchIdx, j);
+            if (bias is not null) sum += bias[j];
             if (activationFn is not null)
                 sum = activationFn(sum);
             else if (isRelu && sum < 0f)
@@ -2661,12 +2657,9 @@ public static class CpuFusedOperations
     {
         int inputBase = batchIdx * inFeat;
         int outputBase = batchIdx * outFeat;
-        ref float inRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(input.AsSpan());
-        ref int colRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(colIndices.AsSpan());
-        ref float valRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(values.AsSpan());
         int start = rowOffsets[j];
         int end = rowOffsets[j + 1];
-        float sum = SparseDot(ref inRef, ref colRef, ref valRef, inputBase, start, end, reduction, batchIdx, j);
+        float sum = SparseDot(input, colIndices, values, inputBase, start, end, reduction, batchIdx, j);
         if (bias is not null) sum += bias[j];
         if (activationFn is not null)
             sum = activationFn(sum);
@@ -2700,9 +2693,12 @@ public static class CpuFusedOperations
     // the product before adding it changes bilinear interpolation near cancellation.
     // The caller applies the bias after the completed product, as in eager execution.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static float SparseDot(ref float input, ref int columns, ref float values,
+    private static float SparseDot(float[] inputData, int[] columnIndices, float[] weights,
         int inputBase, int start, int end, in SparseReduction reduction, int row, int feature)
     {
+        ref float input = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(inputData.AsSpan());
+        ref int columns = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(columnIndices.AsSpan());
+        ref float values = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(weights.AsSpan());
         if (reduction.Wide)
         {
             var panels = reduction.ScalarPanels;

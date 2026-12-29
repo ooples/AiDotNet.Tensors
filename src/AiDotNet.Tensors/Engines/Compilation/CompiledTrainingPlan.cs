@@ -14037,11 +14037,11 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 // A last-axis row sum still has the eager row reduction order
                 // when all leading dimensions are one. A full tensor sum uses
                 // a different tree and can discard small terms on cancellation.
-                if (input.Rank >= 2 && step.SavedState is { Length: > 0 } state
+                if (input.Rank >= 2 && input is Tensor<float> floatInput && step.SavedState is { Length: > 0 } state
                     && state[0] is int[] { Length: 1 } axes
                     && (axes[0] == input.Rank - 1 || axes[0] == -1))
                 {
-                    var row = PinnableFloatInput((Tensor<float>)(object)input);
+                    var row = PinnableFloatInput(floatInput);
                     int columns = input.Length;
                     return _ => CpuEngine.ReduceSum2DRows(row, cOut, 1, columns);
                 }
@@ -14931,9 +14931,12 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             // A single output can also be one row of a partial-axis reduction.
             // Captured inference stores [axes, keepDims], compiled float training
             // stores [outer, axisSize, inner] inside one int array.
-            bool rowMean = step.OpName == "ReduceMean" && inp.IsContiguous &&
-                (step.SavedState is { Length: >= 2 } inference && inference[0] is int[] { Length: 1 }
-                 || step.SavedState is { Length: 1 } training && training[0] is int[] { Length: 3 });
+            static bool IsSingleAxisMean(object[]? state)
+            {
+                if (state is null || state.Length == 0 || state[0] is not int[] axes) return false;
+                return axes.Length == (state.Length == 1 ? 3 : 1);
+            }
+            bool rowMean = step.OpName == "ReduceMean" && inp.IsContiguous && IsSingleAxisMean(step.SavedState);
             bool vector = inp.Rank == 1;
             float reciprocal = 1f / len;
             return eng =>

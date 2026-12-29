@@ -636,8 +636,9 @@ public sealed partial class TensorProgram
 
             // Reuse that storage for lists of values released after each call.
             // One-based links leave zero as the end marker, including for value 0.
-            foreach (var value in program.Values)
+            for (int i = 0; i < program.Values.Count; i++)
             {
+                var value = program.Values[i];
                 if (value.Role != ProgramValueRole.Intermediate) continue;
                 int node = _next[value.Id];
                 if (node < 0) continue;
