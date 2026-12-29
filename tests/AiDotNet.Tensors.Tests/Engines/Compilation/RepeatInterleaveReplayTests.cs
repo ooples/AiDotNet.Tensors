@@ -30,7 +30,7 @@ public class RepeatInterleaveReplayTests : IDisposable
         var input = new Tensor<double>(values, shape);
         using var cache = new CompiledModelCache<double>();
         var plan = cache.GetOrCompileInference(input, () => _cpu.TensorRepeatInterleave(input, repeats, dim));
-        foreach (var sample in new[] { values, values.Reverse().ToArray() })
+        foreach (var sample in new[] { values, Enumerable.Reverse(values).ToArray() })
         {
             _cpu.TensorCopy(new Tensor<double>(sample, shape), input);
             var target = (int[])shape.Clone();

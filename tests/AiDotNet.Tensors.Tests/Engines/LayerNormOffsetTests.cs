@@ -80,11 +80,11 @@ public class LayerNormOffsetTests
         double expectedFirst = (1e19 - expectedMean) * expectedInvStd;
         double expectedRest = (0.0 - expectedMean) * expectedInvStd;
 
-        Assert.True(float.IsFinite(mean[0]));
-        Assert.True(float.IsFinite(variance[0]));
+        Assert.True(!float.IsNaN(mean[0]) && !float.IsInfinity(mean[0]));
+        Assert.True(!float.IsNaN(variance[0]) && !float.IsInfinity(variance[0]));
         Assert.InRange(Math.Abs(mean[0] - (float)expectedMean) / Math.Max(1.0, Math.Abs(expectedMean)), 0.0, 1e-5);
         Assert.InRange(Math.Abs(variance[0] - (float)expectedVar) / Math.Max(1.0, Math.Abs(expectedVar)), 0.0, 1e-5);
-        Assert.All(y.ToArray(), v => Assert.True(float.IsFinite(v)));
+        Assert.All(y.ToArray(), v => Assert.True(!float.IsNaN(v) && !float.IsInfinity(v)));
         Assert.InRange(Math.Abs(y[0, 0] - (float)expectedFirst), 0f, 1e-4f);
         Assert.InRange(Math.Abs(y[0, width - 1] - (float)expectedRest), 0f, 1e-4f);
     }

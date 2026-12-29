@@ -124,7 +124,7 @@ public sealed class ProgramMaterializationTests
         Assert.Equal(-1f, savedBias[0]);
         Assert.Equal(0f, bias[1]);
 
-        using var changed = new Tensor<float>(x.ToArray().Reverse().ToArray(), shape);
+        using var changed = new Tensor<float>(Enumerable.Reverse(x.ToArray()).ToArray(), shape);
         foreach (var (candidate, weight) in new[] { (program, bias), (loaded, savedBias) })
         {
             using var expected = cpu.TensorChannelBiasAdd(changed, weight);
