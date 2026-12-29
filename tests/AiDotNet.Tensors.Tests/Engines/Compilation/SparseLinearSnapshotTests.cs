@@ -35,6 +35,56 @@ public class SparseLinearSnapshotTests
         for (int i = 0; i < values.Length; i++) t[i] = values[i]; // the public indexer bumps the version
     }
 
+    [Theory]
+    [InlineData(16, false)]
+    [InlineData(64, false)]
+    [InlineData(16, true)]
+    [InlineData(64, true)]
+    public void BilinearProjection_PreservesDenseRoundingAndAppliesBiasLast(int rows, bool withBias)
+    {
+        // The two separable bilinear projections that resize 16x16 mask logits to 64x64.
+        // The larger shape also exercises the per-output parallel dispatch.
+        const int inputWidth = 16, outputWidth = 64;
+        var engine = new CpuEngine();
+        var x = new Tensor<float>(Enumerable.Range(0, rows * inputWidth)
+            .Select(i => (float)(Math.Sin(3.07 * i) * 1e-6)).ToArray(), new[] { rows, inputWidth });
+        var weights = new Tensor<float>(new[] { inputWidth, outputWidth });
+        var bias = new Tensor<float>(new[] { outputWidth });
+        for (int j = 0; j < outputWidth; ++j)
+        {
+            float position = Math.Max(0f, (j + 0.5f) * 0.25f - 0.5f);
+            int low = (int)position;
+            int high = Math.Min(low + 1, inputWidth - 1);
+            float t = position - low;
+            weights[low, j] += 1 - t;
+            weights[high, j] += t;
+            bias[j] = (float)(Math.Cos(j * 0.41) * 1e-7);
+        }
+
+        var expected = engine.TensorMatMul(x, weights);
+        if (withBias) expected = engine.TensorAdd(expected, bias);
+
+        var prior = AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions.Current;
+        AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions.SetCurrent(new AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions
+        {
+            EnableDataflowFusion = false,
+            EnableSpectralDecomposition = false,
+        });
+        try
+        {
+            using var scope = GraphMode.EnableInference();
+            var y = engine.TensorMatMul(x, weights);
+            if (withBias) y = engine.TensorAdd(y, bias);
+            using var plan = scope.CompileInference<float>(y);
+            Assert.Contains("FusedSparseLinear", StepNames(plan));
+            Assert.Equal(expected.ToArray(), plan.Execute().ToArray());
+        }
+        finally
+        {
+            AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions.SetCurrent(prior);
+        }
+    }
+
     [Fact]
     public void WeightWrittenAfterCompile_IsUsed_SparseThenDenseThenSparse()
     {

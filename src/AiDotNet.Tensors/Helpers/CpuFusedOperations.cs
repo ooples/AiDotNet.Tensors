@@ -2642,12 +2642,13 @@ public static class CpuFusedOperations
         {
             int start = Unsafe.Add(ref rowRef, j);
             int end = Unsafe.Add(ref rowRef, j + 1);
-            float sum = hasBias && bias is not null ? bias[j] : 0f;
+            float sum = 0f;
             for (int p = start; p < end; p++)
             {
                 int col = Unsafe.Add(ref colRef, p);
-                sum += Unsafe.Add(ref inRef, inputBase + col) * Unsafe.Add(ref valRef, p);
+                sum = AccumulateSparse(Unsafe.Add(ref inRef, inputBase + col), Unsafe.Add(ref valRef, p), sum);
             }
+            if (hasBias && bias is not null) sum += bias[j];
             if (activationFn is not null)
                 sum = activationFn(sum);
             else if (isRelu && sum < 0f)
@@ -2669,17 +2670,31 @@ public static class CpuFusedOperations
         ref float valRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(values.AsSpan());
         int start = rowOffsets[j];
         int end = rowOffsets[j + 1];
-        float sum = bias is null ? 0f : bias[j];
+        float sum = 0f;
         for (int p = start; p < end; p++)
         {
             int col = Unsafe.Add(ref colRef, p);
-            sum += Unsafe.Add(ref inRef, inputBase + col) * Unsafe.Add(ref valRef, p);
+            sum = AccumulateSparse(Unsafe.Add(ref inRef, inputBase + col), Unsafe.Add(ref valRef, p), sum);
         }
+        if (bias is not null) sum += bias[j];
         if (activationFn is not null)
             sum = activationFn(sum);
         else if (activation == FusedActivationType.ReLU && sum < 0f)
             sum = 0f;
         output[outputBase + j] = sum;
+    }
+
+    // Match the dense GEMM that the sparse rewrite replaces. In particular, rounding
+    // the product before adding it changes bilinear interpolation near cancellation.
+    // As in SimdGemm.SgemmScalar, the bias goes on the completed product.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float AccumulateSparse(float value, float weight, float sum)
+    {
+#if NET5_0_OR_GREATER
+        return MathF.FusedMultiplyAdd(value, weight, sum);
+#else
+        return sum + value * weight;
+#endif
     }
 
     #endregion
