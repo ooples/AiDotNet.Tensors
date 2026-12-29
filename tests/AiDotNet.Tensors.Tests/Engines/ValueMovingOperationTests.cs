@@ -603,8 +603,19 @@ public class ValueMovingOperationTests
         {
             var loss = Engine.ReduceSum(Engine.TensorMultiply(Engine.TensorCumProd(xCancel, 0), wCancel));
             var grad = tape.ComputeGradients(loss, new[] { xCancel })[xCancel];
-            Assert.True(float.IsFinite(grad[0]));
+            Assert.True(!float.IsNaN(grad[0]) && !float.IsInfinity(grad[0]));
             Assert.InRange(grad[0], 6.5e37f, 7.5e37f);
+        }
+
+        // Decimal recurrence overflow falls back cleanly to the prefix-scaled loop.
+        var xDec = new Tensor<decimal>(new[] { 1e-10m, 1e-5m, 1e15m, 1e15m }, new[] { 4 });
+        var wDec = new Tensor<decimal>(new[] { 1m, 1m, 1m, 1m }, new[] { 4 });
+        using (var tape = new GradientTape<decimal>())
+        {
+            var loss = Engine.ReduceSum(Engine.TensorMultiply(Engine.TensorCumProd(xDec, 0), wDec));
+            var grad = tape.ComputeGradients(loss, new[] { xDec })[xDec];
+            Assert.Equal(1m + 1e-5m + 1e10m + 1e25m, grad[0]);
+            Assert.Equal(1e-10m + 1e5m + 1e20m, grad[1]);
         }
     }
 
@@ -628,5 +639,16 @@ public class ValueMovingOperationTests
         Assert.Equal(4.0, secondGrad[0], 9);
         Assert.Equal(0.0, secondGrad[1], 9);
         Assert.Equal(2.0, secondGrad[2], 9);
+
+        // CreateGraph range preservation: [1e-20f, 1e-10f, 1e20f, 1e20f] stays finite (~[1e30, 1e20, 1e-10, 1e-10]).
+        var xf = new Tensor<float>(new[] { 1e-20f, 1e-10f, 1e20f, 1e20f }, new[] { 4 });
+        var wf = new Tensor<float>(new[] { 1f, 1f, 1f, 1f }, new[] { 4 });
+        using var fTape = new GradientTape<float>(new GradientTapeOptions { Persistent = true });
+        var yf = Engine.TensorCumProd(xf, 0);
+        var gradf = fTape.ComputeGradients(Engine.ReduceSum(Engine.TensorMultiply(yf, wf)), new[] { xf }, createGraph: true)[xf];
+        Assert.InRange(gradf[0], 0.99e30f, 1.01e30f);
+        Assert.InRange(gradf[1], 0.99e20f, 1.01e20f);
+        Assert.InRange(gradf[2], 0.99e-10f, 1.01e-10f);
+        Assert.InRange(gradf[3], 0.99e-10f, 1.01e-10f);
     }
 }

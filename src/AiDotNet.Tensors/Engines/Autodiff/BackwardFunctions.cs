@@ -8840,9 +8840,10 @@ internal static partial class BackwardFunctions<T>
         int outerSize = 1;
         for (int i = 0; i < axis; i++) outerSize *= inputShape[i];
 
+        var ops = MathHelper.GetNumericOperations<T>();
         for (int outer = 0; outer < outerSize; outer++)
             foreach (int written in indices)
-                Array.Clear(gradInputData, (outer * axisSize + written) * innerSize, innerSize);
+                gradInputData.AsSpan((outer * axisSize + written) * innerSize, innerSize).Fill(ops.Zero);
         if (DifferentiableOps.IsGradientRequired(inputs[0])) DifferentiableOps.AccumulateGrad(grads, inputs[0], gradInput, engine);
 
         // dL/dvalues = gather from gradOutput at indices
@@ -8858,7 +8859,7 @@ internal static partial class BackwardFunctions<T>
             for (int d = axis + 1; d < gradValues.Rank; d++) rowsAfter *= gradValues._shape[d];
             for (int outer = 0; outer < rowsBefore; outer++)
                 foreach (int j in overwritten)
-                    gv.Slice((outer * k + j) * rowsAfter, rowsAfter).Clear();
+                    gv.Slice((outer * k + j) * rowsAfter, rowsAfter).Fill(ops.Zero);
         }
         if (DifferentiableOps.IsGradientRequired(inputs[1])) DifferentiableOps.AccumulateGrad(grads, inputs[1], gradValues, engine);
     }
@@ -9956,6 +9957,7 @@ internal static partial class BackwardFunctions<T>
         var src = srcLease.Span;
         using var dstLease = grad.LeaseWritable();
         var dst = dstLease.Span;
+        if (!typeof(T).IsValueType) dst.Fill(ops.Zero);
 
         int outerStrideSrc = axisLen * repeats * innerSize;
         int outerStrideDst = axisLen * innerSize;
@@ -10001,8 +10003,9 @@ internal static partial class BackwardFunctions<T>
         var input = inputs[0];
         if (CreatesGraph)
         {
-            // dx_k = (x_0 ... x_{k-1}) * S_k with S_k = g_k + x_{k+1} * S_{k+1}: no division by x,
-            // so zero inputs stay finite and higher-order derivatives remain exact.
+            // Build each dx_k = Σ_{j>=k} g_j * (∏_{m<=j, m!=k} x_m) from left to right starting at the
+            // forward prefix output[k-1] so tiny prefixes cancel huge trailing factors before overflow
+            // and zero inputs never trigger a division by zero.
             int cumAxis = axis < 0 ? axis + input.Rank : axis;
             int len = input._shape[cumAxis];
             Tensor<T> recorded;
@@ -10020,15 +10023,19 @@ internal static partial class BackwardFunctions<T>
                     gSlices[k] = engine.TensorNarrow(gradOutput, cumAxis, k, 1);
                 }
 
-                var suffix = new Tensor<T>[len];
-                suffix[len - 1] = gSlices[len - 1];
-                for (int k = len - 2; k >= 0; k--)
-                    suffix[k] = engine.TensorAdd(gSlices[k], engine.TensorMultiply(xSlices[k + 1], suffix[k + 1]));
-
                 var dxSlices = new Tensor<T>[len];
-                dxSlices[0] = suffix[0];
-                for (int k = 1; k < len; k++)
-                    dxSlices[k] = engine.TensorMultiply(engine.TensorNarrow(output, cumAxis, k - 1, 1), suffix[k]);
+                for (int k = 0; k < len; k++)
+                {
+                    Tensor<T>? others = k == 0 ? null : engine.TensorNarrow(output, cumAxis, k - 1, 1);
+                    Tensor<T> acc = others is null ? gSlices[k] : engine.TensorMultiply(gSlices[k], others);
+                    for (int j = k + 1; j < len; j++)
+                    {
+                        others = others is null ? xSlices[j] : engine.TensorMultiply(others, xSlices[j]);
+                        acc = engine.TensorAdd(acc, engine.TensorMultiply(gSlices[j], others));
+                    }
+
+                    dxSlices[k] = acc;
+                }
 
                 recorded = engine.TensorConcatenate(dxSlices, cumAxis);
             }
@@ -10059,23 +10066,30 @@ internal static partial class BackwardFunctions<T>
         {
             int first = outer * axisLen * innerSize;
             bool inRange = true;
-            for (int k = axisLen - 1; k >= 0; k--)
+            try
             {
-                int row = first + k * innerSize;
-                if (k == axisLen - 1) dY.Slice(row, innerSize).CopyTo(dX.Slice(row, innerSize));
-                else
-                    for (int at = row; at < row + innerSize; at++)
-                    {
-                        T next = dX[at + innerSize], product = ScalarOps.Multiply(ops, src[at + innerSize], next);
-                        inRange &= ScalarOps.KeepsRange(ops, src[at + innerSize], next, product);
-                        T sum = ScalarOps.Add(ops, dY[at], product);
-                        inRange &= ScalarOps.KeepsRange(ops, dY[at], product, sum);
-                        dX[at] = sum;
-                    }
-            }
+                for (int k = axisLen - 1; k >= 0; k--)
+                {
+                    int row = first + k * innerSize;
+                    if (k == axisLen - 1) dY.Slice(row, innerSize).CopyTo(dX.Slice(row, innerSize));
+                    else
+                        for (int at = row; at < row + innerSize; at++)
+                        {
+                            T next = dX[at + innerSize], product = ScalarOps.Multiply(ops, src[at + innerSize], next);
+                            inRange &= ScalarOps.KeepsRange(ops, src[at + innerSize], next, product);
+                            T sum = ScalarOps.Add(ops, dY[at], product);
+                            inRange &= KeepsAddRange(ops, dY[at], product, sum);
+                            dX[at] = sum;
+                        }
+                }
 
-            for (int at = first + innerSize; at < first + axisLen * innerSize; at++)
-                dX[at] = ScalarOps.Multiply(ops, y[at - innerSize], dX[at]);
+                for (int at = first + innerSize; at < first + axisLen * innerSize; at++)
+                    dX[at] = ScalarOps.Multiply(ops, y[at - innerSize], dX[at]);
+            }
+            catch (OverflowException)
+            {
+                inRange = false;
+            }
 
             // S_k can leave the number range where the gradient itself does not. Then every term is formed on its own
             // with range-scaled products so intermediate factors that cancel out never overflow or underflow.
@@ -10103,6 +10117,30 @@ internal static partial class BackwardFunctions<T>
         if (DifferentiableOps.IsGradientRequired(input)) DifferentiableOps.AccumulateGrad(grads, input, grad, engine);
     }
 
+    private static bool KeepsAddRange(INumericOperations<T> ops, T a, T b, T sum)
+    {
+        // Addition can cancel nonzero operands to exact zero without underflow; only overflow to Inf/NaN leaves range.
+        if (typeof(T) == typeof(float))
+        {
+            float af = System.Runtime.CompilerServices.Unsafe.As<T, float>(ref a);
+            float bf = System.Runtime.CompilerServices.Unsafe.As<T, float>(ref b);
+            float sf = System.Runtime.CompilerServices.Unsafe.As<T, float>(ref sum);
+            bool inputsFinite = !float.IsNaN(af) && !float.IsInfinity(af) && !float.IsNaN(bf) && !float.IsInfinity(bf);
+            return !inputsFinite || (!float.IsNaN(sf) && !float.IsInfinity(sf));
+        }
+
+        if (typeof(T) == typeof(double))
+        {
+            double ad = System.Runtime.CompilerServices.Unsafe.As<T, double>(ref a);
+            double bd = System.Runtime.CompilerServices.Unsafe.As<T, double>(ref b);
+            double sd = System.Runtime.CompilerServices.Unsafe.As<T, double>(ref sum);
+            bool inputsFinite = !double.IsNaN(ad) && !double.IsInfinity(ad) && !double.IsNaN(bd) && !double.IsInfinity(bd);
+            return !inputsFinite || (!double.IsNaN(sd) && !double.IsInfinity(sd));
+        }
+
+        return true;
+    }
+
     private struct ScaledProductState
     {
         internal double Mant;
@@ -10112,6 +10150,13 @@ internal static partial class BackwardFunctions<T>
         internal bool HasNaN;
 
         internal static ScaledProductState One => new() { Mant = 1.0 };
+    }
+
+    private struct ScaledSumState
+    {
+        internal bool SumNaN;
+        internal bool HasPosInf;
+        internal bool HasNegInf;
     }
 
     private readonly struct ScaledTerm
@@ -10149,9 +10194,7 @@ internal static partial class BackwardFunctions<T>
                 }
 
                 terms.Clear();
-                bool sumNaN = false;
-                bool hasPosInf = false;
-                bool hasNegInf = false;
+                ScaledSumState sumState = default;
                 for (int j = k; j < axisLen; j++)
                 {
                     if (j > k)
@@ -10161,13 +10204,13 @@ internal static partial class BackwardFunctions<T>
                     }
 
                     double dy = ReadAsDouble(dY[first + j * innerSize + inner], isFloat);
-                    AddScaledTerm(dy, in state, terms, ref sumNaN, ref hasPosInf, ref hasNegInf);
+                    AddScaledTerm(dy, in state, terms, ref sumState);
                 }
 
                 double result;
-                if (sumNaN || (hasPosInf && hasNegInf)) result = double.NaN;
-                else if (hasPosInf) result = double.PositiveInfinity;
-                else if (hasNegInf) result = double.NegativeInfinity;
+                if (sumState.SumNaN || (sumState.HasPosInf && sumState.HasNegInf)) result = double.NaN;
+                else if (sumState.HasPosInf) result = double.PositiveInfinity;
+                else if (sumState.HasNegInf) result = double.NegativeInfinity;
                 else result = SumScaledTerms(terms);
 
                 int at = first + k * innerSize + inner;
@@ -10227,12 +10270,11 @@ internal static partial class BackwardFunctions<T>
     }
 
     private static void AddScaledTerm(
-        double dy, in ScaledProductState state, List<ScaledTerm> terms,
-        ref bool sumNaN, ref bool hasPosInf, ref bool hasNegInf)
+        double dy, in ScaledProductState state, List<ScaledTerm> terms, ref ScaledSumState sumState)
     {
         if (double.IsNaN(dy) || state.HasNaN || (state.HasZero && state.HasInf))
         {
-            sumNaN = true;
+            sumState.SumNaN = true;
             return;
         }
 
@@ -10240,19 +10282,19 @@ internal static partial class BackwardFunctions<T>
         {
             if (IsExactZero(dy))
             {
-                sumNaN = true;
+                sumState.SumNaN = true;
                 return;
             }
 
             bool positive = (dy > 0.0) == (state.Mant >= 0.0);
-            if (positive) hasPosInf = true;
-            else hasNegInf = true;
+            if (positive) sumState.HasPosInf = true;
+            else sumState.HasNegInf = true;
             return;
         }
 
         if (state.HasZero)
         {
-            if (double.IsInfinity(dy)) sumNaN = true;
+            if (double.IsInfinity(dy)) sumState.SumNaN = true;
             return;
         }
 
@@ -10262,8 +10304,8 @@ internal static partial class BackwardFunctions<T>
         if (double.IsInfinity(dy))
         {
             bool positive = (dy > 0.0) == (state.Mant >= 0.0);
-            if (positive) hasPosInf = true;
-            else hasNegInf = true;
+            if (positive) sumState.HasPosInf = true;
+            else sumState.HasNegInf = true;
             return;
         }
 
@@ -11482,6 +11524,7 @@ internal static partial class BackwardFunctions<T>
         var grad = new Tensor<T>(input._shape);
         using var dstLease = grad.LeaseWritable();
         var dst = dstLease.Span;
+        if (!typeof(T).IsValueType) dst.Fill(ops.Zero);
         using var srcLease = gradOutput.Lease();
         var src = srcLease.Span;
         using var idxLease = indices.Lease();

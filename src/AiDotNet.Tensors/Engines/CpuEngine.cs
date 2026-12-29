@@ -54246,10 +54246,12 @@ public partial class CpuEngine : ITensorLevelEngine
     /// <summary>The patches [From, To) whose column <c>patch * stride + shift</c> lies inside the image.</summary>
     private static (int From, int To) PatchRange(int patches, int stride, int shift, int width)
     {
-        int from = shift >= 0 ? 0 : (-shift + stride - 1) / stride;
-        int to = shift >= width ? 0 : (width - 1 - shift) / stride + 1;
-        from = Math.Min(from, patches);
-        return (from, Math.Max(from, Math.Min(to, patches)));
+        long s = stride;
+        long from = shift >= 0 ? 0L : (-(long)shift + s - 1L) / s;
+        long to = shift >= width ? 0L : ((long)width - 1L - shift) / s + 1L;
+        long clampedFrom = Math.Max(0L, Math.Min(from, patches));
+        long clampedTo = Math.Max(clampedFrom, Math.Min(to, patches));
+        return ((int)clampedFrom, (int)clampedTo);
     }
 
     internal static int OffsetOf(int[] position, int[] strides)
