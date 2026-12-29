@@ -948,7 +948,24 @@ internal static partial class SimdGemm
             // A reopened model can reach this branch even though its original weights
             // fit in the cache. Match the cached kernel's Kc panels, FMA reduction
             // and panel summation exactly. The general dispatcher can use a different
-            // reduction order. SgemmTiled only rents scratch for the current panels.
+            // reduction order. Below the direct kernel's packing crossover, read
+            // B in place. Each kernel builds a panel sum before adding it to C.
+            if (m > 0 && m < PackPanelMinRows && k > 0 && n > 0)
+            {
+                for (int pc = 0; pc < k;)
+                {
+                    int kc = Math.Min(Kc, k - pc);
+                    var left = a.Slice(pc);
+                    var right = new ReadOnlySpan<float>(b, pc * n, kc * n);
+                    if (UseParallelGemm && n >= Nr && (long)m * kc * n >= ParallelWorkThreshold)
+                        SgemmDirectParallelN(left, k, right, n, c, m, kc, n, clearedOutput: false);
+                    else
+                        SgemmDirect(left, k, right, n, c, m, kc, n, clearedOutput: false);
+                    pc += kc;
+                }
+                return;
+            }
+
             SgemmTiled(a, k, false, b.AsSpan(), n, false, c, m, k, n, UseParallelGemm);
             return;
         }

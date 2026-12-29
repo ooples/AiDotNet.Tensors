@@ -105,6 +105,9 @@ public sealed class PackedWeightCacheBoundTests
     [InlineData(4, 32, 32)]
     [InlineData(1, 513, 179)]
     [InlineData(16, 768, 192)]
+    [InlineData(16, 768, 3072)]
+    [InlineData(23, 512, 157)]
+    [InlineData(24, 513, 157)]
     [InlineData(65, 768, 193)]
     public void Admission_does_not_change_the_product_of_equal_weights(int m, int k, int n)
     {
