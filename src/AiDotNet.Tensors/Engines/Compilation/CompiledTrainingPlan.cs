@@ -11362,7 +11362,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             writer.Write(OptimizerStateMagic);
             writer.Write(checkpoint.DoublePlan is null ? OptimizerStateVersion : DoublePlanOptimizerStateVersion);
-            FusedOptimizerCheckpointSerializer.Write(writer, checkpoint);
+            // The export snapshot is private to this call. Taking it before writing preserves
+            // the point-in-time state even if a destination callback advances the live plan.
+            FusedOptimizerCheckpointSerializer.Write(writer, checkpoint, releaseParameterSnapshots: true);
         }
         return true;
     }

@@ -17,6 +17,13 @@ internal static class FusedOptimizerCheckpointSerializer
     private const long MaxUntrustedParameterBufferBytes = 256L * 1024 * 1024;
 
     internal static void Write(BinaryWriter writer, FusedOptimizerCheckpoint? checkpoint)
+        => Write(writer, checkpoint, releaseParameterSnapshots: false);
+
+    /// <summary>
+    /// When writing an exclusively owned snapshot, release each parameter's copied
+    /// moments as its bytes enter the destination. Reusable snapshots keep every row.
+    /// </summary>
+    internal static void Write(BinaryWriter writer, FusedOptimizerCheckpoint? checkpoint, bool releaseParameterSnapshots)
     {
         if (checkpoint is not null) ValidateStateMetadata(checkpoint);
         writer.Write(checkpoint is not null);
@@ -47,7 +54,10 @@ internal static class FusedOptimizerCheckpointSerializer
 
         writer.Write(checkpoint.Parameters.Length);
         for (int i = 0; i < checkpoint.Parameters.Length; i++)
+        {
             WriteParameter(writer, checkpoint.Parameters[i]);
+            if (releaseParameterSnapshots) Array.Clear(checkpoint.Parameters, i, 1);
+        }
         // The byte after the parameters names what follows: 0 nothing, 1 a float plan's L-BFGS history, 2 a double plan's
         // coupled-optimizer state. A reader from before 2 existed rejects it, and payloads without it are unchanged.
         if (checkpoint.DoublePlan is { } doublePlan) WriteDoublePlanState(writer, doublePlan);
