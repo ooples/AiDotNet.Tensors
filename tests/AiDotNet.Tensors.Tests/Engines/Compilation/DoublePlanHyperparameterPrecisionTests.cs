@@ -191,35 +191,48 @@ public class DoublePlanHyperparameterPrecisionTests
     }
 
     /// <summary>
-    /// Offset of the VelocityIncludesLearningRate flag in a version 5 export: magic, version, hasCheckpoint (bool),
-    /// type, grouped (bool), step, four double hyperparameters, moment storage, int8 block, int8 minimum length, max
-    /// grad norm (double), then the extras: 17 floats, Nesterov (bool), FTRL beta, L-BFGS memory (int), trust radius,
-    /// ADMM rho, LAMB clip, LAMB / decoupled / AMSGrad switches (3 bools), two nullable doubles (bool + double each).
+    /// Offset of MaxGradValue in a version 8 export (immediately after MaxGradNorm).
     /// </summary>
-    private const int VelocityFlagOffset = 4 + 4 + 1 + 4 + 1 + 4 + (4 * 8) + 4 + 4 + 4 + 8
+    private const int MaxGradValueOffset = 4 + 4 + 1 + 4 + 1 + 4 + (4 * 8) + 4 + 4 + 4 + 8;
+
+    /// <summary>
+    /// Offset of the VelocityIncludesLearningRate flag in a version 5–7 export (without v8 MaxGradValue):
+    /// magic, version, hasCheckpoint (bool), type, grouped (bool), step, four double hyperparameters, moment
+    /// storage, int8 block, int8 minimum length, max grad norm (double), then the extras: 17 floats, Nesterov (bool),
+    /// FTRL beta, L-BFGS memory (int), trust radius, ADMM rho, LAMB clip, LAMB / decoupled / AMSGrad switches
+    /// (3 bools), two nullable doubles (bool + double each).
+    /// </summary>
+    private const int VelocityFlagOffset = MaxGradValueOffset
         + (17 * 4) + 1 + 4 + 4 + 4 + 4 + 4 + 3 + (2 * 9);
 
     /// <summary>
-    /// Transcodes a current (version 6) export into pre-velocity-flag version <paramref name="version"/> (4),
-    /// removing the v6 enrollment fields (fixed-domain marker, per-parameter accepted-update ages, L-BFGS presence byte)
-    /// and the v5 velocity flag.
+    /// Transcodes a current (version 8) export into pre-velocity-flag version <paramref name="version"/> (4),
+    /// removing the v8 grad-value-clip / RMSprop fields, the v6 enrollment fields (fixed-domain marker,
+    /// per-parameter accepted-update ages, L-BFGS presence byte), and the v5 velocity flag.
     /// </summary>
     private static byte[] WithoutVelocityFlag(byte[] current, int version)
     {
-        Assert.Equal(6, BitConverter.ToInt32(current, 4));
-        Assert.True(current[VelocityFlagOffset] <= 1, "the byte at the velocity-flag offset is not a bool");
+        Assert.Equal(8, BitConverter.ToInt32(current, 4));
+        Assert.True(current[VelocityFlagOffset + sizeof(double)] <= 1, "the byte at the velocity-flag offset is not a bool");
 
         using var input = new System.IO.MemoryStream(current, writable: false);
         using var reader = new System.IO.BinaryReader(input);
         using var output = new System.IO.MemoryStream(current.Length);
         using var writer = new System.IO.BinaryWriter(output);
 
-        // Copy everything before VelocityFlagOffset, stamping the requested legacy version at offset 4.
-        byte[] prefix = reader.ReadBytes(VelocityFlagOffset);
+        // Copy everything before MaxGradValue, stamping the requested legacy version at offset 4.
+        byte[] prefix = reader.ReadBytes(MaxGradValueOffset);
         BitConverter.GetBytes(version).CopyTo(prefix, 4);
         writer.Write(prefix);
 
-        // Consume and drop the VelocityIncludesLearningRate byte.
+        // Consume and drop v8 MaxGradValue (double), then copy extras up to VelocityIncludesLearningRate.
+        _ = reader.ReadDouble();
+        writer.Write(reader.ReadBytes(VelocityFlagOffset - MaxGradValueOffset));
+
+        // Consume and drop v5 VelocityIncludesLearningRate plus v8 InitialMeanSquare, EpsilonInsideRoot, HasExplicitMomentum.
+        _ = reader.ReadByte();
+        _ = reader.ReadSingle();
+        _ = reader.ReadByte();
         _ = reader.ReadByte();
 
         static void CopyLengthPrefixedSection(System.IO.BinaryReader src, System.IO.BinaryWriter dst, int elemBytes)

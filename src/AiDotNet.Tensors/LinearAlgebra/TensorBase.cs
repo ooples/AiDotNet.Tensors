@@ -3756,6 +3756,31 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     }
 
     /// <summary>
+    /// Scoped internal variant of <see cref="GetCpuBackingForStridedRead"/> that does not mark a pooled
+    /// result buffer as escaped. Callers MUST keep this tensor alive (e.g. via <see cref="GC.KeepAlive"/>)
+    /// for the entire lifetime of any reads from the returned array and MUST NOT expose the array outside
+    /// the kernel call.
+    /// </summary>
+    internal T[]? GetCpuBackingForStridedReadUnmarked(out int storageOffset)
+    {
+        EnsureMaterialized();
+        if (_device != TensorDevice.CPU)
+        {
+            storageOffset = 0;
+            return null;
+        }
+        if (_storage.TryGetBackingArrayIdentity(out var array, out int baseOffset) && array is not null)
+        {
+            _storage.GetVector().SyncHostFromDevice();
+            storageOffset = checked(baseOffset + _storageOffset);
+            return array;
+        }
+
+        storageOffset = 0;
+        return null;
+    }
+
+    /// <summary>
     /// Returns writable managed-array storage for a contiguous CPU tensor and
     /// the absolute offset of its first logical element. Unlike the legacy
     /// array-only live accessors, this preserves both tensor-view offsets and

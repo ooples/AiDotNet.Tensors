@@ -14458,24 +14458,56 @@ public partial class CpuEngine : ITensorLevelEngine
                     IntPtr ipIn = (IntPtr)pIn;
                     IntPtr ipOut = (IntPtr)pOut;
                     int ds = dimSize, hs = halfSize, ins = innerSize;
-                    AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, outerSize, (long)src.Length, [MethodImpl(Hot)] (outer) =>
+                    int nChunks = Math.Min(outerSize, CpuParallelSettings.ElementwiseChunkCount(src.Length));
+                    if (nChunks >= 2)
                     {
-                        float* inBase = (float*)ipIn + outer * ds * ins;
-                        float* outBase = (float*)ipOut + outer * hs * ins;
-                        if (ins == 1)
+                        int rowsPerChunk = (outerSize + nChunks - 1) / nChunks;
+                        int totalOuter = outerSize;
+                        Helpers.PersistentParallelExecutor.Instance.Execute(nChunks, chunk =>
                         {
-                            Simd.FusedKernels.SwiGluUnsafe(inBase, inBase + hs, outBase, hs);
-                        }
-                        else
-                        {
-                            int bOffset = hs * ins;
-                            for (int h = 0; h < hs; h++)
+                            int startOuter = chunk * rowsPerChunk;
+                            int endOuter = Math.Min(startOuter + rowsPerChunk, totalOuter);
+                            for (int outer = startOuter; outer < endOuter; outer++)
                             {
-                                int hOff = h * ins;
-                                Simd.FusedKernels.SwiGluUnsafe(inBase + hOff, inBase + bOffset + hOff, outBase + hOff, ins);
+                                float* inBase = (float*)ipIn + (long)outer * ds * ins;
+                                float* outBase = (float*)ipOut + (long)outer * hs * ins;
+                                if (ins == 1)
+                                {
+                                    Simd.FusedKernels.SwiGluUnsafe(inBase, inBase + hs, outBase, hs);
+                                }
+                                else
+                                {
+                                    int bOffset = hs * ins;
+                                    for (int h = 0; h < hs; h++)
+                                    {
+                                        int hOff = h * ins;
+                                        Simd.FusedKernels.SwiGluUnsafe(inBase + hOff, inBase + bOffset + hOff, outBase + hOff, ins);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    else
+                    {
+                        for (int outer = 0; outer < outerSize; outer++)
+                        {
+                            float* inBase = (float*)ipIn + (long)outer * ds * ins;
+                            float* outBase = (float*)ipOut + (long)outer * hs * ins;
+                            if (ins == 1)
+                            {
+                                Simd.FusedKernels.SwiGluUnsafe(inBase, inBase + hs, outBase, hs);
+                            }
+                            else
+                            {
+                                int bOffset = hs * ins;
+                                for (int h = 0; h < hs; h++)
+                                {
+                                    int hOff = h * ins;
+                                    Simd.FusedKernels.SwiGluUnsafe(inBase + hOff, inBase + bOffset + hOff, outBase + hOff, ins);
+                                }
                             }
                         }
-                    });
+                    }
                 }
             }
 
@@ -16017,46 +16049,58 @@ public partial class CpuEngine : ITensorLevelEngine
         int matrixSizeB = n * p;
         int matrixSizeResult = m * p;
 
+        if (typeof(T) == typeof(float))
+        {
+            using var keepA = new KeepAliveScope(a);
+            using var keepB = new KeepAliveScope(b);
+            using var keepR = new KeepAliveScope(result);
+            using var pinA = a.ReadOnlyDataUnmarked.Pin();
+            using var pinB = b.ReadOnlyDataUnmarked.Pin();
+            using var pinR = result.DataUnmarked.Pin();
+            unsafe
+            {
+                IntPtr ipA = (IntPtr)pinA.Pointer;
+                IntPtr ipB = (IntPtr)pinB.Pointer;
+                IntPtr ipR = (IntPtr)pinR.Pointer;
+                int matA = matrixSizeA, matB = matrixSizeB, matR = matrixSizeResult;
+                int mm = m, nn = n, pp = p, totalBatches = batchSize;
+                int maxThreads = Math.Min(totalBatches, CpuParallelSettings.MaxDegreeOfParallelism);
+                if (maxThreads >= 2 && (long)totalBatches * mm * nn * pp >= 32768)
+                {
+                    int perChunk = (totalBatches + maxThreads - 1) / maxThreads;
+                    Helpers.PersistentParallelExecutor.Instance.Execute(maxThreads, chunk =>
+                    {
+                        int start = chunk * perChunk;
+                        int end = Math.Min(start + perChunk, totalBatches);
+                        for (int batch = start; batch < end; batch++)
+                        {
+                            Simd.SimdGemm.SgemmSequential(
+                                new ReadOnlySpan<float>((float*)ipA + (long)batch * matA, matA),
+                                new ReadOnlySpan<float>((float*)ipB + (long)batch * matB, matB),
+                                new Span<float>((float*)ipR + (long)batch * matR, matR),
+                                mm, nn, pp);
+                        }
+                    });
+                }
+                else
+                {
+                    for (int batch = 0; batch < totalBatches; batch++)
+                    {
+                        Simd.SimdGemm.SgemmSequential(
+                            new ReadOnlySpan<float>((float*)ipA + (long)batch * matA, matA),
+                            new ReadOnlySpan<float>((float*)ipB + (long)batch * matB, matB),
+                            new Span<float>((float*)ipR + (long)batch * matR, matR),
+                            mm, nn, pp);
+                    }
+                }
+            }
+            return result;
+        }
+
         var aData = ReadOnlyKernelArray.Of(a.ReadRealized());
         var bData = ReadOnlyKernelArray.Of(b.ReadRealized());
         using var rDataLease = result.LeaseArray();
         var rData = rDataLease.Array;
-
-        // Phase 2D BERT-attention fix: for float, bypass
-        // MatrixMultiplyHelper.TryGemm's per-slice validation + memory
-        // conversion overhead and call SimdGemm.SgemmSequential directly.
-        //
-        // BatchMatMulRootCauseDiag showed this saves ~40 µs per slice
-        // (×12 slices on BERT attention = ~480 µs total), taking the
-        // attn-scores [12,256,64]×[12,64,256] call from 920 µs → 441 µs
-        // and attn×V [12,256,256]×[12,256,64] from 588 µs → 474 µs.
-        // SgemmSequential (not Sgemm) is the right SGEMM variant here —
-        // we're already inside Parallel.For, so letting the inner SGEMM
-        // also spawn a Parallel.For would nest workers over the thread
-        // pool. In practice the nested case measured equivalent for
-        // BERT-scale slices (SGEMM's internal work threshold isn't hit),
-        // but SgemmSequential is the documented correct pattern.
-        if (typeof(T) == typeof(float))
-        {
-            var aF = (float[])(object)aData;
-            var bF = (float[])(object)bData;
-            var rF = (float[])(object)rData;
-
-            AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, batchSize, (long)result.Length, batch =>
-            {
-                int aOffset = batch * matrixSizeA;
-                int bOffset = batch * matrixSizeB;
-                int resultOffset = batch * matrixSizeResult;
-
-                Simd.SimdGemm.SgemmSequential(
-                    aF.AsSpan(aOffset, matrixSizeA),
-                    bF.AsSpan(bOffset, matrixSizeB),
-                    rF.AsSpan(resultOffset, matrixSizeResult),
-                    m, n, p);
-            });
-
-            return result;
-        }
 
         // Double path: same rationale as the float branch above. DgemmSequential
         // is the right variant inside this outer Parallel.For over batch — using
@@ -31974,34 +32018,59 @@ public partial class CpuEngine : ITensorLevelEngine
         T eps = numOps.FromDouble(epsilon);
 
         int featureSize = gamma.Length;
-        var inputData = ReadOnlyKernelArray.Of(input.ReadRealized());
-        var gammaData = ReadOnlyKernelArray.Of(gamma.ReadRealized());
-
-        // SIMD-accelerated float/double fast paths using 4-way FMA sum-of-squares and vectorized normalize+scale.
+        // SIMD-accelerated float fast path: pin NativeMemory-compatible pooled buffers directly
+        // to avoid LOH fallback allocations on large tensors, and dispatch via PersistentParallelExecutor.
         if (typeof(T) == typeof(float))
         {
-            var fInput = (float[])(object)inputData;
-            var fGamma = (float[])(object)gammaData;
-            var rmsArrF = RentLiveWritableOutput<T>(batchShape, out var rmsTensorF, avoidArena: true);
-            var outArrF = RentLiveWritableOutput<T>(input._shape, out var outTensorF);
-            using var keepRms = new KeepAliveScope(rmsTensorF);
+            var outTensorF = AutoTensorCache.RentOrAllocate<T>(input._shape);
+            var rmsTensorF = (TensorArena.Current is not null)
+                ? new Tensor<T>(batchShape)
+                : AutoTensorCache.RentOrAllocate<T>(batchShape);
+            var gammaC = gamma.IsContiguous ? gamma : gamma.Contiguous();
+            using var keepIn = new KeepAliveScope(input);
+            using var keepGamma = new KeepAliveScope(gammaC);
             using var keepOut = new KeepAliveScope(outTensorF);
-            var fRms = System.Runtime.CompilerServices.Unsafe.As<float[]>(rmsArrF);
-            var fOutput = System.Runtime.CompilerServices.Unsafe.As<float[]>(outArrF);
+            using var keepRms = new KeepAliveScope(rmsTensorF);
+            using var pinIn = input.ReadOnlyDataUnmarked.Pin();
+            using var pinGamma = gammaC.ReadOnlyDataUnmarked.Pin();
+            using var pinOut = outTensorF.DataUnmarked.Pin();
+            using var pinRms = rmsTensorF.DataUnmarked.Pin();
             float fEps = (float)epsilon;
             int fs = featureSize;
             float invFs = 1f / fs;
-
-            if (batchSize == 1)
+            unsafe
             {
-                RmsNormForwardFloatRow(fInput, 0, fGamma, 0, fOutput, 0, fRms, 0, fs, invFs, fEps);
-            }
-            else
-            {
-                CpuParallelSettings.ParallelForOrSerial(0, batchSize, fOutput.Length, [MethodImpl(Hot)] (b) =>
+                float* pIn = (float*)pinIn.Pointer;
+                float* pGamma = (float*)pinGamma.Pointer;
+                float* pOut = (float*)pinOut.Pointer;
+                float* pRms = (float*)pinRms.Pointer;
+                int nChunks = Math.Min(batchSize, CpuParallelSettings.ElementwiseChunkCount(input.Length));
+                if (nChunks >= 2)
                 {
-                    RmsNormForwardFloatRow(fInput, b * fs, fGamma, 0, fOutput, b * fs, fRms, b, fs, invFs, fEps);
-                });
+                    IntPtr ipIn = (IntPtr)pIn, ipG = (IntPtr)pGamma, ipOut = (IntPtr)pOut, ipRms = (IntPtr)pRms;
+                    int rowsPerChunk = (batchSize + nChunks - 1) / nChunks;
+                    int totalRows = batchSize;
+                    Helpers.PersistentParallelExecutor.Instance.Execute(nChunks, chunk =>
+                    {
+                        int startRow = chunk * rowsPerChunk;
+                        int endRow = Math.Min(startRow + rowsPerChunk, totalRows);
+                        float* pg = (float*)ipG;
+                        float* pr = (float*)ipRms;
+                        for (int b = startRow; b < endRow; b++)
+                        {
+                            long off = (long)b * fs;
+                            RmsNormForwardFloatRowPtr((float*)ipIn + off, pg, (float*)ipOut + off, pr + b, fs, invFs, fEps);
+                        }
+                    });
+                }
+                else
+                {
+                    for (int b = 0; b < batchSize; b++)
+                    {
+                        long off = (long)b * fs;
+                        RmsNormForwardFloatRowPtr(pIn + off, pGamma, pOut + off, pRms + b, fs, invFs, fEps);
+                    }
+                }
             }
 
             rms = rmsTensorF;
@@ -32010,7 +32079,11 @@ public partial class CpuEngine : ITensorLevelEngine
             AutoTracer.RecordOp("RMSNorm", outTensorF, eng => outTensorF);
             return outTensorF;
         }
-        else if (typeof(T) == typeof(double))
+
+        var inputData = ReadOnlyKernelArray.Of(input.ReadRealized());
+        var gammaData = ReadOnlyKernelArray.Of(gamma.ReadRealized());
+
+        if (typeof(T) == typeof(double))
         {
             var dInput = (double[])(object)inputData;
             var dGamma = (double[])(object)gammaData;
@@ -34240,18 +34313,18 @@ public partial class CpuEngine : ITensorLevelEngine
         const int BLOCK_Q = 64;
         const int BLOCK_KV = 64;
 
-        using var queryDataLease = query.LeaseArray();
-        var queryData = queryDataLease.Array;
-        using var keyDataLease = key.LeaseArray();
-        var keyData = keyDataLease.Array;
-        using var valueDataLease = value.LeaseArray();
-        var valueData = valueDataLease.Array;
-        using var outputDataLease = output.LeaseArray();
-        var outputData = outputDataLease.Array;
-        using var gradOutDataLease = gradOutput.LeaseArray();
-        var gradOutData = gradOutDataLease.Array;
-        using var statsDataLease = softmaxStats.LeaseArray();
-        var statsData = statsDataLease.Array;
+        using var queryDataLease = query.LeaseReadMemory();
+        var queryData = ReadOnlyKernelArray.Of(queryDataLease.Memory);
+        using var keyDataLease = key.LeaseReadMemory();
+        var keyData = ReadOnlyKernelArray.Of(keyDataLease.Memory);
+        using var valueDataLease = value.LeaseReadMemory();
+        var valueData = ReadOnlyKernelArray.Of(valueDataLease.Memory);
+        using var outputDataLease = output.LeaseReadMemory();
+        var outputData = ReadOnlyKernelArray.Of(outputDataLease.Memory);
+        using var gradOutDataLease = gradOutput.LeaseReadMemory();
+        var gradOutData = ReadOnlyKernelArray.Of(gradOutDataLease.Memory);
+        using var statsDataLease = softmaxStats.LeaseReadMemory();
+        var statsData = ReadOnlyKernelArray.Of(statsDataLease.Memory);
 
         var gradQData = new T[batch * heads * seqQ * headDim];
         var gradKData = new T[batch * heads * seqK * headDim];
@@ -34291,53 +34364,14 @@ public partial class CpuEngine : ITensorLevelEngine
 
         T negInf = numOps.FromDouble(double.NegativeInfinity);
 
-        // ────────────────────────────────────────────────────────────────────
-        // Primitive fast paths: direct float/double arithmetic, no virtual
-        // dispatch. Method signature stays generic <T>; non-primitive T falls
-        // through to the original scalar path below.
-        //
-        // Note on locks: the generic scalar path uses `lock (gradVData)` and
-        // `lock (gradKData)` inside the ki loop. The locks are unnecessary —
-        // each Parallel.For worker (one per batch*head) writes to a disjoint
-        // [seqK*headDim]-sized slice of gradVData/gradKData selected by its
-        // unique vOffset/kOffset. The primitive paths drop the locks, which
-        // also un-serializes the nominally-parallel outer loop (the locks
-        // reference the shared array object, so all workers were contending
-        // on the same monitor — effectively sequentializing the op).
-        // ────────────────────────────────────────────────────────────────────
-        if (typeof(T) == typeof(float))
+        // float and double returned above via FlashAttention<T>.BackwardCore; only non-primitive T reaches here.
+        var biasData = AttentionBiasReader<T>.From(attentionBias);
+        AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, batch * heads, (long)batch * heads * seqQ * seqK * headDim, bh =>
         {
-            FlashAttentionBackwardFloat(
-                (float[])(object)queryData, (float[])(object)keyData,
-                (float[])(object)valueData, (float[])(object)outputData,
-                (float[])(object)gradOutData, (float[])(object)statsData,
-                (float[])(object)gradQData, (float[])(object)gradKData,
-                (float[])(object)gradVData,
-                AttentionBiasReader<float>.From(attentionBias),
-                biasBroadcastBatch, (float)scale, isCausal,
-                batch, heads, seqQ, headDim, seqK, BLOCK_Q, BLOCK_KV);
-        }
-        else if (typeof(T) == typeof(double))
-        {
-            FlashAttentionBackwardDouble(
-                (double[])(object)queryData, (double[])(object)keyData,
-                (double[])(object)valueData, (double[])(object)outputData,
-                (double[])(object)gradOutData, (double[])(object)statsData,
-                (double[])(object)gradQData, (double[])(object)gradKData,
-                (double[])(object)gradVData,
-                AttentionBiasReader<double>.From(attentionBias),
-                biasBroadcastBatch, scale, isCausal,
-                batch, heads, seqQ, headDim, seqK, BLOCK_Q, BLOCK_KV);
-        }
-        else
-        {
-            var biasData = AttentionBiasReader<T>.From(attentionBias);
-            AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, batch * heads, (long)batch * heads * seqQ * seqK * headDim, bh =>
-            {
-                int b = bh / heads;
-                int h = bh % heads;
-                int qOffset = (b * heads + h) * seqQ * headDim;
-                int kOffset = (b * heads + h) * seqK * headDim;
+            int b = bh / heads;
+            int h = bh % heads;
+            int qOffset = (b * heads + h) * seqQ * headDim;
+            int kOffset = (b * heads + h) * seqK * headDim;
                 int vOffset = (b * heads + h) * seqK * headDim;
                 int oOffset = (b * heads + h) * seqQ * headDim;
                 int sOffset = (b * heads + h) * seqQ;
@@ -34443,220 +34477,12 @@ public partial class CpuEngine : ITensorLevelEngine
                     }
                 }
             });
-        }
 
         gradQuery = TensorAllocator.Rent<T>(query._shape, gradQData);
         gradKey = TensorAllocator.Rent<T>(key._shape, gradKData);
         gradValue = TensorAllocator.Rent<T>(value._shape, gradVData);
 
         return gradOutput;
-    }
-
-    // Vectorized head-dim primitives for the attention backward inner kernel. The
-    // per-(qi,ki) dot products and gradient axpys were scalar loops over headDim — the
-    // single-thread bottleneck of the diffusion attention backward (~19% of a train
-    // step). Vector256.LoadUnsafe takes a managed ref (no pinning), so these work inside
-    // the parallel-region lambda. Lane-then-horizontal summation differs from naive
-    // sequential order in the last FP bit — standard for any SIMD/BLAS kernel (PyTorch/
-    // oneDNN do the same); attention parity tests use tolerances, not bit-exactness.
-    [MethodImpl(Hot)]
-    private static float VDot(float[] a, int ao, float[] b, int bo, int n)
-    {
-        int i = 0;
-#if NET5_0_OR_GREATER
-        // Vector256 (System.Runtime.Intrinsics) is net5+ only; net471 uses the scalar tail.
-        if (Vector256.IsHardwareAccelerated && n >= 8)
-        {
-            var acc = Vector256<float>.Zero;
-            for (; i + 8 <= n; i += 8)
-                acc += Vector256.LoadUnsafe(ref a[ao + i]) * Vector256.LoadUnsafe(ref b[bo + i]);
-            float s = Vector256.Sum(acc);
-            for (; i < n; i++) s += a[ao + i] * b[bo + i];
-            return s;
-        }
-#endif
-        float sc = 0f;
-        for (; i < n; i++) sc += a[ao + i] * b[bo + i];
-        return sc;
-    }
-
-    [MethodImpl(Hot)]
-    private static void VAxpy(float[] y, int yo, float scalar, float[] x, int xo, int n)
-    {
-        int i = 0;
-#if NET5_0_OR_GREATER
-        // Vector256 (System.Runtime.Intrinsics) is net5+ only; net471 uses the scalar tail.
-        if (Vector256.IsHardwareAccelerated && n >= 8)
-        {
-            var vs = Vector256.Create(scalar);
-            for (; i + 8 <= n; i += 8)
-            {
-                var yv = Vector256.LoadUnsafe(ref y[yo + i]) + vs * Vector256.LoadUnsafe(ref x[xo + i]);
-                yv.StoreUnsafe(ref y[yo + i]);
-            }
-        }
-#endif
-        for (; i < n; i++) y[yo + i] += scalar * x[xo + i];
-    }
-
-    /// <summary>
-    /// Float fast path for <see cref="FlashAttentionBackward{T}"/>. Direct
-    /// float arithmetic; no virtual dispatch; writes to disjoint per-(b, h)
-    /// slices so no locks are needed.
-    /// </summary>
-    [MethodImpl(Hot)]
-    private static void FlashAttentionBackwardFloat(
-        float[] queryData, float[] keyData, float[] valueData, float[] outputData,
-        float[] gradOutData, float[] statsData,
-        float[] gradQData, float[] gradKData, float[] gradVData,
-        AttentionBiasReader<float>? biasData, bool biasBroadcastBatch, float scaleFactor, bool isCausal,
-        int batch, int heads, int seqQ, int headDim, int seqK,
-        int BLOCK_Q, int BLOCK_KV)
-    {
-        AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, batch * heads, (long)batch * heads * seqQ * seqK * headDim, [MethodImpl(Hot)] (bh) =>
-        {
-            int b = bh / heads;
-            int h = bh % heads;
-            int qOffset = (b * heads + h) * seqQ * headDim;
-            int kOffset = (b * heads + h) * seqK * headDim;
-            int vOffset = (b * heads + h) * seqK * headDim;
-            int oOffset = (b * heads + h) * seqQ * headDim;
-            int sOffset = (b * heads + h) * seqQ;
-
-            for (int kvBlockStart = 0; kvBlockStart < seqK; kvBlockStart += BLOCK_KV)
-            {
-                int kvBlockEnd = Math.Min(kvBlockStart + BLOCK_KV, seqK);
-                for (int qBlockStart = 0; qBlockStart < seqQ; qBlockStart += BLOCK_Q)
-                {
-                    int qBlockEnd = Math.Min(qBlockStart + BLOCK_Q, seqQ);
-                    for (int qi = qBlockStart; qi < qBlockEnd; qi++)
-                    {
-                        if (isCausal && kvBlockStart > qi) continue;
-
-                        float logsumexp = statsData[sOffset + qi];
-                        if (float.IsNegativeInfinity(logsumexp)) continue; // Fully masked rows contribute no gradients.
-                        int qRowOff = qOffset + qi * headDim;
-                        int oRowOff = oOffset + qi * headDim;
-
-                        // doO is independent of ki — hoist it out of the ki loop.
-                        float doO = VDot(gradOutData, oRowOff, outputData, oRowOff, headDim);
-
-                        for (int ki = kvBlockStart; ki < kvBlockEnd; ki++)
-                        {
-                            if (isCausal && ki > qi) continue;
-
-                            int kRowOff = kOffset + ki * headDim;
-                            int vRowOff = vOffset + ki * headDim;
-
-                            float score = VDot(queryData, qRowOff, keyData, kRowOff, headDim) * scaleFactor;
-
-                            if (biasData is not null)
-                            {
-                                int biasIdx = biasBroadcastBatch
-                                    ? (h * seqQ * seqK + qi * seqK + ki)
-                                    : (b * heads * seqQ * seqK + h * seqQ * seqK + qi * seqK + ki);
-                                score += biasData[biasIdx];
-                            }
-
-                            float attnWeight = MathF.Exp(score - logsumexp);
-
-                            float doV = VDot(gradOutData, oRowOff, valueData, vRowOff, headDim);
-
-                            float dS = attnWeight * (doV - doO) * scaleFactor;
-
-                            // gradV += attnWeight * gradOutput — disjoint per (b, h), no lock.
-                            VAxpy(gradVData, vRowOff, attnWeight, gradOutData, oRowOff, headDim);
-                            // gradQ += dS * K (this worker owns the full gradQ slice for its qi row).
-                            VAxpy(gradQData, qRowOff, dS, keyData, kRowOff, headDim);
-                            // gradK += dS * Q — also disjoint per (b, h).
-                            VAxpy(gradKData, kRowOff, dS, queryData, qRowOff, headDim);
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    /// <summary>Double fast path for <see cref="FlashAttentionBackward{T}"/>. Mirror of the float version.</summary>
-    [MethodImpl(Hot)]
-    private static void FlashAttentionBackwardDouble(
-        double[] queryData, double[] keyData, double[] valueData, double[] outputData,
-        double[] gradOutData, double[] statsData,
-        double[] gradQData, double[] gradKData, double[] gradVData,
-        AttentionBiasReader<double>? biasData, bool biasBroadcastBatch, double scaleFactor, bool isCausal,
-        int batch, int heads, int seqQ, int headDim, int seqK,
-        int BLOCK_Q, int BLOCK_KV)
-    {
-        AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, batch * heads, (long)batch * heads * seqQ * seqK * headDim, [MethodImpl(Hot)] (bh) =>
-        {
-            int b = bh / heads;
-            int h = bh % heads;
-            int qOffset = (b * heads + h) * seqQ * headDim;
-            int kOffset = (b * heads + h) * seqK * headDim;
-            int vOffset = (b * heads + h) * seqK * headDim;
-            int oOffset = (b * heads + h) * seqQ * headDim;
-            int sOffset = (b * heads + h) * seqQ;
-
-            for (int kvBlockStart = 0; kvBlockStart < seqK; kvBlockStart += BLOCK_KV)
-            {
-                int kvBlockEnd = Math.Min(kvBlockStart + BLOCK_KV, seqK);
-                for (int qBlockStart = 0; qBlockStart < seqQ; qBlockStart += BLOCK_Q)
-                {
-                    int qBlockEnd = Math.Min(qBlockStart + BLOCK_Q, seqQ);
-                    for (int qi = qBlockStart; qi < qBlockEnd; qi++)
-                    {
-                        if (isCausal && kvBlockStart > qi) continue;
-
-                        double logsumexp = statsData[sOffset + qi];
-                        if (double.IsNegativeInfinity(logsumexp)) continue; // Fully masked rows contribute no gradients.
-                        int qRowOff = qOffset + qi * headDim;
-                        int oRowOff = oOffset + qi * headDim;
-
-                        double doO = 0.0;
-                        for (int d = 0; d < headDim; d++)
-                            doO += gradOutData[oRowOff + d] * outputData[oRowOff + d];
-
-                        for (int ki = kvBlockStart; ki < kvBlockEnd; ki++)
-                        {
-                            if (isCausal && ki > qi) continue;
-
-                            int kRowOff = kOffset + ki * headDim;
-                            int vRowOff = vOffset + ki * headDim;
-
-                            double score = 0.0;
-                            for (int d = 0; d < headDim; d++)
-                                score += queryData[qRowOff + d] * keyData[kRowOff + d];
-                            score *= scaleFactor;
-
-                            if (biasData is not null)
-                            {
-                                int biasIdx = biasBroadcastBatch
-                                    ? (h * seqQ * seqK + qi * seqK + ki)
-                                    : (b * heads * seqQ * seqK + h * seqQ * seqK + qi * seqK + ki);
-                                score += biasData[biasIdx];
-                            }
-
-                            double attnWeight = Math.Exp(score - logsumexp);
-
-                            double doV = 0.0;
-                            for (int d = 0; d < headDim; d++)
-                                doV += gradOutData[oRowOff + d] * valueData[vRowOff + d];
-
-                            double dS = attnWeight * (doV - doO) * scaleFactor;
-
-                            for (int d = 0; d < headDim; d++)
-                                gradVData[vRowOff + d] += attnWeight * gradOutData[oRowOff + d];
-
-                            for (int d = 0; d < headDim; d++)
-                                gradQData[qRowOff + d] += dS * keyData[kRowOff + d];
-
-                            for (int d = 0; d < headDim; d++)
-                                gradKData[kRowOff + d] += dS * queryData[qRowOff + d];
-                        }
-                    }
-                }
-            }
-        });
     }
 
     /// <summary>

@@ -1736,7 +1736,7 @@ internal static partial class FusedOptimizer
                 for (; i < simdLen; i += 8)
                 {
                     var g = Avx.LoadVector256(grad + i);
-                    var vNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(v + i), Avx.Multiply(v1mRho, Avx.Multiply(g, g)));
+                    var vNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(v + i), Avx.Multiply(Avx.Multiply(v1mRho, g), g));
                     Avx.Store(v + i, vNew);
                     var denom = epsilonInsideRoot ? Avx.Sqrt(Avx.Add(vNew, vEps)) : Avx.Add(Avx.Sqrt(vNew), vEps);
                     var update = Avx.Divide(g, denom);
@@ -1748,7 +1748,7 @@ internal static partial class FusedOptimizer
                 for (; i < simdLen; i += 8)
                 {
                     var g = Avx.LoadVector256(grad + i);
-                    var vNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(v + i), Avx.Multiply(v1mRho, Avx.Multiply(g, g)));
+                    var vNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(v + i), Avx.Multiply(Avx.Multiply(v1mRho, g), g));
                     Avx.Store(v + i, vNew);
                     var denom = epsilonInsideRoot ? Avx.Sqrt(Avx.Add(vNew, vEps)) : Avx.Add(Avx.Sqrt(vNew), vEps);
                     var step = Avx.Divide(Avx.Multiply(vLr, g), denom);
@@ -1762,7 +1762,7 @@ internal static partial class FusedOptimizer
                 for (; i < simdLen; i += 8)
                 {
                     var g = Avx.LoadVector256(grad + i);
-                    var vNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(v + i), Avx.Multiply(v1mRho, Avx.Multiply(g, g)));
+                    var vNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(v + i), Avx.Multiply(Avx.Multiply(v1mRho, g), g));
                     Avx.Store(v + i, vNew);
                     var denom = epsilonInsideRoot ? Avx.Sqrt(Avx.Add(vNew, vEps)) : Avx.Add(Avx.Sqrt(vNew), vEps);
                     var mNew = Fma.MultiplyAdd(vMom, Avx.LoadVector256(m + i), Avx.Divide(g, denom));
@@ -3527,8 +3527,8 @@ public sealed class FusedOptimizerExtras
     internal bool HasExplicitMomentum { get; set; }
 
     /// <summary>
-    /// Momentum coefficient (LARS default 0.9; RMSprop uses momentum only when set explicitly or when
-    /// <see cref="VelocityIncludesLearningRate"/> is enabled, preserving PyTorch's default 0 for plain RMSprop).
+    /// Momentum coefficient (LARS default 0.9; RMSprop uses momentum only when set explicitly,
+    /// preserving PyTorch's default 0 for plain RMSprop and legacy v3–v6 checkpoints).
     /// </summary>
     public float Momentum
     {
@@ -3540,7 +3540,7 @@ public sealed class FusedOptimizerExtras
         }
     }
 
-    internal float EffectiveRmspropMomentum => (HasExplicitMomentum || VelocityIncludesLearningRate) ? _momentum : 0f;
+    internal float EffectiveRmspropMomentum => HasExplicitMomentum ? _momentum : 0f;
     /// <summary>LARS trust coefficient (η in the layer-wise trust ratio). Default 0.001.</summary>
     public float TrustCoefficient { get; init; } = 0.001f;
     /// <summary>FTRL L1 regularization strength. Default 0.</summary>
@@ -3733,6 +3733,9 @@ public sealed class FusedOptimizerExtras
         if (!(InitialMeanSquare >= 0f) || float.IsInfinity(InitialMeanSquare))
             throw new ArgumentOutOfRangeException(nameof(InitialMeanSquare), InitialMeanSquare,
                 "RMSprop InitialMeanSquare must be finite and >= 0.");
+        if (!(Momentum >= 0f) || float.IsInfinity(Momentum))
+            throw new ArgumentOutOfRangeException(nameof(Momentum), Momentum,
+                "Momentum must be finite and >= 0.");
         // The exact betas divide (1 - beta) by (1 - (float)beta) and take a square root of the beta2 ratio: a value
         // of 1 zeroes the learning rate and one above 1 makes it NaN. The negated range check also rejects NaN.
         if (AmsgradExactBeta1 is double exactBeta1 && !(exactBeta1 >= 0.0 && exactBeta1 < 1.0))

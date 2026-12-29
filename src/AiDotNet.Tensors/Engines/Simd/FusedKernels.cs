@@ -68,25 +68,61 @@ internal static class FusedKernels
         {
             var absMask = Vector256.Create(0x7FFFFFFF).AsSingle();
             var limit = Vector256.Create(87.0f);
-            int simdLen = length & ~7;
-            for (; i < simdLen; i += 8)
+            int simd32 = length & ~31;
+            for (; i < simd32; i += 32)
             {
-                var vb = Avx.LoadVector256(b + i);
-                var absB = Avx.And(vb, absMask);
-                var outOfRange = Avx.Compare(absB, limit, FloatComparisonMode.UnorderedNotLessThanOrEqualNonSignaling);
-                if (Avx.MoveMask(outOfRange) == 0)
-                {
-                    var va = Avx.LoadVector256(a + i);
-                    var sig = SimdKernels.FastSigmoid256(vb);
-                    Avx.Store(output + i, Avx.Multiply(va, Avx.Multiply(vb, sig)));
-                }
-                else
+                var vb0 = Avx.LoadVector256(b + i);
+                var vb1 = Avx.LoadVector256(b + i + 8);
+                var vb2 = Avx.LoadVector256(b + i + 16);
+                var vb3 = Avx.LoadVector256(b + i + 24);
+
+                var oob0 = Avx.Compare(Avx.And(vb0, absMask), limit, FloatComparisonMode.UnorderedNotLessThanOrEqualNonSignaling);
+                var oob1 = Avx.Compare(Avx.And(vb1, absMask), limit, FloatComparisonMode.UnorderedNotLessThanOrEqualNonSignaling);
+                var oob2 = Avx.Compare(Avx.And(vb2, absMask), limit, FloatComparisonMode.UnorderedNotLessThanOrEqualNonSignaling);
+                var oob3 = Avx.Compare(Avx.And(vb3, absMask), limit, FloatComparisonMode.UnorderedNotLessThanOrEqualNonSignaling);
+
+                var va0 = Avx.LoadVector256(a + i);
+                var va1 = Avx.LoadVector256(a + i + 8);
+                var va2 = Avx.LoadVector256(a + i + 16);
+                var va3 = Avx.LoadVector256(a + i + 24);
+
+                Avx.Store(output + i, Avx.Multiply(va0, Avx.Multiply(vb0, PadeSigmoid.Sigmoid8(vb0))));
+                Avx.Store(output + i + 8, Avx.Multiply(va1, Avx.Multiply(vb1, PadeSigmoid.Sigmoid8(vb1))));
+                Avx.Store(output + i + 16, Avx.Multiply(va2, Avx.Multiply(vb2, PadeSigmoid.Sigmoid8(vb2))));
+                Avx.Store(output + i + 24, Avx.Multiply(va3, Avx.Multiply(vb3, PadeSigmoid.Sigmoid8(vb3))));
+
+                int m0 = Avx.MoveMask(oob0);
+                int m1 = Avx.MoveMask(oob1);
+                int m2 = Avx.MoveMask(oob2);
+                int m3 = Avx.MoveMask(oob3);
+                if ((m0 | m1 | m2 | m3) != 0)
                 {
                     for (int lane = 0; lane < 8; lane++)
                     {
-                        float bv = b[i + lane];
-                        float sig = 1f / (1f + MathF.Exp(-bv));
-                        output[i + lane] = a[i + lane] * (bv * sig);
+                        if ((m0 & (1 << lane)) != 0) { float bv = b[i + lane]; output[i + lane] = a[i + lane] * (bv / (1f + MathF.Exp(-bv))); }
+                        if ((m1 & (1 << lane)) != 0) { float bv = b[i + 8 + lane]; output[i + 8 + lane] = a[i + 8 + lane] * (bv / (1f + MathF.Exp(-bv))); }
+                        if ((m2 & (1 << lane)) != 0) { float bv = b[i + 16 + lane]; output[i + 16 + lane] = a[i + 16 + lane] * (bv / (1f + MathF.Exp(-bv))); }
+                        if ((m3 & (1 << lane)) != 0) { float bv = b[i + 24 + lane]; output[i + 24 + lane] = a[i + 24 + lane] * (bv / (1f + MathF.Exp(-bv))); }
+                    }
+                }
+            }
+            int simd8 = i + ((length - i) & ~7);
+            for (; i < simd8; i += 8)
+            {
+                var vb = Avx.LoadVector256(b + i);
+                var oob = Avx.Compare(Avx.And(vb, absMask), limit, FloatComparisonMode.UnorderedNotLessThanOrEqualNonSignaling);
+                var va = Avx.LoadVector256(a + i);
+                Avx.Store(output + i, Avx.Multiply(va, Avx.Multiply(vb, PadeSigmoid.Sigmoid8(vb))));
+                int m = Avx.MoveMask(oob);
+                if (m != 0)
+                {
+                    for (int lane = 0; lane < 8; lane++)
+                    {
+                        if ((m & (1 << lane)) != 0)
+                        {
+                            float bv = b[i + lane];
+                            output[i + lane] = a[i + lane] * (bv / (1f + MathF.Exp(-bv)));
+                        }
                     }
                 }
             }

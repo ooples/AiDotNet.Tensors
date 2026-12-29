@@ -154,7 +154,7 @@ internal static partial class FusedOptimizer
                 for (; i < simdLen; i += 4)
                 {
                     var g = Avx.LoadVector256(grad + i);
-                    var vNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(v + i), Avx.Multiply(v1mRho, Avx.Multiply(g, g)));
+                    var vNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(v + i), Avx.Multiply(Avx.Multiply(v1mRho, g), g));
                     Avx.Store(v + i, vNew);
                     var denom = epsilonInsideRoot ? Avx.Sqrt(Avx.Add(vNew, vEps)) : Avx.Add(Avx.Sqrt(vNew), vEps);
                     var update = Avx.Divide(g, denom);
@@ -166,7 +166,7 @@ internal static partial class FusedOptimizer
                 for (; i < simdLen; i += 4)
                 {
                     var g = Avx.LoadVector256(grad + i);
-                    var vNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(v + i), Avx.Multiply(v1mRho, Avx.Multiply(g, g)));
+                    var vNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(v + i), Avx.Multiply(Avx.Multiply(v1mRho, g), g));
                     Avx.Store(v + i, vNew);
                     var denom = epsilonInsideRoot ? Avx.Sqrt(Avx.Add(vNew, vEps)) : Avx.Add(Avx.Sqrt(vNew), vEps);
                     var step = Avx.Divide(Avx.Multiply(vLr, g), denom);
@@ -180,7 +180,7 @@ internal static partial class FusedOptimizer
                 for (; i < simdLen; i += 4)
                 {
                     var g = Avx.LoadVector256(grad + i);
-                    var vNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(v + i), Avx.Multiply(v1mRho, Avx.Multiply(g, g)));
+                    var vNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(v + i), Avx.Multiply(Avx.Multiply(v1mRho, g), g));
                     Avx.Store(v + i, vNew);
                     var denom = epsilonInsideRoot ? Avx.Sqrt(Avx.Add(vNew, vEps)) : Avx.Add(Avx.Sqrt(vNew), vEps);
                     var mNew = Fma.MultiplyAdd(vMom, Avx.LoadVector256(m + i), Avx.Divide(g, denom));

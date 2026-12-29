@@ -153,6 +153,9 @@ public static class FlashAttention<T> where T : unmanaged
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, (float)scaleVal, isCausal, queryOffset,
                 prefixShape, biasPrefixStrides, dropout);
+            qOp.KeepAlive();
+            kOp.KeepAlive();
+            vOp.KeepAlive();
         }
         else if (typeof(T) == typeof(double))
         {
@@ -166,6 +169,9 @@ public static class FlashAttention<T> where T : unmanaged
                 batchProduct, Sq, Sk, headDim, Dv,
                 blockSizeQ, blockSizeKV, scaleVal, isCausal, queryOffset,
                 prefixShape, biasPrefixStrides, dropout);
+            qOp.KeepAlive();
+            kOp.KeepAlive();
+            vOp.KeepAlive();
         }
         else
         {
@@ -574,6 +580,7 @@ public static class FlashAttention<T> where T : unmanaged
         public readonly TElem[] Data;
         public readonly int Offset;
         public readonly int RowStride;
+        private readonly Tensor<TElem> _owner;
         private readonly bool _contiguous;
         private readonly int _batchStride;
         private readonly int _prefixRank;
@@ -588,9 +595,10 @@ public static class FlashAttention<T> where T : unmanaged
             int rank = tensor.Rank;
             if (tensor.IsContiguous)
             {
-                var arr = tensor.GetCpuBackingForStridedRead(out int off);
+                var arr = tensor.GetCpuBackingForStridedReadUnmarked(out int off);
                 if (arr is not null)
                 {
+                    _owner = tensor;
                     Data = arr;
                     Offset = off;
                     RowStride = lastDim;
@@ -607,9 +615,10 @@ public static class FlashAttention<T> where T : unmanaged
             }
             if (tensor._strides[rank - 1] == 1)
             {
-                var arr = tensor.GetCpuBackingForStridedRead(out int off);
+                var arr = tensor.GetCpuBackingForStridedReadUnmarked(out int off);
                 if (arr is not null)
                 {
+                    _owner = tensor;
                     Data = arr;
                     Offset = off;
                     RowStride = tensor._strides[rank - 2];
@@ -645,8 +654,9 @@ public static class FlashAttention<T> where T : unmanaged
             }
 
             var contig = tensor.Contiguous();
-            Data = contig.GetDataArray();
-            Offset = 0;
+            _owner = contig;
+            Data = contig.GetCpuBackingForStridedReadUnmarked(out int contigOff) ?? contig.GetDataArray();
+            Offset = contigOff;
             RowStride = lastDim;
             _contiguous = true;
             _batchStride = seqLen * lastDim;
@@ -657,6 +667,9 @@ public static class FlashAttention<T> where T : unmanaged
             _prefixShape = Array.Empty<int>();
             _prefixStrides = Array.Empty<int>();
         }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void KeepAlive() => GC.KeepAlive(_owner);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int BatchBase(int b)
@@ -846,9 +859,27 @@ public static class FlashAttention<T> where T : unmanaged
             float[] mRow = ws.Get(4, Br);
             float[] lRow = ws.Get(5, Br);
 
+            bool deferScale = false;
+            float absScale = Math.Abs(scale);
+            if (absScale > 1f)
+            {
+                float limit = float.MaxValue / absScale;
+                for (int r = 0; r < qLen && !deferScale; r++)
+                {
+                    int qRow = qBase + (qStart + r) * q.RowStride;
+                    for (int d = 0; d < headDim; d++)
+                    {
+                        float vq = Math.Abs(q.Data[qRow + d]);
+                        if (vq > limit && !float.IsInfinity(vq)) { deferScale = true; break; }
+                    }
+                }
+            }
             for (int r = 0; r < qLen; r++)
             {
-                CpuEngine.ScaleCopy(q.Data, qBase + (qStart + r) * q.RowStride, qs, r * headDim, headDim, scale);
+                if (deferScale)
+                    Array.Copy(q.Data, qBase + (qStart + r) * q.RowStride, qs, r * headDim, headDim);
+                else
+                    CpuEngine.ScaleCopy(q.Data, qBase + (qStart + r) * q.RowStride, qs, r * headDim, headDim, scale);
                 mRow[r] = float.NegativeInfinity;
                 lRow[r] = 0f;
             }
@@ -867,6 +898,11 @@ public static class FlashAttention<T> where T : unmanaged
 
                 CpuEngine.TransposeKeyBlock(k.Data, kBase + kStart * k.RowStride, k.RowStride, kt, headDim, kLen, Bc);
                 CpuEngine.TileGemm(qs, 0, headDim, kt, 0, Bc, sc, 0, Bc, qLen, kLen, headDim, accumulate: false);
+                if (deferScale)
+                {
+                    for (int r = 0; r < qLen; r++)
+                        CpuEngine.Scale(sc, r * Bc, kLen, scale);
+                }
 
                 if (bias is not null)
                 {
@@ -1239,7 +1275,23 @@ public static class FlashAttention<T> where T : unmanaged
             {
                 int qEnd = Math.Min(qStart + Br, Sq);
                 int qLen = qEnd - qStart;
-                CpuEngine.ScaleCopy(q, qBase + qStart * headDim, qs, 0, qLen * headDim, scale);
+                bool deferScale = false;
+                float absScale = Math.Abs(scale);
+                if (absScale > 1f)
+                {
+                    float limit = float.MaxValue / absScale;
+                    int qOff = qBase + qStart * headDim;
+                    int qCount = qLen * headDim;
+                    for (int idx = 0; idx < qCount; idx++)
+                    {
+                        float vq = Math.Abs(q[qOff + idx]);
+                        if (vq > limit && !float.IsInfinity(vq)) { deferScale = true; break; }
+                    }
+                }
+                if (deferScale)
+                    Array.Copy(q, qBase + qStart * headDim, qs, 0, qLen * headDim);
+                else
+                    CpuEngine.ScaleCopy(q, qBase + qStart * headDim, qs, 0, qLen * headDim, scale);
                 bool hasMaskedQRow = false;
                 for (int ii = 0; ii < qLen; ii++)
                 {
@@ -1259,6 +1311,13 @@ public static class FlashAttention<T> where T : unmanaged
                     dOSrc = dOBlock;
                     dOSrcOff = 0;
                 }
+                bool dOHasNonFinite = false;
+                int dOElems = qLen * Dv;
+                for (int idx = 0; idx < dOElems; idx++)
+                {
+                    float dvVal = dOSrc[dOSrcOff + idx];
+                    if (float.IsInfinity(dvVal) || float.IsNaN(dvVal)) { dOHasNonFinite = true; break; }
+                }
 
                 for (int kStart = 0; kStart < Sk; kStart += Bc)
                 {
@@ -1269,6 +1328,11 @@ public static class FlashAttention<T> where T : unmanaged
                     // Recompute S = (Q * scale) @ K^T via register-blocked TileGemm.
                     CpuEngine.TransposeKeyBlock(k, kBase + kStart * headDim, headDim, kt, headDim, kLen, Bc);
                     CpuEngine.TileGemm(qs, 0, headDim, kt, 0, Bc, sBlock, 0, Bc, qLen, kLen, headDim, accumulate: false);
+                    if (deferScale)
+                    {
+                        for (int ii = 0; ii < qLen; ii++)
+                            CpuEngine.Scale(sBlock, ii * Bc, kLen, scale);
+                    }
 
                     if (bias is not null)
                     {
@@ -1331,16 +1395,35 @@ public static class FlashAttention<T> where T : unmanaged
 
                     if (!dropout.IsActive)
                     {
-                        // dV += P^T @ dO  (P read transposed in place via lda=1, aStep=Bc)
-                        CpuEngine.TileGemm(pBlock, 0, 1, dOSrc, dOSrcOff, Dv,
-                            dV, vBase + kStart * Dv, Dv, kLen, Dv, qLen, accumulate: true, aStep: Bc);
+                        // dV += P^T @ dO  (skip p == 0 when dO has Inf/NaN so 0 * Inf never produces NaN)
+                        if (dOHasNonFinite)
+                        {
+                            for (int jj = 0; jj < kLen; jj++)
+                            {
+                                int dvRow = vBase + (kStart + jj) * Dv;
+                                for (int ii = 0; ii < qLen; ii++)
+                                {
+                                    float pij = pBlock[ii * Bc + jj];
+                                    if (pij == 0f) continue;
+                                    int doRow = dOSrcOff + ii * Dv;
+                                    for (int d = 0; d < Dv; d++)
+                                        dV[dvRow + d] += pij * dOSrc[doRow + d];
+                                }
+                            }
+                        }
+                        else
+                        {
+                            CpuEngine.TileGemm(pBlock, 0, 1, dOSrc, dOSrcOff, Dv,
+                                dV, vBase + kStart * Dv, Dv, kLen, Dv, qLen, accumulate: true, aStep: Bc);
+                        }
 
                         // dP = dO @ V^T  (reuses sBlock)
                         CpuEngine.TransposeKeyBlock(v, vBase + kStart * Dv, Dv, vt, Dv, kLen, Bc);
                         CpuEngine.TileGemm(dOSrc, dOSrcOff, Dv, vt, 0, Bc,
                             sBlock, 0, Bc, qLen, kLen, Dv, accumulate: false);
 
-                        // dS = P * (dP - D) * scale, forcing exact 0 when P == 0 so masked Inf in V never produces NaN.
+                        // dS = P * (dP - D) * scale, forcing exact 0 when P == 0 so masked Inf in V never produces NaN,
+                        // and exact 0 on finite single-key rows where softmax Jacobian diag(p) - p*p^T == 0.
                         int w = System.Numerics.Vector<float>.Count;
                         var vScale = new System.Numerics.Vector<float>(scale);
                         var vZero = System.Numerics.Vector<float>.Zero;
@@ -1353,6 +1436,12 @@ public static class FlashAttention<T> where T : unmanaged
                                 continue;
                             }
                             float dI = dRow[qStart + ii];
+                            if ((Sk == 1 || (isCausal && queryOffset + qStart + ii == 0))
+                                && !float.IsNaN(dI) && !float.IsInfinity(dI))
+                            {
+                                Array.Clear(sBlock, sOff, kLen);
+                                continue;
+                            }
                             var vD = new System.Numerics.Vector<float>(dI);
                             int jj = 0;
                             for (; jj <= kLen - w; jj += w)
@@ -1698,9 +1787,27 @@ public static class FlashAttention<T> where T : unmanaged
             double[] mRow = ws.Get(4, Br);
             double[] lRow = ws.Get(5, Br);
 
+            bool deferScale = false;
+            double absScale = Math.Abs(scale);
+            if (absScale > 1.0)
+            {
+                double limit = double.MaxValue / absScale;
+                for (int r = 0; r < qLen && !deferScale; r++)
+                {
+                    int qRow = qBase + (qStart + r) * q.RowStride;
+                    for (int d = 0; d < headDim; d++)
+                    {
+                        double vq = Math.Abs(q.Data[qRow + d]);
+                        if (vq > limit && !double.IsInfinity(vq)) { deferScale = true; break; }
+                    }
+                }
+            }
             for (int r = 0; r < qLen; r++)
             {
-                ScaleCopyDouble(q.Data, qBase + (qStart + r) * q.RowStride, qs, r * headDim, headDim, scale);
+                if (deferScale)
+                    Array.Copy(q.Data, qBase + (qStart + r) * q.RowStride, qs, r * headDim, headDim);
+                else
+                    ScaleCopyDouble(q.Data, qBase + (qStart + r) * q.RowStride, qs, r * headDim, headDim, scale);
                 mRow[r] = double.NegativeInfinity;
                 lRow[r] = 0.0;
             }
@@ -1718,6 +1825,11 @@ public static class FlashAttention<T> where T : unmanaged
 
                 TransposeKeyBlockDouble(k.Data, kBase + kStart * k.RowStride, k.RowStride, kt, headDim, kLen, Bc);
                 TileGemmDouble(qs, 0, headDim, kt, 0, Bc, sc, 0, Bc, qLen, kLen, headDim, accumulate: false);
+                if (deferScale)
+                {
+                    for (int r = 0; r < qLen; r++)
+                        ScaleDouble(sc, r * Bc, kLen, scale);
+                }
 
                 if (bias is not null)
                 {
@@ -2083,7 +2195,23 @@ public static class FlashAttention<T> where T : unmanaged
             {
                 int qEnd = Math.Min(qStart + Br, Sq);
                 int qLen = qEnd - qStart;
-                ScaleCopyDoubleBwd(q, qBase + qStart * headDim, qs, 0, qLen * headDim, scale);
+                bool deferScale = false;
+                double absScale = Math.Abs(scale);
+                if (absScale > 1.0)
+                {
+                    double limit = double.MaxValue / absScale;
+                    int qOff = qBase + qStart * headDim;
+                    int qCount = qLen * headDim;
+                    for (int idx = 0; idx < qCount; idx++)
+                    {
+                        double vq = Math.Abs(q[qOff + idx]);
+                        if (vq > limit && !double.IsInfinity(vq)) { deferScale = true; break; }
+                    }
+                }
+                if (deferScale)
+                    Array.Copy(q, qBase + qStart * headDim, qs, 0, qLen * headDim);
+                else
+                    ScaleCopyDoubleBwd(q, qBase + qStart * headDim, qs, 0, qLen * headDim, scale);
                 bool hasMaskedQRow = false;
                 for (int ii = 0; ii < qLen; ii++)
                 {
@@ -2103,6 +2231,13 @@ public static class FlashAttention<T> where T : unmanaged
                     dOSrc = dOBlock;
                     dOSrcOff = 0;
                 }
+                bool dOHasNonFinite = false;
+                int dOElems = qLen * Dv;
+                for (int idx = 0; idx < dOElems; idx++)
+                {
+                    double dvVal = dOSrc[dOSrcOff + idx];
+                    if (double.IsInfinity(dvVal) || double.IsNaN(dvVal)) { dOHasNonFinite = true; break; }
+                }
 
                 for (int kStart = 0; kStart < Sk; kStart += Bc)
                 {
@@ -2112,6 +2247,11 @@ public static class FlashAttention<T> where T : unmanaged
 
                     TransposeBlockDoubleBwd(k, kBase + kStart * headDim, headDim, kt, headDim, kLen, Bc);
                     TileGemmDoubleBwd(qs, 0, headDim, kt, 0, Bc, sBlock, 0, Bc, qLen, kLen, headDim, accumulate: false);
+                    if (deferScale)
+                    {
+                        for (int ii = 0; ii < qLen; ii++)
+                            ScaleDouble(sBlock, ii * Bc, kLen, scale);
+                    }
 
                     if (bias is not null)
                     {
@@ -2151,8 +2291,26 @@ public static class FlashAttention<T> where T : unmanaged
 
                     if (!dropout.IsActive)
                     {
-                        TileGemmDoubleBwd(pBlock, 0, 1, dOSrc, dOSrcOff, Dv,
-                            dV, vBase + kStart * Dv, Dv, kLen, Dv, qLen, accumulate: true, aStep: Bc);
+                        if (dOHasNonFinite)
+                        {
+                            for (int jj = 0; jj < kLen; jj++)
+                            {
+                                int dvRow = vBase + (kStart + jj) * Dv;
+                                for (int ii = 0; ii < qLen; ii++)
+                                {
+                                    double pij = pBlock[ii * Bc + jj];
+                                    if (pij == 0.0) continue;
+                                    int doRow = dOSrcOff + ii * Dv;
+                                    for (int d = 0; d < Dv; d++)
+                                        dV[dvRow + d] += pij * dOSrc[doRow + d];
+                                }
+                            }
+                        }
+                        else
+                        {
+                            TileGemmDoubleBwd(pBlock, 0, 1, dOSrc, dOSrcOff, Dv,
+                                dV, vBase + kStart * Dv, Dv, kLen, Dv, qLen, accumulate: true, aStep: Bc);
+                        }
 
                         TransposeBlockDoubleBwd(v, vBase + kStart * Dv, Dv, vt, Dv, kLen, Bc);
                         TileGemmDoubleBwd(dOSrc, dOSrcOff, Dv, vt, 0, Bc,
@@ -2167,6 +2325,12 @@ public static class FlashAttention<T> where T : unmanaged
                                 continue;
                             }
                             double dI = dRow[qStart + ii];
+                            if ((Sk == 1 || (isCausal && queryOffset + qStart + ii == 0))
+                                && !double.IsNaN(dI) && !double.IsInfinity(dI))
+                            {
+                                Array.Clear(sBlock, sOff, kLen);
+                                continue;
+                            }
                             for (int jj = 0; jj < kLen; jj++)
                             {
                                 double p = pBlock[sOff + jj];

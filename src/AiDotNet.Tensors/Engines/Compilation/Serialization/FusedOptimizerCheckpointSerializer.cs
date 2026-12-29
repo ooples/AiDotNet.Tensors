@@ -108,6 +108,12 @@ internal static class FusedOptimizerCheckpointSerializer
             MaxGradValue = hasRmspropAndGradValueClip ? reader.ReadDouble() : 0.0,
             Extras = ReadExtras(reader, hasVelocityIncludesLearningRate, hasRmspropAndGradValueClip),
         };
+        if (!(checkpoint.MaxGradValue >= 0.0) || double.IsInfinity(checkpoint.MaxGradValue))
+            throw new InvalidDataException($"Fused optimizer MaxGradValue {checkpoint.MaxGradValue} must be finite and >= 0.");
+        if (!(checkpoint.Extras.InitialMeanSquare >= 0f) || float.IsInfinity(checkpoint.Extras.InitialMeanSquare))
+            throw new InvalidDataException($"Fused optimizer InitialMeanSquare {checkpoint.Extras.InitialMeanSquare} must be finite and >= 0.");
+        if (!(checkpoint.Extras.Momentum >= 0f) || float.IsInfinity(checkpoint.Extras.Momentum))
+            throw new InvalidDataException($"Fused optimizer Momentum {checkpoint.Extras.Momentum} must be finite and >= 0.");
         checkpoint.Schedules = ReadLrSchedules(reader, expectedParamCount);
         int maxParamGroupEntries = expectedParamCount ?? MaxUntrustedParameterCount;
         checkpoint.ParamToGroup = ReadIntArray(reader, maxParamGroupEntries);

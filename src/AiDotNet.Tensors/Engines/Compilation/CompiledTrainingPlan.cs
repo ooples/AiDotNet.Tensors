@@ -4441,6 +4441,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             if (buf is null || (!capturing && grad._gpuBufferVersion != grad.GpuCacheVersion))
                 return false;
             backend.Clamp(buf, buf, lo, hi, grad.Length);
+            engine.BindResidentBuffer(grad, buf, backend);
         }
         return true;
     }
@@ -8032,7 +8033,16 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             gpuBe.Sqrt(vBuf, scratch, len);
             gpuBe.AddScalar(scratch, scratch, eps, len);
         }
-        gpuBe.Divide(gBuf, scratch, scratch, len);
+        if (string.Equals(gpuBe.BackendName, "Metal", StringComparison.OrdinalIgnoreCase))
+        {
+            // MetalBackend.Divide computes a / (b + 1e-7), which would perturb RMSprop's denominator eps.
+            gpuBe.Power(scratch, scratch, -1f, len);
+            gpuBe.Multiply(gBuf, scratch, scratch, len);
+        }
+        else
+        {
+            gpuBe.Divide(gBuf, scratch, scratch, len);
+        }
         if (rmspropMomentum == 0f)
         {
             gpuBe.AddScaled(gpuP, scratch, gpuP, 1f, -lr, len);

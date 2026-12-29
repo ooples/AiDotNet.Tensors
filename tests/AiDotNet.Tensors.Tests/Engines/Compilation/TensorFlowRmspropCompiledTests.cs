@@ -251,4 +251,54 @@ public class TensorFlowRmspropCompiledTests
         var extras = new FusedOptimizerExtras { InitialMeanSquare = badValue };
         Assert.Throws<ArgumentOutOfRangeException>(() => extras.Validate());
     }
+
+    [Theory]
+    [InlineData(-0.1f)]
+    [InlineData(float.NaN)]
+    [InlineData(float.PositiveInfinity)]
+    [InlineData(float.NegativeInfinity)]
+    public void Validate_RejectsInvalidMomentum(float badValue)
+    {
+        var extras = new FusedOptimizerExtras { Momentum = badValue };
+        Assert.Throws<ArgumentOutOfRangeException>(() => extras.Validate());
+    }
+
+    [Fact]
+    public void EffectiveRmspropMomentum_IsZeroWhenVelocityIncludesLrWithoutExplicitMomentum()
+    {
+        var legacyLike = new FusedOptimizerExtras { VelocityIncludesLearningRate = true };
+        Assert.Equal(0f, legacyLike.EffectiveRmspropMomentum);
+
+        var explicitMomentum = new FusedOptimizerExtras { VelocityIncludesLearningRate = true, Momentum = 0.9f };
+        Assert.Equal(0.9f, explicitMomentum.EffectiveRmspropMomentum);
+    }
+
+    [Fact]
+    public unsafe void RmspropUpdateSimd_LargeGradientDoesNotOverflowSimdVsScalar()
+    {
+        // 9 elements exercises both AVX2 8-wide lane and scalar tail with identical (1 - rho) * g * g ordering.
+        const int n = 9;
+        float[] param = new float[n];
+        float[] grad = new float[n];
+        float[] v = new float[n];
+        float[] m = new float[n];
+        for (int i = 0; i < n; i++)
+        {
+            param[i] = 1f;
+            grad[i] = MathF.Pow(2f, 64f);
+            v[i] = 1f;
+        }
+
+        fixed (float* pP = param, pG = grad, pV = v, pM = m)
+        {
+            FusedOptimizer.RMSpropUpdateSimd(
+                pP, pG, pV, pM, n,
+                lr: 1e-3f, rho: 0.5f, eps: 1e-8f, momentum: 0.9f,
+                epsilonInsideRoot: true, velocityIncludesLearningRate: true);
+        }
+
+        Assert.False(float.IsInfinity(v[0]), "SIMD lane should not overflow (1 - rho) * g * g");
+        Assert.Equal(v[8], v[0]);
+        Assert.Equal(param[8], param[0]);
+    }
 }
