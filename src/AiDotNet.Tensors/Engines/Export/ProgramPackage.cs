@@ -569,6 +569,7 @@ public sealed class ProgramPackage
         try
         {
             using var scope = GraphMode.EnableInference();
+            scope.DeferCpuProgramOutputs(engine);
             var output = Program.Run(engine, owned)[0];
             compiled = scope.CompileInference<T>(output, owned);
             Interlocked.Increment(ref _builds);
