@@ -3737,7 +3737,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     internal T[]? GetCpuBackingForStridedRead(out int storageOffset)
     {
         EnsureMaterialized();
-        if (_device != TensorDevice.CPU)
+        if (_device != TensorDevice.CPU || this is SparseTensor<T>)
         {
             storageOffset = 0;
             return null;
@@ -3764,7 +3764,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     internal T[]? GetCpuBackingForStridedReadUnmarked(out int storageOffset)
     {
         EnsureMaterialized();
-        if (_device != TensorDevice.CPU)
+        if (_device != TensorDevice.CPU || this is SparseTensor<T>)
         {
             storageOffset = 0;
             return null;

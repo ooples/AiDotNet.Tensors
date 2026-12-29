@@ -35086,6 +35086,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         out Tensor<T>? result)
     {
         result = null;
+        if (DirectGpuEngine.ShouldFallbackForPrecision<T>()) return false;
         using var __gpuOp = EnterGpuOp();
         bool taped = IsTapeActive<T>();
         if (taped && typeof(T) != typeof(float)) return false;

@@ -14226,6 +14226,8 @@ public partial class CpuEngine : ITensorLevelEngine
             throw new ArgumentNullException(nameof(gradOutput));
         if (input == null)
             throw new ArgumentNullException(nameof(input));
+        int actualDim = dim < 0 ? input.Rank + dim : dim;
+        ValidateGatedGradShape("GLUBackward", gradOutput._shape, input._shape, actualDim);
         if (TryDispatchGpuGLUBackward(gradOutput, input, dim, out var gpuGluBwd) && gpuGluBwd is not null)
             return gpuGluBwd;
         var inputOrig = input;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
@@ -14233,8 +14235,6 @@ public partial class CpuEngine : ITensorLevelEngine
 
         var numOps = MathHelper.GetNumericOperations<T>();
 
-        int actualDim = dim < 0 ? input.Rank + dim : dim;
-        ValidateGatedGradShape("GLUBackward", gradOutput._shape, input._shape, actualDim);
         int dimSize = input._shape[actualDim];
         int halfSize = dimSize / 2;
 
@@ -14356,6 +14356,8 @@ public partial class CpuEngine : ITensorLevelEngine
             throw new ArgumentNullException(nameof(gradOutput));
         if (input == null)
             throw new ArgumentNullException(nameof(input));
+        int actualDim = dim < 0 ? input.Rank + dim : dim;
+        ValidateGatedGradShape("GeGLUBackward", gradOutput._shape, input._shape, actualDim);
         if (TryDispatchGpuGeGLUBackward(gradOutput, input, dim, out var gpuGeGluBwd) && gpuGeGluBwd is not null)
             return gpuGeGluBwd;
         var inputOrig = input;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
@@ -14363,8 +14365,6 @@ public partial class CpuEngine : ITensorLevelEngine
 
         var numOps = MathHelper.GetNumericOperations<T>();
 
-        int actualDim = dim < 0 ? input.Rank + dim : dim;
-        ValidateGatedGradShape("GeGLUBackward", gradOutput._shape, input._shape, actualDim);
         int dimSize = input._shape[actualDim];
         int halfSize = dimSize / 2;
 
@@ -14611,6 +14611,8 @@ public partial class CpuEngine : ITensorLevelEngine
             throw new ArgumentNullException(nameof(gradOutput));
         if (input == null)
             throw new ArgumentNullException(nameof(input));
+        int actualDim = dim < 0 ? input.Rank + dim : dim;
+        ValidateGatedGradShape("SwiGLUBackward", gradOutput._shape, input._shape, actualDim);
         if (TryDispatchGpuSwiGLUBackward(gradOutput, input, dim, out var gpuSwiGluBwd) && gpuSwiGluBwd is not null)
             return gpuSwiGluBwd;
         var inputOrig = input;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
@@ -14618,8 +14620,6 @@ public partial class CpuEngine : ITensorLevelEngine
 
         var numOps = MathHelper.GetNumericOperations<T>();
 
-        int actualDim = dim < 0 ? input.Rank + dim : dim;
-        ValidateGatedGradShape("SwiGLUBackward", gradOutput._shape, input._shape, actualDim);
         int dimSize = input._shape[actualDim];
         int halfSize = dimSize / 2;
 
@@ -14741,6 +14741,8 @@ public partial class CpuEngine : ITensorLevelEngine
             throw new ArgumentNullException(nameof(gradOutput));
         if (input == null)
             throw new ArgumentNullException(nameof(input));
+        int actualDim = dim < 0 ? input.Rank + dim : dim;
+        ValidateGatedGradShape("ReGLUBackward", gradOutput._shape, input._shape, actualDim);
         if (TryDispatchGpuReGLUBackward(gradOutput, input, dim, out var gpuReGluBwd) && gpuReGluBwd is not null)
             return gpuReGluBwd;
         var inputOrig = input;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
@@ -14748,8 +14750,6 @@ public partial class CpuEngine : ITensorLevelEngine
 
         var numOps = MathHelper.GetNumericOperations<T>();
 
-        int actualDim = dim < 0 ? input.Rank + dim : dim;
-        ValidateGatedGradShape("ReGLUBackward", gradOutput._shape, input._shape, actualDim);
         int dimSize = input._shape[actualDim];
         int halfSize = dimSize / 2;
 
@@ -16090,8 +16090,9 @@ public partial class CpuEngine : ITensorLevelEngine
                 IntPtr ipR = (IntPtr)pinR.Pointer;
                 int matA = matrixSizeA, matB = matrixSizeB, matR = matrixSizeResult;
                 int mm = m, nn = n, pp = p, totalBatches = batchSize;
+                const long BatchedGemmParallelWorkThreshold = 32768;
                 int maxThreads = Math.Min(totalBatches, CpuParallelSettings.MaxDegreeOfParallelism);
-                if (maxThreads >= 2 && (long)totalBatches * mm * nn * pp >= 32768)
+                if (maxThreads >= 2 && (long)totalBatches * mm * nn * pp >= BatchedGemmParallelWorkThreshold)
                 {
                     int perChunk = (totalBatches + maxThreads - 1) / maxThreads;
                     Helpers.PersistentParallelExecutor.Instance.Execute(maxThreads, chunk =>

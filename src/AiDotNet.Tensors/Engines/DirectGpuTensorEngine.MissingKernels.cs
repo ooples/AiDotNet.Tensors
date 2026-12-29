@@ -11505,12 +11505,13 @@ public partial class DirectGpuTensorEngine
         out Tensor<T>? result)
     {
         result = null;
-        if (typeof(T) != typeof(float) || InnerSize(input, actualDim) != 1
-            || !TryGetBackend(out var b) || b is not IGpuBatchExecution batch)
+        if (typeof(T) != typeof(float) || InnerSize(input, actualDim) != 1)
+            return false;
+        using var __gpuOp = EnterGpuOp();
+        if (!TryGetBackend(out var b) || b is not IGpuBatchExecution batch)
             return false;
         try
         {
-            using var __gpuOp = EnterGpuOp();
             int halfDim = input.Shape._dims[actualDim] / 2;
             int outerSize = 1;
             for (int i = 0; i < actualDim; i++) outerSize *= input.Shape._dims[i];

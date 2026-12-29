@@ -731,7 +731,9 @@ public static class FlashAttention<T> where T : unmanaged
                         var nonZero = System.Runtime.Intrinsics.X86.Avx.CompareNotEqual(mag, vZero);
                         var sub = System.Runtime.Intrinsics.X86.Avx.And(
                             nonZero, System.Runtime.Intrinsics.X86.Avx.CompareLessThan(mag, vMin));
-                        var bad = System.Runtime.Intrinsics.X86.Avx.Or(tooBig, sub);
+                        var isNan = System.Runtime.Intrinsics.X86.Avx.CompareUnordered(mag, mag);
+                        var bad = System.Runtime.Intrinsics.X86.Avx.Or(
+                            System.Runtime.Intrinsics.X86.Avx.Or(tooBig, sub), isNan);
                         if (System.Runtime.Intrinsics.X86.Avx.MoveMask(bad) != 0) return true;
                     }
                 }
@@ -740,7 +742,7 @@ public static class FlashAttention<T> where T : unmanaged
             for (; j < total; j++)
             {
                 float mag = Math.Abs(v[vBase + j]);
-                if (mag > safeMagnitude || (mag != 0f && mag < minNormal)) return true;
+                if (float.IsNaN(mag) || mag > safeMagnitude || (mag != 0f && mag < minNormal)) return true;
             }
             return false;
         }
@@ -751,7 +753,7 @@ public static class FlashAttention<T> where T : unmanaged
             for (int d = 0; d < Dv; d++)
             {
                 float mag = Math.Abs(v[rowOff + d]);
-                if (mag > safeMagnitude || (mag != 0f && mag < minNormal)) return true;
+                if (float.IsNaN(mag) || mag > safeMagnitude || (mag != 0f && mag < minNormal)) return true;
             }
         }
         return false;
@@ -767,7 +769,7 @@ public static class FlashAttention<T> where T : unmanaged
             for (int d = 0; d < Dv; d++)
             {
                 double mag = Math.Abs(v[rowOff + d]);
-                if (mag > safeMagnitude || (mag != 0.0 && mag < minNormal)) return true;
+                if (double.IsNaN(mag) || mag > safeMagnitude || (mag != 0.0 && mag < minNormal)) return true;
             }
         }
         return false;
@@ -1318,6 +1320,14 @@ public static class FlashAttention<T> where T : unmanaged
                     float dvVal = dOSrc[dOSrcOff + idx];
                     if (float.IsInfinity(dvVal) || float.IsNaN(dvVal)) { dOHasNonFinite = true; break; }
                 }
+                bool qTileHasNonFinite = false;
+                int qTileElems = qLen * headDim;
+                int qTileOff = qBase + qStart * headDim;
+                for (int idx = 0; idx < qTileElems; idx++)
+                {
+                    float qVal = q[qTileOff + idx];
+                    if (float.IsInfinity(qVal) || float.IsNaN(qVal)) { qTileHasNonFinite = true; break; }
+                }
 
                 for (int kStart = 0; kStart < Sk; kStart += Bc)
                 {
@@ -1460,10 +1470,55 @@ public static class FlashAttention<T> where T : unmanaged
                         }
 
                         // dQ += dS @ K; dK += dS^T @ Q
-                        CpuEngine.TileGemm(sBlock, 0, Bc, k, kBase + kStart * headDim, headDim,
-                            dQ, qBase + qStart * headDim, headDim, qLen, headDim, kLen, accumulate: true);
-                        CpuEngine.TileGemm(sBlock, 0, 1, q, qBase + qStart * headDim, headDim,
-                            dK, kBase + kStart * headDim, headDim, kLen, headDim, qLen, accumulate: true, aStep: Bc);
+                        // Skip zero dS terms when K or Q contains nonfinite entries so 0 * Inf does not yield NaN.
+                        bool kTileHasNonFinite = false;
+                        int kTileElems = kLen * headDim;
+                        int kTileOff = kBase + kStart * headDim;
+                        for (int idx = 0; idx < kTileElems; idx++)
+                        {
+                            float kVal = k[kTileOff + idx];
+                            if (float.IsInfinity(kVal) || float.IsNaN(kVal)) { kTileHasNonFinite = true; break; }
+                        }
+                        if (kTileHasNonFinite)
+                        {
+                            for (int ii = 0; ii < qLen; ii++)
+                            {
+                                int sOff = ii * Bc;
+                                int dqRow = qBase + (qStart + ii) * headDim;
+                                for (int jj = 0; jj < kLen; jj++)
+                                {
+                                    float dS = sBlock[sOff + jj];
+                                    if (dS == 0f) continue;
+                                    int kRow = kBase + (kStart + jj) * headDim;
+                                    for (int d = 0; d < headDim; d++) dQ[dqRow + d] += dS * k[kRow + d];
+                                }
+                            }
+                        }
+                        else
+                        {
+                            CpuEngine.TileGemm(sBlock, 0, Bc, k, kTileOff, headDim,
+                                dQ, qTileOff, headDim, qLen, headDim, kLen, accumulate: true);
+                        }
+                        if (qTileHasNonFinite)
+                        {
+                            for (int ii = 0; ii < qLen; ii++)
+                            {
+                                int sOff = ii * Bc;
+                                int qRow = qBase + (qStart + ii) * headDim;
+                                for (int jj = 0; jj < kLen; jj++)
+                                {
+                                    float dS = sBlock[sOff + jj];
+                                    if (dS == 0f) continue;
+                                    int dkRow = kBase + (kStart + jj) * headDim;
+                                    for (int d = 0; d < headDim; d++) dK[dkRow + d] += dS * q[qRow + d];
+                                }
+                            }
+                        }
+                        else
+                        {
+                            CpuEngine.TileGemm(sBlock, 0, 1, q, qTileOff, headDim,
+                                dK, kTileOff, headDim, kLen, headDim, qLen, accumulate: true, aStep: Bc);
+                        }
                         continue;
                     }
 
@@ -2238,6 +2293,14 @@ public static class FlashAttention<T> where T : unmanaged
                     double dvVal = dOSrc[dOSrcOff + idx];
                     if (double.IsInfinity(dvVal) || double.IsNaN(dvVal)) { dOHasNonFinite = true; break; }
                 }
+                bool qTileHasNonFinite = false;
+                int qTileElems = qLen * headDim;
+                int qTileOff = qBase + qStart * headDim;
+                for (int idx = 0; idx < qTileElems; idx++)
+                {
+                    double qVal = q[qTileOff + idx];
+                    if (double.IsInfinity(qVal) || double.IsNaN(qVal)) { qTileHasNonFinite = true; break; }
+                }
 
                 for (int kStart = 0; kStart < Sk; kStart += Bc)
                 {
@@ -2338,10 +2401,54 @@ public static class FlashAttention<T> where T : unmanaged
                             }
                         }
 
-                        TileGemmDoubleBwd(sBlock, 0, Bc, k, kBase + kStart * headDim, headDim,
-                            dQ, qBase + qStart * headDim, headDim, qLen, headDim, kLen, accumulate: true);
-                        TileGemmDoubleBwd(sBlock, 0, 1, q, qBase + qStart * headDim, headDim,
-                            dK, kBase + kStart * headDim, headDim, kLen, headDim, qLen, accumulate: true, aStep: Bc);
+                        bool kTileHasNonFinite = false;
+                        int kTileElems = kLen * headDim;
+                        int kTileOff = kBase + kStart * headDim;
+                        for (int idx = 0; idx < kTileElems; idx++)
+                        {
+                            double kVal = k[kTileOff + idx];
+                            if (double.IsInfinity(kVal) || double.IsNaN(kVal)) { kTileHasNonFinite = true; break; }
+                        }
+                        if (kTileHasNonFinite)
+                        {
+                            for (int ii = 0; ii < qLen; ii++)
+                            {
+                                int sOff = ii * Bc;
+                                int dqRow = qBase + (qStart + ii) * headDim;
+                                for (int jj = 0; jj < kLen; jj++)
+                                {
+                                    double dS = sBlock[sOff + jj];
+                                    if (dS == 0.0) continue;
+                                    int kRow = kBase + (kStart + jj) * headDim;
+                                    for (int d = 0; d < headDim; d++) dQ[dqRow + d] += dS * k[kRow + d];
+                                }
+                            }
+                        }
+                        else
+                        {
+                            TileGemmDoubleBwd(sBlock, 0, Bc, k, kTileOff, headDim,
+                                dQ, qTileOff, headDim, qLen, headDim, kLen, accumulate: true);
+                        }
+                        if (qTileHasNonFinite)
+                        {
+                            for (int ii = 0; ii < qLen; ii++)
+                            {
+                                int sOff = ii * Bc;
+                                int qRow = qBase + (qStart + ii) * headDim;
+                                for (int jj = 0; jj < kLen; jj++)
+                                {
+                                    double dS = sBlock[sOff + jj];
+                                    if (dS == 0.0) continue;
+                                    int dkRow = kBase + (kStart + jj) * headDim;
+                                    for (int d = 0; d < headDim; d++) dK[dkRow + d] += dS * q[qRow + d];
+                                }
+                            }
+                        }
+                        else
+                        {
+                            TileGemmDoubleBwd(sBlock, 0, 1, q, qTileOff, headDim,
+                                dK, kTileOff, headDim, kLen, headDim, qLen, accumulate: true, aStep: Bc);
+                        }
                         continue;
                     }
 
@@ -2378,6 +2485,7 @@ public static class FlashAttention<T> where T : unmanaged
                             double dS = DropoutDS(dropout, kept, p, dP, dI, scale);
                             if (double.IsNaN(dS) || double.IsInfinity(dS))
                                 dS = ScaledDropoutDS(dropout, kept, p, dO, dORow, v, vRow, o, Dv, scale);
+                            if (dS == 0.0) continue;
                             int qRow = qBase + (qStart + ii) * headDim;
                             int kRow = kBase + (kStart + jj) * headDim;
                             for (int d = 0; d < headDim; d++)
