@@ -49,4 +49,43 @@ public class LayerNormOffsetTests
             engine.TensorNarrow(bias, 0, 2, width), epsilon, dense));
         Assert.Equal(expected, dense.ToArray());
     }
+
+    [Theory]
+    [InlineData(8)]
+    [InlineData(64)]
+    [InlineData(257)]
+    public void LayerNorm_DoublePrecisionFallback_HandlesNonZeroShiftOverflow(int width)
+    {
+        var engine = new CpuEngine();
+        var x = new Tensor<float>(new[] { 1, width });
+        var g = new Tensor<float>(new[] { width });
+        var b = new Tensor<float>(new[] { width });
+        // Non-zero first element near 1e19f with remaining entries near 0f overflows the
+        // single-precision shifted sum of squares while population variance stays finite.
+        x[0, 0] = 1e19f;
+        for (int j = 0; j < width; j++)
+        {
+            g[j] = 1f;
+            b[j] = 0f;
+            if (j > 0) x[0, j] = 0f;
+        }
+
+        const float epsilon = 1e-5f;
+        var y = engine.LayerNorm(x, g, b, epsilon, out var mean, out var variance);
+
+        double expectedMean = 1e19 / width;
+        double d0 = 1e19 - expectedMean;
+        double expectedVar = (d0 * d0 + (width - 1) * expectedMean * expectedMean) / width;
+        double expectedInvStd = 1.0 / Math.Sqrt(expectedVar + epsilon);
+        double expectedFirst = (1e19 - expectedMean) * expectedInvStd;
+        double expectedRest = (0.0 - expectedMean) * expectedInvStd;
+
+        Assert.True(float.IsFinite(mean[0]));
+        Assert.True(float.IsFinite(variance[0]));
+        Assert.InRange(Math.Abs(mean[0] - (float)expectedMean) / Math.Max(1.0, Math.Abs(expectedMean)), 0.0, 1e-5);
+        Assert.InRange(Math.Abs(variance[0] - (float)expectedVar) / Math.Max(1.0, Math.Abs(expectedVar)), 0.0, 1e-5);
+        Assert.All(y.ToArray(), v => Assert.True(float.IsFinite(v)));
+        Assert.InRange(Math.Abs(y[0, 0] - (float)expectedFirst), 0f, 1e-4f);
+        Assert.InRange(Math.Abs(y[0, width - 1] - (float)expectedRest), 0f, 1e-4f);
+    }
 }
