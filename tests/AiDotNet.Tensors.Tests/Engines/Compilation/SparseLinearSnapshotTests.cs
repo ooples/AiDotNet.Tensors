@@ -36,6 +36,30 @@ public class SparseLinearSnapshotTests
     }
 
     [Theory]
+    [InlineData(3, 19, 13)]
+    [InlineData(11, 767, 19)]
+    [InlineData(67, 767, 19)]
+    [InlineData(47, 1537, 43)]
+    public void SparseProjection_PreservesDensePanelAndTailRounding(int rows, int width, int outputs)
+    {
+        var engine = new CpuEngine();
+        using var x = new Tensor<float>(Enumerable.Range(0, rows * width)
+            .Select(i => (float)(Math.Sin(3.07 * i) * 1e-6)).ToArray(), new[] { rows, width });
+        using var weights = new Tensor<float>(new[] { width, outputs });
+        int[] positions = { 0, width / 3, width / 2 + 1, width - 1 };
+        for (int j = 0; j < outputs; j++)
+            for (int p = 0; p < positions.Length; p++)
+                weights[positions[p], j] = (float)Math.Sin(0.3 + 1.21 * j - p * 0.92);
+
+        using var expected = engine.TensorMatMul(x, weights);
+        using var scope = GraphMode.EnableInference();
+        var projected = engine.TensorMatMul(x, weights);
+        using var plan = scope.CompileInference<float>(projected);
+        Assert.Contains("FusedSparseLinear", StepNames(plan));
+        Assert.Equal(expected.ToArray(), plan.Execute().ToArray());
+    }
+
+    [Theory]
     [InlineData(16, false)]
     [InlineData(64, false)]
     [InlineData(16, true)]

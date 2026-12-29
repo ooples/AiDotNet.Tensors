@@ -131,6 +131,44 @@ internal static partial class SimdGemm
     private const int Kc = 512;  // Panel depth (fits in L1)
     private const int Nc = 4096; // Panel width for B (fits in L3)
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool UsesParallelColumnsForFewRows(int m, int k, int n)
+        => m > 0 && m <= NParallelSmallMMaxM && n >= Nr && (long)m * k * n >= ParallelWorkThreshold;
+
+#if NET5_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool UsesDirect2D(int m, int k, int n)
+        => UseDirectParallel2D && Avx2.IsSupported && Fma.IsSupported && m >= Mr
+            && m <= DirectParallel2DMaxM && k <= DirectParallel2DMaxK && n >= Nr
+            && (long)m * k * n >= ParallelWorkThreshold;
+#endif
+
+    // The sparse rewrite of TensorMatMul needs the same reduction as the dense
+    // no-transpose dispatcher. A tiled kernel sums each K panel separately.
+    internal static (bool Fuse, int PanelDepth, int Slices) SparseProjectionReduction(int m, int k, int n)
+    {
+#if NET5_0_OR_GREATER
+        if (m >= CpuEngine.BlasManagedParallelMinM)
+            return ((Avx2.IsSupported && Fma.IsSupported) || System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported, 0, 1);
+        bool tiled = Avx2.IsSupported && Fma.IsSupported && m >= Mr;
+        if (UseParallelGemm && UsesDirect2D(m, k, n))
+            return (true, 0, 1);
+        if (QualifiesForLargeK(false, false, k, m, k, n))
+            return (true, 0, LargeKSlices(m, k, n));
+        if (UseParallelGemm && UsesParallelColumnsForFewRows(m, k, n))
+            return (false, 0, 1);
+        int slices = QualifiesForSplitK(false, false, m, k, n) ? SplitKSliceCount(m, k, n) : 1;
+        if (!tiled)
+            return (!Vector.IsHardwareAccelerated, 0, slices);
+        int sliceLength = 1 + (k - 1) / slices;
+        bool panels = sliceLength > Kc && !UsesDirect2D(m, sliceLength, n)
+            && !(UseParallelGemm && PrefersParallelN(m, k, n));
+        return (true, panels ? Kc : 0, slices);
+#else
+        return (false, 0, 1);
+#endif
+    }
+
     // #653: small-M row-block targeting. A transformer FFN/QKV matmul has small M
     // (m = batch×seq, e.g. 512) but the adaptive Mc=128 yields only m/Mc = 4 row
     // blocks. SgemmTiled fans M-rows across cores, so 4 blocks on a 16-core box
@@ -2236,10 +2274,7 @@ internal static partial class SimdGemm
         // Direct-2D first where it applies, as in SgemmAddInternal (measured faster than the column panel on every
         // shape both take). Its store kernels write every element of C, so C is not cleared first (that pass was ~3%
         // of a CPU MLP training step); any route below overwrites C if it declines.
-        if (UseParallelGemm && UseDirectParallel2D && !transA && !transB && lda == k && ldb == n
-            && Avx2.IsSupported && Fma.IsSupported && m >= Mr
-            && m <= DirectParallel2DMaxM && k <= DirectParallel2DMaxK && n >= Nr
-            && (long)m * k * n >= ParallelWorkThreshold)
+        if (UseParallelGemm && !transA && !transB && lda == k && ldb == n && UsesDirect2D(m, k, n))
         {
             if (TrySgemmDirectParallel2D(a, lda, b, ldb, c, m, k, n, allowParallel: true))
                 return;
@@ -2511,9 +2546,7 @@ internal static partial class SimdGemm
         // otherwise runs single-threaded over a huge N. N-partitioning saturates the cores even at
         // m=1. Gated above ParallelWorkThreshold so small GEMMs stay serial (dispatch would
         // dominate). Race-free: each worker owns a disjoint column range (overwrite or accumulate).
-        if (allowParallel && !transA && !transB
-            && m > 0 && m <= NParallelSmallMMaxM && n >= Nr
-            && (long)m * k * n >= ParallelWorkThreshold)
+        if (allowParallel && !transA && !transB && UsesParallelColumnsForFewRows(m, k, n))
         {
             SgemmNParallelSmallM(a, lda, b, ldb, c, m, k, n, clearedOutput);
             return;
@@ -2545,10 +2578,7 @@ internal static partial class SimdGemm
         // Partition-independent results; see SimdGemm.DirectParallel2D.cs.
         // Gated on shape only (allowParallel just picks the chunk count), so a gated GEMM computes the same
         // bits whether or not it may fan out.
-        if (UseDirectParallel2D && clearedOutput && !transA && !transB
-            && Avx2.IsSupported && Fma.IsSupported && m >= Mr
-            && m <= DirectParallel2DMaxM && k <= DirectParallel2DMaxK && n >= Nr
-            && (long)m * k * n >= ParallelWorkThreshold
+        if (clearedOutput && !transA && !transB && UsesDirect2D(m, k, n)
             && TrySgemmDirectParallel2D(a, lda, b, ldb, c, m, k, n, allowParallel))
             return;
 
@@ -2785,6 +2815,12 @@ internal static partial class SimdGemm
     // Most K slices a split-K GEMM is cut into: a constant, so the plan never follows the thread budget.
     private const int SplitKMaxSlices = 16;
 
+    private static int SplitKSliceCount(int m, int k, int n)
+    {
+        int byWork = CapDirectChunksByWork(SplitKMaxSlices, (long)m * k * n);
+        return Math.Max(1, Math.Min(byWork, k / SplitKMinSlice));
+    }
+
     // Split-K for a small output with a long K ([64 x 3136] x [3136 x 128], a flatten-to-dense layer): the output
     // has too few tiles to fill the pool and K exceeds the 2-D direct path's L1 bound, so it went to the packed
     // path nearly serial (~100 GFLOP/s). Each worker runs the serial direct kernel on one K slice into its own
@@ -2797,8 +2833,7 @@ internal static partial class SimdGemm
         // The slice plan depends on the shape alone, never on the thread budget: the partial sums are added in a
         // fixed order, so the result is bit-identical on a quiet machine and a loaded one (GEMM determinism contract).
         int cores = Math.Max(1, Helpers.CpuParallelSettings.MaxDegreeOfParallelism);
-        int byWork = CapDirectChunksByWork(SplitKMaxSlices, (long)m * k * n);
-        int slices = Math.Max(1, Math.Min(byWork, k / SplitKMinSlice));
+        int slices = SplitKSliceCount(m, k, n);
         if (slices <= 1)
         {
             // Not reachable with today's bounds (k > 1024 and the work floor give at least 4 slices), but a single

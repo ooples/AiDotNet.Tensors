@@ -2602,6 +2602,7 @@ public static class CpuFusedOperations
         // amortises across nnz/row · totalRows since per-row work scales
         // with row sparsity.
         long totalWork = (long)batch * outFeat;
+        var reduction = new SparseReduction(batch, inFeat, outFeat);
         bool parallel = totalWork >= PARALLEL_THRESHOLD;
         if (parallel)
         {
@@ -2611,14 +2612,14 @@ public static class CpuFusedOperations
                 int b = idx / outFeat;
                 int j = idx - b * outFeat;
                 FusedSparseLinearOneRow(inArr, sparseRowOffsets, sparseColIndices,
-                    valArr, biasArr, outArr, batch, b, j, inFeat, outFeat, activation, activationFn);
+                    valArr, biasArr, outArr, reduction, b, j, inFeat, outFeat, activation, activationFn);
             });
         }
         else
         {
             for (int b = 0; b < batch; b++)
                 FusedSparseLinearProcessRow(inArr, sparseRowOffsets, sparseColIndices,
-                    valArr, biasArr, outArr, batch, b, inFeat, outFeat, activation, activationFn);
+                    valArr, biasArr, outArr, reduction, b, inFeat, outFeat, activation, activationFn);
         }
     }
 
@@ -2626,7 +2627,7 @@ public static class CpuFusedOperations
     private static void FusedSparseLinearProcessRow(
         float[] input, int[] rowOffsets, int[] colIndices, float[] values,
         float[]? bias, float[] output,
-        int batch, int batchIdx, int inFeat, int outFeat, FusedActivationType activation, Func<float, float>? activationFn)
+        in SparseReduction reduction, int batchIdx, int inFeat, int outFeat, FusedActivationType activation, Func<float, float>? activationFn)
     {
         int inputBase = batchIdx * inFeat;
         int outputBase = batchIdx * outFeat;
@@ -2642,7 +2643,7 @@ public static class CpuFusedOperations
         {
             int start = Unsafe.Add(ref rowRef, j);
             int end = Unsafe.Add(ref rowRef, j + 1);
-            float sum = SparseDot(ref inRef, ref colRef, ref valRef, inputBase, start, end, batch);
+            float sum = SparseDot(ref inRef, ref colRef, ref valRef, inputBase, start, end, reduction, batchIdx, j);
             if (hasBias && bias is not null) sum += bias[j];
             if (activationFn is not null)
                 sum = activationFn(sum);
@@ -2656,7 +2657,7 @@ public static class CpuFusedOperations
     private static void FusedSparseLinearOneRow(
         float[] input, int[] rowOffsets, int[] colIndices, float[] values,
         float[]? bias, float[] output,
-        int batch, int batchIdx, int j, int inFeat, int outFeat, FusedActivationType activation, Func<float, float>? activationFn)
+        in SparseReduction reduction, int batchIdx, int j, int inFeat, int outFeat, FusedActivationType activation, Func<float, float>? activationFn)
     {
         int inputBase = batchIdx * inFeat;
         int outputBase = batchIdx * outFeat;
@@ -2665,7 +2666,7 @@ public static class CpuFusedOperations
         ref float valRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(values.AsSpan());
         int start = rowOffsets[j];
         int end = rowOffsets[j + 1];
-        float sum = SparseDot(ref inRef, ref colRef, ref valRef, inputBase, start, end, batch);
+        float sum = SparseDot(ref inRef, ref colRef, ref valRef, inputBase, start, end, reduction, batchIdx, j);
         if (bias is not null) sum += bias[j];
         if (activationFn is not null)
             sum = activationFn(sum);
@@ -2674,33 +2675,82 @@ public static class CpuFusedOperations
         output[outputBase + j] = sum;
     }
 
+    private readonly struct SparseReduction
+    {
+        internal readonly bool Fuse;
+        internal readonly int PanelDepth;
+        internal readonly int Slices;
+        internal readonly int InputWidth;
+        internal readonly bool Wide;
+        internal readonly (int Rows, int Columns, int Depth) ScalarPanels;
+
+        internal SparseReduction(int batch, int input, int output)
+        {
+            (Fuse, PanelDepth, Slices) = SimdGemm.SparseProjectionReduction(batch, input, output);
+            InputWidth = input;
+            Wide = !System.Numerics.Vector.IsHardwareAccelerated && batch >= CpuEngine.BlasManagedParallelMinM;
+            ScalarPanels = Wide ? Engines.BlasManaged.BlasManaged.ScalarProjectionPanels(batch, input, output) : default;
+        }
+    }
+
     // Match the dense GEMM that the sparse rewrite replaces. In particular, rounding
     // the product before adding it changes bilinear interpolation near cancellation.
     // The caller applies the bias after the completed product, as in eager execution.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static float SparseDot(ref float input, ref int columns, ref float values,
-        int inputBase, int start, int end, int batch)
+        int inputBase, int start, int end, in SparseReduction reduction, int row, int feature)
     {
-        // BlasManaged's scalar FP32 microkernel widens the entire dot product.
-        if (!System.Numerics.Vector.IsHardwareAccelerated && batch >= CpuEngine.BlasManagedParallelMinM)
+        if (reduction.Wide)
         {
+            var panels = reduction.ScalarPanels;
+            int depth = row < panels.Rows && feature < panels.Columns ? panels.Depth : 0;
             double wide = 0;
+            int panel = 0;
             for (int p = start; p < end; p++)
             {
                 int col = Unsafe.Add(ref columns, p);
+                if (depth > 0 && col / depth != panel)
+                {
+                    wide = (float)wide;
+                    panel = col / depth;
+                }
                 wide += (double)Unsafe.Add(ref input, inputBase + col) * Unsafe.Add(ref values, p);
             }
             return (float)wide;
         }
 
 #if NET5_0_OR_GREATER
-        // SimdGemm's portable Vector<float> path uses separate rounding.
-        // Its scalar fallback, x86 FMA and ARM64 BLAS kernels fuse the update.
-        bool fuse = (Avx2.IsSupported && Fma.IsSupported) || !System.Numerics.Vector.IsHardwareAccelerated;
-#if NET8_0_OR_GREATER
-        if (System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported)
-            fuse = batch >= CpuEngine.BlasManagedParallelMinM;
-#endif
+        if (reduction.PanelDepth > 0 || reduction.Slices > 1)
+        {
+            // The dense kernel sums populated K panels inside each slice, then
+            // merges the slice partials in order. Work only on stored entries.
+            float total = 0f;
+            int p = start;
+            for (int slice = 0; slice < reduction.Slices && p < end; slice++)
+            {
+                int first = (int)((long)slice * reduction.InputWidth / reduction.Slices);
+                int limit = (int)((long)(slice + 1) * reduction.InputWidth / reduction.Slices);
+                float partial = 0f, part = 0f;
+                int panel = 0;
+                for (; p < end; p++)
+                {
+                    int col = Unsafe.Add(ref columns, p);
+                    if (col >= limit) break;
+                    int index = reduction.PanelDepth == 0 ? 0 : (col - first) / reduction.PanelDepth;
+                    if (panel != index)
+                    {
+                        partial += part;
+                        part = 0f;
+                        panel = index;
+                    }
+                    float value = Unsafe.Add(ref input, inputBase + col);
+                    float weight = Unsafe.Add(ref values, p);
+                    part = reduction.Fuse ? MathF.FusedMultiplyAdd(value, weight, part) : part + value * weight;
+                }
+                total += partial + part;
+            }
+            return total;
+        }
 #endif
         float sum = 0f;
         for (int p = start; p < end; p++)
@@ -2709,7 +2759,7 @@ public static class CpuFusedOperations
             float value = Unsafe.Add(ref input, inputBase + col);
             float weight = Unsafe.Add(ref values, p);
 #if NET5_0_OR_GREATER
-            sum = fuse ? MathF.FusedMultiplyAdd(value, weight, sum) : sum + value * weight;
+            sum = reduction.Fuse ? MathF.FusedMultiplyAdd(value, weight, sum) : sum + value * weight;
 #else
             sum += value * weight;
 #endif

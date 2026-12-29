@@ -1839,6 +1839,22 @@ public static partial class BlasManaged
     private static (int Mr, int Nr) PickMicrokernelTile<T>() where T : unmanaged =>
         PickMicrokernelTile<T>(Helpers.BlasProvider.IsDeterministicMode);
 
+    // The scalar packed FP32 kernel writes a rounded result after each K panel.
+    // Unaligned rows and columns use the streaming kernel over all of K instead.
+    internal static (int Rows, int Columns, int Depth) ScalarProjectionPanels(int m, int k, int n)
+    {
+        if (Dispatcher.SelectStrategy<float>(m, n, k, default) == PackingMode.ForceStreaming)
+            return default;
+        var (mr, nr) = PickMicrokernelTile<float>();
+        int rows = m - m % mr;
+        int columns = n - n % nr;
+        if (rows == 0 || columns == 0) return default;
+        var panels = AutotuneDispatcher.Decide<float>(rows, columns, k, false, false,
+            mr, nr, Environment.ProcessorCount, Helpers.BlasProvider.IsDeterministicMode,
+            false, PackingMode.DisableAutotune);
+        return (rows, columns, panels.Kc);
+    }
+
     private static (int Mr, int Nr) PickMicrokernelTile<T>(bool deterministic) where T : unmanaged
     {
         if (typeof(T) == typeof(double))
