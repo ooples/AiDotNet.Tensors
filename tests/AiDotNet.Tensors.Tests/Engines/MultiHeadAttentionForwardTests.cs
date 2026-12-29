@@ -124,6 +124,29 @@ public class MultiHeadAttentionForwardTests
     }
 
     [Fact]
+    public void DoubleAttentionRespectsGlobalMaskRowsAcrossTilesAndTail()
+    {
+        const int seq = 259, width = 4, heads = 2;
+        var input = new Tensor<double>(new[] { 2, seq, width });
+        var identity = new Tensor<double>(new[] { width, width });
+        var mask = new Tensor<bool>(new[] { 1, 1, seq, seq });
+        for (int c = 0; c < width; c++) identity[c, c] = 1;
+        for (int row = 0; row < seq; row++)
+        {
+            if (row != 128) mask[0, 0, row, seq - row - 1] = true;
+            for (int batch = 0; batch < 2; batch++)
+                for (int c = 0; c < width; c++)
+                    input[batch, row, c] = 10000 * batch + 10 * row + c;
+        }
+
+        var actual = _engine.MultiHeadAttentionForward(input, identity, identity, identity, identity, heads, mask);
+        for (int batch = 0; batch < 2; batch++)
+            for (int row = 0; row < seq; row++)
+                for (int c = 0; c < width; c++)
+                    Assert.Equal(row == 128 ? 0d : input[batch, seq - row - 1, c], actual[batch, row, c]);
+    }
+
+    [Fact]
     public void MultiHeadAttentionForward_WithCausalMask_MatchesDecomposedChain()
     {
         const int batch = 2, seq = 4, dModel = 8, numHeads = 2;

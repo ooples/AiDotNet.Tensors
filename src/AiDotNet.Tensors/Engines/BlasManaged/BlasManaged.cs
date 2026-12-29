@@ -1318,8 +1318,7 @@ public static partial class BlasManaged
         // 512×1024×4096 -> mc=60/nc=512 -> numMB=9, ~9 of 16 cores busy). Resolve the EFFECTIVE
         // PackBoth decision (strategy, which a DisableAutotune request has already resolved to its default above) so these
         // blocking optimizations fire on that path too, unless s_forwardPackBothBlocking turns them off for it.
-        bool effectivePackBoth = strategy == PackingMode.ForcePackBoth
-            && (options.PackingMode != PackingMode.DisableAutotune || s_forwardPackBothBlocking);
+        bool effectivePackBoth = UsesPackBothBlocking(strategy, options.PackingMode);
 
         // Parallelism floor (PackBoth, no pre-pack): the autotuner sizes mc/nc for cache, but
         // on high core counts a shape can yield fewer (m/mc)×(n/nc) blocks than cores, leaving
@@ -1405,7 +1404,7 @@ public static partial class BlasManaged
         {
             if (s_envMc > 0) mcFromAutotune = ((s_envMc + mr - 1) / mr) * mr;
             if (s_envNc > 0) ncFromAutotune = Math.Min(((s_envNc + nr - 1) / nr) * nr, ((n + nr - 1) / nr) * nr);
-            if (s_envKc > 0) kcFromAutotune = Math.Min(s_envKc, k);
+            kcFromAutotune = ResolvePanelDepth(kcFromAutotune, k);
         }
 
         switch (strategy)
@@ -1838,6 +1837,41 @@ public static partial class BlasManaged
     /// </summary>
     private static (int Mr, int Nr) PickMicrokernelTile<T>() where T : unmanaged =>
         PickMicrokernelTile<T>(Helpers.BlasProvider.IsDeterministicMode);
+
+    private static bool UsesPackBothBlocking(PackingMode strategy, PackingMode requested) =>
+        strategy == PackingMode.ForcePackBoth
+        && (requested != PackingMode.DisableAutotune || s_forwardPackBothBlocking);
+
+    private static int ResolvePanelDepth(int computed, int k)
+    {
+        int depth = s_envKc;
+        return depth > 0 ? Math.Min(depth, k) : computed;
+    }
+
+    // Both scalar and portable 4x4 FP32 kernels accumulate in double. Vector<T>
+    // acceleration alone does not identify the selected GEMM implementation
+    // (in particular on .NET Framework). Null denotes a native FP32 reduction.
+    // A zero depth means the streaming path rounds only after the complete dot.
+    internal static (int Rows, int Columns, int Depth)? WideProjectionPanels(int m, int k, int n)
+    {
+        var (mr, nr) = PickMicrokernelTile<float>();
+        if (mr != 4 || nr != 4) return null;
+        var strategy = Dispatcher.SelectStrategy<float>(m, n, k, default);
+        if (strategy == PackingMode.ForceStreaming) return (0, 0, 0);
+        int rows = m - m % mr;
+        int columns = n - n % nr;
+        if (rows == 0 || columns == 0) return (0, 0, 0);
+        // Gemm pins the resolved strategy when recursing on an aligned interior.
+        // A fully aligned forward product retains its DisableAutotune request.
+        var request = rows == m && columns == n ? PackingMode.DisableAutotune : strategy;
+        var panels = AutotuneDispatcher.Decide<float>(rows, columns, k, false, false,
+            mr, nr, Environment.ProcessorCount, Helpers.BlasProvider.IsDeterministicMode,
+            false, request);
+        int depth = UsesPackBothBlocking(strategy, request)
+            ? ResolvePanelDepth(panels.Kc, k)
+            : panels.Kc;
+        return (rows, columns, depth);
+    }
 
     private static (int Mr, int Nr) PickMicrokernelTile<T>(bool deterministic) where T : unmanaged
     {

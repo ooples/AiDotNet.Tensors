@@ -1,6 +1,7 @@
 #if NET5_0_OR_GREATER
 // The packed-weight cache is part of the .NET 5+ SIMD GEMM (SimdGemm's packed kernels); .NET Framework has no cache.
 using System;
+using System.Runtime.Intrinsics.X86;
 using AiDotNet.Tensors.Engines.Simd;
 using Xunit;
 
@@ -97,6 +98,50 @@ public sealed class PackedWeightCacheBoundTests
             AssertDirectSum(a, b, c, m, k, n);
         }
         finally { SimdGemm.PackedWeightCacheBudgetBytes = saved; GC.KeepAlive(b); }
+    }
+
+    [Theory]
+    [InlineData(4, 768, 3072)] // SAM-HQ’s first divergent feed-forward layer after reload
+    [InlineData(4, 3072, 768)]
+    [InlineData(4, 32, 32)]
+    [InlineData(1, 513, 179)]
+    [InlineData(16, 768, 192)]
+    [InlineData(16, 768, 3072)]
+    [InlineData(23, 512, 157)]
+    [InlineData(24, 513, 157)]
+    [InlineData(65, 768, 193)]
+    public void Admission_does_not_change_the_product_of_equal_weights(int m, int k, int n)
+    {
+        var a = Rand(21, m * k);
+        var source = Rand(22, k * n);
+        var restored = (float[])source.Clone();
+        var before = new float[m * n];
+        var after = Rand(23, m * n); // Verify overwrite semantics too.
+        long saved = SimdGemm.PackedWeightCacheBudgetBytes;
+        try
+        {
+            long weightBytes = SimdGemm.PrePackedBBytes(k, n, m);
+            SimdGemm.PackedWeightCacheBudgetBytes = checked(SimdGemm.PackedWeightCacheBytes + 4 * weightBytes + 4);
+            int initialCalls = SimdGemm.CachedBTiledCallsOnThisThread;
+            SimdGemm.SgemmWithCachedB(a, source, before, m, k, n);
+            int admittedCalls = SimdGemm.CachedBTiledCallsOnThisThread;
+            // Each test shape fits one packed column panel. Portable hosts use the general dispatcher.
+            int expectedCalls = Avx2.IsSupported && Fma.IsSupported ? 1 : 0;
+            Assert.Equal(expectedCalls, admittedCalls - initialCalls);
+            long held = SimdGemm.PackedWeightCacheBytes;
+            SimdGemm.PackedWeightCacheBudgetBytes = 0;
+            SimdGemm.SgemmWithCachedB(a, restored, after, m, k, n);
+            Assert.Equal(admittedCalls, SimdGemm.CachedBTiledCallsOnThisThread);
+            Assert.True(SimdGemm.PackedWeightCacheBytes <= held);
+            Assert.Equal(before, after);
+            AssertDirectSum(a, restored, after, m, k, n);
+        }
+        finally
+        {
+            SimdGemm.PackedWeightCacheBudgetBytes = saved;
+            GC.KeepAlive(source);
+            GC.KeepAlive(restored);
+        }
     }
     [Fact]
     public void Concurrent_first_uses_admit_no_more_than_the_budget()

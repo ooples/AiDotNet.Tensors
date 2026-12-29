@@ -44,7 +44,21 @@ public static class TensorChannelBiasEngineExtensions
         // implementation where available. Keeping the primitive off IEngine avoids an ABI break for
         // external engines compiled against an earlier package.
         if (engine.TryGet<CpuEngine>(out var builtIn))
+        {
+            // This extension is outside IEngine. Calling the unwrapped engine here
+            // would make the tracer capture the biased activation as a constant.
+            // Copy only the C bias values before reshaping. This keeps the parameter
+            // live on replay without a shape view retaining its storage.
+            if (!ReferenceEquals(engine, builtIn) &&
+                engine.TryGet<Export.TracingEngine>(out var tracer) && tracer.RecordsProgramCalls)
+            {
+                var shape = new int[input.Rank];
+                for (int i = 0; i < shape.Length; i++) shape[i] = i == 1 ? bias.Length : 1;
+                var copy = engine.TensorConcatenate(new[] { bias }, 0);
+                return engine.TensorAdd(input, engine.Reshape(copy, shape));
+            }
             return builtIn.TensorChannelBiasAdd(input, bias);
+        }
 
         // A third-party engine can express the same differentiable operation using only the existing
         // IEngine contract: move channels to the broadcast-last axis, add the rank-1 bias directly,

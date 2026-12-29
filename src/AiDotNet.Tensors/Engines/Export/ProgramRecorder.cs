@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -14,7 +15,16 @@ internal sealed class ProgramRecorder : IEngineCallRecorder
     private readonly Type _element;
     private readonly HashSet<object> _parameters;
     private readonly IReadOnlyDictionary<object, string>? _names;
-    private readonly Dictionary<object, int> _ids = new(ReferenceEqualityComparer<object>.Instance);
+    // The graph keeps value IDs and shape metadata. Keeping every tensor here as a
+    // strong key would retain the entire activation history of an unrolled decoder.
+    // Identity stays stable while any user, output, view or later call needs it.
+    // Constants still own their snapshots and Live holds the original parameters.
+    private sealed class ValueId
+    {
+        internal int Current;
+    }
+
+    private readonly ConditionalWeakTable<object, ValueId> _ids = new();
     private int _depth;
     private bool _enabled = true;
 
@@ -42,6 +52,37 @@ internal sealed class ProgramRecorder : IEngineCallRecorder
 
     internal int IdOf(object tensor) => Resolve(tensor);
 
+    // Contiguous() is a tensor method. When a caller materializes an engine result
+    // directly, the next op must read a copy of that result on every invocation.
+    // A one-input concatenate is the portable dense copy, including for an offset
+    // view. A reshape can still alias it. Scalars have no axis, so slice the whole
+    // scalar instead. No new wire-format operation is needed.
+    private static readonly int CopyOp = EngineOpCatalog.Ops.Single(op => op.Name == nameof(IEngine.TensorConcatenate)).Index;
+    private static readonly int ScalarCopyOp = EngineOpCatalog.Ops.Single(op => op.Name == nameof(IEngine.TensorSlice)).Index;
+
+    internal void RecordContiguousCopy<T>(Tensor<T> source, Tensor<T> result)
+    {
+        if (!_enabled || (!_ids.TryGetValue(source, out _) && !_parameters.Contains(source))) return;
+        bool scalar = source.Rank == 0;
+        int op = scalar ? ScalarCopyOp : CopyOp;
+        if (!TryEnter())
+        {
+            if (IsOffThread) OffThread(op, new object?[] { source });
+            return;
+        }
+        try
+        {
+            object?[] args = scalar
+                ? new object?[] { source, Array.Empty<int>(), Array.Empty<int>() }
+                : new object?[] { new[] { source }, 0 };
+            Record(op, new[] { typeof(T) }, args, result);
+        }
+        finally
+        {
+            Exit();
+        }
+    }
+
     internal void Stop() => _enabled = false;
 
     // The trace is installed for the tracing thread's execution context, which flows into work the traced function
@@ -50,9 +91,13 @@ internal sealed class ProgramRecorder : IEngineCallRecorder
     private static readonly AsyncLocal<ProgramRecorder?> InCall = new();
     private readonly int _thread = Environment.CurrentManagedThreadId;
 
+    // Keep engine-internal calls on their normal implementation. Off-thread user
+    // calls still go through the wrapper so it can reject unrecordable data flow.
+    internal bool AcceptsOuterCalls => _enabled && !ReferenceEquals(InCall.Value, this);
+
     public bool TryEnter()
     {
-        if (!_enabled || ReferenceEquals(InCall.Value, this)) return false;
+        if (!AcceptsOuterCalls) return false;
         // Off the tracing thread: not recorded (the generated wrapper then calls OffThread with the arguments).
         if (Environment.CurrentManagedThreadId != _thread) return false;
         if (_depth > 0) return false;
@@ -87,10 +132,7 @@ internal sealed class ProgramRecorder : IEngineCallRecorder
     private bool TouchesTraced(object? arg)
     {
         if (arg is null) return false;
-        lock (_ids)
-        {
-            if (_ids.ContainsKey(arg)) return true;
-        }
+        if (_ids.TryGetValue(arg, out _)) return true;
         IEnumerable? items = arg switch
         {
             Array arr when !arr.GetType().GetElementType()!.IsValueType => arr,
@@ -278,10 +320,10 @@ internal sealed class ProgramRecorder : IEngineCallRecorder
 
     private int Resolve(object tensor)
     {
-        if (_ids.TryGetValue(tensor, out var id)) return id;
+        if (_ids.TryGetValue(tensor, out var value)) return value.Current;
         // Not an input and not produced by a recorded op: a tensor the function captured.
         var role = _parameters.Contains(tensor) ? ProgramValueRole.Parameter : ProgramValueRole.Constant;
-        id = Define(tensor, role);
+        int id = Define(tensor, role);
         Snapshots[id] = TensorValues.Snapshot(tensor);
         if (role == ProgramValueRole.Parameter) Live[id] = tensor;
         if (_names is not null && _names.TryGetValue(tensor, out var name)) Values[id].Name = name;
@@ -295,7 +337,9 @@ internal sealed class ProgramRecorder : IEngineCallRecorder
             ?? throw new TraceException($"Element type {element.Name} has no portable form.");
         int id = Values.Count;
         Values.Add(new ProgramValue(id, role, key, shape, container));
-        lock (_ids) _ids[tensor] = id;
+        // An in-place operation defines a new value for the same object. Only
+        // the tracing thread updates IDs. Other threads test membership only.
+        _ids.GetValue(tensor, static _ => new ValueId()).Current = id;
         return id;
     }
 }

@@ -100,7 +100,13 @@ internal sealed class ElementwiseChainFusionPattern : IFusionPattern
             chain[i].Output.LazySource = null;
         }
 
-        var capturedChain = chain.ToArray();
+        // Retaining the recording to cover strided inputs would keep every interior
+        // activation alive for the whole plan, outside the planner's lifetimes. On a
+        // native CPU use the same compact, exact replay as a reloaded plan. Leave the
+        // device and wrapped engine paths on their recorded execution delegates.
+        var engine = terminal.RecordingEngine;
+        var capturedChain = !engine.SupportsGpu && engine.TryGet<CpuEngine>(out var cpu)
+            && ReferenceEquals(engine, cpu) ? null : chain.ToArray();
         var capturedInputs = externalInputs.ToArray();
 
         var fusedNode = new LazyNode<float>(
@@ -125,6 +131,11 @@ internal sealed class ElementwiseChainFusionPattern : IFusionPattern
                 }
 
                 // Exact sequential fallback if inputs are strided views or codegen declined.
+                if (capturedChain is null)
+                {
+                    DirectGpuTensorEngine.CopyResultInto(eng, ElementwiseChainProgram.Replay(eng, program, capturedInputs), output);
+                    return;
+                }
                 for (int s = 0; s < capturedChain.Length - 1; s++)
                 {
                     capturedChain[s].Execute(eng, capturedChain[s].Output);

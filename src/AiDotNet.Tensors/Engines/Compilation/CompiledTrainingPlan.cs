@@ -11362,7 +11362,9 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
         {
             writer.Write(OptimizerStateMagic);
             writer.Write(checkpoint.DoublePlan is null ? OptimizerStateVersion : DoublePlanOptimizerStateVersion);
-            FusedOptimizerCheckpointSerializer.Write(writer, checkpoint);
+            // The export snapshot is private to this call. Taking it before writing preserves
+            // the point-in-time state even if a destination callback advances the live plan.
+            FusedOptimizerCheckpointSerializer.Write(writer, checkpoint, releaseParameterSnapshots: true);
         }
         return true;
     }
@@ -11976,6 +11978,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             t_hostScratch = (hostGroup, hostScratchOwner);
         }
         var pooledForwardTenants = new HashSet<Tensor<T>>(ReferenceEqualityComparer<Tensor<T>>.Instance);
+        Dictionary<int, List<CompiledStep<T>>>? refreshScalarInputs = null;
         if (hostArraysPoolable)
         {
             var fusedAway = new HashSet<int>(fusedStepIndices);
@@ -11985,8 +11988,13 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             fusedAway.UnionWith(analyticForwardSpecs.Keys);
             fusedAway.UnionWith(slicePrefixForwardSpecs.Keys);
             if (CompiledTrainingOptions.PoolForwardOutputs)
+            {
+                if (!recordsLayerStatistics && t_hostScratch is null && engine.Unwrap().GetType() == typeof(CpuEngine)
+                    && ReferenceEquals(engine, engine.Unwrap()))
+                    refreshScalarInputs = new Dictionary<int, List<CompiledStep<T>>>();
                 pooledForwardOutputs = PoolForwardOnlyOutputs(forwardSteps, parameters, explicitLoss, fusedAway,
-                    consumedByConvEpilogue, convEpilogueChains, retainedOutputs, pooledForwardTenants);
+                    consumedByConvEpilogue, convEpilogueChains, retainedOutputs, pooledForwardTenants, refreshScalarInputs);
+            }
             if (t_hostScratch is { } shared)
                 ShareForwardOutputsWithGroup(forwardSteps, parameters, explicitLoss ?? recordedLastOutput, fusedAway,
                     convEpilogueDeadInternals, retainedOutputs, pooledForwardTenants, shared.Group, shared.Owner);
@@ -12301,6 +12309,11 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                         DifferentiableOps.EndContributionReleaseDeferral<T>();
                     }
                 });
+            }
+            if (refreshScalarInputs is not null && refreshScalarInputs.TryGetValue(i, out var replayScalars))
+            {
+                int last = backwardActions.Count - 1;
+                backwardActions[last] = RefreshScalarInputs(replayScalars, backwardActions[last]);
             }
         }
         // Name publication is deferred until AFTER BackwardPruningPass
@@ -12858,7 +12871,8 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
     /// </summary>
     private static int PoolForwardOnlyOutputs(List<CompiledStep<T>> forwardSteps, Tensor<T>[] parameters,
         Tensor<T>? explicitLoss, HashSet<int> fusedAway, HashSet<int> consumedByConvEpilogue,
-        Dictionary<int, int[]> convEpilogueChains, HashSet<Tensor<T>> retainedOutputs, HashSet<Tensor<T>> pooledTenants)
+        Dictionary<int, int[]> convEpilogueChains, HashSet<Tensor<T>> retainedOutputs, HashSet<Tensor<T>> pooledTenants,
+        Dictionary<int, List<CompiledStep<T>>>? refreshScalarInputs)
     {
         const int MinPooledLength = 1 << 16;
         int n = forwardSteps.Count;
@@ -12945,12 +12959,19 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             start.Add(emit[i]);
             end.Add(outputReaders.Max(r => emit[r]));
         }
-        if (tenants.Count < 2) return 0;
+        int scalarCount = 0;
+        if (refreshScalarInputs is not null)
+        {
+            unsafeTensors.UnionWith(tenants);
+            scalarCount = PoolScalarOutputs(forwardSteps, producers, readers, unsafeTensors, storageUsers, fusedAway,
+                pooledTenants, refreshScalarInputs);
+        }
+        if (tenants.Count < 2) return scalarCount;
 
         var order = Enumerable.Range(0, tenants.Count)
             .OrderBy(t => start[t]).ThenBy(t => end[t]).ToList();
         var arrayOf = AssignPooledArrays(order, start.ToArray(), end.ToArray(), tenants, out var capacity);
-        if (capacity.Count == tenants.Count) return 0;   // nothing shares an array
+        if (capacity.Count == tenants.Count) return scalarCount;
         var arrays = new T[capacity.Count][];
         for (int b = 0; b < arrays.Length; b++) arrays[b] = NewHostScratchArray(capacity[b]);
         foreach (int t in order)
@@ -12960,7 +12981,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 output.RebindStorageFrom(view);
             pooledTenants.Add(output);
         }
-        return tenants.Count;
+        return tenants.Count + scalarCount;
     }
     /// <summary>
     /// Frees the storage of traced tensors the compiled plan never computes or reads: outputs of recorded nodes the
@@ -14013,6 +14034,18 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
                 var cOut = TryGetLiveFloatBacking(output);
                 if (cOut is null)
                     return null;
+                // A last-axis row sum still has the eager row reduction order
+                // when all leading dimensions are one. A full tensor sum uses
+                // a different tree and can discard small terms on cancellation.
+                if (input.Rank >= 2 && input is Tensor<float> floatInput && step.SavedState is { Length: > 0 } state
+                    && state[0] is int[] { Length: 1 } axes
+                    && (axes[0] == input.Rank - 1 || axes[0] == -1))
+                {
+                    var row = PinnableFloatInput(floatInput);
+                    int columns = input.Length;
+                    return _ => CpuEngine.ReduceSum2DRows(row, cOut, 1, columns);
+                }
+
                 // Pinned path: GCHandle once at compile time
                 var inH = PinAndTrack(
                     PinnableFloatInput((Tensor<float>)(object)input), handleTracker);
@@ -14877,7 +14910,7 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             };
         }
 
-        // Mean forward: pinned SumUnsafe + divide.
+        // Single-output mean, using the same reduction order as the corresponding CPU row kernel.
         // Only applies to full-tensor reductions where the output is a single
         // scalar — the fast path writes one float to cOut[0]. Partial-axis
         // reductions (e.g. ReduceMean over [2,3] for GlobalAveragePool, which
@@ -14895,12 +14928,29 @@ internal sealed partial class CompiledTrainingPlan<T> : ICompiledTrainingPlan<T>
             var inHandle = PinAndTrack(
                 PinnableFloatInput((Tensor<float>)(object)inp), handleTracker);
             int len = inp.Length;
+            // A single output can also be one row of a partial-axis reduction.
+            // Captured inference stores [axes, keepDims], compiled float training
+            // stores [outer, axisSize, inner] inside one int array.
+            static bool IsSingleAxisMean(object[]? state)
+            {
+                if (state is null || state.Length == 0 || state[0] is not int[] axes) return false;
+                return axes.Length == (state.Length == 1 ? 3 : 1);
+            }
+            bool rowMean = step.OpName == "ReduceMean" && inp.IsContiguous && IsSingleAxisMean(step.SavedState);
+            bool vector = inp.Rank == 1;
+            float reciprocal = 1f / len;
             return eng =>
             {
                 unsafe
                 {
                     float* pIn = (float*)inHandle.AddrOfPinnedObject();
-                    cOut[0] = SimdKernels.SumUnsafe(pIn, len) / len;
+                    if (rowMean)
+                    {
+                        float sum = SimdKernels.FixedTreeSum(pIn, len);
+                        cOut[0] = vector ? sum / len : sum * reciprocal;
+                    }
+                    else
+                        cOut[0] = SimdKernels.SumUnsafe(pIn, len) / len;
                 }
             };
         }

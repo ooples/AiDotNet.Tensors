@@ -3031,56 +3031,10 @@ namespace AiDotNet.Tensors.Engines.Simd
                 throw new ArgumentException("Input and output spans must have the same length.");
             }
 
-            int length = input.Length;
-
-            int i = 0;
-
-#if NET5_0_OR_GREATER
-            // tanh(x) = (exp(2x) - 1) / (exp(2x) + 1). Clamp x to ±20 first:
-            // tanh(±20) rounds to exactly ±1.0 in double, and an unclamped
-            // x ≥ ~355 drives FastExpDouble256's 2^n reconstruction into the
-            // biased-exponent-2047 (Inf) pattern, making the division
-            // Inf/Inf = NaN — see GELUUnsafe(double*) for the training
-            // failure this caused.
-            if (Avx2.IsSupported && Fma.IsSupported && length >= 16)
+            fixed (double* source = input)
+            fixed (double* destination = output)
             {
-                var two = Vector256.Create(2.0);
-                var one = Vector256.Create(1.0);
-                var clampHi = Vector256.Create(20.0);
-                var clampLo = Vector256.Create(-20.0);
-                int simdLength = length & ~15;
-                for (; i < simdLength; i += 16)
-                {
-                    for (int k = 0; k < 16; k += 4)
-                    {
-                        var x = Avx.Min(clampHi, Avx.Max(clampLo, ReadVector256Double(input, i + k)));
-                        var e2x = FastExpDouble256(Avx.Multiply(two, x));
-                        WriteVector256Double(output, i + k,
-                            Avx.Divide(Avx.Subtract(e2x, one), Avx.Add(e2x, one)));
-                    }
-                }
-            }
-
-            if (Avx2.IsSupported && Fma.IsSupported && length - i >= 4)
-            {
-                var two = Vector256.Create(2.0);
-                var one = Vector256.Create(1.0);
-                var clampHi = Vector256.Create(20.0);
-                var clampLo = Vector256.Create(-20.0);
-                int simdLength = i + ((length - i) & ~3);
-                for (; i < simdLength; i += 4)
-                {
-                    var x = Avx.Min(clampHi, Avx.Max(clampLo, ReadVector256Double(input, i)));
-                    var e2x = FastExpDouble256(Avx.Multiply(two, x));
-                    WriteVector256Double(output, i,
-                        Avx.Divide(Avx.Subtract(e2x, one), Avx.Add(e2x, one)));
-                }
-            }
-#endif
-
-            for (; i < length; i++)
-            {
-                output[i] = Math.Tanh(input[i]);
+                TanhUnsafe(source, destination, input.Length);
             }
         }
 
@@ -3215,7 +3169,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// over x in [-700, 700]), so results are not correctly rounded.
         /// </summary>
         [MethodImpl(HotInline)]
-        private static Vector256<double> FastExpDouble256(Vector256<double> x)
+        private static Vector256<double> FastExpDouble256(Vector256<double> x, bool minusOne = false)
         {
             // Clamp to avoid inf/nan in polynomial — no per-vector edge-case handling
             // (edge cases are handled at the span level for Math.Exp compatibility)
@@ -3250,6 +3204,34 @@ namespace AiDotNet.Tensors.Engines.Simd
             var c12 = Vector256.Create(2.08767569878680989792e-9);
             var c13 = Vector256.Create(1.60590438368216145994e-10);
 
+            // Reconstruct 2^n using the exponent field of an IEEE 754 double.
+            var nLong = Avx2.ConvertToVector256Int64(Avx.ConvertToVector128Int32(n));
+            var pow2n = Avx2.Add(nLong, Vector256.Create(1023L));
+            pow2n = Avx2.ShiftLeftLogical(pow2n, 52);
+            var scale = pow2n.AsDouble();
+
+            if (minusOne)
+            {
+                // Compute exp(r)-1 as r+r²P(r) before rounding exp(r) to one.
+                // Estrin's scheme evaluates independent terms concurrently,
+                // keeping the tanh loop small without a long chain of FMAs.
+                var r2 = Avx.Multiply(r, r);
+                var p2To3 = Fma.MultiplyAdd(c3, r, c2);
+                var p4To5 = Fma.MultiplyAdd(c5, r, c4);
+                var p6To7 = Fma.MultiplyAdd(c7, r, c6);
+                var p8To9 = Fma.MultiplyAdd(c9, r, c8);
+                var p1To0To11 = Fma.MultiplyAdd(c11, r, c10);
+                var p1To2To13 = Fma.MultiplyAdd(c13, r, c12);
+                var r4 = Avx.Multiply(r2, r2);
+                var p2To5 = Fma.MultiplyAdd(p4To5, r2, p2To3);
+                var p6To9 = Fma.MultiplyAdd(p8To9, r2, p6To7);
+                var p1To0To13 = Fma.MultiplyAdd(p1To2To13, r2, p1To0To11);
+                var p6To13 = Fma.MultiplyAdd(p1To0To13, r4, p6To9);
+                var p2To13 = Fma.MultiplyAdd(p6To13, r4, p2To5);
+                var residual = Fma.MultiplyAdd(p2To13, r2, r);
+                return Fma.MultiplyAdd(residual, scale, Avx.Subtract(scale, c0));
+            }
+
             var poly = Fma.MultiplyAdd(c13, r, c12);
             poly = Fma.MultiplyAdd(poly, r, c11);
             poly = Fma.MultiplyAdd(poly, r, c10);
@@ -3263,13 +3245,6 @@ namespace AiDotNet.Tensors.Engines.Simd
             poly = Fma.MultiplyAdd(poly, r, c2);
             poly = Fma.MultiplyAdd(poly, r, c1);
             poly = Fma.MultiplyAdd(poly, r, c0);
-
-            // Reconstruct: 2^n * exp(r) using IEEE 754 double exponent manipulation
-            // Double bias = 1023, exponent at bits 52-62
-            var nLong = Avx2.ConvertToVector256Int64(Avx.ConvertToVector128Int32(n));
-            var pow2n = Avx2.Add(nLong, Vector256.Create(1023L));
-            pow2n = Avx2.ShiftLeftLogical(pow2n, 52);
-            var scale = pow2n.AsDouble();
 
             return Avx.Multiply(poly, scale);
         }
@@ -5727,54 +5702,39 @@ namespace AiDotNet.Tensors.Engines.Simd
                 output[i] = Math.Log(input[i]);
         }
 
-        /// <summary>Pointer-based Tanh for double — tanh(x) = 2*sigmoid(2x) - 1.</summary>
+#if NET5_0_OR_GREATER
         [MethodImpl(HotInline)]
-        public static unsafe void TanhUnsafe(double* input, double* output, int length)
+        private static Vector256<double> TanhDouble256(Vector256<double> x)
+        {
+            // Work on |x| to preserve odd symmetry. Clamp before doubling
+            // because tanh(20) already rounds to one. Keep NaN as the second
+            // operand of MINPD so it propagates through the exponential.
+            var signBit = Vector256.Create(-0.0);
+            var magnitude = Avx.Min(Vector256.Create(20.0), Avx.AndNot(signBit, x));
+            var m = FastExpDouble256(Avx.Add(magnitude, magnitude), minusOne: true);
+            var two = Vector256.Create(2.0);
+            // m/(2+m) retains tiny inputs. In the tails calculate the small
+            // distance from one directly to avoid losing a bit in both
+            // numerator and denominator, which biases 1-tanh(x)^2.
+            var tail = Avx.Compare(m, two, FloatComparisonMode.OrderedGreaterThanNonSignaling);
+            var numerator = Avx.BlendVariable(m, Vector256.Create(-2.0), tail);
+            var offset = Avx.And(tail, Vector256.Create(1.0));
+            var value = Avx.Add(offset, Avx.Divide(numerator, Avx.Add(m, two)));
+            return Avx.Or(Avx.And(x, signBit), value);
+        }
+#endif
+
+        /// <summary>Pointer-based double tanh for eager and compiled CPU execution.</summary>
+        [MethodImpl(HotInline)]
+        public static unsafe void TanhUnsafe([ReadOnlyOperand] double* input, double* output, int length)
         {
             int i = 0;
 #if NET5_0_OR_GREATER
-            // Clamp inputs to ±20 before the exp decomposition: tanh(±20)
-            // rounds to exactly ±1.0 in double, while an unclamped |x| ≥ ~355
-            // drives FastExpDouble256's 2^n reconstruction into the
-            // biased-exponent-2047 (Inf) pattern and (e−1)/(e+1) = Inf/Inf =
-            // NaN. See GELUUnsafe(double*) for the training failure this caused.
-            if (Avx2.IsSupported && Fma.IsSupported && length >= 16)
+            if (Avx2.IsSupported && Fma.IsSupported)
             {
-                var one = Vector256.Create(1.0);
-                var two = Vector256.Create(2.0);
-                var clampHi = Vector256.Create(20.0);
-                var clampLo = Vector256.Create(-20.0);
-                int simdLen = length & ~15;
-                for (; i < simdLen; i += 16)
-                {
-                    var x0 = Avx.Min(clampHi, Avx.Max(clampLo, Avx.LoadVector256(input + i)));
-                    var x1 = Avx.Min(clampHi, Avx.Max(clampLo, Avx.LoadVector256(input + i + 4)));
-                    var x2 = Avx.Min(clampHi, Avx.Max(clampLo, Avx.LoadVector256(input + i + 8)));
-                    var x3 = Avx.Min(clampHi, Avx.Max(clampLo, Avx.LoadVector256(input + i + 12)));
-                    // tanh = (exp(2x)-1)/(exp(2x)+1)
-                    var e0 = FastExpDouble256(Avx.Multiply(two, x0));
-                    var e1 = FastExpDouble256(Avx.Multiply(two, x1));
-                    var e2 = FastExpDouble256(Avx.Multiply(two, x2));
-                    var e3 = FastExpDouble256(Avx.Multiply(two, x3));
-                    Avx.Store(output + i, Avx.Divide(Avx.Subtract(e0, one), Avx.Add(e0, one)));
-                    Avx.Store(output + i + 4, Avx.Divide(Avx.Subtract(e1, one), Avx.Add(e1, one)));
-                    Avx.Store(output + i + 8, Avx.Divide(Avx.Subtract(e2, one), Avx.Add(e2, one)));
-                    Avx.Store(output + i + 12, Avx.Divide(Avx.Subtract(e3, one), Avx.Add(e3, one)));
-                }
-            }
-            if (Avx2.IsSupported && Fma.IsSupported && length - i >= 4)
-            {
-                var one = Vector256.Create(1.0);
-                var two = Vector256.Create(2.0);
-                var clampHi = Vector256.Create(20.0);
-                var clampLo = Vector256.Create(-20.0);
-                int simdLen = i + ((length - i) & ~3);
-                for (; i < simdLen; i += 4)
-                {
-                    var x0 = Avx.Min(clampHi, Avx.Max(clampLo, Avx.LoadVector256(input + i)));
-                    var e0 = FastExpDouble256(Avx.Multiply(two, x0));
-                    Avx.Store(output + i, Avx.Divide(Avx.Subtract(e0, one), Avx.Add(e0, one)));
-                }
+                int vectorLength = length & ~3;
+                for (; i < vectorLength; i += 4)
+                    Avx.Store(output + i, TanhDouble256(Avx.LoadVector256(input + i)));
             }
 #endif
             for (; i < length; i++)

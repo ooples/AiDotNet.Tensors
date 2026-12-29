@@ -13,6 +13,22 @@ namespace AiDotNet.Tensors.Tests.Engines;
 /// </summary>
 public class InnerAxisSoftmaxTests
 {
+    [Theory]
+    [InlineData(4, 16, 16, -1)] // MedicalSAM2 window attention
+    [InlineData(3, 5, 17, 2)]   // SIMD tail and explicit axis
+    [InlineData(1, 2, 3, -1)]   // short row
+    public void Double_SoftmaxIntoMatchesEagerExactly(int batches, int rows, int width, int axis)
+    {
+        var engine = new CpuEngine();
+        var shape = new[] { batches, rows, width };
+        using var input = new Tensor<double>(shape);
+        for (int i = 0; i < input.Length; i++) input[i] = Math.Sin(0.29 * i) * 0.25;
+        using var expected = engine.Softmax(input, axis);
+        using var actual = new Tensor<double>(shape);
+        engine.SoftmaxInto(actual, input, axis);
+        Assert.Equal(expected.ToArray(), actual.ToArray());
+    }
+
     public static IEnumerable<object[]> Shapes()
     {
         // (shape, axis): axis 0 of a [4096-like, 256] block in small; a middle axis with an outer size; an inner size that

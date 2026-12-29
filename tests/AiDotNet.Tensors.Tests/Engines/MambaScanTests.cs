@@ -1,6 +1,7 @@
 using System;
 using AiDotNet.Tensors.Engines;
 using AiDotNet.Tensors.Engines.Autodiff;
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
 
@@ -189,6 +190,45 @@ public class MambaScanTests
                 double tol = 1e-5 + 1e-4 * Math.Abs(analytic);
                 Assert.True(Math.Abs(numeric - analytic) < tol,
                     $"grad mismatch at element {i}: analytic={analytic}, finite-diff={numeric}");
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(16)] // Mambular 8-wide embeddings
+    [InlineData(17)] // final partial group
+    [InlineData(79)] // multiple waves on typical machines
+    public void Backward_RepeatsAllGradientsExactly(int channels)
+    {
+        var (x, delta, aLog, b, c, d) = MakeInputs(2, 5, channels, 4, 401);
+        Verify(x, delta, aLog, b, c, d);
+        Verify(ToSingle(x), ToSingle(delta), ToSingle(aLog), ToSingle(b), ToSingle(c), ToSingle(d));
+
+        static Tensor<float> ToSingle(Tensor<double> source) =>
+            new Tensor<float>(Array.ConvertAll(source.ToArray(), value => (float)value), source.Shape.ToArray());
+
+        static void Verify<T>(params Tensor<T>[] inputs)
+        {
+            var engine = new CpuEngine();
+            T[][] Gradients()
+            {
+                using var tape = new GradientTape<T>();
+                var output = engine.MambaSelectiveScanForward(inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5]);
+                var grads = tape.ComputeGradients(output, inputs);
+                return Array.ConvertAll(inputs, input => grads[input].ToArray());
+            }
+            var expected = Gradients();
+            // Force a single slot to reuse the partial buffers across all waves and batch rows.
+            using (CpuParallelSettings.EnterParallelRegion())
+            {
+                Assert.True(CpuParallelSettings.IsInParallelRegion);
+                var nested = Gradients();
+                for (int i = 0; i < inputs.Length; i++) Assert.Equal(expected[i], nested[i]);
+            }
+            for (int repeat = 0; repeat < 8; repeat++)
+            {
+                var actual = Gradients();
+                for (int i = 0; i < inputs.Length; i++) Assert.Equal(expected[i], actual[i]);
             }
         }
     }

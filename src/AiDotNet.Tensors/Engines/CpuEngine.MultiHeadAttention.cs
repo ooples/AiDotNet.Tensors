@@ -819,7 +819,11 @@ public partial class CpuEngine
         int vSoff = seq * dHead;
         int ktoff = 2 * seq * dHead;
         int scoff = 3 * seq * dHead;
-        int scratchLen = 3 * seq * dHead + seq * seq;
+        // Query rows are independent. Bound the score workspace per worker and keep the
+        // complete key axis so the softmax and both dot products retain their reduction order.
+        const int MaxScoreRowsPerWorker = 128;
+        int tileRows = Math.Min(seq, MaxScoreRowsPerWorker);
+        int scratchLen = checked(scoff + tileRows * seq);
         var pool = ArrayPool<double>.Shared;
 
         // Mask broadcasting (IEngine contract: broadcastable to [batch, heads, seq_q, seq_k]). A
@@ -859,51 +863,57 @@ public partial class CpuEngine
                         }
                     }
 
-                    // scores[seq×seq] = Q[seq×dHead] · Kᵀ[dHead×seq]. MultiplyBlocked accumulates → clear.
-                    var scoresMem = new Memory<double>(scratch, scoff, seq * seq);
-                    scoresMem.Span.Clear();
-                    MatrixMultiplyHelper.MultiplyBlocked(ops,
-                        new ReadOnlyMemory<double>(scratch, qSoff, seq * dHead),
-                        new ReadOnlyMemory<double>(scratch, ktoff, dHead * seq),
-                        scoresMem,
-                        seq, dHead, seq, dHead, seq, seq, allowParallel: false);
-
-                    // In-place scale + numerically-stable softmax, row by row.
-                    for (int i = 0; i < seq; i++)
+                    for (int start = 0; start < seq; start += tileRows)
                     {
-                        int rowOff = scoff + i * seq;
-                        double maxVal = double.NegativeInfinity;
-                        for (int j = 0; j < seq; j++)
-                        {
-                            double v = scratch[rowOff + j] * scaleValue;
-                            if (mask != null && !mask[mb, mh, BroadcastMaskIndex(i, mSq), BroadcastMaskIndex(j, mSk)]) v = double.NegativeInfinity;
-                            if (v > maxVal) maxVal = v;
-                            scratch[rowOff + j] = v;
-                        }
-                        if (double.IsNegativeInfinity(maxVal))
-                        {
-                            for (int j = 0; j < seq; j++) scratch[rowOff + j] = 0d;
-                            continue;
-                        }
-                        double sumExp = 0d;
-                        for (int j = 0; j < seq; j++)
-                        {
-                            double e = Math.Exp(scratch[rowOff + j] - maxVal);
-                            scratch[rowOff + j] = e;
-                            sumExp += e;
-                        }
-                        double inv = sumExp != 0d ? 1d / sumExp : 0d;
-                        for (int j = 0; j < seq; j++) scratch[rowOff + j] *= inv;
-                    }
+                        int rows = Math.Min(tileRows, seq - start);
+                        // scores[rows×seq] = Q[rows×dHead] · Kᵀ[dHead×seq]. MultiplyBlocked accumulates → clear.
+                        var scoresMem = new Memory<double>(scratch, scoff, rows * seq);
+                        scoresMem.Span.Clear();
+                        MatrixMultiplyHelper.MultiplyBlocked(ops,
+                            new ReadOnlyMemory<double>(scratch, qSoff + start * dHead, rows * dHead),
+                            new ReadOnlyMemory<double>(scratch, ktoff, dHead * seq),
+                            scoresMem,
+                            rows, dHead, seq, dHead, seq, seq, allowParallel: false);
 
-                    // out[seq×dHead] = P[seq×seq] · V[seq×dHead], reusing the Q region as output.
-                    var outMem = new Memory<double>(scratch, qSoff, seq * dHead);
-                    outMem.Span.Clear();
-                    MatrixMultiplyHelper.MultiplyBlocked(ops,
-                        new ReadOnlyMemory<double>(scratch, scoff, seq * seq),
-                        new ReadOnlyMemory<double>(scratch, vSoff, seq * dHead),
-                        outMem,
-                        seq, seq, dHead, seq, dHead, dHead, allowParallel: false);
+                        // In-place scale + numerically-stable softmax, row by row.
+                        for (int i = 0; i < rows; i++)
+                        {
+                            int rowOff = scoff + i * seq;
+                            double maxVal = double.NegativeInfinity;
+                            for (int j = 0; j < seq; j++)
+                            {
+                                double v = scratch[rowOff + j] * scaleValue;
+                                if (mask != null && !mask[mb, mh, BroadcastMaskIndex(start + i, mSq), BroadcastMaskIndex(j, mSk)]) v = double.NegativeInfinity;
+                                if (v > maxVal) maxVal = v;
+                                scratch[rowOff + j] = v;
+                            }
+                            if (double.IsNegativeInfinity(maxVal))
+                            {
+                                for (int j = 0; j < seq; j++) scratch[rowOff + j] = 0d;
+                                continue;
+                            }
+                            double sumExp = 0d;
+                            for (int j = 0; j < seq; j++)
+                            {
+                                double e = Math.Exp(scratch[rowOff + j] - maxVal);
+                                scratch[rowOff + j] = e;
+                                sumExp += e;
+                            }
+                            // All-masked rows have already continued. A finite row
+                            // includes exp(maxVal - maxVal), so its sum is at least one.
+                            double inv = 1d / sumExp;
+                            for (int j = 0; j < seq; j++) scratch[rowOff + j] *= inv;
+                        }
+
+                        // out[rows×dHead] = P[rows×seq] · V[seq×dHead], reusing the Q region as output.
+                        var outMem = new Memory<double>(scratch, qSoff + start * dHead, rows * dHead);
+                        outMem.Span.Clear();
+                        MatrixMultiplyHelper.MultiplyBlocked(ops,
+                            new ReadOnlyMemory<double>(scratch, scoff, rows * seq),
+                            new ReadOnlyMemory<double>(scratch, vSoff, seq * dHead),
+                            outMem,
+                            rows, seq, dHead, seq, dHead, dHead, allowParallel: false);
+                    }
 
                     // Scatter into concat[B, seq, H, dHead] = [B*seq, dModel].
                     for (int s = 0; s < seq; s++)

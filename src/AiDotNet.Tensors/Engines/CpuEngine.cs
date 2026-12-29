@@ -5618,12 +5618,8 @@ public partial class CpuEngine : ITensorLevelEngine
             return;
         }
 
-        // Double fast path for last-axis softmax (innerSize == 1). Used by
-        // every attention layer's QKᵀ softmax and every classifier head
-        // when running fp64. Inline 3-pass max / exp-sum / normalize per
-        // row avoids the generic Softmax() fallback's per-element numOps
-        // virtual dispatch + intermediate allocation + CopyTo. Parallel
-        // across rows for cache locality and core saturation.
+        // Graph replay must use the same exponential and reduction order as eager Softmax.
+        // A scalar Math.Exp loop here changes FP64 attention outputs even with identical logits.
         if (typeof(T) == typeof(double) && innerSize == 1)
         {
             using var inputDataKeep12 = new KeepAliveScope(input);
@@ -5637,22 +5633,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 int axisSz = axisSize;
                 int outerSz = outerSize;
                 Action<int> rowKernel = [MethodImpl(Hot)] (row) =>
-                {
-                    double* rIn = pIn + row * axisSz;
-                    double* rOut = pOut + row * axisSz;
-                    double max = rIn[0];
-                    for (int i = 1; i < axisSz; i++)
-                        if (rIn[i] > max) max = rIn[i];
-                    double sum = 0;
-                    for (int i = 0; i < axisSz; i++)
-                    {
-                        double e = Math.Exp(rIn[i] - max);
-                        rOut[i] = e;
-                        sum += e;
-                    }
-                    double inv = 1.0 / sum;
-                    for (int i = 0; i < axisSz; i++) rOut[i] *= inv;
-                };
+                    SimdKernels.SoftmaxRowDoubleUnsafe(pIn + row * axisSz, pOut + row * axisSz, axisSz);
                 // Route through CpuParallelSettings so the loop respects the
                 // configured MaxDegreeOfParallelism and falls back to serial
                 // for small inputs (skipping ThreadPool dispatch overhead).
@@ -7369,8 +7350,8 @@ public partial class CpuEngine : ITensorLevelEngine
     {
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
         if (GraphMode.IsActive)
-            return CaptureComparisonKernel(
-                tensor, engine => engine.TensorEquals(tensor, value));
+            return CaptureScalarComparison(
+                tensor, value, engine => engine.TensorEquals(tensor, value));
         var tensorOrig = tensor;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!tensor.IsContiguous) tensor = tensor.Contiguous();
 
@@ -7423,8 +7404,8 @@ public partial class CpuEngine : ITensorLevelEngine
     {
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
         if (GraphMode.IsActive)
-            return CaptureComparisonKernel(
-                tensor, engine => engine.TensorNotEquals(tensor, value));
+            return CaptureScalarComparison(
+                tensor, value, engine => engine.TensorNotEquals(tensor, value));
         var tensorOrig = tensor;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!tensor.IsContiguous) tensor = tensor.Contiguous();
 
@@ -7509,8 +7490,8 @@ public partial class CpuEngine : ITensorLevelEngine
     {
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
         if (GraphMode.IsActive)
-            return CaptureComparisonKernel(
-                tensor, engine => engine.TensorGreaterThan(tensor, value));
+            return CaptureScalarComparison(
+                tensor, value, engine => engine.TensorGreaterThan(tensor, value));
         var tensorOrig = tensor;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!tensor.IsContiguous) tensor = tensor.Contiguous();
 
@@ -7565,8 +7546,8 @@ public partial class CpuEngine : ITensorLevelEngine
     {
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
         if (GraphMode.IsActive)
-            return CaptureComparisonKernel(
-                tensor, engine => engine.TensorLessThan(tensor, value));
+            return CaptureScalarComparison(
+                tensor, value, engine => engine.TensorLessThan(tensor, value));
         var tensorOrig = tensor;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!tensor.IsContiguous) tensor = tensor.Contiguous();
 
@@ -15444,6 +15425,10 @@ public partial class CpuEngine : ITensorLevelEngine
     // wins. Calibrated from the GFLOP/s-vs-M crossover; env-overridable.
     private static int _cachedBMaxM => CpuEngineOptions.CachedBMaxM;
 
+    // Fused sparse projections also need the dense matmul cutover to select
+    // the same accumulator on platforms without hardware FMA.
+    internal const int BlasManagedParallelMinM = 64;
+
     // Opt-in head-to-head (AIDOTNET_ONEDNN_GEMM=1): route float 2D matmul through
     // oneDNN's JIT'd dnnl_sgemm (shape-specialized brgemm microkernel, the MKL-
     // class reference) instead of the managed SimdGemm kernel. Lets us measure
@@ -15588,7 +15573,6 @@ public partial class CpuEngine : ITensorLevelEngine
             // C element is one thread's full-K reduction, no cross-thread accumulation).
             // Below the floor the parallel-dispatch overhead dominates the tiny per-row work, so the
             // legacy single-pass kernel stays faster — keep it for m < BlasManagedParallelMinM.
-            const int BlasManagedParallelMinM = 64;
 #if NET5_0_OR_GREATER
             // Column-panel direct GEMM where it wins (SimdGemm.PrefersParallelN; here m rows, n the inner
             // dimension, p the output columns): [256x256]·[256x256] 157 µs via the packed path below
@@ -21802,54 +21786,55 @@ public partial class CpuEngine : ITensorLevelEngine
         using var outputDataLease = result.LeaseArray();
         var outputData = outputDataLease.Array;
 
-        CpuParallelSettings.ParallelForOrSerial(0, batch * outChannels, result.Length, idx =>
+        // A displacement and modulation depend on the input channel, kernel position and
+        // output pixel, never the output channel. Sample once and update every output channel
+        // in this group. Each worker owns disjoint rows and visits (ic, kh, kw) in the original
+        // order for each sum. This works also when the deform and convolution groups differ.
+        CpuParallelSettings.ParallelForOrSerial(0, batch * groups * outputHeight,
+            (long)result.Length * inCpg * numKernelPositions, idx =>
         {
-            int b = idx / outChannels;
-            int oc = idx % outChannels;
-            int g = oc / outCpg;                                   // output group
-            int icBase = g * inCpg;                                // first input channel of this group
-
-            for (int oh = 0; oh < outputHeight; oh++)
+            int b = idx / outputHeight / groups, g = idx / outputHeight % groups, oh = idx % outputHeight;
+            int icBase = g * inCpg, ocBase = g * outCpg;
+            int plane = outputHeight * outputWidth;
+            int kernelStride = inCpg * numKernelPositions;
+            var sums = System.Buffers.ArrayPool<T>.Shared.Rent(outCpg);
+            try
             {
                 for (int ow = 0; ow < outputWidth; ow++)
                 {
-                    T sum = numOps.Zero;
+                    int pixel = oh * outputWidth + ow;
+                    for (int ocl = 0; ocl < outCpg; ocl++) sums[ocl] = numOps.Zero;
                     for (int ic = 0; ic < inCpg; ic++)
                     {
                         int icGlobal = icBase + ic;
-                        // Deformable group is keyed on the INPUT channel (same as the GPU kernel): each
-                        // deform group owns inChannels/deformGroups contiguous input channels. Reduces to
-                        // the old per-output-group dg whenever deformGroups | groups.
-                        int dg = deformGroups == 1 ? 0 : icGlobal / inChannelsPerDeformGroup;
+                        int dg = icGlobal / inChannelsPerDeformGroup;
                         int offBlock = dg * 2 * numKernelPositions;
                         int maskBlock = dg * numKernelPositions;
                         for (int kh = 0; kh < kernelHeight; kh++)
+                        for (int kw = 0; kw < kernelWidth; kw++)
                         {
-                            for (int kw = 0; kw < kernelWidth; kw++)
-                            {
-                                int kp = kh * kernelWidth + kw;
-                                int offYIdx = ((b * offChans + offBlock + kp) * outputHeight + oh) * outputWidth + ow;
-                                int offXIdx = ((b * offChans + offBlock + numKernelPositions + kp) * outputHeight + oh) * outputWidth + ow;
-                                double offsetY = numOps.ToDouble(offsetData[offYIdx]);
-                                double offsetX = numOps.ToDouble(offsetData[offXIdx]);
-                                double sampledH = (double)oh * strideH - padH + (double)kh * dilationH + offsetY;
-                                double sampledW = (double)ow * strideW - padW + (double)kw * dilationW + offsetX;
-                                T sampledValue = BilinearSample(inputData, b, icGlobal, inChannels, height, width, sampledH, sampledW, numOps);
-                                if (maskData != null)
-                                {
-                                    int maskIdx = ((b * maskChans + maskBlock + kp) * outputHeight + oh) * outputWidth + ow;
-                                    sampledValue = numOps.Multiply(sampledValue, maskData[maskIdx]);
-                                }
-                                int kernelIdx = ((oc * inCpg + ic) * kernelHeight + kh) * kernelWidth + kw;
-                                sum = numOps.Add(sum, numOps.Multiply(sampledValue, kernelData[kernelIdx]));
-                            }
+                            int kp = kh * kernelWidth + kw;
+                            int offYIdx = (b * offChans + offBlock + kp) * plane + pixel;
+                            int offXIdx = offYIdx + numKernelPositions * plane;
+                            double sampledH = (double)oh * strideH - padH + (double)kh * dilationH + numOps.ToDouble(offsetData[offYIdx]);
+                            double sampledW = (double)ow * strideW - padW + (double)kw * dilationW + numOps.ToDouble(offsetData[offXIdx]);
+                            T sample = BilinearSample(inputData, b, icGlobal, inChannels, height, width, sampledH, sampledW, numOps);
+                            if (maskData != null)
+                                sample = numOps.Multiply(sample, maskData[(b * maskChans + maskBlock + kp) * plane + pixel]);
+                            int kernelIdx = ocBase * kernelStride + ic * numKernelPositions + kp;
+                            for (int ocl = 0; ocl < outCpg; ocl++, kernelIdx += kernelStride)
+                                sums[ocl] = numOps.Add(sums[ocl], numOps.Multiply(sample, kernelData[kernelIdx]));
                         }
                     }
-                    int outputIdx = ((b * outChannels + oc) * outputHeight + oh) * outputWidth + ow;
-                    outputData[outputIdx] = sum;
+                    int first = (b * outChannels + ocBase) * plane + pixel;
+                    for (int ocl = 0; ocl < outCpg; ocl++) outputData[first + ocl * plane] = sums[ocl];
                 }
             }
-        });
+            finally
+            {
+                System.Buffers.ArrayPool<T>.Shared.Return(sums, clearArray: true);
+            }
+        }, deterministicSafe: true);
 
         // Tape + lazy-graph registration — only DCN v1 (mask null) for now, mirroring DeformableConv2D.
         // The grouped backward (input/kernel/offset) is wired; the modulation-mask (DCN v2) grad isn't,
@@ -22065,7 +22050,7 @@ public partial class CpuEngine : ITensorLevelEngine
                     }
                 }
             }
-        });
+        }, deterministicSafe: true);
         return gradInput;
     }
 
@@ -22097,48 +22082,43 @@ public partial class CpuEngine : ITensorLevelEngine
         var offsetData = ReadOnlyKernelArray.Of(offsetDataLease.Memory);
         var maskData = mask?.GetDataArray();
 
-        // Parallelize over output channels: each oc owns disjoint kernel rows -> no locks needed.
-        CpuParallelSettings.ParallelForOrSerial(0, outChannels,
-            (long)batch * outChannels * outputHeight * outputWidth, oc =>
+        // A worker owns one input channel's kernel gradients for its whole output group.
+        // Reuse the sampled pixel without changing the (batch, row, column) reduction order.
+        CpuParallelSettings.ParallelForOrSerial(0, inChannels,
+            (long)batch * outChannels * outputHeight * outputWidth * inCpg * numKernelPositions, icGlobal =>
         {
-            int g = oc / outCpg;
-            int icBase = g * inCpg;
-
-            for (int b = 0; b < batch; b++)
-            for (int oh = 0; oh < outputHeight; oh++)
-            for (int ow = 0; ow < outputWidth; ow++)
+            int g = icGlobal / inCpg, icl = icGlobal % inCpg;
+            int ocBase = g * outCpg, kernelStride = inCpg * numKernelPositions;
+            int dg = icGlobal / (inChannels / deformGroups);
+            int offBlock = dg * 2 * numKernelPositions, maskBlock = dg * numKernelPositions;
+            int plane = outputHeight * outputWidth;
+            for (int kh = 0; kh < kernelHeight; kh++)
+            for (int kw = 0; kw < kernelWidth; kw++)
             {
-                int gradOutIdx = ((b * outChannels + oc) * outputHeight + oh) * outputWidth + ow;
-                T gradOutVal = gradOutputData[gradOutIdx];
-                for (int icl = 0; icl < inCpg; icl++)
+                int kp = kh * kernelWidth + kw;
+                int first = ocBase * kernelStride + icl * numKernelPositions + kp;
+                for (int b = 0; b < batch; b++)
+                for (int oh = 0; oh < outputHeight; oh++)
+                for (int ow = 0; ow < outputWidth; ow++)
                 {
-                    int icGlobal = icBase + icl;
-                    // Deform group keyed on the input channel (matches the forward + GPU).
-                    int dg = deformGroups == 1 ? 0 : icGlobal / (inChannels / deformGroups);
-                    int offBlock = dg * 2 * numKernelPositions;
-                    int maskBlock = dg * numKernelPositions;
-                    for (int kh = 0; kh < kernelHeight; kh++)
-                    for (int kw = 0; kw < kernelWidth; kw++)
+                    int pixel = oh * outputWidth + ow;
+                    int offYIdx = (b * offChans + offBlock + kp) * plane + pixel;
+                    int offXIdx = offYIdx + numKernelPositions * plane;
+                    double sampledH = (double)oh * strideH - padH + (double)kh * dilationH + numOps.ToDouble(offsetData[offYIdx]);
+                    double sampledW = (double)ow * strideW - padW + (double)kw * dilationW + numOps.ToDouble(offsetData[offXIdx]);
+                    T sample = BilinearSample(inputData, b, icGlobal, inChannels, height, width, sampledH, sampledW, numOps);
+                    if (maskData != null)
+                        sample = numOps.Multiply(sample, maskData[(b * maskChans + maskBlock + kp) * plane + pixel]);
+                    int gradRow = (b * outChannels + ocBase) * plane + pixel;
+                    for (int ocl = 0; ocl < outCpg; ocl++)
                     {
-                        int kp = kh * kernelWidth + kw;
-                        int kernelIdx = ((oc * inCpg + icl) * kernelHeight + kh) * kernelWidth + kw;
-                        int offYIdx = ((b * offChans + offBlock + kp) * outputHeight + oh) * outputWidth + ow;
-                        int offXIdx = ((b * offChans + offBlock + numKernelPositions + kp) * outputHeight + oh) * outputWidth + ow;
-                        double offsetY = numOps.ToDouble(offsetData[offYIdx]);
-                        double offsetX = numOps.ToDouble(offsetData[offXIdx]);
-                        double sampledH = (double)oh * strideH - padH + (double)kh * dilationH + offsetY;
-                        double sampledW = (double)ow * strideW - padW + (double)kw * dilationW + offsetX;
-                        T sampledValue = BilinearSample(inputData, b, icGlobal, inChannels, height, width, sampledH, sampledW, numOps);
-                        if (maskData != null)
-                        {
-                            int maskIdx = ((b * maskChans + maskBlock + kp) * outputHeight + oh) * outputWidth + ow;
-                            sampledValue = numOps.Multiply(sampledValue, maskData[maskIdx]);
-                        }
-                        gradKernelData[kernelIdx] = numOps.Add(gradKernelData[kernelIdx], numOps.Multiply(gradOutVal, sampledValue));
+                        int k = first + ocl * kernelStride;
+                        gradKernelData[k] = numOps.Add(gradKernelData[k],
+                            numOps.Multiply(gradOutputData[gradRow + ocl * plane], sample));
                     }
                 }
             }
-        });
+        }, deterministicSafe: true);
         return gradKernel;
     }
 
@@ -22185,16 +22165,15 @@ public partial class CpuEngine : ITensorLevelEngine
         var offsetData = ReadOnlyKernelArray.Of(offsetDataLease.Memory);
         var maskData = mask?.GetDataArray();
 
-        // Parallelize over (batch, deformGroup): each owns a disjoint offset block -> no locks.
-        CpuParallelSettings.ParallelForOrSerial(0, batch * deformGroups,
-            (long)batch * outChannels * outputHeight * outputWidth, idx =>
+        // Each (batch, deform group, row) owns all offset gradients on that row.
+        CpuParallelSettings.ParallelForOrSerial(0, batch * deformGroups * outputHeight,
+            (long)batch * outChannels * outputHeight * outputWidth * inCpg * numKernelPositions, idx =>
         {
-            int b = idx / deformGroups;
-            int dg = idx % deformGroups;
+            int b = idx / outputHeight / deformGroups, dg = idx / outputHeight % deformGroups;
+            int oh = idx % outputHeight;
             int offBlock = dg * 2 * numKernelPositions, maskBlock = dg * numKernelPositions;
             int icDgStart = dg * inChannelsPerDeformGroup, icDgEnd = icDgStart + inChannelsPerDeformGroup;
 
-            for (int oh = 0; oh < outputHeight; oh++)
             for (int ow = 0; ow < outputWidth; ow++)
             for (int kh = 0; kh < kernelHeight; kh++)
             for (int kw = 0; kw < kernelWidth; kw++)
@@ -22235,7 +22214,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 gradOffsetData[offYIdx] = gradOffsetY;
                 gradOffsetData[offXIdx] = gradOffsetX;
             }
-        });
+        }, deterministicSafe: true);
         return gradOffset;
     }
 
@@ -22280,16 +22259,15 @@ public partial class CpuEngine : ITensorLevelEngine
         using var offsetDataLease = offset.LeaseReadMemory();
         var offsetData = ReadOnlyKernelArray.Of(offsetDataLease.Memory);
 
-        // Parallelize over (batch, deformGroup): each owns a disjoint mask block -> no locks.
-        CpuParallelSettings.ParallelForOrSerial(0, batch * deformGroups,
-            (long)batch * outChannels * outputHeight * outputWidth, idx =>
+        // Each (batch, deform group, row) owns all mask gradients on that row.
+        CpuParallelSettings.ParallelForOrSerial(0, batch * deformGroups * outputHeight,
+            (long)batch * outChannels * outputHeight * outputWidth * inCpg * numKernelPositions, idx =>
         {
-            int b = idx / deformGroups;
-            int dg = idx % deformGroups;
+            int b = idx / outputHeight / deformGroups, dg = idx / outputHeight % deformGroups;
+            int oh = idx % outputHeight;
             int offBlock = dg * 2 * numKernelPositions, maskBlock = dg * numKernelPositions;
             int icDgStart = dg * inChannelsPerDeformGroup, icDgEnd = icDgStart + inChannelsPerDeformGroup;
 
-            for (int oh = 0; oh < outputHeight; oh++)
             for (int ow = 0; ow < outputWidth; ow++)
             for (int kh = 0; kh < kernelHeight; kh++)
             for (int kw = 0; kw < kernelWidth; kw++)
@@ -22321,7 +22299,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 int maskIdx = ((b * maskChans + maskBlock + kp) * outputHeight + oh) * outputWidth + ow;
                 gradMaskData[maskIdx] = gradMaskVal;
             }
-        });
+        }, deterministicSafe: true);
         return gradMask;
     }
 

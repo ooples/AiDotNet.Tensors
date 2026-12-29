@@ -176,11 +176,42 @@ internal static partial class DirectConvAvx2
 
     // Largest output plane SingleImageLargePlaneForward takes: the largest measured (160x160).
     private const int MaxSingleImagePlanePositions = 160 * 160;
+    private const int MinExpansionChannels = 32;
+    private const int MaxExpansionChannels = 128;
+    private const int MinExpansionSide = 32;
+    private const int MaxExpansionSide = 128;
+    private const int SmallExpansionSide = 16;
+    private const int SmallExpansionNarrowChannels = 64;
+    private const int SmallExpansionWideChannels = 128;
+
+    // For stride-two 3x3 encoders that double feature width, keep the same
+    // accumulation order for one image as for a batch. Full 32-channel
+    // tiles amortize packing for a 16x16 or larger output. At 8x8 only
+    // 64 and 128 input channels won on both one and two workers.
+    // An explicitly tuned route takes precedence in TryChoose.
+    private static bool IsStrideTwoEncoder(in DirectConvShape shape)
+        => shape.KernelHeight == 3 && shape.KernelWidth == 3
+           && shape.StrideH == 2 && shape.StrideW == 2
+           && shape.PadH == 1 && shape.PadW == 1
+           && shape.DilationH == 1 && shape.DilationW == 1;
+
+    private static bool SingleImageChannelExpansion(in DirectConvShape shape)
+        => shape.Pass == DirectConvPass.Forward && shape.Batch == 1
+           && IsStrideTwoEncoder(shape) && HasExpansionPlane(shape)
+           && shape.InChannels is >= MinExpansionChannels and <= MaxExpansionChannels
+           && shape.InChannels % (Block * OutputBlocksPerTile) == 0
+           && shape.OutChannels == 2 * shape.InChannels;
+
+    private static bool HasExpansionPlane(in DirectConvShape shape)
+        => (shape.Height is >= MinExpansionSide and <= MaxExpansionSide
+            && shape.Width is >= MinExpansionSide and <= MaxExpansionSide)
+           || (shape.InChannels is SmallExpansionNarrowChannels or SmallExpansionWideChannels
+               && shape.Height == SmallExpansionSide && shape.Width == SmallExpansionSide);
 
     public static bool DefaultChoosesDirect(in DirectConvShape shape)
     {
         if (shape.KernelHeight * shape.KernelWidth == 1) return false;
-        bool singleImage = SingleImageLargePlaneForward(shape);
+        bool singleImage = SingleImageLargePlaneForward(shape) || SingleImageChannelExpansion(shape);
         if (shape.Batch < 2 && !singleImage) return false;
         // A partial input-channel block (an image stem) wastes most of the forward tile; measured slower on 32x32
         // (3 channels: 0.30 ms existing, 0.41 direct), so it is left to tuning.
@@ -785,8 +816,19 @@ internal static partial class DirectConvAvx2
                     // the 8 output lanes of (tap, il) -- the destination vector.
                     float* rows = src + ((long)ob * Block * inChannels + (long)ib * Block) * taps;
                     float* d0 = d;
-                    for (int c0 = 0; c0 < Block * taps; c0 += Block)
-                        TransposeScatter(rows + c0, laneStride, d0, c0, taps, vecStride);
+                    // Expose the constant to the inlined PackedSlot calculation for
+                    // 3x3 filters. This removes a divide per packed vector without
+                    // changing the layout, input order or arithmetic of convolution.
+                    if (taps == 9)
+                    {
+                        for (int c0 = 0; c0 < Block * 9; c0 += Block)
+                            TransposeScatter(rows + c0, laneStride, d0, c0, 9, vecStride);
+                    }
+                    else
+                    {
+                        for (int c0 = 0; c0 < Block * taps; c0 += Block)
+                            TransposeScatter(rows + c0, laneStride, d0, c0, taps, vecStride);
+                    }
                     return;
                 }
                 if (transposeAndFlip && (ib + 1) * Block <= packedIn && taps <= MaxTransposePackTaps)

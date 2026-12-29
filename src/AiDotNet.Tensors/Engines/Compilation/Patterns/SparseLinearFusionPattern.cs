@@ -36,7 +36,7 @@ internal sealed class SparseLinearFusionPattern : IFusionPattern
         LazyNode<float>? matmul = null;
         CsrWeights? weights = null;
 
-        if (start.OpType == LazyNodeType.MatMul)
+        if (PatternHelpers.IsStandardMatMul(start))
         {
             matmul = start;
             if (!TryBuildCsrFromStaticWeight(matmul, out weights))
@@ -50,7 +50,7 @@ internal sealed class SparseLinearFusionPattern : IFusionPattern
 
             matmul = PatternHelpers.FindNextFloat(
                 nodes, index + 1, index + 5, alreadyRemoved,
-                n => n.OpType == LazyNodeType.MatMul
+                n => PatternHelpers.IsStandardMatMul(n)
                     && ReferenceEquals(n.Input1, maskNode.Output));
             if (matmul is null || !TryBuildCsrFromMask(maskNode, matmul, out weights))
                 return false;

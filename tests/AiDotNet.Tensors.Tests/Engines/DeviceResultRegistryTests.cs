@@ -195,7 +195,11 @@ public class DeviceResultRegistryTests
         var dropped = new RetiringStorage();
         var buffer = new WeakReference(dropped.Buffer);
         registry.Add(dropped, backend);
+        // The registry owns weak handles. Both results belong to the caller
+        // until evacuation, even if the GC runs between Add and EvacuateAll.
+        GC.Collect();
         Assert.Equal(2, registry.EvacuateAll(() => false));
+        GC.KeepAlive(dropped);
         return buffer;
     }
 

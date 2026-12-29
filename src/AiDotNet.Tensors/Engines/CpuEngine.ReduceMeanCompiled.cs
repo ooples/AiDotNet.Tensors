@@ -44,7 +44,7 @@ public partial class CpuEngine
         return result;
     }
 
-    private static void ReduceMeanForwardFloat(Tensor<float> input, Tensor<float> output, int[] shape)
+    private static unsafe void ReduceMeanForwardFloat(Tensor<float> input, Tensor<float> output, int[] shape)
     {
         int outer = shape[0], axisSize = shape[1], inner = shape[2];
         var x = input.GetCpuBackingForStridedRead(out int xOff)!;
@@ -53,6 +53,18 @@ public partial class CpuEngine
         CpuParallelSettings.ParallelForOrSerial(0, outer, (long)outer * axisSize * inner, b =>
         {
             int dst = oOff + b * inner, src = xOff + b * axisSize * inner;
+            if (inner == 1)
+            {
+                // Match the eager contiguous reduction, including its final rounding.
+                // A vector uses full-reduction division. A row uses a rounded reciprocal.
+                fixed (float* data = x)
+                {
+                    float sum = Simd.SimdKernels.FixedTreeSum(data + src, axisSize);
+                    o[dst] = input.Rank == 1 ? sum / axisSize : sum * inv;
+                }
+                return;
+            }
+
             ScaleCopy(x, src, o, dst, inner, 1f);
             for (int a = 1; a < axisSize; a++) Axpy(1f, x, src + a * inner, o, dst, inner);
             Scale(o, dst, inner, inv);

@@ -570,6 +570,54 @@ public class TrainingPlanSerializationTests
     }
 
     [Fact]
+    public void ExportReleasesOnlyCompletedRowsAndPreservesTheSnapshotAcrossAReentrantStep()
+    {
+        var engine = new CpuEngine();
+        using var plan = CompileTwoParameterLinearPlan(
+            engine, CreateTensor(new[] { 3, 2 }, seed: 7), CreateTensor(new[] { 2 }, seed: 8));
+        ConfigureCheckpointOptimizer(plan, OptimizerType.AdamW);
+        plan.Step();
+        var reusable = CaptureCheckpoint(plan);
+        var owned = CaptureCheckpoint(plan);
+        using var before = new MemoryStream();
+        using var ordinary = new BinaryWriter(before);
+        FusedOptimizerCheckpointSerializer.Write(ordinary, reusable);
+        ordinary.Flush();
+
+        using var output = new MemoryStream();
+        using var observing = new ReentrantWriter(output, owned, () => plan.Step());
+        FusedOptimizerCheckpointSerializer.Write(observing, owned, releaseParameterSnapshots: true);
+        observing.Flush();
+        Assert.True(observing.SawReleasedFirstRow);
+        Assert.All(owned.Parameters, row => Assert.Null(row));
+        Assert.All(reusable.Parameters, row => Assert.NotNull(row));
+        Assert.Equal(before.ToArray(), output.ToArray());
+
+        // A regular checkpoint remains reusable, including after its source plan changes.
+        using var second = new MemoryStream();
+        using var writer = new BinaryWriter(second);
+        FusedOptimizerCheckpointSerializer.Write(writer, reusable);
+        writer.Flush();
+        Assert.Equal(before.ToArray(), second.ToArray());
+        Assert.Equal(reusable.OptimizerStep + 1, CaptureCheckpoint(plan).OptimizerStep);
+    }
+
+    private sealed class ReentrantWriter(Stream stream, FusedOptimizerCheckpoint snapshot, Action advance) : BinaryWriter(stream)
+    {
+        internal bool SawReleasedFirstRow { get; private set; }
+
+        public override void Write(int value)
+        {
+            if (!SawReleasedFirstRow && snapshot.Parameters[0] is null && snapshot.Parameters[1] is not null)
+            {
+                SawReleasedFirstRow = true;
+                advance();
+            }
+            base.Write(value);
+        }
+    }
+
+    [Fact]
     public void ExportOptimizerState_WithNoOptimizerConfigured_ReturnsNull()
     {
         var engine = new CpuEngine();

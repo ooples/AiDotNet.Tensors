@@ -26,6 +26,7 @@ internal sealed class LazyTensorScope : IDisposable
     private bool _realized;
     private readonly GraphTraceKind _traceKind;
     private readonly bool _isProbe;
+    internal bool DeferredProgramOutputs { get; private set; }
 
     internal CompiledOpShapeCache CompiledOpShapes { get; set; } = new();
 
@@ -226,18 +227,29 @@ internal sealed class LazyTensorScope : IDisposable
     /// </summary>
     internal bool IsProbe => _isProbe;
 
+    // A portable program may unroll thousands of operations. Its CPU inference
+    // compiler can assign storage to non-overlapping lifetimes before the first
+    // write. Allocating all outputs up front retains every iteration at once.
+    // A real read during capture still materializes the requested value.
+    internal void DeferCpuProgramOutputs(IEngine engine)
+    {
+        if (_traceKind != GraphTraceKind.Inference || _isProbe || engine.SupportsGpu ||
+            !engine.TryGet<CpuEngine>(out var cpu) || !ReferenceEquals(engine, cpu))
+            return;
+        BindEngineIfUnset(engine);
+        DeferredProgramOutputs = ReferenceEquals(engine, _engine);
+    }
+
     /// <summary>
-    /// The output tensor for a recorded node. A probe gives a shape-only tensor whose storage is never created
-    /// (reading it realizes the node, which a probe forbids); every other trace rents uninitialized storage the
-    /// node's Execute will overwrite. A GPU training trace gives deferred host storage instead
-    /// (<see cref="DeferGpuTrainingOutputs"/>).
+    /// Probes use shape-only tensors. CPU program capture and opted-in training traces
+    /// defer allocation until the first use. Other traces rent storage immediately.
     /// </summary>
     private Tensor<TOut> RentOutput<TOut>(int[] outputShape)
         => _isProbe ? Tensor<TOut>.CreateDeferred(outputShape)
-            : _traceKind == GraphTraceKind.Training
+            : DeferredProgramOutputs || (_traceKind == GraphTraceKind.Training
                 && ((DeferGpuTrainingOutputs && _engine.Is<DirectGpuTensorEngine>())
                     || (DeferCpuTrainingOutputs && _engine.Is<CpuEngine>()
-                        && ReferenceEquals(_engine, _engine.Unwrap())))
+                        && ReferenceEquals(_engine, _engine.Unwrap()))))
                 ? Tensor<TOut>.CreateHostDeferred(outputShape)
                 : TensorAllocator.RentUninitialized<TOut>(outputShape);
 

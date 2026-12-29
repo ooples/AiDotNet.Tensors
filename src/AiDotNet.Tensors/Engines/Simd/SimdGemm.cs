@@ -131,6 +131,49 @@ internal static partial class SimdGemm
     private const int Kc = 512;  // Panel depth (fits in L1)
     private const int Nc = 4096; // Panel width for B (fits in L3)
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool UsesParallelColumnsForFewRows(int m, int k, int n)
+        => m > 0 && m <= NParallelSmallMMaxM && n >= Nr && (long)m * k * n >= ParallelWorkThreshold;
+
+#if NET5_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool UsesDirect2D(int m, int k, int n)
+        => UseDirectParallel2D && Avx2.IsSupported && Fma.IsSupported && m >= Mr
+            && m <= DirectParallel2DMaxM && k <= DirectParallel2DMaxK && n >= Nr
+            && (long)m * k * n >= ParallelWorkThreshold;
+#endif
+
+    // The sparse rewrite of TensorMatMul needs the same reduction as the dense
+    // no-transpose dispatcher. A tiled kernel sums each K panel separately.
+    internal static (bool Fuse, int ShortDepth, int LongDepth, int Slices) SparseProjectionReduction(int m, int k, int n)
+    {
+#if NET5_0_OR_GREATER
+        if (m >= CpuEngine.BlasManagedParallelMinM)
+            return ((Avx2.IsSupported && Fma.IsSupported) || System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported, 0, 0, 1);
+        bool tiled = Avx2.IsSupported && Fma.IsSupported && m >= Mr;
+        if (UseParallelGemm && UsesDirect2D(m, k, n))
+            return (true, 0, 0, 1);
+        if (QualifiesForLargeK(false, false, k, m, k, n))
+            return (true, 0, 0, LargeKSlices(m, k, n));
+        if (UseParallelGemm && UsesParallelColumnsForFewRows(m, k, n))
+            return (false, 0, 0, 1);
+        int slices = QualifiesForSplitK(false, false, m, k, n) ? SplitKSliceCount(m, k, n) : 1;
+        if (!tiled)
+            return (!Vector.IsHardwareAccelerated, 0, 0, slices);
+        if (UseParallelGemm && PrefersParallelN(m, k, n))
+            return (true, 0, 0, 1);
+
+        // SgemmSplitK partitions at floor(i * k / slices). Adjacent slice lengths can
+        // straddle the direct-2D work threshold, so plan both reductions once per call.
+        int Depth(int length) => length > Kc && !UsesDirect2D(m, length, n) ? Kc : 0;
+        int shorter = k / slices;
+        int shortDepth = Depth(shorter);
+        return (true, shortDepth, k % slices == 0 ? shortDepth : Depth(shorter + 1), slices);
+#else
+        return (false, 0, 0, 1);
+#endif
+    }
+
     // #653: small-M row-block targeting. A transformer FFN/QKV matmul has small M
     // (m = batch×seq, e.g. 512) but the adaptive Mc=128 yields only m/Mc = 4 row
     // blocks. SgemmTiled fans M-rows across cores, so 4 blocks on a 16-core box
@@ -903,13 +946,11 @@ internal static partial class SimdGemm
 
         // Cache-eligibility gate: if n > Nc, the outer loop iterates jc multiple
         // times and our single-jc assumption breaks. Also skip when this machine
-        // cannot run the packed kernels at all (see PackedKernelsSupported), and
-        // when the weight's packed copy is not cached and the cache cannot admit it
-        // (see PackedWeightCacheBudgetBytes): the standard route packs B per call.
+        // cannot run the packed kernels at all (see PackedKernelsSupported).
         // AVX-512 hosts take this path too: the gate once also skipped it there for "the AVX-512 kernel's layout",
         // but SgemmAddInternal never runs an AVX-512 kernel, so it only cost those hosts the cached B pack and the
         // direct small/medium kernels below (the same AVX2 kernels every AVX-512 CPU runs).
-        if (n > Nc || !PackedKernelsSupported || !PackedCacheHoldsOrAdmits(b, k, n, m))
+        if (n > Nc || !PackedKernelsSupported)
         {
             c.Clear();
             SgemmAddInternal(a, k, false, b.AsSpan(), n, false, c, m, k, n,
@@ -945,6 +986,33 @@ internal static partial class SimdGemm
         }
 
         c.Clear();
+        if (!PackedCacheHoldsOrAdmits(b, k, n, m))
+        {
+            // A reopened model can reach this branch even though its original weights
+            // fit in the cache. Match the cached kernel's Kc panels, FMA reduction
+            // and panel summation exactly. The general dispatcher can use a different
+            // reduction order. Below the direct kernel's packing crossover, read
+            // B in place. Each kernel builds a panel sum before adding it to C.
+            if (m > 0 && m < PackPanelMinRows && k > 0 && n > 0)
+            {
+                for (int pc = 0; pc < k;)
+                {
+                    int kc = Math.Min(Kc, k - pc);
+                    var left = a.Slice(pc);
+                    var right = new ReadOnlySpan<float>(b, pc * n, kc * n);
+                    if (UseParallelGemm && n >= Nr && (long)m * kc * n >= ParallelWorkThreshold)
+                        SgemmDirectParallelN(left, k, right, n, c, m, kc, n, clearedOutput: false);
+                    else
+                        SgemmDirect(left, k, right, n, c, m, kc, n, clearedOutput: false);
+                    pc += kc;
+                }
+                return;
+            }
+
+            SgemmTiled(a, k, false, b.AsSpan(), n, false, c, m, k, n, UseParallelGemm);
+            return;
+        }
+
         int expectedMc = ChooseAdaptiveMc(m, k, n);
         var cached = GetOrBuildPrePackedB(b, k, n, m, expectedMc);
 
@@ -2211,10 +2279,7 @@ internal static partial class SimdGemm
         // Direct-2D first where it applies, as in SgemmAddInternal (measured faster than the column panel on every
         // shape both take). Its store kernels write every element of C, so C is not cleared first (that pass was ~3%
         // of a CPU MLP training step); any route below overwrites C if it declines.
-        if (UseParallelGemm && UseDirectParallel2D && !transA && !transB && lda == k && ldb == n
-            && Avx2.IsSupported && Fma.IsSupported && m >= Mr
-            && m <= DirectParallel2DMaxM && k <= DirectParallel2DMaxK && n >= Nr
-            && (long)m * k * n >= ParallelWorkThreshold)
+        if (UseParallelGemm && !transA && !transB && lda == k && ldb == n && UsesDirect2D(m, k, n))
         {
             if (TrySgemmDirectParallel2D(a, lda, b, ldb, c, m, k, n, allowParallel: true))
                 return;
@@ -2486,9 +2551,7 @@ internal static partial class SimdGemm
         // otherwise runs single-threaded over a huge N. N-partitioning saturates the cores even at
         // m=1. Gated above ParallelWorkThreshold so small GEMMs stay serial (dispatch would
         // dominate). Race-free: each worker owns a disjoint column range (overwrite or accumulate).
-        if (allowParallel && !transA && !transB
-            && m > 0 && m <= NParallelSmallMMaxM && n >= Nr
-            && (long)m * k * n >= ParallelWorkThreshold)
+        if (allowParallel && !transA && !transB && UsesParallelColumnsForFewRows(m, k, n))
         {
             SgemmNParallelSmallM(a, lda, b, ldb, c, m, k, n, clearedOutput);
             return;
@@ -2520,10 +2583,7 @@ internal static partial class SimdGemm
         // Partition-independent results; see SimdGemm.DirectParallel2D.cs.
         // Gated on shape only (allowParallel just picks the chunk count), so a gated GEMM computes the same
         // bits whether or not it may fan out.
-        if (UseDirectParallel2D && clearedOutput && !transA && !transB
-            && Avx2.IsSupported && Fma.IsSupported && m >= Mr
-            && m <= DirectParallel2DMaxM && k <= DirectParallel2DMaxK && n >= Nr
-            && (long)m * k * n >= ParallelWorkThreshold
+        if (clearedOutput && !transA && !transB && UsesDirect2D(m, k, n)
             && TrySgemmDirectParallel2D(a, lda, b, ldb, c, m, k, n, allowParallel))
             return;
 
@@ -2760,6 +2820,12 @@ internal static partial class SimdGemm
     // Most K slices a split-K GEMM is cut into: a constant, so the plan never follows the thread budget.
     private const int SplitKMaxSlices = 16;
 
+    private static int SplitKSliceCount(int m, int k, int n)
+    {
+        int byWork = CapDirectChunksByWork(SplitKMaxSlices, (long)m * k * n);
+        return Math.Max(1, Math.Min(byWork, k / SplitKMinSlice));
+    }
+
     // Split-K for a small output with a long K ([64 x 3136] x [3136 x 128], a flatten-to-dense layer): the output
     // has too few tiles to fill the pool and K exceeds the 2-D direct path's L1 bound, so it went to the packed
     // path nearly serial (~100 GFLOP/s). Each worker runs the serial direct kernel on one K slice into its own
@@ -2772,8 +2838,7 @@ internal static partial class SimdGemm
         // The slice plan depends on the shape alone, never on the thread budget: the partial sums are added in a
         // fixed order, so the result is bit-identical on a quiet machine and a loaded one (GEMM determinism contract).
         int cores = Math.Max(1, Helpers.CpuParallelSettings.MaxDegreeOfParallelism);
-        int byWork = CapDirectChunksByWork(SplitKMaxSlices, (long)m * k * n);
-        int slices = Math.Max(1, Math.Min(byWork, k / SplitKMinSlice));
+        int slices = SplitKSliceCount(m, k, n);
         if (slices <= 1)
         {
             // Not reachable with today's bounds (k > 1024 and the work floor give at least 4 slices), but a single

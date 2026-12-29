@@ -181,9 +181,66 @@ public partial class CpuEngine
     /// <summary>
     /// Minimum inner-channels (di) per parallel chunk for the Mamba selective-scan kernels. Below this
     /// the scan runs serially; above it the di axis is split across cores (each di owns a disjoint state
-    /// row and output region — lock-free except for a per-chunk dB/dC partial reduction in the backward).
+    /// row and output region, with an ordered reduction for the shared dB/dC gradients).
     /// </summary>
     private const int MambaDiGrain = 4;
+    private const int MambaMaxBackwardGroups = 64;
+
+    // dB and dC sum across channels. A lock prevents lost updates but leaves the order of
+    // floating-point additions up to the scheduler. Partition channels independently of
+    // worker count and merge their partials in order after each parallel wave. Reuse one
+    // pair of pooled buffers per active slot across all waves and all batch rows.
+    private static void MambaBackwardChunks<T>(int batch, int innerDim, int cells,
+        Action<int, int, int, T[], T[]> accumulate, Action<int, T[], T[]> merge)
+    {
+        if (batch <= 0 || innerDim <= 0) return;
+        // A fixed maximum number of logical groups bound the partial-reduction work for wide layers.
+        // A small machine processes them in waves so scratch space scales with its workers.
+        int width = Math.Max(MambaDiGrain, 1 + (innerDim - 1) / MambaMaxBackwardGroups);
+        int groups = 1 + (innerDim - 1) / width;
+        int slots = CpuParallelSettings.IsInParallelRegion ? 1 :
+            Math.Min(groups, Math.Max(1, CpuParallelSettings.MaxDegreeOfParallelism));
+        var pool = ArrayPool<T>.Shared;
+        var partialB = new T[slots][];
+        var partialC = new T[slots][];
+        try
+        {
+            for (int i = 0; i < slots; i++)
+            {
+                partialB[i] = pool.Rent(cells);
+                partialC[i] = pool.Rent(cells);
+            }
+
+            for (int b = 0; b < batch; b++)
+            {
+                int row = b;
+                for (int first = 0; first < groups; first += slots)
+                {
+                    int wave = first;
+                    int count = Math.Min(slots, groups - wave);
+                    CpuParallelSettings.ParallelForChunks(count, 1, (start, length) =>
+                    {
+                        for (int i = start; i < start + length; i++)
+                        {
+                            int channel = (wave + i) * width;
+                            accumulate(row, channel, Math.Min(width, innerDim - channel), partialB[i], partialC[i]);
+                        }
+                    });
+                    for (int i = 0; i < count; i++)
+                        merge(row * cells, partialB[i], partialC[i]);
+                }
+            }
+        }
+        finally
+        {
+            bool clear = PooledArrayReferences<T>.ContainsReferences;
+            for (int i = 0; i < slots; i++)
+            {
+                if (partialB[i] is { } b) pool.Return(b, clear);
+                if (partialC[i] is { } c) pool.Return(c, clear);
+            }
+        }
+    }
 
     [MethodImpl(Hot)]
     private static void MambaScanBackwardDouble(
@@ -198,22 +255,13 @@ public partial class CpuEngine
         {
         for (int i = 0; i < isd; i++) negA[i] = -Math.Exp(aLog[i]);
 
-        // Parallelize over di (each di-row's forward recompute + reverse sweep is independent). dX, dDelta,
-        // dD and dALog are all indexed by di (or di,ni), so each di-thread writes them lock-free. dB and dC
-        // are indexed by (b,t,ni) and summed over di — the one cross-di reduction — so each chunk accumulates
-        // private partials and adds them into the shared dB/dC under a coarse per-chunk lock.
         int sd = seqLen * stateDim;
-        var reduceLock = new object();
-        for (int b = 0; b < batch; b++)
-        {
-            int bb = b;
-            CpuParallelSettings.ParallelForChunks(innerDim, MambaDiGrain, [MethodImpl(Hot)] (diStart, diCount) =>
+        MambaBackwardChunks<double>(batch, innerDim, sd,
+            [MethodImpl(Hot)] (bb, diStart, diCount, dBpart, dCpart) =>
             {
                 var hTrajRow = pool.Rent(sd); // this di's state trajectory over time
                 var st = pool.Rent(stateDim);
                 var dhRow = pool.Rent(stateDim);
-                var dBpart = pool.Rent(sd);
-                var dCpart = pool.Rent(sd);
                 try
                 {
                 Array.Clear(dBpart, 0, sd);
@@ -287,31 +335,22 @@ public partial class CpuEngine
                     }
                 }
 
-                // Reduce this chunk's dB/dC partials into the shared gradients (cross-di sum).
-                lock (reduceLock)
-                {
-                    for (int t = 0; t < seqLen; t++)
-                    {
-                        int baseSD = (bb * seqLen + t) * stateDim;
-                        int rowOff = t * stateDim;
-                        for (int ni = 0; ni < stateDim; ni++)
-                        {
-                            dB[baseSD + ni] += dBpart[rowOff + ni];
-                            dC[baseSD + ni] += dCpart[rowOff + ni];
-                        }
-                    }
-                }
                 }
                 finally
                 {
                     pool.Return(hTrajRow);
                     pool.Return(st);
                     pool.Return(dhRow);
-                    pool.Return(dBpart);
-                    pool.Return(dCpart);
+                }
+            },
+            (offset, dBpart, dCpart) =>
+            {
+                for (int i = 0; i < sd; i++)
+                {
+                    dB[offset + i] += dBpart[i];
+                    dC[offset + i] += dCpart[i];
                 }
             });
-        }
         }
         finally
         {
@@ -393,19 +432,13 @@ public partial class CpuEngine
         {
         for (int i = 0; i < isd; i++) negA[i] = ops.Negate(ops.Exp(aLog[i]));
 
-        // Parallelize over di with per-chunk dB/dC partials (cross-di reduction); see the double path.
         int sd = seqLen * stateDim;
-        var reduceLock = new object();
-        for (int b = 0; b < batch; b++)
-        {
-            int bb = b;
-            CpuParallelSettings.ParallelForChunks(innerDim, MambaDiGrain, (diStart, diCount) =>
+        MambaBackwardChunks<T>(batch, innerDim, sd,
+            (bb, diStart, diCount, dBpart, dCpart) =>
             {
                 var hTrajRow = pool.Rent(sd);
                 var st = pool.Rent(stateDim);
                 var dhRow = pool.Rent(stateDim);
-                var dBpart = pool.Rent(sd);
-                var dCpart = pool.Rent(sd);
                 try
                 {
                 for (int i = 0; i < sd; i++) { dBpart[i] = ops.Zero; dCpart[i] = ops.Zero; }
@@ -473,30 +506,22 @@ public partial class CpuEngine
                     }
                 }
 
-                lock (reduceLock)
-                {
-                    for (int t = 0; t < seqLen; t++)
-                    {
-                        int baseSD = (bb * seqLen + t) * stateDim;
-                        int rowOff = t * stateDim;
-                        for (int ni = 0; ni < stateDim; ni++)
-                        {
-                            dB[baseSD + ni] = ops.Add(dB[baseSD + ni], dBpart[rowOff + ni]);
-                            dC[baseSD + ni] = ops.Add(dC[baseSD + ni], dCpart[rowOff + ni]);
-                        }
-                    }
-                }
                 }
                 finally
                 {
                     pool.Return(hTrajRow, clear);
                     pool.Return(st, clear);
                     pool.Return(dhRow, clear);
-                    pool.Return(dBpart, clear);
-                    pool.Return(dCpart, clear);
+                }
+            },
+            (offset, dBpart, dCpart) =>
+            {
+                for (int i = 0; i < sd; i++)
+                {
+                    dB[offset + i] = ops.Add(dB[offset + i], dBpart[i]);
+                    dC[offset + i] = ops.Add(dC[offset + i], dCpart[i]);
                 }
             });
-        }
         }
         finally
         {

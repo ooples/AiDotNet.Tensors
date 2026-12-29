@@ -6,18 +6,23 @@ public partial class CpuEngine
 {
     // Repeating one axis repeats whole contiguous slabs. For [B,1,C] -> [B,L,C] the
     // slab has C elements. For [1,L,C] -> [B,L,C] it contains the whole input.
+    // Consecutive singleton axes form one run of the same slab. For example,
+    // [B,C,1,1] -> [B,C,H,W] repeats each channel's value H * W times.
     internal static bool TryGetTileSlab(int[] input, int[] output, out int width, out int repeats)
     {
         width = 1;
         repeats = 1;
         if (input.Length != output.Length) return false;
+        bool contiguousSingletons = true;
         for (int d = input.Length - 1; d >= 0; d--)
         {
             if (input[d] <= 0 || output[d] <= 0) return false;
             if (repeats == 1) width *= input[d];
+            else if (input[d] != 1) contiguousSingletons = false;
             if (input[d] == output[d]) continue;
-            if (repeats != 1 || output[d] % input[d] != 0) return false;
-            repeats = output[d] / input[d];
+            if (!contiguousSingletons || output[d] % input[d] != 0) return false;
+            repeats *= output[d] / input[d];
+            contiguousSingletons = input[d] == 1;
         }
         return true;
     }
@@ -35,6 +40,11 @@ public partial class CpuEngine
         for (int src = 0, dst = 0; src < source.Length; src += width, dst += targetWidth)
         {
             var block = output.Span.Slice(dst, targetWidth);
+            if (width == 1)
+            {
+                block.Fill(input.Span[src]);
+                continue;
+            }
             input.Span.Slice(src, width).CopyTo(block);
             for (int filled = width; filled < targetWidth;)
             {

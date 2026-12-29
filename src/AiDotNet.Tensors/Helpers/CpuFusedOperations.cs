@@ -2508,7 +2508,8 @@ public static class CpuFusedOperations
     /// <paramref name="sparseColIndices"/> / <paramref name="sparseValues"/>
     /// for output row <c>j</c>; <c>sparseRowOffsets[out]</c> equals total nnz.</param>
     /// <param name="sparseColIndices">Column indices into the input feature
-    /// axis, length nnz. Each <c>sparseColIndices[p] ∈ [0, in)</c>.</param>
+    /// axis, length nnz. Each <c>sparseColIndices[p] ∈ [0, in)</c>. Rows may be
+    /// unsorted. Entries are accumulated in column order, retaining input order for ties.</param>
     /// <param name="sparseValues">Non-zero weight values, length nnz.</param>
     /// <param name="bias">Optional bias of length out. <c>null</c> = no bias.</param>
     /// <param name="activation">Fused activation applied after the bias add.</param>
@@ -2573,15 +2574,27 @@ public static class CpuFusedOperations
         var outArr = output.GetDataArrayForWrite() as float[]
             ?? throw new InvalidOperationException("output data array missing.");
 
-        // Validate column indices once up front. Per-element validation in
-        // the inner loop would defeat the SIMD/parallelism we want.
-        for (int p = 0; p < nnz; p++)
+        // The reduction walks K panels in column order. Compiled CSR already has
+        // that order. Check caller-supplied rows in the existing validation pass.
+        var sourceColumns = sparseColIndices;
+        var sourceValues = valArr;
+        for (int j = 0; j < outFeat; j++)
         {
-            int col = sparseColIndices[p];
-            if ((uint)col >= (uint)inFeat)
-                throw new ArgumentException(
-                    $"sparseColIndices[{p}] = {col} out of range [0, {inFeat}).",
-                    nameof(sparseColIndices));
+            int start = sparseRowOffsets[j], end = sparseRowOffsets[j + 1];
+            int previous = -1;
+            bool unsorted = false;
+            for (int p = start; p < end; p++)
+            {
+                int col = sourceColumns[p];
+                if ((uint)col >= (uint)inFeat)
+                    throw new ArgumentException(
+                        $"sparseColIndices[{p}] = {col} out of range [0, {inFeat}).",
+                        nameof(sparseColIndices));
+                unsorted |= col < previous;
+                previous = col;
+            }
+            if (unsorted)
+                OrderSparseRow(sourceColumns, sourceValues, start, end, nnz, ref sparseColIndices, ref valArr);
         }
 
         // OCP: resolve the activation delegate ONCE via the existing
@@ -2602,6 +2615,7 @@ public static class CpuFusedOperations
         // amortises across nnz/row · totalRows since per-row work scales
         // with row sparsity.
         long totalWork = (long)batch * outFeat;
+        var reduction = new SparseReduction(batch, inFeat, outFeat);
         bool parallel = totalWork >= PARALLEL_THRESHOLD;
         if (parallel)
         {
@@ -2611,14 +2625,41 @@ public static class CpuFusedOperations
                 int b = idx / outFeat;
                 int j = idx - b * outFeat;
                 FusedSparseLinearOneRow(inArr, sparseRowOffsets, sparseColIndices,
-                    valArr, biasArr, outArr, b, j, inFeat, outFeat, activation, activationFn);
+                    valArr, biasArr, outArr, reduction, b, j, inFeat, outFeat, activation, activationFn);
             });
         }
         else
         {
             for (int b = 0; b < batch; b++)
                 FusedSparseLinearProcessRow(inArr, sparseRowOffsets, sparseColIndices,
-                    valArr, biasArr, outArr, b, inFeat, outFeat, activation, activationFn);
+                    valArr, biasArr, outArr, reduction, b, inFeat, outFeat, activation, activationFn);
+        }
+    }
+
+    // Use the destination column buffer as an indirect sort, preserving the original
+    // order of duplicate entries. Allocate the two private arrays only on first inversion.
+    private static void OrderSparseRow(int[] sourceColumns, float[] sourceValues,
+        int start, int end, int nnz, ref int[] columns, ref float[] values)
+    {
+        if (ReferenceEquals(sourceColumns, columns))
+        {
+            columns = new int[nnz];
+            values = new float[nnz];
+            Array.Copy(sourceColumns, columns, nnz);
+            Array.Copy(sourceValues, values, nnz);
+        }
+
+        for (int p = start; p < end; p++) columns[p] = p;
+        Array.Sort(columns, start, end - start, System.Collections.Generic.Comparer<int>.Create((a, b) =>
+        {
+            int comparison = sourceColumns[a].CompareTo(sourceColumns[b]);
+            return comparison != 0 ? comparison : a.CompareTo(b);
+        }));
+        for (int p = start; p < end; p++)
+        {
+            int index = columns[p];
+            columns[p] = sourceColumns[index];
+            values[p] = sourceValues[index];
         }
     }
 
@@ -2626,28 +2667,20 @@ public static class CpuFusedOperations
     private static void FusedSparseLinearProcessRow(
         float[] input, int[] rowOffsets, int[] colIndices, float[] values,
         float[]? bias, float[] output,
-        int batchIdx, int inFeat, int outFeat, FusedActivationType activation, Func<float, float>? activationFn)
+        in SparseReduction reduction, int batchIdx, int inFeat, int outFeat, FusedActivationType activation, Func<float, float>? activationFn)
     {
         int inputBase = batchIdx * inFeat;
         int outputBase = batchIdx * outFeat;
-        ref float inRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(input.AsSpan());
         ref int rowRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(rowOffsets.AsSpan());
-        ref int colRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(colIndices.AsSpan());
-        ref float valRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(values.AsSpan());
         ref float outRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(output.AsSpan());
-        bool hasBias = bias is not null;
         bool isRelu = activation == FusedActivationType.ReLU;
 
         for (int j = 0; j < outFeat; j++)
         {
             int start = Unsafe.Add(ref rowRef, j);
             int end = Unsafe.Add(ref rowRef, j + 1);
-            float sum = hasBias && bias is not null ? bias[j] : 0f;
-            for (int p = start; p < end; p++)
-            {
-                int col = Unsafe.Add(ref colRef, p);
-                sum += Unsafe.Add(ref inRef, inputBase + col) * Unsafe.Add(ref valRef, p);
-            }
+            float sum = SparseDot(input, colIndices, values, inputBase, start, end, reduction, batchIdx, j);
+            if (bias is not null) sum += bias[j];
             if (activationFn is not null)
                 sum = activationFn(sum);
             else if (isRelu && sum < 0f)
@@ -2660,26 +2693,121 @@ public static class CpuFusedOperations
     private static void FusedSparseLinearOneRow(
         float[] input, int[] rowOffsets, int[] colIndices, float[] values,
         float[]? bias, float[] output,
-        int batchIdx, int j, int inFeat, int outFeat, FusedActivationType activation, Func<float, float>? activationFn)
+        in SparseReduction reduction, int batchIdx, int j, int inFeat, int outFeat, FusedActivationType activation, Func<float, float>? activationFn)
     {
         int inputBase = batchIdx * inFeat;
         int outputBase = batchIdx * outFeat;
-        ref float inRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(input.AsSpan());
-        ref int colRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(colIndices.AsSpan());
-        ref float valRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(values.AsSpan());
         int start = rowOffsets[j];
         int end = rowOffsets[j + 1];
-        float sum = bias is null ? 0f : bias[j];
-        for (int p = start; p < end; p++)
-        {
-            int col = Unsafe.Add(ref colRef, p);
-            sum += Unsafe.Add(ref inRef, inputBase + col) * Unsafe.Add(ref valRef, p);
-        }
+        float sum = SparseDot(input, colIndices, values, inputBase, start, end, reduction, batchIdx, j);
+        if (bias is not null) sum += bias[j];
         if (activationFn is not null)
             sum = activationFn(sum);
         else if (activation == FusedActivationType.ReLU && sum < 0f)
             sum = 0f;
         output[outputBase + j] = sum;
+    }
+
+    private readonly struct SparseReduction
+    {
+        internal readonly bool Fuse;
+        internal readonly int ShortDepth;
+        internal readonly int LongDepth;
+        internal readonly int ShortLength;
+        internal readonly int Slices;
+        internal readonly int InputWidth;
+        internal readonly bool Wide;
+        internal readonly (int Rows, int Columns, int Depth) ScalarPanels;
+
+        internal SparseReduction(int batch, int input, int output)
+        {
+            (Fuse, ShortDepth, LongDepth, Slices) = SimdGemm.SparseProjectionReduction(batch, input, output);
+            ShortLength = input / Slices;
+            InputWidth = input;
+            var panels = batch >= CpuEngine.BlasManagedParallelMinM
+                ? Engines.BlasManaged.BlasManaged.WideProjectionPanels(batch, input, output)
+                : null;
+            Wide = panels.HasValue;
+            ScalarPanels = panels.GetValueOrDefault();
+        }
+    }
+
+    // Match the dense GEMM that the sparse rewrite replaces. In particular, rounding
+    // the product before adding it changes bilinear interpolation near cancellation.
+    // The caller applies the bias after the completed product, as in eager execution.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float SparseDot(float[] inputData, int[] columnIndices, float[] weights,
+        int inputBase, int start, int end, in SparseReduction reduction, int row, int feature)
+    {
+        ref float input = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(inputData.AsSpan());
+        ref int columns = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(columnIndices.AsSpan());
+        ref float values = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(weights.AsSpan());
+        if (reduction.Wide)
+        {
+            var panels = reduction.ScalarPanels;
+            int depth = row < panels.Rows && feature < panels.Columns ? panels.Depth : 0;
+            double wide = 0;
+            int panel = 0;
+            for (int p = start; p < end; p++)
+            {
+                int col = Unsafe.Add(ref columns, p);
+                if (depth > 0 && col / depth != panel)
+                {
+                    wide = (float)wide;
+                    panel = col / depth;
+                }
+                wide += (double)Unsafe.Add(ref input, inputBase + col) * Unsafe.Add(ref values, p);
+            }
+            return (float)wide;
+        }
+
+#if NET5_0_OR_GREATER
+        if (reduction.ShortDepth > 0 || reduction.Slices > 1)
+        {
+            // The dense kernel sums populated K panels inside each slice, then
+            // merges the slice partials in order. Work only on stored entries.
+            float total = 0f;
+            int p = start;
+            for (int slice = 0; slice < reduction.Slices && p < end; slice++)
+            {
+                int first = (int)((long)slice * reduction.InputWidth / reduction.Slices);
+                int limit = (int)((long)(slice + 1) * reduction.InputWidth / reduction.Slices);
+                int depth = limit - first == reduction.ShortLength ? reduction.ShortDepth : reduction.LongDepth;
+                float partial = 0f, part = 0f;
+                int panel = 0;
+                for (; p < end; p++)
+                {
+                    int col = Unsafe.Add(ref columns, p);
+                    if (col >= limit) break;
+                    int index = depth == 0 ? 0 : (col - first) / depth;
+                    if (panel != index)
+                    {
+                        partial += part;
+                        part = 0f;
+                        panel = index;
+                    }
+                    float value = Unsafe.Add(ref input, inputBase + col);
+                    float weight = Unsafe.Add(ref values, p);
+                    part = reduction.Fuse ? MathF.FusedMultiplyAdd(value, weight, part) : part + value * weight;
+                }
+                total += partial + part;
+            }
+            return total;
+        }
+#endif
+        float sum = 0f;
+        for (int p = start; p < end; p++)
+        {
+            int col = Unsafe.Add(ref columns, p);
+            float value = Unsafe.Add(ref input, inputBase + col);
+            float weight = Unsafe.Add(ref values, p);
+#if NET5_0_OR_GREATER
+            sum = reduction.Fuse ? MathF.FusedMultiplyAdd(value, weight, sum) : sum + value * weight;
+#else
+            sum += value * weight;
+#endif
+        }
+        return sum;
     }
 
     #endregion
