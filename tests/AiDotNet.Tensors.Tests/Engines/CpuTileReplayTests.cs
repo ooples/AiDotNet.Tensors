@@ -52,7 +52,8 @@ public class CpuTileReplayTests
                 Assert.Equal(output, eager.Shape.ToArray());
                 Assert.Equal(expected, eager.ToArray());
                 Assert.Equal(loss, plan.Step()[0]);
-                Assert.Equal(gradients, input.Grad!.ToArray());
+                Tensor<double> gradient = input.Grad ?? throw new System.InvalidOperationException("Broadcast did not produce an input gradient.");
+                Assert.Equal(gradients, gradient.ToArray());
             }
         }
     }
@@ -121,7 +122,8 @@ public class CpuTileReplayTests
                     expectedGradient[source] += weights[i];
                 }
                 Assert.Equal(expectedLoss, plan.Step()[0]);
-                Assert.Equal(expectedGradient, input.Grad!.ToArray());
+                Tensor<double> gradient = input.Grad ?? throw new System.InvalidOperationException("Tile did not produce an input gradient.");
+                Assert.Equal(expectedGradient, gradient.ToArray());
             }
         }
     }

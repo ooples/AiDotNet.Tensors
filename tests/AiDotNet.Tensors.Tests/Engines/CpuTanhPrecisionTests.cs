@@ -102,6 +102,7 @@ public class CpuTanhPrecisionTests
         {
             plan.ConfigureOptimizer(OptimizerType.SGD, learningRate: 0);
             _ = plan.Step();
+            Tensor<double> gradient = input.Grad ?? throw new InvalidOperationException("Tanh did not produce an input gradient.");
             for (int i = 0; i < input.Length; i++)
             {
                 var magnitude = y[i / 2];
@@ -109,7 +110,7 @@ public class CpuTanhPrecisionTests
                 Assert.Equal(BitConverter.DoubleToInt64Bits(expected), BitConverter.DoubleToInt64Bits(actual[i]));
                 var derivative = 1 - magnitude * magnitude;
                 Assert.Equal(derivative, backward[i]);
-                Assert.Equal(derivative, input.Grad![i]);
+                Assert.Equal(derivative, gradient[i]);
             }
         }
     }
