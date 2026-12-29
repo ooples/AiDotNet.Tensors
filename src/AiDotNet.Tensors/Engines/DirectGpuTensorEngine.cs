@@ -11253,7 +11253,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             return false;
         int K = weights.Shape._dims[0];
         int N = weights.Shape._dims[1];
-        if (K <= 0 || N <= 0 || input.Length % K != 0) return false;
+        if (K <= 0 || N <= 0 || input.Rank == 0 || input.Shape._dims[input.Rank - 1] != K || input.Length == 0) return false;
         int M = input.Length / K;
         if ((long)M * N != destination.Length) return false;
         try
@@ -11323,7 +11323,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (!TryGetBackend(out var backend) || !HasResidentReplayRoutes(backend) || backend is not IGpuBatchExecution cb) return false;
         int K = weights.Shape._dims[0];   // input features
         int N = weights.Shape._dims[1];   // output features
-        if (K <= 0 || N <= 0 || input.Length % K != 0) return false;
+        if (K <= 0 || N <= 0 || input.Rank == 0 || input.Shape._dims[input.Rank - 1] != K || input.Length == 0) return false;
         int M = input.Length / K;
         try
         {
@@ -11363,6 +11363,23 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             return true;
         }
         catch (NotSupportedException fex) { GpuLaunchProbe.OnFallback("TryFusedLinearResidentInto", fex); AliasDiag($"FusedLinear-resident FELLBACK in=[{string.Join(",", input._shape)}] act={activation}: {fex.GetType().Name}: {fex.Message}"); return false; }
+    }
+
+    // Linear projects the final axis only. GEMM treats every leading index
+    // (e.g. row, time, spatial location) as one row of the same matrix.
+    private static int[] LinearProjectionShape<T>(Tensor<T> input, int inputFeatures, int outputFeatures, out int rows)
+    {
+        var shape = input.Shape._dims;
+        if (shape[shape.Length - 1] != inputFeatures)
+            throw new ArgumentException(
+                $"The input's last dimension ({shape[shape.Length - 1]}) must match the projection width ({inputFeatures}).",
+                nameof(input));
+        rows = input.Length / inputFeatures;
+        if ((long)rows * outputFeatures > int.MaxValue)
+            throw new OverflowException("The projected tensor exceeds the maximum supported element count.");
+        var projected = (int[])shape.Clone();
+        projected[projected.Length - 1] = outputFeatures;
+        return projected;
     }
 
     public override Tensor<T> FusedLinear<T>(Tensor<T> input, Tensor<T> weights, Tensor<T>? bias, FusedActivationType activation, FusedActivationParams? activationParams = null)
@@ -11408,9 +11425,12 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (input.Rank < 1 || weights.Rank != 2)
             return base.FusedLinear(input, weights, bias, activation);
 
-        int batchSize = input.Shape._dims[0];
         int inputFeatures = weights.Shape._dims[0];
         int outputFeatures = weights.Shape._dims[1];
+        if (inputFeatures == 0)
+            return base.FusedLinear(input, weights, bias, activation);
+        var resultShape = LinearProjectionShape(input, inputFeatures, outputFeatures, out int batchSize);
+        if (batchSize == 0 || outputFeatures == 0) return new Tensor<T>(resultShape);
 
         // Use cache-aware buffer allocation — checks _gpuBuffer and activation cache first
         using var inputBuffer = GetOrAllocateBuffer(backend, input);
@@ -11469,7 +11489,6 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             }
 
             int resultSize = batchSize * outputFeatures;
-            int[] resultShape = new[] { batchSize, outputFeatures };
             return DeferTensorResult<T>(backend, resultBuffer, resultSize, resultShape);
         }
         catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("FusedLinear", capabilityGap);
@@ -11504,9 +11523,12 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (input.Rank < 1 || weights.Rank != 2)
             throw new ArgumentException("Invalid tensor dimensions for FusedLinearGpu");
 
-        int batchSize = input.Shape._dims[0];
         int inputFeatures = weights.Shape._dims[0];
         int outputFeatures = weights.Shape._dims[1];
+        if (inputFeatures == 0)
+            throw new ArgumentException("An on-device projection needs a positive input width.", nameof(weights));
+        var resultShape = LinearProjectionShape(input, inputFeatures, outputFeatures, out int batchSize);
+        if (batchSize == 0 || outputFeatures == 0) return new Tensor<T>(resultShape);
 
         // Upload input to GPU (activations are not cached persistently)
         using var inputBuffer = GetOrAllocateBuffer(backend, input);
@@ -11521,7 +11543,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
         // Return GPU-resident tensor - NO DOWNLOAD
         // IMPORTANT: Caller is responsible for disposing the returned tensor to free GPU memory
-        return Tensor<T>.FromGpuBuffer(backend, resultBuffer, new[] { batchSize, outputFeatures },
+        return Tensor<T>.FromGpuBuffer(backend, resultBuffer, resultShape,
             GpuTensorRole.Activation, ownsBuffer: true);
     }
 
