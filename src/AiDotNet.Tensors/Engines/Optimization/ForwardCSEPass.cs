@@ -26,19 +26,20 @@ internal sealed class ForwardCSEPass : ICpuOptimizationPass
         if (!IsEnabled || steps.Length < 2) return null;
 
         var result = new List<CompiledStep<T>>(steps.Length);
-        // Map from operation signature hash to the step that computes it
-        var computed = new Dictionary<long, (CompiledStep<T> Step, int Index)>();
+        var computed = new Dictionary<CompiledStep<T>, int>(ExpressionComparer<T>.Instance);
         bool anyEliminated = false;
 
         foreach (var step in steps)
         {
-            long hash = ComputeStepHash(step);
-
-            if (computed.TryGetValue(hash, out var found)
-                && ExpressionsMatch(step, found.Step)
-                && !StorageRewrittenSince(result, found.Index, found.Step))
+            if (step.ReplaysHostState || step.Inputs.Length == 0 || HasAliasedOutput(step))
             {
-                var existing = found.Step;
+                result.Add(step);
+                continue;
+            }
+            if (computed.TryGetValue(step, out int index)
+                && !StorageRewrittenSince(result, index, result[index]))
+            {
+                var existing = result[index];
                 // This step computes the same thing as an existing step.
                 // Replace with a copy from the existing output.
                 // BackwardFn is set to null because the CSE copy does not execute
@@ -57,7 +58,7 @@ internal sealed class ForwardCSEPass : ICpuOptimizationPass
             }
             else
             {
-                computed[hash] = (step, result.Count);
+                computed[step] = result.Count;
                 result.Add(step);
             }
         }
@@ -112,16 +113,30 @@ internal sealed class ForwardCSEPass : ICpuOptimizationPass
     private static bool SharesStorage<T>(Tensor<T> a, Tensor<T> b) =>
         ReferenceEquals(a, b) || ReferenceEquals(a._storage, b._storage);
 
+    private static bool HasAliasedOutput<T>(CompiledStep<T> step)
+    {
+        foreach (var input in step.Inputs)
+            if (SharesStorage(input, step.OutputBuffer)) return true;
+        return false;
+    }
+
+    private sealed class ExpressionComparer<T> : IEqualityComparer<CompiledStep<T>>
+    {
+        public static readonly ExpressionComparer<T> Instance = new();
+        public int GetHashCode(CompiledStep<T> step) => unchecked((int)ComputeStepHash(step));
+        public bool Equals(CompiledStep<T>? a, CompiledStep<T>? b) =>
+            ReferenceEquals(a, b) || (a is not null && b is not null && ExpressionsMatch(a, b));
+    }
+
     private static bool ExpressionsMatch<T>(CompiledStep<T> a, CompiledStep<T> b)
     {
-        if (a.ReplaysHostState || b.ReplaysHostState || a.OpName != b.OpName
+        if (a.OpName != b.OpName
             || a.OutputBuffer.Layout != b.OutputBuffer.Layout
             || !a.OutputBuffer._shape.AsSpan().SequenceEqual(b.OutputBuffer._shape)
             || a.Inputs.Length != b.Inputs.Length) return false;
         for (int i = 0; i < a.Inputs.Length; i++)
         {
-            if (!ReferenceEquals(a.Inputs[i], b.Inputs[i]) || SharesStorage(a.Inputs[i], a.OutputBuffer)
-                || SharesStorage(b.Inputs[i], b.OutputBuffer))
+            if (!ReferenceEquals(a.Inputs[i], b.Inputs[i]))
                 return false;
         }
         if (ReferenceEquals(a.SavedState, b.SavedState)) return true;
