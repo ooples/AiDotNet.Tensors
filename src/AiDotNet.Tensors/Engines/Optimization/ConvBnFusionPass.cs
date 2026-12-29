@@ -175,15 +175,17 @@ internal sealed class ConvBnFusionPass : ICpuOptimizationPass
         var capturedBroadcastBias = capturedFusedBias.Reshape(new[] { 1, outChannels, 1, 1 });
         var capturedActivation = activationType;
 
-        // Extract original conv parameters from SavedState: [int[] strides, int[] paddings, int[] dilations]
+        // Extract original conv parameters from SavedState:
+        // Conv2D records [int[] strides, int[] paddings, int[] dilations];
+        // DepthwiseConv2D records [int[] strides, int[] paddings] (length 2).
         int[] strides = new[] { 1, 1 };
         int[] paddings = new[] { 0, 0 };
         int[] dilations = new[] { 1, 1 };
-        if (conv.SavedState is { Length: >= 3 })
+        if (conv.SavedState is { Length: >= 2 })
         {
             if (conv.SavedState[0] is int[] s) strides = s;
             if (conv.SavedState[1] is int[] p) paddings = p;
-            if (conv.SavedState[2] is int[] d) dilations = d;
+            if (conv.SavedState.Length >= 3 && conv.SavedState[2] is int[] d) dilations = d;
         }
 
         var capturedStrides = strides;

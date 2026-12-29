@@ -42,6 +42,52 @@ public sealed class ConvBnFusionFallbackTests
         Assert.All(actual.Skip(6), value => Assert.Equal(20f, value));
     }
 
+    [Theory]
+    [InlineData(1, 1, 8, 8)]
+    [InlineData(2, 1, 4, 4)]
+    public void DepthwiseConvBnFusion_PreservesTwoElementSavedStateStrideAndPadding(
+        int stride, int padding, int expectedH, int expectedW)
+    {
+        var engine = new CpuEngine();
+        const int batch = 1, channels = 4, height = 8, width = 8;
+        var inputData = new float[batch * channels * height * width];
+        for (int i = 0; i < inputData.Length; i++)
+            inputData[i] = ((i * 17) % 23 - 11) * 0.1f;
+        var kernelData = new float[channels * 1 * 3 * 3];
+        for (int i = 0; i < kernelData.Length; i++)
+            kernelData[i] = ((i * 7) % 13 - 6) * 0.05f;
+
+        var input = new Tensor<float>(inputData, [batch, channels, height, width]);
+        var kernel = new Tensor<float>(kernelData, [channels, 1, 3, 3]);
+        var gamma = new Tensor<float>([1.2f, 0.8f, 1.5f, 0.9f], [channels]);
+        var beta = new Tensor<float>([0.1f, -0.2f, 0.3f, -0.1f], [channels]);
+        var mean = new Tensor<float>([0.05f, -0.05f, 0.1f, 0.0f], [channels]);
+        var variance = new Tensor<float>([0.5f, 1.2f, 0.8f, 1.5f], [channels]);
+        int[] strideArr = [stride, stride];
+        int[] paddingArr = [padding, padding];
+
+        // Eager reference
+        var eagerDw = engine.DepthwiseConv2D(input, kernel, strideArr, paddingArr);
+        var eagerMean = new Tensor<float>(mean.ToArray(), [channels]);
+        var eagerVar = new Tensor<float>(variance.ToArray(), [channels]);
+        var eagerBnRef = engine.BatchNormInference(eagerDw, gamma, beta, eagerMean, eagerVar, 1e-5);
+
+        // Compiled inference plan with ConvBnFusionPass enabled (exercises real 2-element SavedState from DepthwiseConv2D)
+        using var scope = GraphMode.Enable();
+        var tracedDw = engine.DepthwiseConv2D(input, kernel, strideArr, paddingArr);
+        _ = engine.BatchNormInference(tracedDw, gamma, beta, mean, variance, 1e-5);
+        using var plan = scope.CompileInference<float>();
+        var compiledOut = plan.Execute();
+
+        Assert.Equal(new[] { batch, channels, expectedH, expectedW }, compiledOut._shape);
+        Assert.Equal(eagerBnRef._shape, compiledOut._shape);
+        float[] expected = eagerBnRef.AsSpan().ToArray();
+        float[] actual = compiledOut.AsSpan().ToArray();
+        for (int i = 0; i < expected.Length; i++)
+            Assert.True(Math.Abs(expected[i] - actual[i]) < 1e-4f,
+                $"Mismatch at index {i}: expected {expected[i]}, actual {actual[i]}");
+    }
+
     private static CompiledStep<float> CreateFusedStep(bool depthwise, bool withActivation)
     {
         int[] inputShape = depthwise ? [1, 2, 2, 3] : [1, 1, 2, 3];
