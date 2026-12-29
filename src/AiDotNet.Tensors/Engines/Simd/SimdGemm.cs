@@ -145,27 +145,32 @@ internal static partial class SimdGemm
 
     // The sparse rewrite of TensorMatMul needs the same reduction as the dense
     // no-transpose dispatcher. A tiled kernel sums each K panel separately.
-    internal static (bool Fuse, int PanelDepth, int Slices) SparseProjectionReduction(int m, int k, int n)
+    internal static (bool Fuse, int ShortDepth, int LongDepth, int Slices) SparseProjectionReduction(int m, int k, int n)
     {
 #if NET5_0_OR_GREATER
         if (m >= CpuEngine.BlasManagedParallelMinM)
-            return ((Avx2.IsSupported && Fma.IsSupported) || System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported, 0, 1);
+            return ((Avx2.IsSupported && Fma.IsSupported) || System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported, 0, 0, 1);
         bool tiled = Avx2.IsSupported && Fma.IsSupported && m >= Mr;
         if (UseParallelGemm && UsesDirect2D(m, k, n))
-            return (true, 0, 1);
+            return (true, 0, 0, 1);
         if (QualifiesForLargeK(false, false, k, m, k, n))
-            return (true, 0, LargeKSlices(m, k, n));
+            return (true, 0, 0, LargeKSlices(m, k, n));
         if (UseParallelGemm && UsesParallelColumnsForFewRows(m, k, n))
-            return (false, 0, 1);
+            return (false, 0, 0, 1);
         int slices = QualifiesForSplitK(false, false, m, k, n) ? SplitKSliceCount(m, k, n) : 1;
         if (!tiled)
-            return (!Vector.IsHardwareAccelerated, 0, slices);
-        int sliceLength = 1 + (k - 1) / slices;
-        bool panels = sliceLength > Kc && !UsesDirect2D(m, sliceLength, n)
-            && !(UseParallelGemm && PrefersParallelN(m, k, n));
-        return (true, panels ? Kc : 0, slices);
+            return (!Vector.IsHardwareAccelerated, 0, 0, slices);
+        if (UseParallelGemm && PrefersParallelN(m, k, n))
+            return (true, 0, 0, 1);
+
+        // SgemmSplitK partitions at floor(i * k / slices). Adjacent slice lengths can
+        // straddle the direct-2D work threshold, so plan both reductions once per call.
+        int Depth(int length) => length > Kc && !UsesDirect2D(m, length, n) ? Kc : 0;
+        int shorter = k / slices;
+        int shortDepth = Depth(shorter);
+        return (true, shortDepth, k % slices == 0 ? shortDepth : Depth(shorter + 1), slices);
 #else
-        return (false, 0, 1);
+        return (false, 0, 0, 1);
 #endif
     }
 

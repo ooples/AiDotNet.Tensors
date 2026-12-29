@@ -2671,7 +2671,9 @@ public static class CpuFusedOperations
     private readonly struct SparseReduction
     {
         internal readonly bool Fuse;
-        internal readonly int PanelDepth;
+        internal readonly int ShortDepth;
+        internal readonly int LongDepth;
+        internal readonly int ShortLength;
         internal readonly int Slices;
         internal readonly int InputWidth;
         internal readonly bool Wide;
@@ -2679,7 +2681,8 @@ public static class CpuFusedOperations
 
         internal SparseReduction(int batch, int input, int output)
         {
-            (Fuse, PanelDepth, Slices) = SimdGemm.SparseProjectionReduction(batch, input, output);
+            (Fuse, ShortDepth, LongDepth, Slices) = SimdGemm.SparseProjectionReduction(batch, input, output);
+            ShortLength = input / Slices;
             InputWidth = input;
             var panels = batch >= CpuEngine.BlasManagedParallelMinM
                 ? Engines.BlasManaged.BlasManaged.WideProjectionPanels(batch, input, output)
@@ -2719,7 +2722,7 @@ public static class CpuFusedOperations
         }
 
 #if NET5_0_OR_GREATER
-        if (reduction.PanelDepth > 0 || reduction.Slices > 1)
+        if (reduction.ShortDepth > 0 || reduction.Slices > 1)
         {
             // The dense kernel sums populated K panels inside each slice, then
             // merges the slice partials in order. Work only on stored entries.
@@ -2729,13 +2732,14 @@ public static class CpuFusedOperations
             {
                 int first = (int)((long)slice * reduction.InputWidth / reduction.Slices);
                 int limit = (int)((long)(slice + 1) * reduction.InputWidth / reduction.Slices);
+                int depth = limit - first == reduction.ShortLength ? reduction.ShortDepth : reduction.LongDepth;
                 float partial = 0f, part = 0f;
                 int panel = 0;
                 for (; p < end; p++)
                 {
                     int col = Unsafe.Add(ref columns, p);
                     if (col >= limit) break;
-                    int index = reduction.PanelDepth == 0 ? 0 : (col - first) / reduction.PanelDepth;
+                    int index = depth == 0 ? 0 : (col - first) / depth;
                     if (panel != index)
                     {
                         partial += part;

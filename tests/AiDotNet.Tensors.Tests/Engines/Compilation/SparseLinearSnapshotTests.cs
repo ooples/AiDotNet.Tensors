@@ -1,7 +1,9 @@
 using System;
 using System.Linq;
 using AiDotNet.Tensors.Engines;
+using AiDotNet.Tensors.Engines.BlasManaged;
 using AiDotNet.Tensors.Engines.Compilation;
+using AiDotNet.Tensors.Engines.Optimization;
 using AiDotNet.Tensors.LinearAlgebra;
 using Xunit;
 
@@ -13,6 +15,7 @@ namespace AiDotNet.Tensors.Tests.Engines.Compilation;
 /// weight) kept producing the trace-time result. The fused node now re-checks the weight's mutation version each
 /// execute: a sparse rewrite rebuilds the CSR, a dense rewrite switches to the dense GEMM.
 /// </summary>
+[Collection("GemmDeterminismSerial")]
 public class SparseLinearSnapshotTests
 {
     private const int Batch = 3, In = 8, Out = 6;
@@ -33,6 +36,83 @@ public class SparseLinearSnapshotTests
     private static void SetAll(Tensor<float> t, float[] values)
     {
         for (int i = 0; i < values.Length; i++) t[i] = values[i]; // the public indexer bumps the version
+    }
+
+    private static Action SaveOption<T>(LegacyEnvironmentOption<T> option)
+    {
+        if (!option.IsSet) return option.Clear;
+        var value = option.Value;
+        return () => option.Set(value);
+    }
+
+    private static void CheckCancellation(int rows, int width, int outputs, int second, int third)
+    {
+        using var restore = TensorCodecOptions.Push(new TensorCodecOptions
+        {
+            EnableDataflowFusion = false,
+            EnableSpectralDecomposition = false,
+        });
+        using var x = new Tensor<float>(new[] { rows, width });
+        using var w = new Tensor<float>(new[] { width, outputs });
+        for (int row = 0; row < rows; row++)
+        {
+            x[row, 0] = 16777216f;
+            x[row, second] = 1f;
+            x[row, third] = 16777216f;
+        }
+        for (int col = 0; col < outputs; col++)
+        {
+            w[0, col] = 1f;
+            w[second, col] = 1f;
+            w[third, col] = -1f;
+        }
+        var engine = new CpuEngine();
+        using var expected = engine.TensorMatMul(x, w);
+        using var graph = GraphMode.EnableInference();
+        using var plan = graph.CompileInference<float>(engine.TensorMatMul(x, w));
+        Assert.Contains("FusedSparseLinear", StepNames(plan));
+        Assert.Equal(expected.ToArray(), plan.Execute().ToArray());
+    }
+
+    [Theory]
+    [InlineData(true, 64)]
+    [InlineData(false, 64)]
+    [InlineData(true, 1024)]
+    public void SparseProjection_RespectsForwardDepthOverride(bool enabled, int depth)
+    {
+        var restoreDepth = SaveOption(BlasGemmOptions.GemmKcOption);
+        var restoreBlocking = SaveOption(BlasGemmOptions.ForwardPackBothBlockingOption);
+        try
+        {
+            BlasGemmOptions.ForwardPackBothBlocking = enabled;
+            BlasGemmOptions.GemmKc = depth;
+            CheckCancellation(64, 767, 128, 63, 64);
+            CheckCancellation(67, 767, 129, 63, 64);
+        }
+        finally
+        {
+            restoreDepth();
+            restoreBlocking();
+        }
+    }
+
+    [Fact]
+    public void SparseProjection_SplitKChoosesPanelDepthForEachSlice()
+    {
+        var restoreMinWork = SaveOption(CpuEngineOptions.GemmParallelMinWorkOption);
+        var restoreChunk = SaveOption(CpuEngineOptions.GemmMinFmasPerChunkOption);
+        try
+        {
+            CpuEngineOptions.GemmParallelMinWork = 4194304;
+            CpuEngineOptions.GemmMinFmasPerChunk = 4194304;
+            // The 516- and 517-element slices fall on opposite sides of the direct-2D cutoff.
+            CheckCancellation(63, 1033, 129, 512, 513);
+        }
+        finally
+        {
+            restoreMinWork();
+            restoreChunk();
+        }
     }
 
     [Theory]
@@ -90,25 +170,17 @@ public class SparseLinearSnapshotTests
         var expected = engine.TensorMatMul(x, weights);
         if (withBias) expected = engine.TensorAdd(expected, bias);
 
-        var prior = AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions.Current;
-        AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions.SetCurrent(new AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions
+        using var restore = TensorCodecOptions.Push(new TensorCodecOptions
         {
             EnableDataflowFusion = false,
             EnableSpectralDecomposition = false,
         });
-        try
-        {
-            using var scope = GraphMode.EnableInference();
-            var y = engine.TensorMatMul(x, weights);
-            if (withBias) y = engine.TensorAdd(y, bias);
-            using var plan = scope.CompileInference<float>(y);
-            Assert.Contains("FusedSparseLinear", StepNames(plan));
-            Assert.Equal(expected.ToArray(), plan.Execute().ToArray());
-        }
-        finally
-        {
-            AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions.SetCurrent(prior);
-        }
+        using var scope = GraphMode.EnableInference();
+        var y = engine.TensorMatMul(x, weights);
+        if (withBias) y = engine.TensorAdd(y, bias);
+        using var plan = scope.CompileInference<float>(y);
+        Assert.Contains("FusedSparseLinear", StepNames(plan));
+        Assert.Equal(expected.ToArray(), plan.Execute().ToArray());
     }
 
     [Fact]
@@ -122,20 +194,15 @@ public class SparseLinearSnapshotTests
 
         // The ONNX importer's options: dataflow fusion off, so the sparse-linear pattern sees the MatMul.
         CompiledInferencePlan<float> plan;
-        AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions.SetCurrent(new AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions
+        using (TensorCodecOptions.Push(new TensorCodecOptions
         {
             EnableDataflowFusion = false,
             EnableSpectralDecomposition = false,
-        });
-        try
+        }))
         {
             using var scope = GraphMode.EnableInference();
             var y = engine.TensorMatMul(x, w);
             plan = scope.CompileInference<float>(y);
-        }
-        finally
-        {
-            AiDotNet.Tensors.Engines.Optimization.TensorCodecOptions.SetCurrent(null);
         }
         Assert.Contains("FusedSparseLinear", StepNames(plan)); // the guarded node is what runs
 
