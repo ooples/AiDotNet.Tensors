@@ -14055,10 +14055,22 @@ public partial class CpuEngine : ITensorLevelEngine
     /// Splits input in half along specified dimension and applies sigmoid gating.
     /// From "Language Modeling with Gated Convolutional Networks" (Dauphin et al., 2017)
     /// </summary>
+    internal virtual bool TryDispatchGpuGLU<T>(Tensor<T> input, int dim, out Tensor<T>? result) { result = null; return false; }
+    internal virtual bool TryDispatchGpuGLUBackward<T>(Tensor<T> gradOutput, Tensor<T> input, int dim, out Tensor<T>? result) { result = null; return false; }
+    internal virtual bool TryDispatchGpuGeGLU<T>(Tensor<T> input, int dim, out Tensor<T>? result) { result = null; return false; }
+    internal virtual bool TryDispatchGpuGeGLUBackward<T>(Tensor<T> gradOutput, Tensor<T> input, int dim, out Tensor<T>? result) { result = null; return false; }
+    internal virtual bool TryDispatchGpuSwiGLU<T>(Tensor<T> input, int dim, out Tensor<T>? result) { result = null; return false; }
+    internal virtual bool TryDispatchGpuSwiGLUBackward<T>(Tensor<T> gradOutput, Tensor<T> input, int dim, out Tensor<T>? result) { result = null; return false; }
+    internal virtual bool TryDispatchGpuReGLU<T>(Tensor<T> input, int dim, out Tensor<T>? result) { result = null; return false; }
+    internal virtual bool TryDispatchGpuReGLUBackward<T>(Tensor<T> gradOutput, Tensor<T> input, int dim, out Tensor<T>? result) { result = null; return false; }
+    internal virtual bool TryDispatchGpuRMSNormBackward<T>(Tensor<T> gradOutput, Tensor<T> input, Tensor<T> gamma, Tensor<T> rms, double epsilon, out Tensor<T>? gradInput, out Tensor<T>? gradGamma) { gradInput = null; gradGamma = null; return false; }
+
     public Tensor<T> GLU<T>(Tensor<T> input, int dim = -1)
     {
         if (input == null)
             throw new ArgumentNullException(nameof(input));
+        if (TryDispatchGpuGLU(input, dim, out var gpuGlu) && gpuGlu is not null)
+            return gpuGlu;
 
         var numOps = MathHelper.GetNumericOperations<T>();
 
@@ -14214,6 +14226,8 @@ public partial class CpuEngine : ITensorLevelEngine
             throw new ArgumentNullException(nameof(gradOutput));
         if (input == null)
             throw new ArgumentNullException(nameof(input));
+        if (TryDispatchGpuGLUBackward(gradOutput, input, dim, out var gpuGluBwd) && gpuGluBwd is not null)
+            return gpuGluBwd;
         var inputOrig = input;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!input.IsContiguous) input = input.Contiguous();
 
@@ -14274,6 +14288,8 @@ public partial class CpuEngine : ITensorLevelEngine
             throw new ArgumentNullException(nameof(input));
         if (GraphMode.IsInferenceTrace)
             return CaptureInferenceKernel(new[] { input }, engine => engine.GeGLU(input, dim));
+        if (TryDispatchGpuGeGLU(input, dim, out var gpuGeGlu) && gpuGeGlu is not null)
+            return gpuGeGlu;
 
         var numOps = MathHelper.GetNumericOperations<T>();
 
@@ -14340,6 +14356,8 @@ public partial class CpuEngine : ITensorLevelEngine
             throw new ArgumentNullException(nameof(gradOutput));
         if (input == null)
             throw new ArgumentNullException(nameof(input));
+        if (TryDispatchGpuGeGLUBackward(gradOutput, input, dim, out var gpuGeGluBwd) && gpuGeGluBwd is not null)
+            return gpuGeGluBwd;
         var inputOrig = input;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!input.IsContiguous) input = input.Contiguous();
 
@@ -14410,6 +14428,8 @@ public partial class CpuEngine : ITensorLevelEngine
             throw new ArgumentNullException(nameof(input));
         if (GraphMode.IsInferenceTrace)
             return CaptureInferenceKernel(new[] { input }, engine => engine.SwiGLU(input, dim));
+        if (TryDispatchGpuSwiGLU(input, dim, out var gpuSwiGlu) && gpuSwiGlu is not null)
+            return gpuSwiGlu;
 
         var numOps = MathHelper.GetNumericOperations<T>();
 
@@ -14591,6 +14611,8 @@ public partial class CpuEngine : ITensorLevelEngine
             throw new ArgumentNullException(nameof(gradOutput));
         if (input == null)
             throw new ArgumentNullException(nameof(input));
+        if (TryDispatchGpuSwiGLUBackward(gradOutput, input, dim, out var gpuSwiGluBwd) && gpuSwiGluBwd is not null)
+            return gpuSwiGluBwd;
         var inputOrig = input;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!input.IsContiguous) input = input.Contiguous();
 
@@ -14654,6 +14676,8 @@ public partial class CpuEngine : ITensorLevelEngine
             throw new ArgumentNullException(nameof(input));
         if (GraphMode.IsInferenceTrace)
             return CaptureInferenceKernel(new[] { input }, engine => engine.ReGLU(input, dim));
+        if (TryDispatchGpuReGLU(input, dim, out var gpuReGlu) && gpuReGlu is not null)
+            return gpuReGlu;
 
         var numOps = MathHelper.GetNumericOperations<T>();
 
@@ -14717,6 +14741,8 @@ public partial class CpuEngine : ITensorLevelEngine
             throw new ArgumentNullException(nameof(gradOutput));
         if (input == null)
             throw new ArgumentNullException(nameof(input));
+        if (TryDispatchGpuReGLUBackward(gradOutput, input, dim, out var gpuReGluBwd) && gpuReGluBwd is not null)
+            return gpuReGluBwd;
         var inputOrig = input;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!input.IsContiguous) input = input.Contiguous();
 
@@ -32155,6 +32181,12 @@ public partial class CpuEngine : ITensorLevelEngine
         if (input == null) throw new ArgumentNullException(nameof(input));
         if (gamma == null) throw new ArgumentNullException(nameof(gamma));
         if (rms == null) throw new ArgumentNullException(nameof(rms));
+        if (TryDispatchGpuRMSNormBackward(gradOutput, input, gamma, rms, epsilon, out var gpuGradInput, out var gpuGradGamma)
+            && gpuGradInput is not null && gpuGradGamma is not null)
+        {
+            gradGamma = gpuGradGamma;
+            return gpuGradInput;
+        }
 
         var numOps = MathHelper.GetNumericOperations<T>();
         int normalizedDims = gamma._shape.Length;

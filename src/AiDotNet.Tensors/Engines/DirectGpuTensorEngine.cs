@@ -20349,14 +20349,13 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         }
     }
 
-    /// <summary>
-    /// GPU-accelerated RMSNorm backward operation.
-    /// </summary>
-    Tensor<T> IEngine.RMSNormBackward<T>(Tensor<T> gradOutput, Tensor<T> input, Tensor<T> gamma, Tensor<T> rms, double epsilon, out Tensor<T> gradGamma)
+    internal override bool TryDispatchGpuRMSNormBackward<T>(Tensor<T> gradOutput, Tensor<T> input, Tensor<T> gamma, Tensor<T> rms, double epsilon, out Tensor<T>? gradInput, out Tensor<T>? gradGamma)
     {
+        gradInput = null;
+        gradGamma = null;
         using var __gpuOp = EnterGpuOp();
         if (!TryGetBackend(out var backend))
-            return base.RMSNormBackward(gradOutput, input, gamma, rms, epsilon, out gradGamma);
+            return false;
 
         try
         {
@@ -20364,7 +20363,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             int batchSize = input.Length / normalizedSize;
 
             if (batchSize * normalizedSize != input.Length)
-                return base.RMSNormBackward(gradOutput, input, gamma, rms, epsilon, out gradGamma);
+                return false;
 
             if (ResidentStepActive && typeof(T) == typeof(float))
             {
@@ -20385,7 +20384,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                         BindResidentBuffer(giT, giBuf, backend);
                         BindResidentBuffer(ggT, ggBuf, backend);
                         gradGamma = ggT;
-                        return giT;
+                        gradInput = giT;
+                        return true;
                     }
                 }
             }
@@ -20394,21 +20394,27 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             using var inputBuffer = GetOrAllocateBuffer(backend, input);
             using var gammaBuffer = GetWeightBufferPreferResident(backend, gamma, PersistentTensorRole.Weights);
             using var saveRmsBuffer = GetOrAllocateBuffer(backend, rms);
-            // Disposed on failure; once a deferred result owns each, RelinquishOwnership turns the using into a no-op.
             using var gradInputBuffer = AllocateFullyWrittenOutputBuffer(backend, input.Length);
-            using var gradGammaBuffer = AllocateFullyWrittenOutputBuffer(backend, normalizedSize);   // the kernel writes every element
+            using var gradGammaBuffer = AllocateFullyWrittenOutputBuffer(backend, normalizedSize);
             backend.RmsNormBackward(gradOutBuffer.Buffer, inputBuffer.Buffer, gammaBuffer.Buffer, saveRmsBuffer.Buffer,
                 gradInputBuffer.Buffer, gradGammaBuffer.Buffer, batchSize, normalizedSize, (float)epsilon);
-            var gradInput = DeferTensorResult<T>(backend, gradInputBuffer.Buffer, input.Length, input.Shape.ToArray());
+            gradInput = DeferTensorResult<T>(backend, gradInputBuffer.Buffer, input.Length, input.Shape.ToArray());
             gradInputBuffer.RelinquishOwnership();
             gradGamma = DeferTensorResult<T>(backend, gradGammaBuffer.Buffer, normalizedSize, gamma.Shape.ToArray());
             gradGammaBuffer.RelinquishOwnership();
-            return gradInput;
+            return true;
         }
-        catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("RMSNormBackward", capabilityGap);
-            return base.RMSNormBackward(gradOutput, input, gamma, rms, epsilon, out gradGamma);
+        catch (NotSupportedException capabilityGap)
+        {
+            GpuLaunchProbe.OnFallback("RMSNormBackward", capabilityGap);
+            gradInput = null;
+            gradGamma = null;
+            return false;
         }
     }
+
+    Tensor<T> IEngine.RMSNormBackward<T>(Tensor<T> gradOutput, Tensor<T> input, Tensor<T> gamma, Tensor<T> rms, double epsilon, out Tensor<T> gradGamma)
+        => RMSNormBackward(gradOutput, input, gamma, rms, epsilon, out gradGamma);
 
     /// <summary>
     /// GPU-accelerated GroupNorm operation.
@@ -35072,175 +35078,76 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         return result;
     }
 
-    Tensor<T> IEngine.GLU<T>(Tensor<T> input, int axis)
+    private bool TryDispatchGpuGluFamily<T>(
+        Tensor<T> input, int axis, string opName,
+        Autodiff.BackwardFunction<T> backwardFn,
+        Action<IDirectGpuBackend, IGpuBuffer, IGpuBuffer, int, int> kernel,
+        Func<Tensor<T>, Tensor<T>> lastAxisCall,
+        out Tensor<T>? result)
     {
+        result = null;
         using var __gpuOp = EnterGpuOp();
-        // Under a tape the kernel runs too and the CPU op's node is recorded on its result: the backward
-        // (GLUBackward) runs on the device. Returning the CPU op instead downloaded the input every step.
         bool taped = IsTapeActive<T>();
-        if (taped && typeof(T) != typeof(float)) return base.GLU(input, axis);
-        if (TryGetBackend(out var b))
+        if (taped && typeof(T) != typeof(float)) return false;
+        if (!TryGetBackend(out var b)) return false;
+        try
         {
-            try
+            int ea = axis < 0 ? input.Rank + axis : axis;
+            if (ea < 0 || ea >= input.Rank || input.Shape._dims[ea] % 2 != 0) return false;
+            if (InnerSize(input, ea) != 1)
             {
-                int rank = input.Rank;
-                int ea = axis < 0 ? rank + axis : axis;
-                // An odd split dimension has no halves: the host implementation rejects it.
-                if (ea < 0 || ea >= input.Rank || input.Shape._dims[ea] % 2 != 0) return base.GLU(input, axis);
-                // The kernel gates along contiguous rows, i.e. the last axis. Any other axis is moved last on the device
-                // and back: before, it ran with the trailing dims folded away and returned wrong values.
-                if (InnerSize(input, ea) != 1)
-                {
-                    // The device permutation converts through float; any other T keeps its precision on the host.
-                    // Recorded through the CPU op under a tape: the device permutations record no node of their own.
-                    if (taped || typeof(T) != typeof(float)) return base.GLU(input, axis);
-                    return AlongLastAxis(input, ea, t => ((IEngine)this).GLU(t, -1));
-                }
-                int halfDim = input.Shape._dims[ea] / 2;
-                int outerSize = 1;
-                for (int i = 0; i < ea; i++) outerSize *= input.Shape._dims[i];
-                int outputLen = outerSize * halfDim;
-                var gi = UploadTensorRaw(b, input);
-                int[] outShape = (int[])input.Shape._dims.Clone();
-                outShape[ea] = halfDim;
-                var result = DispatchDeferredGpuOp<T>(b, outputLen, outShape,
-                    output => b.GluForward(gi, output, outerSize, halfDim));
-                if (taped)
-                    Autodiff.DifferentiableOps.RecordUnary("GLU", result, input, Autodiff.BackwardFunctions<T>.GLUBackward,
-                        new object[] { ea });
-                return result;
+                if (taped || typeof(T) != typeof(float)) return false;
+                result = AlongLastAxis(input, ea, lastAxisCall);
+                return true;
             }
-            catch { }
+            int halfDim = input.Shape._dims[ea] / 2;
+            int outerSize = 1;
+            for (int i = 0; i < ea; i++) outerSize *= input.Shape._dims[i];
+            int outputLen = outerSize * halfDim;
+            var gi = UploadTensorRaw(b, input);
+            int[] outShape = (int[])input.Shape._dims.Clone();
+            outShape[ea] = halfDim;
+            var gpuResult = DispatchDeferredGpuOp<T>(b, outputLen, outShape,
+                output => kernel(b, gi, output, outerSize, halfDim));
+            if (taped)
+                Autodiff.DifferentiableOps.RecordUnary(opName, gpuResult, input, backwardFn, new object[] { ea });
+            result = gpuResult;
+            return true;
         }
-        return base.GLU(input, axis);
+        catch
+        {
+            result = null;
+            return false;
+        }
     }
 
-    Tensor<T> IEngine.GeGLU<T>(Tensor<T> input, int axis)
-    {
-        using var __gpuOp = EnterGpuOp();
-        // Under a tape the kernel runs too and the CPU op's node is recorded on its result: the backward
-        // (GeGLUBackward) runs on the device. Returning the CPU op instead downloaded the input every step.
-        bool taped = IsTapeActive<T>();
-        if (taped && typeof(T) != typeof(float)) return base.GeGLU(input, axis);
-        if (TryGetBackend(out var b))
-        {
-            try
-            {
-                int rank = input.Rank;
-                int ea = axis < 0 ? rank + axis : axis;
-                // An odd split dimension has no halves: the host implementation rejects it.
-                if (ea < 0 || ea >= input.Rank || input.Shape._dims[ea] % 2 != 0) return base.GeGLU(input, axis);
-                // The kernel gates along contiguous rows, i.e. the last axis. Any other axis is moved last on the device
-                // and back: before, it ran with the trailing dims folded away and returned wrong values.
-                if (InnerSize(input, ea) != 1)
-                {
-                    // The device permutation converts through float; any other T keeps its precision on the host.
-                    // Recorded through the CPU op under a tape: the device permutations record no node of their own.
-                    if (taped || typeof(T) != typeof(float)) return base.GeGLU(input, axis);
-                    return AlongLastAxis(input, ea, t => ((IEngine)this).GeGLU(t, -1));
-                }
-                int halfDim = input.Shape._dims[ea] / 2;
-                int outerSize = 1;
-                for (int i = 0; i < ea; i++) outerSize *= input.Shape._dims[i];
-                int outputLen = outerSize * halfDim;
-                var gi = UploadTensorRaw(b, input);
-                int[] outShape = (int[])input.Shape._dims.Clone();
-                outShape[ea] = halfDim;
-                var result = DispatchDeferredGpuOp<T>(b, outputLen, outShape,
-                    output => b.GeGluForward(gi, output, outerSize, halfDim));
-                if (taped)
-                    Autodiff.DifferentiableOps.RecordUnary("GeGLU", result, input, Autodiff.BackwardFunctions<T>.GeGLUBackward,
-                        new object[] { ea });
-                return result;
-            }
-            catch { }
-        }
-        return base.GeGLU(input, axis);
-    }
+    internal override bool TryDispatchGpuGLU<T>(Tensor<T> input, int dim, out Tensor<T>? result)
+        => TryDispatchGpuGluFamily(input, dim, "GLU", Autodiff.BackwardFunctions<T>.GLUBackward,
+            static (b, gi, output, outer, half) => b.GluForward(gi, output, outer, half),
+            t => GLU(t, -1), out result);
 
-    Tensor<T> IEngine.ReGLU<T>(Tensor<T> input, int axis)
-    {
-        using var __gpuOp = EnterGpuOp();
-        // Under a tape the kernel runs too and the CPU op's node is recorded on its result: the backward
-        // (ReGLUBackward) runs on the device. Returning the CPU op instead downloaded the input every step.
-        bool taped = IsTapeActive<T>();
-        if (taped && typeof(T) != typeof(float)) return base.ReGLU(input, axis);
-        if (TryGetBackend(out var b))
-        {
-            try
-            {
-                int ea = axis < 0 ? input.Rank + axis : axis;
-                // An odd split dimension has no halves: the host implementation rejects it.
-                if (ea < 0 || ea >= input.Rank || input.Shape._dims[ea] % 2 != 0) return base.ReGLU(input, axis);
-                // The kernel gates along contiguous rows, i.e. the last axis. Any other axis is moved last on the device
-                // and back: before, it ran with the trailing dims folded away and returned wrong values.
-                if (InnerSize(input, ea) != 1)
-                {
-                    // The device permutation converts through float; any other T keeps its precision on the host.
-                    // Recorded through the CPU op under a tape: the device permutations record no node of their own.
-                    if (taped || typeof(T) != typeof(float)) return base.ReGLU(input, axis);
-                    return AlongLastAxis(input, ea, t => ((IEngine)this).ReGLU(t, -1));
-                }
-                int halfDim = input.Shape._dims[ea] / 2;
-                int outerSize = 1;
-                for (int i = 0; i < ea; i++) outerSize *= input.Shape._dims[i];
-                int outputLen = outerSize * halfDim;
-                var gi = UploadTensorRaw(b, input);
-                int[] outShape = (int[])input.Shape._dims.Clone();
-                outShape[ea] = halfDim;
-                var result = DispatchDeferredGpuOp<T>(b, outputLen, outShape,
-                    output => b.ReGluForward(gi, output, outerSize, halfDim));
-                if (taped)
-                    Autodiff.DifferentiableOps.RecordUnary("ReGLU", result, input, Autodiff.BackwardFunctions<T>.ReGLUBackward,
-                        new object[] { ea });
-                return result;
-            }
-            catch { }
-        }
-        return base.ReGLU(input, axis);
-    }
+    Tensor<T> IEngine.GLU<T>(Tensor<T> input, int axis) => GLU(input, axis);
 
-    Tensor<T> IEngine.SwiGLU<T>(Tensor<T> input, int axis)
-    {
-        using var __gpuOp = EnterGpuOp();
-        // Under a tape the kernel runs too and the CPU op's node is recorded on its result: the backward
-        // (SwiGLUBackward) runs on the device. Returning the CPU op instead downloaded the input every step.
-        bool taped = IsTapeActive<T>();
-        if (taped && typeof(T) != typeof(float)) return base.SwiGLU(input, axis);
-        if (TryGetBackend(out var b))
-        {
-            try
-            {
-                int ea = axis < 0 ? input.Rank + axis : axis;
-                // An odd split dimension has no halves: the host implementation rejects it.
-                if (ea < 0 || ea >= input.Rank || input.Shape._dims[ea] % 2 != 0) return base.SwiGLU(input, axis);
-                // The kernel gates along contiguous rows, i.e. the last axis. Any other axis is moved last on the device
-                // and back: before, it ran with the trailing dims folded away and returned wrong values.
-                if (InnerSize(input, ea) != 1)
-                {
-                    // The device permutation converts through float; any other T keeps its precision on the host.
-                    // Recorded through the CPU op under a tape: the device permutations record no node of their own.
-                    if (taped || typeof(T) != typeof(float)) return base.SwiGLU(input, axis);
-                    return AlongLastAxis(input, ea, t => ((IEngine)this).SwiGLU(t, -1));
-                }
-                int halfDim = input.Shape._dims[ea] / 2;
-                int outerSize = 1;
-                for (int i = 0; i < ea; i++) outerSize *= input.Shape._dims[i];
-                int outputLen = outerSize * halfDim;
-                var gi = UploadTensorRaw(b, input);
-                int[] outShape = (int[])input.Shape._dims.Clone();
-                outShape[ea] = halfDim;
-                var result = DispatchDeferredGpuOp<T>(b, outputLen, outShape,
-                    output => b.SwiGluForward(gi, output, outerSize, halfDim));
-                if (taped)
-                    Autodiff.DifferentiableOps.RecordUnary("SwiGLU", result, input, Autodiff.BackwardFunctions<T>.SwiGLUBackward,
-                        new object[] { ea });
-                return result;
-            }
-            catch { }
-        }
-        return base.SwiGLU(input, axis);
-    }
+    internal override bool TryDispatchGpuGeGLU<T>(Tensor<T> input, int dim, out Tensor<T>? result)
+        => TryDispatchGpuGluFamily(input, dim, "GeGLU", Autodiff.BackwardFunctions<T>.GeGLUBackward,
+            static (b, gi, output, outer, half) => b.GeGluForward(gi, output, outer, half),
+            t => GeGLU(t, -1), out result);
+
+    Tensor<T> IEngine.GeGLU<T>(Tensor<T> input, int axis) => GeGLU(input, axis);
+
+    internal override bool TryDispatchGpuReGLU<T>(Tensor<T> input, int dim, out Tensor<T>? result)
+        => TryDispatchGpuGluFamily(input, dim, "ReGLU", Autodiff.BackwardFunctions<T>.ReGLUBackward,
+            static (b, gi, output, outer, half) => b.ReGluForward(gi, output, outer, half),
+            t => ReGLU(t, -1), out result);
+
+    Tensor<T> IEngine.ReGLU<T>(Tensor<T> input, int axis) => ReGLU(input, axis);
+
+    internal override bool TryDispatchGpuSwiGLU<T>(Tensor<T> input, int dim, out Tensor<T>? result)
+        => TryDispatchGpuGluFamily(input, dim, "SwiGLU", Autodiff.BackwardFunctions<T>.SwiGLUBackward,
+            static (b, gi, output, outer, half) => b.SwiGluForward(gi, output, outer, half),
+            t => SwiGLU(t, -1), out result);
+
+    Tensor<T> IEngine.SwiGLU<T>(Tensor<T> input, int axis) => SwiGLU(input, axis);
 
     // FillZero returns Vector<T>(length), not void — handled in base
 

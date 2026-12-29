@@ -11497,80 +11497,141 @@ public partial class DirectGpuTensorEngine
     // #775: GLU backward. GLU(input) = a * sigmoid(b) where a,b are the halves of `input` split along
     // `dim`. So d/da = sigmoid(b)*gradOut and d/db = a*sigmoid(b)*(1-sigmoid(b))*gradOut, concatenated
     // back. Fully on-device: TensorNarrow (split) + TensorSigmoid + elementwise + TensorConcatenate are
-    // all GPU-resident. Same multiply order as CpuEngine. Defer to base under tape/GraphMode/odd split.
-    Tensor<T> IEngine.GLUBackward<T>(Tensor<T> gradOutput, Tensor<T> input, int dim)
+    // Single-kernel fused GLU-family backward on all 6 GPU backends when gating the last axis in float32,
+    // with on-device decomposed fallback for non-last-axis or non-float, and CPU fallback under tape/GraphMode.
+    private bool TryDispatchFusedGluBackward<T>(
+        Tensor<T> gradOutput, Tensor<T> input, int actualDim,
+        Action<IGpuBatchExecution, IGpuBuffer, IGpuBuffer, IGpuBuffer, int, int> kernel,
+        out Tensor<T>? result)
     {
-        int actualDim = dim < 0 ? input.Rank + dim : dim;
-        if (IsTapeActive<T>() || Compilation.GraphMode.IsActive || actualDim < 0 || actualDim >= input.Rank
-            || input.Shape._dims[actualDim] % 2 != 0)
-            return base.GLUBackward(gradOutput, input, dim);
-        int half = input.Shape._dims[actualDim] / 2;
-        var numOps = MathHelper.GetNumericOperations<T>();
-        var a = TensorNarrow(input, actualDim, 0, half);           // value half
-        var b = TensorNarrow(input, actualDim, half, half);        // gate half
-        var sigB = TensorSigmoid(b);
-        var gradA = TensorMultiply(sigB, gradOutput);              // d/da = sigmoid(b)*gradOut
-        var oneMinusSig = TensorAddScalar(TensorNegate(sigB), numOps.One);
-        var gradB = TensorMultiply(TensorMultiply(TensorMultiply(a, sigB), oneMinusSig), gradOutput);
-        return TensorConcatenate(new[] { gradA, gradB }, actualDim);
+        result = null;
+        if (typeof(T) != typeof(float) || InnerSize(input, actualDim) != 1
+            || !TryGetBackend(out var b) || b is not IGpuBatchExecution batch)
+            return false;
+        try
+        {
+            using var __gpuOp = EnterGpuOp();
+            int halfDim = input.Shape._dims[actualDim] / 2;
+            int outerSize = 1;
+            for (int i = 0; i < actualDim; i++) outerSize *= input.Shape._dims[i];
+            int outputLen = outerSize * halfDim * 2;
+            var go = UploadTensorRaw(b, gradOutput);
+            var gi = UploadTensorRaw(b, input);
+            int[] outShape = (int[])input.Shape._dims.Clone();
+            result = DispatchDeferredGpuOp<T>(b, outputLen, outShape,
+                output => kernel(batch, go, gi, output, outerSize, halfDim));
+            return true;
+        }
+        catch
+        {
+            result = null;
+            return false;
+        }
     }
 
-    // #775: SwiGLU backward. SwiGLU(input) = a * swish(b), swish(b) = b*sigmoid(b). d/da = swish(b)*gradOut;
-    // d/db = a * swish'(b) * gradOut, swish'(b) = sigmoid(b) + b*sigmoid(b)*(1-sigmoid(b)). Fully on-device,
-    // same op order as CpuEngine. Defer to base under tape/GraphMode/odd split.
-    Tensor<T> IEngine.SwiGLUBackward<T>(Tensor<T> gradOutput, Tensor<T> input, int dim)
+    internal override bool TryDispatchGpuGLUBackward<T>(Tensor<T> gradOutput, Tensor<T> input, int dim, out Tensor<T>? result)
     {
         int actualDim = dim < 0 ? input.Rank + dim : dim;
         if (IsTapeActive<T>() || Compilation.GraphMode.IsActive || actualDim < 0 || actualDim >= input.Rank
             || input.Shape._dims[actualDim] % 2 != 0)
-            return base.SwiGLUBackward(gradOutput, input, dim);
+        {
+            result = null;
+            return false;
+        }
+        if (TryDispatchFusedGluBackward(gradOutput, input, actualDim,
+            static (b, go, gi, output, outer, half) => b.GluBackward(go, gi, output, outer, half), out result))
+            return true;
         int half = input.Shape._dims[actualDim] / 2;
         var numOps = MathHelper.GetNumericOperations<T>();
         var a = TensorNarrow(input, actualDim, 0, half);
-        var b = TensorNarrow(input, actualDim, half, half);
-        var sigB = TensorSigmoid(b);
-        var swishB = TensorMultiply(b, sigB);                                        // b*sigmoid(b)
+        var bHalf = TensorNarrow(input, actualDim, half, half);
+        var sigB = TensorSigmoid(bHalf);
+        var gradA = TensorMultiply(sigB, gradOutput);
         var oneMinusSig = TensorAddScalar(TensorNegate(sigB), numOps.One);
-        // swish'(b) = sigmoid(b) + (b*sigmoid(b))*(1-sigmoid(b))
+        var gradB = TensorMultiply(TensorMultiply(TensorMultiply(a, sigB), oneMinusSig), gradOutput);
+        result = TensorConcatenate(new[] { gradA, gradB }, actualDim);
+        return true;
+    }
+
+    Tensor<T> IEngine.GLUBackward<T>(Tensor<T> gradOutput, Tensor<T> input, int dim)
+        => GLUBackward(gradOutput, input, dim);
+
+    internal override bool TryDispatchGpuSwiGLUBackward<T>(Tensor<T> gradOutput, Tensor<T> input, int dim, out Tensor<T>? result)
+    {
+        int actualDim = dim < 0 ? input.Rank + dim : dim;
+        if (IsTapeActive<T>() || Compilation.GraphMode.IsActive || actualDim < 0 || actualDim >= input.Rank
+            || input.Shape._dims[actualDim] % 2 != 0)
+        {
+            result = null;
+            return false;
+        }
+        if (TryDispatchFusedGluBackward(gradOutput, input, actualDim,
+            static (b, go, gi, output, outer, half) => b.SwiGluBackward(go, gi, output, outer, half), out result))
+            return true;
+        int half = input.Shape._dims[actualDim] / 2;
+        var numOps = MathHelper.GetNumericOperations<T>();
+        var a = TensorNarrow(input, actualDim, 0, half);
+        var bHalf = TensorNarrow(input, actualDim, half, half);
+        var sigB = TensorSigmoid(bHalf);
+        var swishB = TensorMultiply(bHalf, sigB);
+        var oneMinusSig = TensorAddScalar(TensorNegate(sigB), numOps.One);
         var swishDeriv = TensorAdd(sigB, TensorMultiply(swishB, oneMinusSig));
         var gradA = TensorMultiply(swishB, gradOutput);
         var gradB = TensorMultiply(TensorMultiply(a, swishDeriv), gradOutput);
-        return TensorConcatenate(new[] { gradA, gradB }, actualDim);
+        result = TensorConcatenate(new[] { gradA, gradB }, actualDim);
+        return true;
     }
 
-    // #775: ReGLU backward. ReGLU(input) = a * relu(b). d/da = relu(b)*gradOut = (b*gradOut) masked by
-    // (b>0); d/db = a*(b>0)*gradOut = (a*gradOut) masked by (b>0). Both maskings ARE ReluBackward(g,b) =
-    // g*(b>0), which is GPU-resident — so the whole op stays on-device. Defer to base under tape/GraphMode.
+    Tensor<T> IEngine.SwiGLUBackward<T>(Tensor<T> gradOutput, Tensor<T> input, int dim)
+        => SwiGLUBackward(gradOutput, input, dim);
+
+    internal override bool TryDispatchGpuReGLUBackward<T>(Tensor<T> gradOutput, Tensor<T> input, int dim, out Tensor<T>? result)
+    {
+        int actualDim = dim < 0 ? input.Rank + dim : dim;
+        if (IsTapeActive<T>() || Compilation.GraphMode.IsActive || actualDim < 0 || actualDim >= input.Rank
+            || input.Shape._dims[actualDim] % 2 != 0)
+        {
+            result = null;
+            return false;
+        }
+        if (TryDispatchFusedGluBackward(gradOutput, input, actualDim,
+            static (b, go, gi, output, outer, half) => b.ReGluBackward(go, gi, output, outer, half), out result))
+            return true;
+        int half = input.Shape._dims[actualDim] / 2;
+        var a = TensorNarrow(input, actualDim, 0, half);
+        var bHalf = TensorNarrow(input, actualDim, half, half);
+        var gradA = ReluBackward(TensorMultiply(bHalf, gradOutput), bHalf);
+        var gradB = ReluBackward(TensorMultiply(a, gradOutput), bHalf);
+        result = TensorConcatenate(new[] { gradA, gradB }, actualDim);
+        return true;
+    }
+
     Tensor<T> IEngine.ReGLUBackward<T>(Tensor<T> gradOutput, Tensor<T> input, int dim)
+        => ReGLUBackward(gradOutput, input, dim);
+
+    internal override bool TryDispatchGpuGeGLUBackward<T>(Tensor<T> gradOutput, Tensor<T> input, int dim, out Tensor<T>? result)
     {
         int actualDim = dim < 0 ? input.Rank + dim : dim;
         if (IsTapeActive<T>() || Compilation.GraphMode.IsActive || actualDim < 0 || actualDim >= input.Rank
             || input.Shape._dims[actualDim] % 2 != 0)
-            return base.ReGLUBackward(gradOutput, input, dim);
+        {
+            result = null;
+            return false;
+        }
+        if (TryDispatchFusedGluBackward(gradOutput, input, actualDim,
+            static (b, go, gi, output, outer, half) => b.GeGluBackward(go, gi, output, outer, half), out result))
+            return true;
         int half = input.Shape._dims[actualDim] / 2;
         var a = TensorNarrow(input, actualDim, 0, half);
-        var b = TensorNarrow(input, actualDim, half, half);
-        var gradA = ReluBackward(TensorMultiply(b, gradOutput), b);   // relu(b)*gradOut
-        var gradB = ReluBackward(TensorMultiply(a, gradOutput), b);   // a*(b>0)*gradOut
-        return TensorConcatenate(new[] { gradA, gradB }, actualDim);
+        var bHalf = TensorNarrow(input, actualDim, half, half);
+        var gradA = TensorMultiply(GELU(bHalf), gradOutput);
+        var gradB = GeluBackward(TensorMultiply(a, gradOutput), bHalf);
+        result = TensorConcatenate(new[] { gradA, gradB }, actualDim);
+        return true;
     }
 
-    // #775: GeGLU backward. GeGLU(input) = a * gelu(b). d/da = gelu(b)*gradOut; d/db = a*gelu'(b)*gradOut,
-    // and gelu'(b)*(a*gradOut) IS GeluBackward(a*gradOut, b), which is GPU-resident (same gelu the GPU
-    // GELU forward uses). Fully on-device. Defer to base under tape/GraphMode/odd split.
     Tensor<T> IEngine.GeGLUBackward<T>(Tensor<T> gradOutput, Tensor<T> input, int dim)
-    {
-        int actualDim = dim < 0 ? input.Rank + dim : dim;
-        if (IsTapeActive<T>() || Compilation.GraphMode.IsActive || actualDim < 0 || actualDim >= input.Rank
-            || input.Shape._dims[actualDim] % 2 != 0)
-            return base.GeGLUBackward(gradOutput, input, dim);
-        int half = input.Shape._dims[actualDim] / 2;
-        var a = TensorNarrow(input, actualDim, 0, half);
-        var b = TensorNarrow(input, actualDim, half, half);
-        var gradA = TensorMultiply(GELU(b), gradOutput);               // gelu(b)*gradOut
-        var gradB = GeluBackward(TensorMultiply(a, gradOutput), b);    // a*gelu'(b)*gradOut
-        return TensorConcatenate(new[] { gradA, gradB }, actualDim);
-    }
+        => GeGLUBackward(gradOutput, input, dim);
 
     // #775: Gumbel-softmax composed from resident primitives. Keeping this out of the backend-specific
     // fused kernel also gives every backend the same Philox/uniform -> transform -> softmax contract.
