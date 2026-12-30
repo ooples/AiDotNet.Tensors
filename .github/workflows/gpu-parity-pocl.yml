@@ -49,18 +49,66 @@ env:
   MSBUILDDISABLENODEREUSE: 1
 
 jobs:
+  # Probe whether at least one self-hosted Linux runner with label `linux-ci` is online before routing
+  # POCL_SELF_HOSTED_SHARDS off hosted runners. If no runner is online, no probe token is configured, or the API
+  # request fails, every shard falls back cleanly to ubuntu-24.04 so offline self-hosted runners never strand CI.
+  select-runner:
+    if: "${{ !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore(main): release')) && !startsWith(github.head_ref, 'release-please--') }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      use_self_hosted: ${{ steps.probe.outputs.use_self_hosted }}
+    steps:
+      - name: Check online self-hosted linux-ci runners
+        id: probe
+        env:
+          PROBE_TOKEN: ${{ secrets.SELF_HOSTED_RUNNER_TOKEN || secrets.AUTOFIX_PAT }}
+          SHARDS_VAR: ${{ vars.POCL_SELF_HOSTED_SHARDS }}
+          IS_SAME_REPO: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          if [ "$IS_SAME_REPO" != "true" ] || [ -z "$SHARDS_VAR" ]; then
+            echo "use_self_hosted=false" >> "$GITHUB_OUTPUT"
+            echo "Self-hosted POCL routing disabled (same_repo=$IS_SAME_REPO, shards_configured=$([ -n "$SHARDS_VAR" ] && echo yes || echo no))."
+            exit 0
+          fi
+          if [ -z "$PROBE_TOKEN" ]; then
+            echo "use_self_hosted=false" >> "$GITHUB_OUTPUT"
+            echo "No runner probe token configured; falling back to ubuntu-24.04."
+            exit 0
+          fi
+          RESP=$(curl -sS -w "\n%{http_code}" --max-time 15 \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $PROBE_TOKEN" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runners?per_page=100" || true)
+          CODE=$(printf "%s" "$RESP" | tail -n1)
+          BODY=$(printf "%s" "$RESP" | sed "$d")
+          if [ "$CODE" != "200" ]; then
+            echo "use_self_hosted=false" >> "$GITHUB_OUTPUT"
+            echo "Runner probe returned HTTP $CODE; falling back to ubuntu-24.04."
+            exit 0
+          fi
+          ONLINE=$(printf "%s" "$BODY" | jq -r '[.runners[]? | select(.status == "online" and ((.labels | map(.name | ascii_downcase)) as $l | ($l | index("linux")) and ($l | index("linux-ci"))))] | length' 2>/dev/null || echo 0)
+          if [ "${ONLINE:-0}" -gt 0 ]; then
+            echo "use_self_hosted=true" >> "$GITHUB_OUTPUT"
+            echo "Found $ONLINE online self-hosted linux-ci runner(s); routing POCL_SELF_HOSTED_SHARDS to self-hosted."
+          else
+            echo "use_self_hosted=false" >> "$GITHUB_OUTPUT"
+            echo "Found 0 online self-hosted linux-ci runners; falling back to ubuntu-24.04."
+          fi
+
   gpu-parity-pocl:
+    needs: select-runner
     # Skip on the release-please Release PR and the release merge-commit push (mirrors build.yml).
     if: "${{ !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore(main): release')) && !startsWith(github.head_ref, 'release-please--') }}"
     # Shards named in the repository variable POCL_SELF_HOSTED_SHARDS (comma-separated) run on the self-hosted Linux
-    # runners (label linux-ci, WSL on the maintainer's laptop) for same-repository events, to keep them off the
-    # hosted-runner quota; every other shard, and every fork PR, runs on hosted CPUs. Required shards stay out of the
-    # variable, so an offline self-hosted runner cannot strand required work.
+    # runners (label linux-ci) for same-repository events whenever select-runner confirms at least one online runner,
+    # keeping them off the hosted-runner quota; every other shard, every fork PR, and any run when self-hosted runners
+    # are offline falls back automatically to ubuntu-24.04. Required shards stay out of the variable.
     # Keep every shard scheduled; device initialization and parity checks still fail on errors.
     # Pinned: ubuntu-latest moved to 26.04, whose apt POCL 6.0 (LLVM 18) aborts compiling a recurrent kernel with
     # "Instruction Combining did not reach a fixpoint" (an LLVM verifier abort, not a parity failure). The lane was
     # validated on 24.04's POCL 5.0; move it when the kernel compiles under POCL 6.
-    runs-on: ${{ fromJSON(((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.POCL_SELF_HOSTED_SHARDS), format(',{0},', matrix.name))) && '["self-hosted","Linux","linux-ci"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON((needs.select-runner.outputs.use_self_hosted == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.POCL_SELF_HOSTED_SHARDS), format(',{0},', matrix.name))) && '["self-hosted","Linux","linux-ci"]' || '"ubuntu-24.04"') }}
     strategy:
       fail-fast: false
       matrix:
