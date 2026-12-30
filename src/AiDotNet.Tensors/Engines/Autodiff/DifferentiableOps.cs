@@ -1506,13 +1506,24 @@ internal static class DifferentiableOps
 
     private static bool HasOverlappingStorage<T>(Tensor<T> left, Tensor<T> right)
     {
-        if (!ReferenceEquals(left._storage, right._storage))
+        long leftStart, rightStart;
+        if (ReferenceEquals(left._storage, right._storage))
+        {
+            leftStart = left._storageOffset;
+            rightStart = right._storageOffset;
+        }
+        else if (left._storage.TryGetBackingArrayIdentity(out var lArr, out int lBase) && lArr is not null
+            && right._storage.TryGetBackingArrayIdentity(out var rArr, out int rBase) && rArr is not null
+            && ReferenceEquals(lArr, rArr))
+        {
+            leftStart = (long)lBase + left._storageOffset;
+            rightStart = (long)rBase + right._storageOffset;
+        }
+        else
         {
             return false;
         }
 
-        long leftStart = left._storageOffset;
-        long rightStart = right._storageOffset;
         long leftEnd = leftStart + left.Length;
         long rightEnd = rightStart + right.Length;
         return leftStart < rightEnd && rightStart < leftEnd;
