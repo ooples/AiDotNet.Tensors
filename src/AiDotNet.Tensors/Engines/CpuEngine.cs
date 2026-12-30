@@ -49667,12 +49667,12 @@ public partial class CpuEngine : ITensorLevelEngine
     public virtual Tensor<T> SwishBackward<T>(Tensor<T> gradOutput, Tensor<T> input)
     {
         ValidateElementwisePair("SwishBackward", gradOutput, input);
-        if (typeof(T) == typeof(float))
+        if (gradOutput is Tensor<float> gF && input is Tensor<float> iF)
         {
             unsafe
             {
-                return (Tensor<T>)(object)RunPooledBinary(
-                    (Tensor<float>)(object)gradOutput, (Tensor<float>)(object)input, SwishBackwardPtr);
+                if (RunPooledBinary(gF, iF, SwishBackwardPtr) is Tensor<T> rT)
+                    return rT;
             }
         }
         var numOps = MathHelper.GetNumericOperations<T>();

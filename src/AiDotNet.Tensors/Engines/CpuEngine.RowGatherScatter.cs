@@ -262,10 +262,8 @@ public partial class CpuEngine
             srcOff = 0;
         }
 
-        if (typeof(T) == typeof(float))
+        if (srcArr is float[] srcF && dstArr is float[] dstF)
         {
-            var srcF = (float[])(object)srcArr;
-            var dstF = (float[])(object)dstArr;
             int vecW = System.Numerics.Vector<float>.Count;
             for (int k = 0; k < ids.Length; k++)
             {
@@ -280,10 +278,8 @@ public partial class CpuEngine
                     dstF[d + j] += srcF[s + j];
             }
         }
-        else if (typeof(T) == typeof(double))
+        else if (srcArr is double[] srcD && dstArr is double[] dstD)
         {
-            var srcD = (double[])(object)srcArr;
-            var dstD = (double[])(object)dstArr;
             int vecW = System.Numerics.Vector<double>.Count;
             for (int k = 0; k < ids.Length; k++)
             {
