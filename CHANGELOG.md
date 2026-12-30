@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.158.1](https://github.com/ooples/AiDotNet.Tensors/compare/v0.158.0...v0.158.1) (2026-12-30)
+
+
+### Performance
+
+* **cpu:** vectorize backward ops and add compat suppressions ([#2016](https://github.com/ooples/AiDotNet.Tensors/issues/2016)) ([81fe782](https://github.com/ooples/AiDotNet.Tensors/commit/81fe78246929569549e91dc2ea85ef1cc9137d52))
+
 ## [0.158.0](https://github.com/ooples/AiDotNet.Tensors/compare/v0.157.1...v0.158.0) (2026-12-30)
 
 
