@@ -185,7 +185,7 @@ public partial class CpuEngine
             && engine.Is<CpuEngine>() && !IsDeviceResident(table) && !IsDeviceResident(gradOutput)
             && (typeof(T) == typeof(float) || typeof(T) == typeof(double)))
         {
-            var direct = DifferentiableOps.TryGetDirectGradTarget(grads, table, engine, out bool overwrite);
+            var direct = DifferentiableOps.TryGetDirectGradTarget(grads, table, engine, out bool overwrite, gradOutput);
             if (direct is not null && direct.IsContiguous && !IsDeviceResident(direct)
                 && direct.GetCpuBackingForContiguousWrite(out int dstOff) is { } directArr)
             {
