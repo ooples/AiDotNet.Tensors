@@ -211,6 +211,43 @@ public partial class CpuEngine
             return;
         }
 
+        // Direct 6-GPU backend path (CUDA, HIP, Metal, OpenCL, Vulkan, WebGpu): uses IResidentIndexBackend.ScatterAddRows
+        // directly on device without allocating a [vocab, rowSize] zero tensor on host CPU or uploading it to GPU.
+        if (!DifferentiableOps._isBackwardCreateGraph
+            && typeof(T) == typeof(float)
+            && engine.As<DirectGpuTensorEngine>() is { } gpuEngine
+            && rowSize > 0)
+        {
+            var keptPosGpu = new List<int>(ids.Length);
+            var keptRowsGpu = new List<int>(ids.Length);
+            bool allInRange = true;
+            for (int k = 0; k < ids.Length; k++)
+            {
+                if (ids[k] < 0 || ids[k] >= vocab)
+                {
+                    allInRange = false;
+                    continue;
+                }
+                keptPosGpu.Add(k);
+                keptRowsGpu.Add((int)ids[k]);
+            }
+            if (keptRowsGpu.Count > 0)
+            {
+                var flat = engine.Reshape(gradOutput, new[] { ids.Length, rowSize });
+                var source = allInRange
+                    ? flat
+                    : engine.TensorIndexSelect(flat, new Tensor<int>(keptPosGpu.ToArray(), new[] { keptPosGpu.Count }), 0);
+                if (!source.IsContiguous) source = source.Contiguous();
+                var gpuGrad = gpuEngine.TryIndexSelectBackwardOnDevice(
+                    new[] { vocab, rowSize }, 0, new Tensor<int>(keptRowsGpu.ToArray(), new[] { keptRowsGpu.Count }), source);
+                if (gpuGrad is not null)
+                {
+                    DifferentiableOps.AccumulateGrad(grads, table, engine.Reshape(gpuGrad, (int[])table._shape.Clone()), engine);
+                    return;
+                }
+            }
+        }
+
         var keptPositions = new List<int>(ids.Length);
         var keptRows = new List<int>(ids.Length);
         for (int k = 0; k < ids.Length; k++)
@@ -265,33 +302,87 @@ public partial class CpuEngine
         if (srcArr is float[] srcF && dstArr is float[] dstF)
         {
             int vecW = System.Numerics.Vector<float>.Count;
-            for (int k = 0; k < ids.Length; k++)
+            long work = (long)ids.Length * rowSize;
+            int partitions = Math.Min(16, Math.Min(Environment.ProcessorCount, vocab));
+            if (partitions >= 2 && work >= MinParallelClearChunkElements)
             {
-                long row = ids[k];
-                if (row < 0 || row >= vocab) continue;
-                int s = srcOff + k * rowSize;
-                int d = dstOff + (int)row * rowSize;
-                int j = 0;
-                for (; j + vecW <= rowSize; j += vecW)
-                    (new System.Numerics.Vector<float>(dstF, d + j) + new System.Numerics.Vector<float>(srcF, s + j)).CopyTo(dstF, d + j);
-                for (; j < rowSize; j++)
-                    dstF[d + j] += srcF[s + j];
+                int rowsPerPart = (vocab + partitions - 1) / partitions;
+                int actualParts = (vocab + rowsPerPart - 1) / rowsPerPart;
+                CpuParallelSettings.ParallelForOrSerial(0, actualParts, work, p =>
+                {
+                    int rStart = p * rowsPerPart;
+                    int rEnd = Math.Min(vocab, rStart + rowsPerPart);
+                    for (int k = 0; k < ids.Length; k++)
+                    {
+                        long row = ids[k];
+                        if (row < rStart || row >= rEnd) continue;
+                        int s = srcOff + k * rowSize;
+                        int d = dstOff + (int)row * rowSize;
+                        int j = 0;
+                        for (; j + vecW <= rowSize; j += vecW)
+                            (new System.Numerics.Vector<float>(dstF, d + j) + new System.Numerics.Vector<float>(srcF, s + j)).CopyTo(dstF, d + j);
+                        for (; j < rowSize; j++)
+                            dstF[d + j] += srcF[s + j];
+                    }
+                }, deterministicSafe: true);
+            }
+            else
+            {
+                for (int k = 0; k < ids.Length; k++)
+                {
+                    long row = ids[k];
+                    if (row < 0 || row >= vocab) continue;
+                    int s = srcOff + k * rowSize;
+                    int d = dstOff + (int)row * rowSize;
+                    int j = 0;
+                    for (; j + vecW <= rowSize; j += vecW)
+                        (new System.Numerics.Vector<float>(dstF, d + j) + new System.Numerics.Vector<float>(srcF, s + j)).CopyTo(dstF, d + j);
+                    for (; j < rowSize; j++)
+                        dstF[d + j] += srcF[s + j];
+                }
             }
         }
         else if (srcArr is double[] srcD && dstArr is double[] dstD)
         {
             int vecW = System.Numerics.Vector<double>.Count;
-            for (int k = 0; k < ids.Length; k++)
+            long work = (long)ids.Length * rowSize;
+            int partitions = Math.Min(16, Math.Min(Environment.ProcessorCount, vocab));
+            if (partitions >= 2 && work >= MinParallelClearChunkElements)
             {
-                long row = ids[k];
-                if (row < 0 || row >= vocab) continue;
-                int s = srcOff + k * rowSize;
-                int d = dstOff + (int)row * rowSize;
-                int j = 0;
-                for (; j + vecW <= rowSize; j += vecW)
-                    (new System.Numerics.Vector<double>(dstD, d + j) + new System.Numerics.Vector<double>(srcD, s + j)).CopyTo(dstD, d + j);
-                for (; j < rowSize; j++)
-                    dstD[d + j] += srcD[s + j];
+                int rowsPerPart = (vocab + partitions - 1) / partitions;
+                int actualParts = (vocab + rowsPerPart - 1) / rowsPerPart;
+                CpuParallelSettings.ParallelForOrSerial(0, actualParts, work, p =>
+                {
+                    int rStart = p * rowsPerPart;
+                    int rEnd = Math.Min(vocab, rStart + rowsPerPart);
+                    for (int k = 0; k < ids.Length; k++)
+                    {
+                        long row = ids[k];
+                        if (row < rStart || row >= rEnd) continue;
+                        int s = srcOff + k * rowSize;
+                        int d = dstOff + (int)row * rowSize;
+                        int j = 0;
+                        for (; j + vecW <= rowSize; j += vecW)
+                            (new System.Numerics.Vector<double>(dstD, d + j) + new System.Numerics.Vector<double>(srcD, s + j)).CopyTo(dstD, d + j);
+                        for (; j < rowSize; j++)
+                            dstD[d + j] += srcD[s + j];
+                    }
+                }, deterministicSafe: true);
+            }
+            else
+            {
+                for (int k = 0; k < ids.Length; k++)
+                {
+                    long row = ids[k];
+                    if (row < 0 || row >= vocab) continue;
+                    int s = srcOff + k * rowSize;
+                    int d = dstOff + (int)row * rowSize;
+                    int j = 0;
+                    for (; j + vecW <= rowSize; j += vecW)
+                        (new System.Numerics.Vector<double>(dstD, d + j) + new System.Numerics.Vector<double>(srcD, s + j)).CopyTo(dstD, d + j);
+                    for (; j < rowSize; j++)
+                        dstD[d + j] += srcD[s + j];
+                }
             }
         }
     }

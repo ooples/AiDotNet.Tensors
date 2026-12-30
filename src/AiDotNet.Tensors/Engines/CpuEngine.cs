@@ -9458,6 +9458,27 @@ public partial class CpuEngine : ITensorLevelEngine
         // Validate and normalize axes consistently with other reducers
         var normalizedAxes = ValidateAndNormalizeAxes(axes, tensor.Rank);
 
+        // Fast path: reducing all axes (e.g. axes = [0, 1] on a 2D tensor) is a full reduction — dispatch to SIMD TensorSum.
+        if (normalizedAxes.Length == tensor.Rank)
+        {
+            T sum = TensorSum(tensor);
+            Tensor<T> fullResult;
+            if (keepDims)
+            {
+                var shape = new int[tensor.Rank];
+                for (int i = 0; i < tensor.Rank; i++) shape[i] = 1;
+                fullResult = AutoTensorCache.RentOrAllocate<T>(shape);
+                fullResult.GetDataArrayUnmarked()[0] = sum;
+            }
+            else
+            {
+                fullResult = TensorAllocator.Rent<T>(Array.Empty<int>(), new Vector<T>([sum]));
+            }
+            DifferentiableOps.RecordUnary("ReduceSum", fullResult, tensorOrig, BackwardFunctions<T>.ReduceSumBackward,
+                new object[] { normalizedAxes, keepDims });
+            return fullResult;
+        }
+
         // Fast path: single-axis sum along the last axis on any rank >= 2 contiguous float/double tensor.
         // Flattens all leading dimensions into outer rows and dispatches SIMD row sums directly.
         if (normalizedAxes.Length == 1 && tensor.Rank >= 2 && normalizedAxes[0] == tensor.Rank - 1 && tensor.IsContiguous
