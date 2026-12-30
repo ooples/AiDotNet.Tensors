@@ -474,8 +474,7 @@ public static class Fft
         {
             if (FftBatchFloat.IsPowerOfTwo(n) && n >= 2)
             {
-                using var inArrLease = input.LeaseArray();
-                var inArr = (float[])(object)inArrLease.Array;
+                var inArr = (float[])(object)ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked());
                 var rArr = (float[])(object)rD;
                 bool handled = !inverse
                     ? FftBatchFloat.TryRealForward(inArr, inStride, rArr, outStride, batch, last, n, norm)

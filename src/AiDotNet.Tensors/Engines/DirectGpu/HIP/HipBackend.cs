@@ -6809,12 +6809,12 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
             return;
         }
 
-        // Wider heads: four batched GEMMs, three transposes, a softmax backward and a scale.
-        using var gradScores = AllocateBuffer(weightsSize);
-        using var softmaxGrad = AllocateBuffer(weightsSize);
-        using var attentionTransposed = AllocateBuffer(weightsSize);
-        using var valueTransposed = AllocateBuffer(keySize);
-        using var gradScoresTransposed = AllocateBuffer(weightsSize);
+        // Wider heads: four batched GEMMs, three transposes, a softmax backward and a scale (all five scratch buffers are fully overwritten before read).
+        using var gradScores = AllocateBufferUninitialized(weightsSize);
+        using var softmaxGrad = AllocateBufferUninitialized(weightsSize);
+        using var attentionTransposed = AllocateBufferUninitialized(weightsSize);
+        using var valueTransposed = AllocateBufferUninitialized(keySize);
+        using var gradScoresTransposed = AllocateBufferUninitialized(weightsSize);
 
         BatchedTranspose(attentionWeights, attentionTransposed, batchHeads, seqQ, seqK);
         BatchedGemm(attentionTransposed, gradOutput, gradValue, seqK, headDim, seqQ, batchHeads);

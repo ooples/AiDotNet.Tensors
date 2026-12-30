@@ -24946,7 +24946,7 @@ public partial class CpuEngine : ITensorLevelEngine
         int outputSpatial = checked(outputDepth * outputPlane);
         int inputPlane = checked(height * width);
         int inputSpatial = checked(depth * inputPlane);
-        bool isKW3D1 = kernelWidth == 3 && dilationWidth == 1;
+        bool isKW3D1 = kernelWidth == 3 && dilationWidth == 1 && width >= kernelWidth;
         int maxInteriorW = width - kernelWidth;
 
         if (typeof(T) == typeof(float))
@@ -35318,25 +35318,6 @@ public partial class CpuEngine : ITensorLevelEngine
         return sc;
     }
 
-    [MethodImpl(Hot)]
-    private static void VAxpy(float[] y, int yo, float scalar, float[] x, int xo, int n)
-    {
-        int i = 0;
-#if NET5_0_OR_GREATER
-        // Vector256 (System.Runtime.Intrinsics) is net5+ only; net471 uses the scalar tail.
-        if (Vector256.IsHardwareAccelerated && n >= 8)
-        {
-            var vs = Vector256.Create(scalar);
-            for (; i + 8 <= n; i += 8)
-            {
-                var yv = Vector256.LoadUnsafe(ref y[yo + i]) + vs * Vector256.LoadUnsafe(ref x[xo + i]);
-                yv.StoreUnsafe(ref y[yo + i]);
-            }
-        }
-#endif
-        for (; i < n; i++) y[yo + i] += scalar * x[xo + i];
-    }
-
     /// <summary>
     /// Float fast path for <see cref="FlashAttentionBackward{T}"/>. Direct
     /// float arithmetic; no virtual dispatch; writes to disjoint per-(b, h)
@@ -39603,6 +39584,9 @@ public partial class CpuEngine : ITensorLevelEngine
 
         int newHeight = height * scaleH;
         int newWidth = width * scaleW;
+        int expectedGradLength = checked(flatBatch * newHeight * newWidth);
+        if (gradOutput.Length != expectedGradLength)
+            throw new ArgumentException($"gradOutput length ({gradOutput.Length}) does not match expected upsampled length ({expectedGradLength}).", nameof(gradOutput));
 
         var gradOutputData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
         var result = AutoTensorCache.RentOrAllocate<T>(inputShape);
@@ -51879,6 +51863,8 @@ public partial class CpuEngine : ITensorLevelEngine
         var gradInputData = RentLiveWritableOutput<T>(input._shape, out var gradInputTensor);
         var gradGammaData = RentLiveWritableOutput<T>([channels], out var gradGammaTensor, avoidArena: true);
         var gradBetaData = RentLiveWritableOutput<T>([channels], out var gradBetaTensor, avoidArena: true);
+        Array.Clear(gradGammaData, 0, channels);
+        Array.Clear(gradBetaData, 0, channels);
         using var keepGradInput = new KeepAliveScope(gradInputTensor);
         using var keepGradGamma = new KeepAliveScope(gradGammaTensor);
         using var keepGradBeta = new KeepAliveScope(gradBetaTensor);
@@ -52296,12 +52282,15 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             int elemSize = System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
             uint rowBytes = (uint)(embeddingDim * elemSize);
-            if (totalCopy >= 65536 && numIndices >= 64)
+            const long embeddingParallelThreshold = 65536;
+            const long embeddingChunkElems = 16384;
+            if (totalCopy >= embeddingParallelThreshold && numIndices >= 64)
             {
-                int chunks = Math.Max(1, Math.Min(CpuParallelSettings.MaxDegreeOfParallelism * 4, numIndices));
+                int maxWorkers = Math.Max(1, CpuParallelSettings.MaxDegreeOfParallelism);
+                int chunks = (int)Math.Max(1, Math.Min(maxWorkers, Math.Min(numIndices, totalCopy / embeddingChunkElems)));
                 int rowsPerChunk = (numIndices + chunks - 1) / chunks;
                 chunks = (numIndices + rowsPerChunk - 1) / rowsPerChunk;
-                CpuParallelSettings.ParallelForOrSerial(0, chunks, totalCopy, c =>
+                Helpers.PersistentParallelExecutor.Instance.Execute(chunks, c =>
                 {
                     int r0 = c * rowsPerChunk;
                     int r1 = Math.Min(numIndices, r0 + rowsPerChunk);
@@ -52311,11 +52300,11 @@ public partial class CpuEngine : ITensorLevelEngine
                     {
                         int idx = indicesData[i];
                         System.Runtime.CompilerServices.Unsafe.CopyBlockUnaligned(
-                            ref System.Runtime.CompilerServices.Unsafe.Add(ref dstBase, i * embeddingDim * elemSize),
-                            ref System.Runtime.CompilerServices.Unsafe.Add(ref srcBase, idx * embeddingDim * elemSize),
+                            ref System.Runtime.CompilerServices.Unsafe.Add(ref dstBase, (IntPtr)((long)i * rowBytes)),
+                            ref System.Runtime.CompilerServices.Unsafe.Add(ref srcBase, (IntPtr)((long)idx * rowBytes)),
                             rowBytes);
                     }
-                }, deterministicSafe: true);
+                });
             }
             else
             {
@@ -52325,8 +52314,8 @@ public partial class CpuEngine : ITensorLevelEngine
                 {
                     int idx = indicesData[i];
                     System.Runtime.CompilerServices.Unsafe.CopyBlockUnaligned(
-                        ref System.Runtime.CompilerServices.Unsafe.Add(ref dstBase, i * embeddingDim * elemSize),
-                        ref System.Runtime.CompilerServices.Unsafe.Add(ref srcBase, idx * embeddingDim * elemSize),
+                        ref System.Runtime.CompilerServices.Unsafe.Add(ref dstBase, (IntPtr)((long)i * rowBytes)),
+                        ref System.Runtime.CompilerServices.Unsafe.Add(ref srcBase, (IntPtr)((long)idx * rowBytes)),
                         rowBytes);
                 }
             }
@@ -54654,7 +54643,7 @@ public partial class CpuEngine : ITensorLevelEngine
             }
         }
 
-        if (typeof(T) == typeof(float) && input.IsContiguous && target.IsContiguous)
+        if (typeof(T) == typeof(float) && input.IsContiguous && target.IsContiguous && input.Length == target.Length)
         {
             var iArr = (float[])(object)input.GetDataArray();
             var tArr = (float[])(object)target.GetDataArray();
@@ -54665,7 +54654,7 @@ public partial class CpuEngine : ITensorLevelEngine
             AutoTracer.RecordOp("KLDivLoss", scalarResult, eng => eng.TensorKLDivLoss(input, target));
             return scalarResult;
         }
-        if (typeof(T) == typeof(double) && input.IsContiguous && target.IsContiguous)
+        if (typeof(T) == typeof(double) && input.IsContiguous && target.IsContiguous && input.Length == target.Length)
         {
             var iArr = (double[])(object)input.GetDataArray();
             var tArr = (double[])(object)target.GetDataArray();

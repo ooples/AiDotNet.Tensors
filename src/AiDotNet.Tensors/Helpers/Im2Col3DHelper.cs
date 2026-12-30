@@ -271,7 +271,7 @@ internal static class CpuIm2Col3DHelper
                     float* pBatchIn = pInput + b * batchInputStride;
                     float* pRowOut = pCols + localRow * columnsPerRow;
 
-                    bool interiorW = isD1 && (uint)sourceWidthOrigin <= (uint)maxInteriorWidthOrigin;
+                    bool interiorW = isD1 && width >= kernelWidth && (uint)sourceWidthOrigin <= (uint)maxInteriorWidthOrigin;
 
                     for (int channel = 0; channel < channels; channel++)
                     {
@@ -412,7 +412,7 @@ internal static class CpuIm2Col3DHelper
                     double* pBatchIn = pInput + b * batchInputStride;
                     double* pRowOut = pCols + localRow * columnsPerRow;
 
-                    bool interiorW = isD1 && (uint)sourceWidthOrigin <= (uint)maxInteriorWidthOrigin;
+                    bool interiorW = isD1 && width >= kernelWidth && (uint)sourceWidthOrigin <= (uint)maxInteriorWidthOrigin;
 
                     for (int channel = 0; channel < channels; channel++)
                     {

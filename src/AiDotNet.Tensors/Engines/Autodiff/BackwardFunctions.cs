@@ -4589,7 +4589,9 @@ internal static partial class BackwardFunctions<T>
         {
             // Fast path for float on CpuEngine: fused transposed batched GEMM without
             // allocating or copying transposed tensors via TensorPermute.
-            if (typeof(T) == typeof(float) && !engine.SupportsGpu && engine.TryGet<CpuEngine>(out var cpuEng))
+            if (typeof(T) == typeof(float) && !engine.SupportsGpu
+                && GradientTape<T>.Current is null && !Compilation.GraphMode.IsActive
+                && engine.TryGet<CpuEngine>(out var cpuEng))
             {
                 var gradOutF = (Tensor<float>)(object)gradOutput;
                 var aF = (Tensor<float>)(object)inputs[0];
@@ -4740,6 +4742,67 @@ internal static partial class BackwardFunctions<T>
         => TryLinearBackward("AdaptiveAvgPool2DBackward", AdaptiveAvgPool2DBackward, gradOutput, inputs, output, savedState, engine, grads,
             (e, v) => e.AdaptiveAvgPool2D(v, outH, outW));
 
+    private static void TileBackwardSlabParallel(
+        ReadOnlyMemory<T> srcMem, Memory<T> dstMem,
+        int outerCount, int width, int targetWidth, int repeats, int totalOut,
+        INumericOperations<T> numOps)
+    {
+        CpuParallelSettings.ParallelForOrSerial(0, outerCount, totalOut, b =>
+        {
+            var sum = dstMem.Span.Slice(b * width, width);
+            int readBase = b * targetWidth;
+            for (int repeat = 0; repeat < repeats; repeat++, readBase += width)
+                numOps.Add(sum, srcMem.Span.Slice(readBase, width), sum);
+        });
+    }
+
+    [ScalarKernel("TileBackward inner broadcast parallel helper uses SIMD Sum per row and scalar Add across outer repeats")]
+    private static void TileBackwardInnerBroadcastParallel(
+        ReadOnlyMemory<T> srcMem, Memory<T> dstMem,
+        int[] inShape, int[] outShape, int rank, int lastAxis,
+        int innerLen, int inLen, int outerRepeats, int totalOut,
+        INumericOperations<T> numOps)
+    {
+        var mults = new int[rank];
+        for (int d = 0; d < rank; d++) mults[d] = outShape[d] / inShape[d];
+
+        CpuParallelSettings.ParallelForOrSerial(0, inLen, totalOut, inIdx =>
+        {
+            int rem = inIdx;
+            int baseOutRow = 0;
+            int outRowStride = 1;
+            for (int d = lastAxis - 1; d >= 0; d--)
+            {
+                int c = rem % inShape[d];
+                rem /= inShape[d];
+                baseOutRow += c * outRowStride;
+                outRowStride *= outShape[d];
+            }
+
+            T acc = numOps.Zero;
+            var srcSpan = srcMem.Span;
+            for (int r = 0; r < outerRepeats; r++)
+            {
+                int rRem = r;
+                int outRow = baseOutRow;
+                int rStride = 1;
+                for (int d = lastAxis - 1; d >= 0; d--)
+                {
+                    int m = mults[d];
+                    if (m > 1)
+                    {
+                        int mc = rRem % m;
+                        rRem /= m;
+                        outRow += mc * inShape[d] * rStride;
+                    }
+                    rStride *= outShape[d];
+                }
+                acc = numOps.Add(acc, numOps.Sum(srcSpan.Slice(outRow * innerLen, innerLen)));
+            }
+            dstMem.Span[inIdx] = acc;
+        });
+    }
+
     /// <summary>Tile backward: sum gradient from all repeated positions back to source</summary>
     [ScalarKernel("TileBackward uses SIMD Add/Sum on contiguous CPU paths; scalar fallback handles non-contiguous/generic cases")]
     internal static void TileBackward(
@@ -4779,15 +4842,10 @@ internal static partial class BackwardFunctions<T>
                 var srcMem = gradOutput.ReadOnlyDataUnmarked;
                 var dstMem = inputGrad.DataUnmarked;
 
-                if (outerCount > 1 && totalOut >= 65536)
+                const int tileBackwardParallelThreshold = 65536;
+                if (outerCount > 1 && totalOut >= tileBackwardParallelThreshold)
                 {
-                    CpuParallelSettings.ParallelForOrSerial(0, outerCount, totalOut, b =>
-                    {
-                        var sum = dstMem.Span.Slice(b * width, width);
-                        int readBase = b * targetWidth;
-                        for (int repeat = 0; repeat < repeats; repeat++, readBase += width)
-                            numOps.Add(sum, srcMem.Span.Slice(readBase, width), sum);
-                    });
+                    TileBackwardSlabParallel(srcMem, dstMem, outerCount, width, targetWidth, repeats, totalOut, numOps);
                 }
                 else
                 {
@@ -4843,56 +4901,11 @@ internal static partial class BackwardFunctions<T>
 
                         // Fast path: when inputGrad is small relative to totalOut (e.g. [1, 128, 1] -> [32, 128, 256]),
                         // parallelize over input elements or accumulate in parallel chunks.
-                        if (inLen >= 16 && totalOut >= 65536)
+                        const int tileInnerParallelMinInLen = 16;
+                        const int tileInnerParallelThreshold = 65536;
+                        if (inLen >= tileInnerParallelMinInLen && totalOut >= tileInnerParallelThreshold)
                         {
-                            // Compute repeat counts for outer axes 0..lastAxis-1
-                            int outerRepeats = totalRows / inLen;
-                            // For each input element idx, sum all outerRepeats matching rows.
-                            // Compute outStrides for axes 0..lastAxis-1
-                            var outStrides = new int[rank];
-                            outStrides[lastAxis] = 1;
-                            for (int d = lastAxis - 1; d >= 0; d--)
-                                outStrides[d] = outStrides[d + 1] * outShape[d + 1];
-
-                            var mults = new int[rank];
-                            for (int d = 0; d < rank; d++) mults[d] = outShape[d] / inShape[d];
-
-                            CpuParallelSettings.ParallelForOrSerial(0, inLen, totalOut, inIdx =>
-                            {
-                                // Decode inIdx into base output offset (where repeat coords are 0)
-                                int rem = inIdx;
-                                int baseOutRow = 0;
-                                int outRowStride = 1;
-                                for (int d = lastAxis - 1; d >= 0; d--)
-                                {
-                                    int c = rem % inShape[d];
-                                    rem /= inShape[d];
-                                    baseOutRow += c * outRowStride;
-                                    outRowStride *= outShape[d];
-                                }
-
-                                T acc = numOps.Zero;
-                                var srcSpan = srcMem.Span;
-                                for (int r = 0; r < outerRepeats; r++)
-                                {
-                                    int rRem = r;
-                                    int outRow = baseOutRow;
-                                    int rStride = 1;
-                                    for (int d = lastAxis - 1; d >= 0; d--)
-                                    {
-                                        int m = mults[d];
-                                        if (m > 1)
-                                        {
-                                            int mc = rRem % m;
-                                            rRem /= m;
-                                            outRow += mc * inShape[d] * rStride;
-                                        }
-                                        rStride *= outShape[d];
-                                    }
-                                    acc = numOps.Add(acc, numOps.Sum(srcSpan.Slice(outRow * innerLen, innerLen)));
-                                }
-                                dstMem.Span[inIdx] = acc;
-                            });
+                            TileBackwardInnerBroadcastParallel(srcMem, dstMem, inShape, outShape, rank, lastAxis, innerLen, inLen, totalRows / inLen, totalOut, numOps);
                         }
                         else
                         {
@@ -5206,7 +5219,7 @@ internal static partial class BackwardFunctions<T>
         if (TrySecondOrderMSELoss(gradOutput, inputs, engine, grads)) return;
         var predictions = inputs[0];
         var targets = inputs[1];
-        if (engine.Is<CpuEngine>() && predictions.IsContiguous && targets.IsContiguous)
+        if (engine.Is<CpuEngine>() && !engine.SupportsGpu && predictions.IsContiguous && targets.IsContiguous)
         {
             if (typeof(T) == typeof(float))
             {
@@ -5214,9 +5227,9 @@ internal static partial class BackwardFunctions<T>
                 float scaleF = 2.0f * go / predictions.Length;
                 var gradF = TensorPool<T>.Rent(predictions._shape);
                 Simd.LossKernels.MseBackwardFloat(
-                    (float[])(object)predictions.GetDataArray(),
-                    (float[])(object)targets.GetDataArray(),
-                    (float[])(object)gradF.GetDataArray(),
+                    (float[])(object)predictions.GetDataArrayUnmarked(),
+                    (float[])(object)targets.GetDataArrayUnmarked(),
+                    (float[])(object)gradF.GetDataArrayUnmarked(),
                     predictions.Length, scaleF);
                 DifferentiableOps.AccumulateGrad(grads, predictions, gradF, engine);
                 return;
@@ -5227,9 +5240,9 @@ internal static partial class BackwardFunctions<T>
                 double scaleD = 2.0 * go / predictions.Length;
                 var gradD = TensorPool<T>.Rent(predictions._shape);
                 Simd.LossKernels.MseBackwardDouble(
-                    (double[])(object)predictions.GetDataArray(),
-                    (double[])(object)targets.GetDataArray(),
-                    (double[])(object)gradD.GetDataArray(),
+                    (double[])(object)predictions.GetDataArrayUnmarked(),
+                    (double[])(object)targets.GetDataArrayUnmarked(),
+                    (double[])(object)gradD.GetDataArrayUnmarked(),
                     predictions.Length, scaleD);
                 DifferentiableOps.AccumulateGrad(grads, predictions, gradD, engine);
                 return;
@@ -5372,9 +5385,9 @@ internal static partial class BackwardFunctions<T>
                 float scaleF = go / logits.Length;
                 var gradF = TensorPool<T>.Rent(logits._shape);
                 Simd.LossKernels.BceWithLogitsBackwardFloat(
-                    (float[])(object)logits.GetDataArray(),
-                    (float[])(object)targets.GetDataArray(),
-                    (float[])(object)gradF.GetDataArray(),
+                    (float[])(object)logits.GetDataArrayUnmarked(),
+                    (float[])(object)targets.GetDataArrayUnmarked(),
+                    (float[])(object)gradF.GetDataArrayUnmarked(),
                     logits.Length, scaleF);
                 DifferentiableOps.AccumulateGrad(grads, logits, gradF, engine);
                 return;
@@ -5385,9 +5398,9 @@ internal static partial class BackwardFunctions<T>
                 double scaleD = go / logits.Length;
                 var gradD = TensorPool<T>.Rent(logits._shape);
                 Simd.LossKernels.BceWithLogitsBackwardDouble(
-                    (double[])(object)logits.GetDataArray(),
-                    (double[])(object)targets.GetDataArray(),
-                    (double[])(object)gradD.GetDataArray(),
+                    (double[])(object)logits.GetDataArrayUnmarked(),
+                    (double[])(object)targets.GetDataArrayUnmarked(),
+                    (double[])(object)gradD.GetDataArrayUnmarked(),
                     logits.Length, scaleD);
                 DifferentiableOps.AccumulateGrad(grads, logits, gradD, engine);
                 return;
@@ -5435,18 +5448,18 @@ internal static partial class BackwardFunctions<T>
             {
                 double scaleF = ((float[])(object)ReadOnlyKernelArray.Of(gradOutput.ReadFlattened()))[0] / (double)n;
                 Simd.LossKernels.CrossEntropyBackwardFloat(
-                    (float[])(object)logitsContig.GetDataArray(),
-                    (float[])(object)targetsContig.GetDataArray(),
-                    (float[])(object)gradFast.GetDataArray(),
+                    (float[])(object)logitsContig.GetDataArrayUnmarked(),
+                    (float[])(object)targetsContig.GetDataArrayUnmarked(),
+                    (float[])(object)gradFast.GetDataArrayUnmarked(),
                     n, numClasses, sparseFast, scaleF);
             }
             else
             {
                 double scaleD = ((double[])(object)ReadOnlyKernelArray.Of(gradOutput.ReadFlattened()))[0] / n;
                 Simd.LossKernels.CrossEntropyBackwardDouble(
-                    (double[])(object)logitsContig.GetDataArray(),
-                    (double[])(object)targetsContig.GetDataArray(),
-                    (double[])(object)gradFast.GetDataArray(),
+                    (double[])(object)logitsContig.GetDataArrayUnmarked(),
+                    (double[])(object)targetsContig.GetDataArrayUnmarked(),
+                    (double[])(object)gradFast.GetDataArrayUnmarked(),
                     n, numClasses, sparseFast, scaleD);
             }
             DifferentiableOps.AccumulateGrad(grads, logits, gradFast, engine);
@@ -5583,9 +5596,9 @@ internal static partial class BackwardFunctions<T>
                 float scaleF = go / pred.Length;
                 var gradF = TensorPool<T>.Rent(pred._shape);
                 Simd.LossKernels.HuberBackwardFloat(
-                    (float[])(object)pred.GetDataArray(),
-                    (float[])(object)target.GetDataArray(),
-                    (float[])(object)gradF.GetDataArray(),
+                    (float[])(object)pred.GetDataArrayUnmarked(),
+                    (float[])(object)target.GetDataArrayUnmarked(),
+                    (float[])(object)gradF.GetDataArrayUnmarked(),
                     pred.Length, (float)delta, scaleF);
                 DifferentiableOps.AccumulateGrad(grads, pred, gradF, engine);
                 return;
@@ -5596,9 +5609,9 @@ internal static partial class BackwardFunctions<T>
                 double scaleD = go / pred.Length;
                 var gradD = TensorPool<T>.Rent(pred._shape);
                 Simd.LossKernels.HuberBackwardDouble(
-                    (double[])(object)pred.GetDataArray(),
-                    (double[])(object)target.GetDataArray(),
-                    (double[])(object)gradD.GetDataArray(),
+                    (double[])(object)pred.GetDataArrayUnmarked(),
+                    (double[])(object)target.GetDataArrayUnmarked(),
+                    (double[])(object)gradD.GetDataArrayUnmarked(),
                     pred.Length, delta, scaleD);
                 DifferentiableOps.AccumulateGrad(grads, pred, gradD, engine);
                 return;
@@ -5643,8 +5656,8 @@ internal static partial class BackwardFunctions<T>
                 float scaleF = -go / inputs[0].Length;
                 var gradF = TensorPool<T>.Rent(inputs[0]._shape);
                 Simd.LossKernels.KlDivBackwardFloat(
-                    (float[])(object)target.GetDataArray(),
-                    (float[])(object)gradF.GetDataArray(),
+                    (float[])(object)target.GetDataArrayUnmarked(),
+                    (float[])(object)gradF.GetDataArrayUnmarked(),
                     inputs[0].Length, scaleF);
                 DifferentiableOps.AccumulateGrad(grads, inputs[0], gradF, engine);
                 return;
@@ -5655,8 +5668,8 @@ internal static partial class BackwardFunctions<T>
                 double scaleD = -go / inputs[0].Length;
                 var gradD = TensorPool<T>.Rent(inputs[0]._shape);
                 Simd.LossKernels.KlDivBackwardDouble(
-                    (double[])(object)target.GetDataArray(),
-                    (double[])(object)gradD.GetDataArray(),
+                    (double[])(object)target.GetDataArrayUnmarked(),
+                    (double[])(object)gradD.GetDataArrayUnmarked(),
                     inputs[0].Length, scaleD);
                 DifferentiableOps.AccumulateGrad(grads, inputs[0], gradD, engine);
                 return;

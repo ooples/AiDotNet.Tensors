@@ -42,6 +42,7 @@ public partial class CpuEngine
         using var input = source.Lease();
         if (input.Span.Overlaps(output.Span)) return false;
 
+        const int tileParallelElementThreshold = 65536;
         if (TryGetTileSlab(source._shape, expectedShape, out int width, out int repeats))
         {
             int targetWidth = width * repeats;
@@ -49,7 +50,7 @@ public partial class CpuEngine
             var srcMem = source.ReadOnlyDataUnmarked;
             var dstMem = destination.DataUnmarked;
 
-            if (outerCount > 1 && destination.Length >= 65536)
+            if (outerCount > 1 && destination.Length >= tileParallelElementThreshold)
             {
                 CpuParallelSettings.ParallelForOrSerial(0, outerCount, destination.Length, b =>
                 {
@@ -70,7 +71,7 @@ public partial class CpuEngine
                     }
                 });
             }
-            else if (outerCount == 1 && repeats > 1 && destination.Length >= 65536)
+            else if (outerCount == 1 && repeats > 1 && destination.Length >= tileParallelElementThreshold)
             {
                 if (width == 1)
                 {

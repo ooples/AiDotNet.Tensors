@@ -34,6 +34,7 @@ namespace AiDotNet.Tensors.LinearAlgebra.Fft;
 
 internal static class FftBatchFloat
 {
+    private const long ParallelWorkThreshold = 4096L;
     public static bool IsPowerOfTwo(int x) => x > 0 && (x & (x - 1)) == 0;
 
     // Byte-bounded LRU of FFT tables per (n, inverse). Twiddle sign depends on direction; the bit-reversal
@@ -410,7 +411,7 @@ internal static class FftBatchFloat
     /// half-size N/2 packing trick for power-of-two <paramref name="n"/> &gt;= 2.
     /// </summary>
     public static bool TryRealForward(
-        float[] inData, int inStride,
+        [AiDotNet.Tensors.Helpers.ReadOnlyOperand] float[] inData, int inStride,
         float[] outData, int outStride,
         int batch, int nIn, int n, FftNorm norm)
     {
@@ -434,7 +435,7 @@ internal static class FftBatchFloat
         int copyR = Math.Min(nIn, n);
         int procs = Math.Max(1, AiDotNet.Tensors.Helpers.CpuParallelSettings.MaxDegreeOfParallelism);
         int minChunk = Math.Max(W, 8);
-        int maxChunksByWork = (int)Math.Max(1L, ((long)batch * n) / 4096L);
+        int maxChunksByWork = (int)Math.Max(1L, ((long)batch * n) / ParallelWorkThreshold);
         int maxChunksByBatch = Math.Max(1, batch / minChunk);
         int numChunks = Math.Min(procs, Math.Min(maxChunksByWork, maxChunksByBatch));
         int chunk = (batch + numChunks - 1) / numChunks;
@@ -457,7 +458,7 @@ internal static class FftBatchFloat
     }
 
     private static void RealForwardChunk(
-        float[] inData, int inStride,
+        [AiDotNet.Tensors.Helpers.ReadOnlyOperand] float[] inData, int inStride,
         float[] outData, int outStride,
         int b0, int lb, int copyR, int m, float scale,
         int[] brevM, float[] twRM, float[] twIM,
@@ -504,9 +505,9 @@ internal static class FftBatchFloat
                 int outBase = (b0 + bb) * outStride;
                 float z0r = re[bb];
                 float z0i = im[bb];
-                outData[outBase] = (z0r + z0i) * scale;
+                outData[outBase] = z0r * scale + z0i * scale;
                 outData[outBase + 1] = 0f;
-                outData[outBase + 2 * m] = (z0r - z0i) * scale;
+                outData[outBase + 2 * m] = z0r * scale - z0i * scale;
                 outData[outBase + 2 * m + 1] = 0f;
 
                 if (halfM > 0)
@@ -539,10 +540,10 @@ internal static class FftBatchFloat
                     float tIm = wr * oIm + wi * oRe;
 
                     int outBase = (b0 + bb) * outStride;
-                    outData[outBase + 2 * k] = (eRe + tRe) * halfScale;
-                    outData[outBase + 2 * k + 1] = (eIm + tIm) * halfScale;
-                    outData[outBase + 2 * mk] = (eRe - tRe) * halfScale;
-                    outData[outBase + 2 * mk + 1] = (tIm - eIm) * halfScale;
+                    outData[outBase + 2 * k] = eRe * halfScale + tRe * halfScale;
+                    outData[outBase + 2 * k + 1] = eIm * halfScale + tIm * halfScale;
+                    outData[outBase + 2 * mk] = eRe * halfScale - tRe * halfScale;
+                    outData[outBase + 2 * mk + 1] = tIm * halfScale - eIm * halfScale;
                 }
             }
         }
@@ -558,7 +559,7 @@ internal static class FftBatchFloat
     /// using the half-size N/2 packing trick for power-of-two <paramref name="n"/> &gt;= 2.
     /// </summary>
     public static bool TryRealInverse(
-        float[] inData, int inStride,
+        [AiDotNet.Tensors.Helpers.ReadOnlyOperand] float[] inData, int inStride,
         float[] outData, int outStride,
         int batch, int kIn, int n, FftNorm norm)
     {
@@ -581,7 +582,7 @@ internal static class FftBatchFloat
         int W = SVec.Count;
         int procs = Math.Max(1, AiDotNet.Tensors.Helpers.CpuParallelSettings.MaxDegreeOfParallelism);
         int minChunk = Math.Max(W, 8);
-        int maxChunksByWork = (int)Math.Max(1L, ((long)batch * n) / 4096L);
+        int maxChunksByWork = (int)Math.Max(1L, ((long)batch * n) / ParallelWorkThreshold);
         int maxChunksByBatch = Math.Max(1, batch / minChunk);
         int numChunks = Math.Min(procs, Math.Min(maxChunksByWork, maxChunksByBatch));
         int chunk = (batch + numChunks - 1) / numChunks;
@@ -604,7 +605,7 @@ internal static class FftBatchFloat
     }
 
     private static void RealInverseChunk(
-        float[] inData, int inStride,
+        [AiDotNet.Tensors.Helpers.ReadOnlyOperand] float[] inData, int inStride,
         float[] outData, int outStride,
         int b0, int lb, int kIn, int m, float scale,
         int[] brevM, float[] twRM, float[] twIM,
@@ -702,7 +703,7 @@ internal static class FftBatchFloat
     /// sequentially along the frame axis to <paramref name="outData"/>.
     /// </summary>
     public static bool TryStftForward(
-        float[] inData, int sigLen, float[] winPadded, float[] outData,
+        [AiDotNet.Tensors.Helpers.ReadOnlyOperand] float[] inData, int sigLen, float[] winPadded, float[] outData,
         int batch, int nFft, int hop, int nFrames, int nFreqs,
         bool center, PadMode padMode, float frameScale, bool onesided)
     {
@@ -720,7 +721,7 @@ internal static class FftBatchFloat
         int W = SVec.Count;
         int procs = Math.Max(1, AiDotNet.Tensors.Helpers.CpuParallelSettings.MaxDegreeOfParallelism);
         int minChunk = Math.Max(W, 8);
-        int maxChunksByWork = (int)Math.Max(1L, ((long)totalFrames * nFft) / 4096L);
+        int maxChunksByWork = (int)Math.Max(1L, ((long)totalFrames * nFft) / ParallelWorkThreshold);
         int maxChunksByFrames = Math.Max(1, totalFrames / minChunk);
         int numChunks = Math.Min(procs, Math.Min(maxChunksByWork, maxChunksByFrames));
         int chunk = (totalFrames + numChunks - 1) / numChunks;
@@ -745,7 +746,7 @@ internal static class FftBatchFloat
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static float ReadPaddedSample(float[] inData, int srcBase, int sigLen, int idx, int padAmt, int paddedLen, PadMode padMode)
+    private static float ReadPaddedSample([AiDotNet.Tensors.Helpers.ReadOnlyOperand] float[] inData, int srcBase, int sigLen, int idx, int padAmt, int paddedLen, PadMode padMode)
     {
         if (sigLen == 0 || idx < 0 || idx >= paddedLen) return 0f;
         int rel = idx - padAmt;
@@ -768,12 +769,12 @@ internal static class FftBatchFloat
                     return inData[srcBase + Math.Max(0, sigLen - 2 - i)];
                 }
             default:
-                return 0f;
+                throw new ArgumentOutOfRangeException(nameof(padMode), padMode, "Unknown STFT padding mode.");
         }
     }
 
     private static void StftForwardChunk(
-        float[] inData, int sigLen, float[] winPadded, float[] outData,
+        [AiDotNet.Tensors.Helpers.ReadOnlyOperand] float[] inData, int sigLen, float[] winPadded, float[] outData,
         int g0, int lb, int nFft, int hop, int nFrames, int nFreqs,
         int padAmt, int paddedLen, PadMode padMode, float frameScale, bool onesided,
         int m, int[] brevM, float[] twRM, float[] twIM,

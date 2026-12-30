@@ -17,13 +17,14 @@ namespace AiDotNet.Tensors.Engines.Simd;
 internal static class LossKernels
 {
     private const int ParallelElementThreshold = 65536;
+    private const int MinElementsPerPartition = 32768;
     private const int ChunkSize = 256; // 1 KB for float, 2 KB for double — stays in L1 cache
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int GetPartitionCount(int length)
     {
         int maxThreads = Environment.ProcessorCount;
-        int chunks = length / 32768;
+        int chunks = length / MinElementsPerPartition;
         if (chunks < 1) return 1;
         return chunks < maxThreads ? chunks : maxThreads;
     }
@@ -283,7 +284,7 @@ internal static class LossKernels
                 var d = Avx.Subtract(Avx.LoadVector256(p + i), Avx.LoadVector256(t + i));
                 var ad = Avx.AndNot(vSignMask, d);
                 var mask = Avx.CompareLessThanOrEqual(ad, vDelta);
-                var quad = Avx.Multiply(vHalf, Avx.Multiply(d, d));
+                var quad = Avx.Multiply(Avx.Multiply(vHalf, d), d);
                 var lin = Avx.Multiply(vDelta, Avx.Subtract(ad, vHalfDelta));
                 acc = Avx.Add(acc, Avx.BlendVariable(lin, quad, mask));
             }
@@ -344,7 +345,7 @@ internal static class LossKernels
                 var d = Avx.Subtract(Avx.LoadVector256(p + i), Avx.LoadVector256(t + i));
                 var ad = Avx.AndNot(vSignMask, d);
                 var mask = Avx.CompareLessThanOrEqual(ad, vDelta);
-                var quad = Avx.Multiply(vHalf, Avx.Multiply(d, d));
+                var quad = Avx.Multiply(Avx.Multiply(vHalf, d), d);
                 var lin = Avx.Multiply(vDelta, Avx.Subtract(ad, vHalfDelta));
                 acc = Avx.Add(acc, Avx.BlendVariable(lin, quad, mask));
             }
@@ -761,13 +762,15 @@ internal static class LossKernels
         {
             float* tRow = targets + b * numClasses;
             double loss = 0.0;
-            float lseF = (float)logSumExp;
+            float logSumExpOffsetF = (float)Math.Log(sumExp);
+            float maxValF = (float)maxVal;
             int i = 0;
 #if NET5_0_OR_GREATER
             if (Avx2.IsSupported)
             {
                 var vZero = Vector256<float>.Zero;
-                var vLse = Vector256.Create(lseF);
+                var vLogSumExpOffset = Vector256.Create(logSumExpOffsetF);
+                var vMax = Vector256.Create(maxValF);
                 var acc = Vector256<float>.Zero;
                 int limit8 = numClasses - 7;
                 for (; i < limit8; i += 8)
@@ -775,7 +778,7 @@ internal static class LossKernels
                     var vt = Avx.LoadVector256(tRow + i);
                     var mask = Avx.CompareGreaterThan(vt, vZero);
                     var vx = Avx.LoadVector256(row + i);
-                    var term = Avx.Multiply(vt, Avx.Subtract(vLse, vx));
+                    var term = Avx.Multiply(vt, Avx.Subtract(vLogSumExpOffset, Avx.Subtract(vx, vMax)));
                     acc = Avx.Add(acc, Avx.And(term, mask));
                 }
                 loss += HorizontalSum(acc);

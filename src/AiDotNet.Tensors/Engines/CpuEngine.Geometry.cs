@@ -62,7 +62,12 @@ public partial class CpuEngine
     {
         var outShape = ValidateInterpolate(input, sizes, mode);
         var output = AutoTensorCache.RentOrAllocate<T>(outShape);
-        if (input.Length == 0 || output.Length == 0) return output;
+        if (input.Length == 0 || output.Length == 0)
+        {
+            if (output.Length > 0)
+                output.AsWritableSpan().Clear();
+            return output;
+        }
         if (InterpolateKernels.Handles(mode) && InterpolateKernels.TryForward(input, output, mode, alignCorners)) return output;
 
         var ops = MathHelper.GetNumericOperations<T>();

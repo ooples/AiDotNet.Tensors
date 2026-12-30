@@ -122,6 +122,7 @@ internal static class InterpolateKernels
     {
         var gradient = gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous();
         var gradInput = AutoTensorCache.RentOrAllocate<T>(input._shape);
+        if (input.Length == 0) return gradInput;
         var gout = gradient.GetCpuBackingForStridedRead(out int goutBase);
         var gin = gradInput.GetCpuBackingForContiguousWrite(out int ginBase);
         if (gout is null || gin is null) return null;

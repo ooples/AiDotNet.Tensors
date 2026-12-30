@@ -17,6 +17,7 @@ public partial class CpuEngine
         int kernelWidth, int stride, int padding, int dilation, int outputWidth, bool splitChannels = true)
     {
         const int channelBlock = 16, aBudget = 4_194_304, workerBudget = 524_288;
+        const int maxBatchedOutputWidth = 256, maxBatchedTotalColumns = 4096;
         if (inChannels < channelBlock || kernelWidth <= 1 || width <= 0 || outputWidth <= 0
             || batch <= 0 || outChannels <= 0 || stride <= 0 || dilation <= 0 || padding < 0)
             return false;
@@ -45,9 +46,9 @@ public partial class CpuEngine
         // outputWidth <= 256): partition one image per task so each worker writes its
         // [outChannels, outputWidth] GEMM directly into `output` (zero product buffer,
         // zero copy-back, zero per-row division, and full batch parallelism).
-        if (batch > 1 && outputWidth <= 256 && rows == outChannels
+        if (batch > 1 && outputWidth <= maxBatchedOutputWidth && rows == outChannels
             && reduction * outputWidth <= workerBudget
-            && totalColumns <= 4096)
+            && totalColumns <= maxBatchedTotalColumns)
         {
             int imageWorkers = Math.Min(Math.Max(1, CpuParallelSettings.MaxDegreeOfParallelism), batch);
             var packedFilter = CpuStorageAllocationDiagnostics.RentWorkspace<float>(checked(outChannels * reduction), "workspace.conv1d_channel_block_filter");
@@ -93,11 +94,11 @@ public partial class CpuEngine
                                     int blockEnd = Math.Min(inChannels, block + channelBlock);
                                     for (int tap = 0; tap < kernelWidth; tap++)
                                     {
-                                        int first = tap * dilation - padding;
-                                        int left = first < 0 ? Math.Min(outputWidth, -first) : 0;
-                                        int right = Math.Max(left, Math.Min(outputWidth, width - first));
+                                        long first = (long)tap * dilation - padding;
+                                        int left = BoundConv1DCeiling(-first, 1, outputWidth);
+                                        int right = Math.Max(left, BoundConv1DCeiling(width - first, 1, outputWidth));
                                         int copyLen = right - left;
-                                        int srcShift = first + left;
+                                        int srcShift = copyLen > 0 ? (int)(first + left) : 0;
                                         for (int channel = block; channel < blockEnd; channel++, row++)
                                         {
                                             var dst = panel.AsSpan(row * outputWidth, outputWidth);

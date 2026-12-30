@@ -141,8 +141,7 @@ public static class Stft
                 try
                 {
                     for (int i = 0; i < nFft; i++) winF[i] = (float)winPadded[i];
-                    using var inArrLease = input.LeaseArray();
-                    var inArr = (float[])(object)inArrLease.Array;
+                    var inArr = (float[])(object)ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked());
                     var outArr = (float[])(object)outD;
                     if (FftBatchFloat.TryStftForward(
                         inArr, sigLen, winF, outArr,

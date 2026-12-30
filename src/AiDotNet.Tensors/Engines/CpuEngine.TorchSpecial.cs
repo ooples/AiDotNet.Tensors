@@ -243,6 +243,15 @@ public partial class CpuEngine
                     var expNegX2 = Simd.SimdKernels.FastExp256(negX2);
                     var mag = System.Runtime.Intrinsics.X86.Fma.MultiplyAddNegated(poly, expNegX2, vOne);
                     var res = System.Runtime.Intrinsics.X86.Avx.Or(mag, sign);
+                    // Avoid catastrophic cancellation near zero: erf(x) ≈ (2/sqrt(pi)) * x * (1 - x^2/3)
+                    var vSmallThresh = System.Runtime.Intrinsics.Vector256.Create(1e-3f);
+                    var isSmall = System.Runtime.Intrinsics.X86.Avx.CompareLessThan(ax, vSmallThresh);
+                    var vTwoOverSqrtPi = System.Runtime.Intrinsics.Vector256.Create(1.1283791670955126f);
+                    var vNegThird = System.Runtime.Intrinsics.Vector256.Create(-1.0f / 3.0f);
+                    var smallRes = System.Runtime.Intrinsics.X86.Avx.Multiply(
+                        System.Runtime.Intrinsics.X86.Avx.Multiply(vTwoOverSqrtPi, x),
+                        System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vNegThird, System.Runtime.Intrinsics.X86.Avx.Multiply(x, x), vOne));
+                    res = System.Runtime.Intrinsics.X86.Avx.BlendVariable(res, smallRes, isSmall);
                     // Preserve NaN
                     var isNan = System.Runtime.Intrinsics.X86.Avx.CompareUnordered(x, x);
                     res = System.Runtime.Intrinsics.X86.Avx.BlendVariable(res, x, isNan);

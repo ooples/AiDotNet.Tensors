@@ -267,10 +267,10 @@ public partial class CpuEngine
                         for (; iw + 8 <= width; iw += 8)
                         {
                             int ow = iw * 2;
-                            var s0 = Avx.Add(Avx.LoadVector256(r0 + ow), Avx.LoadVector256(r1 + ow));
-                            var s1 = Avx.Add(Avx.LoadVector256(r0 + ow + 8), Avx.LoadVector256(r1 + ow + 8));
-                            var hadd = Avx.HorizontalAdd(s0, s1);
-                            var res = Avx2.Permute4x64(hadd.AsDouble(), 0b11_01_10_00).AsSingle();
+                            var h0 = Avx.HorizontalAdd(Avx.LoadVector256(r0 + ow), Avx.LoadVector256(r0 + ow + 8));
+                            var h1 = Avx.HorizontalAdd(Avx.LoadVector256(r1 + ow), Avx.LoadVector256(r1 + ow + 8));
+                            var sum = Avx.Add(h0, h1);
+                            var res = Avx2.Permute4x64(sum.AsDouble(), 0b11_01_10_00).AsSingle();
                             Avx.Store(dRow + iw, res);
                         }
                     }
