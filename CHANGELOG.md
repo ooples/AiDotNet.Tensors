@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.158.2](https://github.com/ooples/AiDotNet.Tensors/compare/v0.158.1...v0.158.2) (2026-12-30)
+
+
+### Performance
+
+* **cpu:** optimize gatherrows, softmaxce, and reducesum ([#2017](https://github.com/ooples/AiDotNet.Tensors/issues/2017)) ([5a66d9a](https://github.com/ooples/AiDotNet.Tensors/commit/5a66d9ab5893da95766847a9d5bd16d891bb1527))
+
 ## [0.158.1](https://github.com/ooples/AiDotNet.Tensors/compare/v0.158.0...v0.158.1) (2026-12-30)
 
 
