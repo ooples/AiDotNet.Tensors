@@ -17748,10 +17748,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         foreach (int dim in input.Shape._dims)
             totalElements *= dim;
 
-        var outputBuffer = AllocateDeviceBufferUninitialized(backend, totalElements);
-        backend.Permute(input.Buffer, outputBuffer, input.Shape._dims, permutation);
+        var outBuf = AllocateFullyWrittenOutputBuffer(backend, totalElements);
+        backend.Permute(input.Buffer, outBuf.Buffer, input.Shape._dims, permutation);
 
-        return Tensor<T>.FromGpuBuffer(backend, outputBuffer, outputShape, GpuTensorRole.Activation, true);
+        return Tensor<T>.FromGpuBuffer(backend, outBuf.Buffer, outputShape, GpuTensorRole.Activation, true);
     }
 
     /// <summary>
@@ -21211,20 +21211,20 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         int outerSize = input.Shape._dims[0];
         int reduceSize = input.Shape._dims.Length > 1 ? input.Shape._dims[1] : input.Shape._dims[0];
 
-        // Allocate output buffers (both fully overwritten by TopK kernel)
-        var valuesBuffer = AllocateDeviceBufferUninitialized(backend, outerSize * k);
-        var indicesBuffer = AllocateDeviceBufferUninitialized(backend, outerSize * k);
+        // Allocate output buffers (fully written by TopK kernel; skip redundant zero-fill)
+        var valuesBuf = AllocateFullyWrittenOutputBuffer(backend, outerSize * k);
+        var indicesBuf = AllocateFullyWrittenOutputBuffer(backend, outerSize * k);
 
-        backend.TopK(input.Buffer, valuesBuffer, indicesBuffer, outerSize, reduceSize, k, sorted);
+        backend.TopK(input.Buffer, valuesBuf.Buffer, indicesBuf.Buffer, outerSize, reduceSize, k, sorted);
 
         // Create output shape [batch, k]
         int[] outputShape = input.Shape._dims.Length > 1 ? [outerSize, k] : [k];
 
         // Every backend's TopK writes the indices as raw int32 bits (IDirectGpuBackend.TopK), not one float per index;
         // read as floats they are denormals and every index came back 0.
-        indices = Tensor<int>.FromGpuBuffer(backend, indicesBuffer, outputShape, GpuTensorRole.Activation, ownsBuffer: true,
+        indices = Tensor<int>.FromGpuBuffer(backend, indicesBuf.Buffer, outputShape, GpuTensorRole.Activation, ownsBuffer: true,
             bufferContainsRawInt32: true);
-        return Tensor<T>.FromGpuBuffer(backend, valuesBuffer, outputShape, GpuTensorRole.Activation, true);
+        return Tensor<T>.FromGpuBuffer(backend, valuesBuf.Buffer, outputShape, GpuTensorRole.Activation, true);
     }
 
     /// <summary>
@@ -21273,23 +21273,21 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (columnIndex < 0 || columnIndex >= features)
             throw new ArgumentOutOfRangeException(nameof(columnIndex));
 
-        // Create indices for gathering: [columnIndex, features + columnIndex, 2*features + columnIndex, ...]
-        int[] indices = new int[batchSize];
-        for (int i = 0; i < batchSize; i++)
+        var outBuf = AllocateFullyWrittenOutputBuffer(backend, batchSize);
+        if (backend is IGpuBatchExecution batchExec)
         {
-            indices[i] = i * features + columnIndex;
+            batchExec.SliceLastAxis(input.Buffer, outBuf.Buffer, batchSize, features, columnIndex, 1);
+        }
+        else
+        {
+            int[] indices = new int[batchSize];
+            for (int i = 0; i < batchSize; i++)
+                indices[i] = i * features + columnIndex;
+            using var indicesBuffer = backend.AllocateIntBuffer(indices);
+            backend.Gather(input.Buffer, indicesBuffer, outBuf.Buffer, batchSize, 1);
         }
 
-        var indicesBuffer = backend.AllocateIntBuffer(indices);
-        var outputBuffer = backend.AllocateBuffer(batchSize);
-
-        // Gather uses (source, indices, output, numIndices, featureSize)
-        // With featureSize=1, it gathers individual elements at the specified indices
-        backend.Gather(input.Buffer, indicesBuffer, outputBuffer, batchSize, 1);
-
-        indicesBuffer.Dispose();
-
-        return Tensor<T>.FromGpuBuffer(backend, outputBuffer, [batchSize, 1], GpuTensorRole.Activation, ownsBuffer: true);
+        return Tensor<T>.FromGpuBuffer(backend, outBuf.Buffer, [batchSize, 1], GpuTensorRole.Activation, ownsBuffer: true);
     }
 
     /// <summary>
@@ -21324,10 +21322,10 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         outputShape[axis] = sliceSize;
 
         int totalOutputSize = outputShape.Aggregate(1, (a, b) => a * b);
-        var outputBuffer = backend.AllocateBuffer(totalOutputSize);
+        var outBuf = AllocateFullyWrittenOutputBuffer(backend, totalOutputSize);
 
-        // Use general gather approach for all axes
-        // Calculate the stride pattern for the axis
+        // Any contiguous slice along `axis` is a 2D slice of shape [beforeAxisSize, srcAxisSize * afterAxisSize]
+        // starting at offset `start * afterAxisSize` with width `sliceSize * afterAxisSize`.
         int beforeAxisSize = 1;
         for (int i = 0; i < axis; i++)
             beforeAxisSize *= input.Shape._dims[i];
@@ -21338,24 +21336,33 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
         int srcAxisSize = input.Shape._dims[axis];
 
-        // Build indices for gathering
-        var indices = new int[totalOutputSize];
-        int idx = 0;
-        for (int b = 0; b < beforeAxisSize; b++)
+        if (beforeAxisSize == 1)
         {
-            for (int a = start; a < end; a++)
-            {
-                for (int s = 0; s < afterAxisSize; s++)
-                {
-                    indices[idx++] = b * srcAxisSize * afterAxisSize + a * afterAxisSize + s;
-                }
-            }
+            backend.Copy(input.Buffer, start * afterAxisSize, outBuf.Buffer, 0, totalOutputSize);
+        }
+        else if (backend is IGpuBatchExecution batchExec)
+        {
+            batchExec.SliceLastAxis(
+                input.Buffer,
+                outBuf.Buffer,
+                beforeAxisSize,
+                srcAxisSize * afterAxisSize,
+                start * afterAxisSize,
+                sliceSize * afterAxisSize);
+        }
+        else
+        {
+            var indices = new int[totalOutputSize];
+            int idx = 0;
+            for (int b = 0; b < beforeAxisSize; b++)
+                for (int a = start; a < end; a++)
+                    for (int s = 0; s < afterAxisSize; s++)
+                        indices[idx++] = b * srcAxisSize * afterAxisSize + a * afterAxisSize + s;
+            using var indicesBuffer = backend.AllocateIntBuffer(indices);
+            backend.Gather(input.Buffer, indicesBuffer, outBuf.Buffer, totalOutputSize, 1);
         }
 
-        using var indicesBuffer = backend.AllocateIntBuffer(indices);
-        backend.Gather(input.Buffer, indicesBuffer, outputBuffer, totalOutputSize, 1);
-
-        return Tensor<T>.FromGpuBuffer(backend, outputBuffer, outputShape, GpuTensorRole.Activation, true);
+        return Tensor<T>.FromGpuBuffer(backend, outBuf.Buffer, outputShape, GpuTensorRole.Activation, true);
     }
 
     /// <summary>
@@ -21707,11 +21714,11 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         if (!TryGetBackend(out var backend))
             throw new InvalidOperationException("No GPU backend available for GatherGpu");
 
-        var outputBuffer = backend.AllocateBuffer(numIndices * featureSize);
+        var outBuf = AllocateFullyWrittenOutputBuffer(backend, numIndices * featureSize);
 
-        backend.Gather(source.Buffer, indices, outputBuffer, numIndices, featureSize);
+        backend.Gather(source.Buffer, indices, outBuf.Buffer, numIndices, featureSize);
 
-        return Tensor<T>.FromGpuBuffer(backend, outputBuffer, [numIndices, featureSize], GpuTensorRole.Activation, ownsBuffer: true);
+        return Tensor<T>.FromGpuBuffer(backend, outBuf.Buffer, [numIndices, featureSize], GpuTensorRole.Activation, ownsBuffer: true);
     }
 
     /// <summary>
@@ -21732,14 +21739,13 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
         int sourceSize = source.Length;
 
-        var outputBuffer = backend.AllocateBuffer(destSize);
+        var outBuf = AllocateFullyWrittenOutputBuffer(backend, destSize);
+        if (backend is IDeviceZeroFill zero) zero.ZeroBuffer(outBuf.Buffer, destSize);
+        else backend.Fill(outBuf.Buffer, 0f, destSize);
 
-        // Initialize to zero
-        backend.Fill(outputBuffer, 0f, destSize);
+        backend.ScatterAdd(source.Buffer, indices, outBuf.Buffer, sourceSize, destSize);
 
-        backend.ScatterAdd(source.Buffer, indices, outputBuffer, sourceSize, destSize);
-
-        return Tensor<T>.FromGpuBuffer(backend, outputBuffer, [destSize], GpuTensorRole.Activation, true);
+        return Tensor<T>.FromGpuBuffer(backend, outBuf.Buffer, [destSize], GpuTensorRole.Activation, true);
     }
 
     /// <summary>
@@ -29850,8 +29856,27 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         // IGpuBatchExecution (Vulkan).
         if (typeof(T) == typeof(float) && !Compilation.GraphMode.IsActive
             && predictions.Length == targets.Length && predictions.Length > 0
-            && ShapesMatch(predictions.Shape._dims, targets.Shape._dims) && TryGetBackend(out _))
+            && ShapesMatch(predictions.Shape._dims, targets.Shape._dims) && TryGetBackend(out var mseBackend))
         {
+            if (mseBackend is IFusedScalarLossBackend fusedMse && !TapedInLazyDeferredScope<T>()
+                && predictions.IsContiguous && targets.IsContiguous)
+            {
+                try
+                {
+                    using var bufP = GetOrAllocateBuffer(mseBackend, predictions);
+                    using var bufT = GetOrAllocateBuffer(mseBackend, targets);
+                    using var scalar = AllocateOutputBuffer(mseBackend, 1);
+                    fusedMse.MseLossScalar(bufP.Buffer, bufT.Buffer, scalar.Buffer, predictions.Length);
+                    var result = DeferTensorResult<T>(mseBackend, scalar.Buffer, 1, new[] { 1 });
+                    scalar.RelinquishOwnership();
+                    Autodiff.DifferentiableOps.RecordBinary("MSELoss", result, predictions, targets,
+                        Autodiff.BackwardFunctions<T>.MSELossBackward);
+                    return result;
+                }
+                catch (NotSupportedException ex) {
+                    GpuLaunchProbe.OnFallback("TensorMSELoss", ex);
+                }
+            }
             try
             {
                 IEngine e = this;
@@ -29937,6 +29962,18 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
 
         try
         {
+            if (backend is IFusedScalarLossBackend fusedHuber && predictions.IsContiguous && targets.IsContiguous)
+            {
+                using var bufPFused = GetOrAllocateBuffer(backend, predictions);
+                using var bufTFused = GetOrAllocateBuffer(backend, targets);
+                using var scalar = AllocateOutputBuffer(backend, 1);
+                fusedHuber.HuberLossScalar(bufPFused.Buffer, bufTFused.Buffer, scalar.Buffer, predictions.Length, (float)delta);
+                var fusedResult = DeferTensorResult<T>(backend, scalar.Buffer, 1, new[] { 1 });
+                scalar.RelinquishOwnership();
+                Autodiff.DifferentiableOps.RecordBinary("HuberLoss", fusedResult, predictions, targets,
+                    Autodiff.BackwardFunctions<T>.HuberLossBackward, savedState: new object[] { delta });
+                return fusedResult;
+            }
             int batchSize = predictions.Rank >= 2 ? predictions.Shape._dims[0] : 1;
             int numFeatures = predictions.Length / batchSize;
             using var bufP = GetOrAllocateBuffer(backend, predictions);
@@ -29974,10 +30011,22 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         try
         {
             int size = logits.Length;
-            using var bufL = GetOrAllocateBuffer(backend, logits);
-            using var bufT = GetOrAllocateBuffer(backend, targets);
+            if (backend is IFusedScalarLossBackend fusedBce && logits.IsContiguous && targets.IsContiguous)
+            {
+                using var bufL = GetOrAllocateBuffer(backend, logits);
+                using var bufT = GetOrAllocateBuffer(backend, targets);
+                using var scalar = AllocateOutputBuffer(backend, 1);
+                fusedBce.BceWithLogitsLossScalar(bufL.Buffer, bufT.Buffer, scalar.Buffer, size);
+                var fusedResult = DeferTensorResult<T>(backend, scalar.Buffer, 1, new[] { 1 });
+                scalar.RelinquishOwnership();
+                Autodiff.DifferentiableOps.RecordBinary("BCEWithLogitsLoss", fusedResult, logits, targets,
+                    Autodiff.BackwardFunctions<T>.BCEWithLogitsLossBackward);
+                return fusedResult;
+            }
+            using var bufL2 = GetOrAllocateBuffer(backend, logits);
+            using var bufT2 = GetOrAllocateBuffer(backend, targets);
             using var bufOut = AllocateFullyWrittenOutputBuffer(backend, size);
-            backend.BceWithLogitsLoss(bufL.Buffer, bufT.Buffer, bufOut.Buffer, size);
+            backend.BceWithLogitsLoss(bufL2.Buffer, bufT2.Buffer, bufOut.Buffer, size);
             var result = ScalarMeanResult<T>(backend, bufOut, size);
             Autodiff.DifferentiableOps.RecordBinary("BCEWithLogitsLoss", result, logits, targets,
                 Autodiff.BackwardFunctions<T>.BCEWithLogitsLossBackward);
@@ -30007,6 +30056,18 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             int total = checked(batchSize * numClasses);
             if (batchSize <= 0 || numClasses <= 0)
                 return base.TensorCrossEntropyLoss(logits, targets);
+            if (backend is IFusedScalarLossBackend fusedCe)
+            {
+                using var bufLFused = GetOrAllocateBuffer(backend, logits);
+                using var bufTFused = GetOrAllocateBuffer(backend, targets);
+                using var scalar = AllocateOutputBuffer(backend, 1);
+                fusedCe.CrossEntropyLossClampedScalar(bufLFused.Buffer, bufTFused.Buffer, scalar.Buffer, batchSize, numClasses);
+                var fusedResult = DeferTensorResult<T>(backend, scalar.Buffer, 1, new[] { 1 });
+                scalar.RelinquishOwnership();
+                Autodiff.DifferentiableOps.RecordBinary("CrossEntropyLoss", fusedResult, logits, targets,
+                    Autodiff.BackwardFunctions<T>.CrossEntropyLossBackward);
+                return fusedResult;
+            }
             using var bufL = GetOrAllocateBuffer(backend, logits);
             using var bufT = GetOrAllocateBuffer(backend, targets);
             using var rowMax = AllocateOutputBuffer(backend, batchSize);

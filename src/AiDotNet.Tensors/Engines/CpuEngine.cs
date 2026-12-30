@@ -5321,7 +5321,8 @@ public partial class CpuEngine : ITensorLevelEngine
             var dstMem = AsFloatMemory(destination.DataUnmarked);
             using var pinSrc = srcMem.Pin();
             using var pinDst = dstMem.Pin();
-            ParallelComputeBound((float*)pinSrc.Pointer, (float*)pinDst.Pointer, length, Simd.SimdKernels.TanhUnsafe);
+            ParallelComputeBound((float*)pinSrc.Pointer, (float*)pinDst.Pointer, length,
+                length >= Simd.SimdKernels.NonTemporalThresholdFloats ? Simd.SimdKernels.TanhNonTemporalUnsafe : Simd.SimdKernels.TanhUnsafe);
         }
         else if (typeof(T) == typeof(double))
         {
@@ -9193,6 +9194,17 @@ public partial class CpuEngine : ITensorLevelEngine
         long work = (long)rows * cols;
         int chunks = WorkChunks(units, work), perChunk = (units + chunks - 1) / chunks;
         if (chunks <= 1) MaxRowSegments(src, partials, cols, segs, 0, units);
+        else if (CpuParallelSettings.MaxDegreeOfParallelism > 1)
+        {
+            int workers = Math.Min(chunks, CpuParallelSettings.MaxDegreeOfParallelism);
+            int perWorker = (units + workers - 1) / workers;
+            Helpers.PersistentParallelExecutor.Instance.Execute(workers, worker =>
+            {
+                int u0 = worker * perWorker;
+                int u1 = Math.Min(units, u0 + perWorker);
+                if (u0 < u1) MaxRowSegments(src, partials, cols, segs, u0, u1);
+            });
+        }
         else
             CpuParallelSettings.ParallelForOrSerial(0, chunks, work,
                 chunk => MaxRowSegments(src, partials, cols, segs, chunk * perChunk, Math.Min(units, (chunk + 1) * perChunk)), deterministicSafe: true);
@@ -9311,6 +9323,17 @@ public partial class CpuEngine : ITensorLevelEngine
         long work = (long)rows * cols;
         int chunks = WorkChunks(units, work), perChunk = (units + chunks - 1) / chunks;
         if (chunks <= 1) MaxRowSegments(src, partials, cols, segs, 0, units);
+        else if (CpuParallelSettings.MaxDegreeOfParallelism > 1)
+        {
+            int workers = Math.Min(chunks, CpuParallelSettings.MaxDegreeOfParallelism);
+            int perWorker = (units + workers - 1) / workers;
+            Helpers.PersistentParallelExecutor.Instance.Execute(workers, worker =>
+            {
+                int u0 = worker * perWorker;
+                int u1 = Math.Min(units, u0 + perWorker);
+                if (u0 < u1) MaxRowSegments(src, partials, cols, segs, u0, u1);
+            });
+        }
         else
             CpuParallelSettings.ParallelForOrSerial(0, chunks, work,
                 chunk => MaxRowSegments(src, partials, cols, segs, chunk * perChunk, Math.Min(units, (chunk + 1) * perChunk)), deterministicSafe: true);
@@ -9810,13 +9833,35 @@ public partial class CpuEngine : ITensorLevelEngine
         int chunkSize = ((length + numChunks - 1) / numChunks + 31) & ~31; // aligned to 32 floats for AVX
         float[] partials = new float[numChunks];
         IntPtr pData = (IntPtr)data;
-        CpuParallelSettings.ParallelForOrSerial(0, numChunks, length, chunk =>
+        int maxDop = CpuParallelSettings.MaxDegreeOfParallelism;
+        if (maxDop > 1)
         {
-            int start = chunk * chunkSize;
-            int count = Math.Min(chunkSize, length - start);
-            if (count > 0)
-                partials[chunk] = SimdKernels.SumUnsafe((float*)pData + start, count);
-        }, deterministicSafe: true);
+            int workers = Math.Min(numChunks, maxDop);
+            int chunksPerWorker = (numChunks + workers - 1) / workers;
+            Helpers.PersistentParallelExecutor.Instance.Execute(workers, worker =>
+            {
+                int c0 = worker * chunksPerWorker;
+                int c1 = Math.Min(numChunks, c0 + chunksPerWorker);
+                float* basePtr = (float*)pData;
+                for (int c = c0; c < c1; c++)
+                {
+                    int start = c * chunkSize;
+                    int count = Math.Min(chunkSize, length - start);
+                    if (count > 0)
+                        partials[c] = SimdKernels.SumUnsafeCore(basePtr + start, count);
+                }
+            });
+        }
+        else
+        {
+            for (int c = 0; c < numChunks; c++)
+            {
+                int start = c * chunkSize;
+                int count = Math.Min(chunkSize, length - start);
+                if (count > 0)
+                    partials[c] = SimdKernels.SumUnsafeCore(data + start, count);
+            }
+        }
         float result = 0f;
         for (int c = 0; c < numChunks; c++)
             result += partials[c];
@@ -13066,7 +13111,8 @@ public partial class CpuEngine : ITensorLevelEngine
             using var pinDst = dstMem.Pin();
             float* pSrc = (float*)pinSrc.Pointer;
             float* pDst = (float*)pinDst.Pointer;
-            ParallelComputeBound(pSrc, pDst, tensor.Length, SimdKernels.TanhUnsafe);
+            ParallelComputeBound(pSrc, pDst, tensor.Length,
+                tensor.Length >= SimdKernels.NonTemporalThresholdFloats ? SimdKernels.TanhNonTemporalUnsafe : SimdKernels.TanhUnsafe);
         }
         else if (typeof(T) == typeof(double))
         {
@@ -13161,7 +13207,8 @@ public partial class CpuEngine : ITensorLevelEngine
             // One type-safe resolver owns the JIT-vs-adaptive-SIMD decision for allocating,
             // into-buffer, in-place, and compiled execution. This prevents execution mode from
             // silently changing the numerical kernel on Linux/Intel.
-            ParallelComputeBound(pSrc, pDst, length, CpuSigmoidKernel.Execute);
+            ParallelComputeBound(pSrc, pDst, length,
+                length >= SimdKernels.NonTemporalThresholdFloats ? SimdKernels.SigmoidNonTemporalUnsafe : CpuSigmoidKernel.Execute);
             DifferentiableOps.RecordUnary("Sigmoid", result, tensor, BackwardFunctions<T>.SigmoidBackward);
             { var c = tensor; AutoTracer.RecordOp("Sigmoid", result, eng => eng.Sigmoid(c)); }
             return result;
@@ -13478,12 +13525,16 @@ public partial class CpuEngine : ITensorLevelEngine
                     float* pDstP = pDstFix + dOff;
                     int chunkSize = (length + reluChunks - 1) / reluChunks;
                     chunkSize = (chunkSize + 31) & ~31;
+                    bool useNt = length >= SimdKernels.NonTemporalThresholdFloats;
                     CpuParallelSettings.ParallelForOrSerial(0, reluChunks, length, chunk =>
                     {
                         int start = chunk * chunkSize;
                         int count = Math.Min(chunkSize, length - start);
                         if (count > 0)
-                            SimdKernels.ReLUUnsafe(pSrcP + start, pDstP + start, count);
+                        {
+                            if (useNt) SimdKernels.ReLUNonTemporalUnsafe(pSrcP + start, pDstP + start, count);
+                            else SimdKernels.ReLUUnsafe(pSrcP + start, pDstP + start, count);
+                        }
                     });
                 }
             }
@@ -13808,7 +13859,8 @@ public partial class CpuEngine : ITensorLevelEngine
             // two (tanh = 2·sigmoid(2x) − 1). Numerically equivalent within
             // float32 ULP; measured 1.36× kernel speedup on ViT-Base
             // [197, 768] because the single divide dominates cycle cost.
-            ParallelComputeBound(pSrc, pDst, tensor.Length, SimdKernels.FusedGELUUnsafe);
+            ParallelComputeBound(pSrc, pDst, tensor.Length,
+                tensor.Length >= SimdKernels.NonTemporalThresholdFloats ? SimdKernels.FusedGELUNonTemporalUnsafe : SimdKernels.FusedGELUUnsafe);
         }
         else if (typeof(T) == typeof(double))
         {
@@ -26640,24 +26692,54 @@ public partial class CpuEngine : ITensorLevelEngine
                     int startChannel = g * channelsPerGroup;
                     int batchOffset = b * channels * spatialSize;
 
-                    // Mean computation — use SIMD SumUnsafe per channel
-                    float sum = 0f;
-                    for (int c = 0; c < channelsPerGroup; c++)
+                    // Fused single-pass shifted mean + variance over contiguous group [channelsPerGroup * spatialSize]
+                    float* groupPtr = inputData + batchOffset + startChannel * spatialSize;
+                    float shift = groupPtr[0];
+                    float sumShifted = 0f;
+                    float sumSqShifted = 0f;
+                    int gi = 0;
+#if NET5_0_OR_GREATER
+                    if (System.Runtime.Intrinsics.X86.Avx.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported && groupSize >= 32)
                     {
-                        int chanOff = batchOffset + (startChannel + c) * spatialSize;
-                        sum += SimdKernels.SumUnsafe(inputData + chanOff, spatialSize);
+                        var vShift = System.Runtime.Intrinsics.Vector256.Create(shift);
+                        var vs0 = System.Runtime.Intrinsics.Vector256<float>.Zero;
+                        var vs1 = vs0; var vs2 = vs0; var vs3 = vs0;
+                        var vq0 = vs0; var vq1 = vs0; var vq2 = vs0; var vq3 = vs0;
+                        int simdLen = groupSize & ~31;
+                        for (; gi < simdLen; gi += 32)
+                        {
+                            var d0 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(groupPtr + gi), vShift);
+                            var d1 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(groupPtr + gi + 8), vShift);
+                            var d2 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(groupPtr + gi + 16), vShift);
+                            var d3 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(groupPtr + gi + 24), vShift);
+                            vs0 = System.Runtime.Intrinsics.X86.Avx.Add(vs0, d0);
+                            vs1 = System.Runtime.Intrinsics.X86.Avx.Add(vs1, d1);
+                            vs2 = System.Runtime.Intrinsics.X86.Avx.Add(vs2, d2);
+                            vs3 = System.Runtime.Intrinsics.X86.Avx.Add(vs3, d3);
+                            vq0 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d0, d0, vq0);
+                            vq1 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d1, d1, vq1);
+                            vq2 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d2, d2, vq2);
+                            vq3 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d3, d3, vq3);
+                        }
+                        sumShifted = SimdKernels.HorizontalSum(System.Runtime.Intrinsics.X86.Avx.Add(
+                            System.Runtime.Intrinsics.X86.Avx.Add(vs0, vs1),
+                            System.Runtime.Intrinsics.X86.Avx.Add(vs2, vs3)));
+                        sumSqShifted = SimdKernels.HorizontalSum(System.Runtime.Intrinsics.X86.Avx.Add(
+                            System.Runtime.Intrinsics.X86.Avx.Add(vq0, vq1),
+                            System.Runtime.Intrinsics.X86.Avx.Add(vq2, vq3)));
                     }
-                    float groupMean = sum / groupSize;
+#endif
+                    for (; gi < groupSize; gi++)
+                    {
+                        float d = groupPtr[gi] - shift;
+                        sumShifted += d;
+                        sumSqShifted += d * d;
+                    }
+                    float invGroupSize = 1f / groupSize;
+                    float offsetMean = sumShifted * invGroupSize;
+                    float groupMean = shift + offsetMean;
+                    float groupVar = Math.Max(0f, sumSqShifted * invGroupSize - offsetMean * offsetMean);
                     meanLocal[idx] = groupMean;
-
-                    // Fused variance computation per channel — SIMD accelerated
-                    float sumSq = 0f;
-                    for (int c = 0; c < channelsPerGroup; c++)
-                    {
-                        int chanOff = batchOffset + (startChannel + c) * spatialSize;
-                        sumSq += SimdKernels.SumSquaredDiffUnsafe(inputData + chanOff, groupMean, spatialSize);
-                    }
-                    float groupVar = sumSq / groupSize;
                     varLocal[idx] = groupVar;
 
                     // Normalize and apply scale/shift — fused per channel
@@ -53361,21 +53443,30 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         t_lastElementwiseDispatchChunks = numChunks;
 
+        bool useNt = length >= SimdKernels.NonTemporalThresholdFloats;
         int chunkSize = AlignFloatChunk((length + numChunks - 1) / numChunks);
         CpuParallelSettings.ParallelForOrSerial(0, numChunks, length, chunk =>
         {
             int start = chunk * chunkSize;
             int count = Math.Min(chunkSize, length - start);
             if (count > 0)
-                RunBinary(pA + start, pB + start, pR + start, count, op);
+                RunBinary(pA + start, pB + start, pR + start, count, op, useNt);
         }, deterministicSafe: true);
     }
 
-    private static unsafe void RunBinary([ReadOnlyOperand] float* a, [ReadOnlyOperand] float* b, float* r, int count, JitBinaryOp op)
+    private static unsafe void RunBinary([ReadOnlyOperand] float* a, [ReadOnlyOperand] float* b, float* r, int count, JitBinaryOp op, bool useNonTemporal = false)
     {
-        if (ReferenceEquals(op, JitBinaryOp.Add)) SimdKernels.VectorAddUnsafe(a, b, r, count);
+        if (ReferenceEquals(op, JitBinaryOp.Add))
+        {
+            if (useNonTemporal) SimdKernels.VectorAddNonTemporalUnsafe(a, b, r, count);
+            else SimdKernels.VectorAddUnsafe(a, b, r, count);
+        }
         else if (ReferenceEquals(op, JitBinaryOp.Subtract)) SimdKernels.VectorSubtractUnsafe(a, b, r, count);
-        else if (ReferenceEquals(op, JitBinaryOp.Multiply)) SimdKernels.VectorMultiplyUnsafe(a, b, r, count);
+        else if (ReferenceEquals(op, JitBinaryOp.Multiply))
+        {
+            if (useNonTemporal) SimdKernels.VectorMultiplyNonTemporalUnsafe(a, b, r, count);
+            else SimdKernels.VectorMultiplyUnsafe(a, b, r, count);
+        }
         else if (ReferenceEquals(op, JitBinaryOp.Divide)) SimdKernels.VectorDivideUnsafe(a, b, r, count);
         else CpuJitKernels.GetBinaryKernel(op, count)(a, b, r, count);   // Min / Max: no SimdKernels pointer form
     }
@@ -54164,6 +54255,7 @@ public partial class CpuEngine : ITensorLevelEngine
             IntPtr pOut = (IntPtr)dst;
             int totalLength = length;
 
+            bool useNt = length >= Simd.SimdKernels.NonTemporalThresholdFloats;
             Helpers.PersistentParallelExecutor.Instance.Execute(nChunks, chunk =>
             {
                 int start = chunk * chunkSize;
@@ -54172,7 +54264,8 @@ public partial class CpuEngine : ITensorLevelEngine
                 {
                     float* s = (float*)pIn + start;
                     float* d = (float*)pOut + start;
-                    Simd.SimdKernels.FusedSwishUnsafe(s, d, count);
+                    if (useNt) Simd.SimdKernels.FusedSwishNonTemporalUnsafe(s, d, count);
+                    else Simd.SimdKernels.FusedSwishUnsafe(s, d, count);
                 }
             });
         }

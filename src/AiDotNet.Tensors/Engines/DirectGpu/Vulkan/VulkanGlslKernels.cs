@@ -1257,30 +1257,72 @@ void main() {
 
     public static string VarianceAxis => Header + TwoBufferLayout + @"
 layout(push_constant) uniform Params { uint outerSize; uint reduceSize; };
+shared float s_mean[256];
+shared float s_m2[256];
+shared float s_cnt[256];
 void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx >= outerSize) return;
-    uint base_idx = idx * reduceSize;
-    float sum = 0.0;
-    for (uint j = 0; j < reduceSize; j++) sum += a[base_idx + j];
-    float mean = sum / float(reduceSize);
-    float var_sum = 0.0;
-    for (uint j = 0; j < reduceSize; j++) { float d = a[base_idx + j] - mean; var_sum += d * d; }
-    b[idx] = var_sum / float(reduceSize);
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= outerSize) return;
+    uint base_idx = row * reduceSize;
+    float mean = 0.0; float m2 = 0.0; float cnt = 0.0;
+    for (uint j = tid; j < reduceSize; j += 256u) {
+        float x = a[base_idx + j];
+        cnt += 1.0;
+        float delta = x - mean;
+        mean += delta / cnt;
+        m2 += delta * (x - mean);
+    }
+    s_mean[tid] = mean; s_m2[tid] = m2; s_cnt[tid] = cnt;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float cA = s_cnt[tid]; float cB = s_cnt[tid + s]; float cAB = cA + cB;
+            if (cAB > 0.0) {
+                float delta = s_mean[tid + s] - s_mean[tid];
+                s_mean[tid] += delta * (cB / cAB);
+                s_m2[tid] += s_m2[tid + s] + delta * delta * (cA * cB / cAB);
+                s_cnt[tid] = cAB;
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) b[row] = s_m2[0] / float(reduceSize);
 }";
 
     public static string StdAxis => Header + TwoBufferLayout + @"
 layout(push_constant) uniform Params { uint outerSize; uint reduceSize; };
+shared float s_mean[256];
+shared float s_m2[256];
+shared float s_cnt[256];
 void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx >= outerSize) return;
-    uint base_idx = idx * reduceSize;
-    float sum = 0.0;
-    for (uint j = 0; j < reduceSize; j++) sum += a[base_idx + j];
-    float mean = sum / float(reduceSize);
-    float var_sum = 0.0;
-    for (uint j = 0; j < reduceSize; j++) { float d = a[base_idx + j] - mean; var_sum += d * d; }
-    b[idx] = sqrt(var_sum / float(reduceSize));
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= outerSize) return;
+    uint base_idx = row * reduceSize;
+    float mean = 0.0; float m2 = 0.0; float cnt = 0.0;
+    for (uint j = tid; j < reduceSize; j += 256u) {
+        float x = a[base_idx + j];
+        cnt += 1.0;
+        float delta = x - mean;
+        mean += delta / cnt;
+        m2 += delta * (x - mean);
+    }
+    s_mean[tid] = mean; s_m2[tid] = m2; s_cnt[tid] = cnt;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float cA = s_cnt[tid]; float cB = s_cnt[tid + s]; float cAB = cA + cB;
+            if (cAB > 0.0) {
+                float delta = s_mean[tid + s] - s_mean[tid];
+                s_mean[tid] += delta * (cB / cAB);
+                s_m2[tid] += s_m2[tid + s] + delta * delta * (cA * cB / cAB);
+                s_cnt[tid] = cAB;
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) b[row] = sqrt(s_m2[0] / float(reduceSize));
 }";
 
     public static string NormAxis => Header + TwoBufferLayout + @"
@@ -1405,6 +1447,91 @@ void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= outerSize * innerSize) return;
     c[idx] = a[idx] + bdata[idx % innerSize];
+}";
+
+    private const string ThreeBufferVec4Layout = @"
+layout(std430, binding = 0) readonly buffer BufA { vec4 a[]; };
+layout(std430, binding = 1) readonly buffer BufB { vec4 bdata[]; };
+layout(std430, binding = 2) writeonly buffer BufC { vec4 c[]; };
+";
+
+    internal static string BroadcastAddLastVec4 => Header + ThreeBufferVec4Layout + @"
+layout(push_constant) uniform Params { uint outerSize; uint innerSize4; };
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= outerSize * innerSize4) return;
+    c[idx] = a[idx] + bdata[idx % innerSize4];
+}";
+
+    internal static string BroadcastSubLastVec4 => Header + ThreeBufferVec4Layout + @"
+layout(push_constant) uniform Params { uint outerSize; uint innerSize4; };
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= outerSize * innerSize4) return;
+    c[idx] = a[idx] - bdata[idx % innerSize4];
+}";
+
+    internal static string BroadcastMulLastVec4 => Header + ThreeBufferVec4Layout + @"
+layout(push_constant) uniform Params { uint outerSize; uint innerSize4; };
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= outerSize * innerSize4) return;
+    c[idx] = a[idx] * bdata[idx % innerSize4];
+}";
+
+    internal static string BroadcastDivLastVec4 => Header + ThreeBufferVec4Layout + @"
+layout(push_constant) uniform Params { uint outerSize; uint innerSize4; };
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= outerSize * innerSize4) return;
+    c[idx] = a[idx] / (bdata[idx % innerSize4] + vec4(1e-12));
+}";
+
+    internal static string LogSoftmaxBlock => Header + TwoBufferLayout + @"
+layout(push_constant) uniform Params { uint outerSize; uint innerSize; };
+shared float sm_m[256];
+shared float sm_s[256];
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= outerSize) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint baseIdx = row * innerSize;
+    float m = -3.402823466e+38;
+    float s = 0.0;
+    for (uint i = tid; i < innerSize; i += 256u) {
+        float x = a[baseIdx + i];
+        if (x > m) {
+            s = (s == 0.0) ? 1.0 : (s * exp(m - x) + 1.0);
+            m = x;
+        } else {
+            s += exp(x - m);
+        }
+    }
+    sm_m[tid] = m;
+    sm_s[tid] = s;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            float m2 = sm_m[tid + stride];
+            float s2 = sm_s[tid + stride];
+            if (s2 > 0.0) {
+                if (sm_s[tid] == 0.0) {
+                    sm_m[tid] = m2;
+                    sm_s[tid] = s2;
+                } else if (m2 > sm_m[tid]) {
+                    sm_s[tid] = sm_s[tid] * exp(sm_m[tid] - m2) + s2;
+                    sm_m[tid] = m2;
+                } else {
+                    sm_s[tid] = sm_s[tid] + s2 * exp(m2 - sm_m[tid]);
+                }
+            }
+        }
+        barrier();
+    }
+    float lse = sm_m[0] + log(sm_s[0]);
+    for (uint i = tid; i < innerSize; i += 256u) {
+        b[baseIdx + i] = a[baseIdx + i] - lse;
+    }
 }";
 
     public static string BroadcastMulLast => Header + ThreeBufferLayout + @"

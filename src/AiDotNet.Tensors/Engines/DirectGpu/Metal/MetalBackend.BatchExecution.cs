@@ -146,7 +146,23 @@ public sealed partial class MetalBackend : IGpuBatchExecution
     public void NormalizeL2(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)
         => Portable.NormalizeL2(input, output, outerSize, innerSize);
     public void LogSoftmax(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)
-        => Portable.LogSoftmax(input, output, outerSize, innerSize);
+    {
+        ThrowIfDisposed();
+        if (outerSize <= 0 || innerSize <= 0) return;
+        if (innerSize >= 32)
+        {
+            var pipeline = GetPipeline("ElementWise", _elementWiseLibrary, "log_softmax_block");
+            using var encoder = _commandQueue.CreateScopedComputeEncoder();
+            encoder.SetPipelineState(pipeline.Handle);
+            encoder.SetBuffer(AsMetal(input), 0);
+            encoder.SetBuffer(AsMetal(output), 1);
+            encoder.SetBytes((uint)outerSize, 2);
+            encoder.SetBytes((uint)innerSize, 3);
+            encoder.DispatchThreadgroups(new MTLSize((nuint)outerSize, 1, 1), new MTLSize(256, 1, 1));
+            return;
+        }
+        Portable.LogSoftmax(input, output, outerSize, innerSize);
+    }
     public void TaylorSoftmax(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)
         => Portable.TaylorSoftmax(input, output, outerSize, innerSize);
     public void SphericalSoftmax(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)

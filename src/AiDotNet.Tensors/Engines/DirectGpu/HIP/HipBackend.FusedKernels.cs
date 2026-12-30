@@ -113,16 +113,29 @@ public sealed partial class HipBackend : IGatedDeltaNetBackwardBackend, IGatedDe
         => LaunchResidentScalar("sub_scalar", input, output, scalar, size);
 
     public void BroadcastAddLast(IGpuBuffer left, IGpuBuffer right, IGpuBuffer output, int outerSize, int innerSize)
-        => LaunchResidentAxis("broadcast_add_last", left, right, output, outerSize, innerSize, outerSize * innerSize);
+        => BroadcastLastOp("broadcast_add_last", left, right, output, outerSize, innerSize);
 
     public void BroadcastSubLast(IGpuBuffer left, IGpuBuffer right, IGpuBuffer output, int outerSize, int innerSize)
-        => LaunchResidentAxis("broadcast_sub_last", left, right, output, outerSize, innerSize, outerSize * innerSize);
+        => BroadcastLastOp("broadcast_sub_last", left, right, output, outerSize, innerSize);
 
     public void BroadcastMulLast(IGpuBuffer left, IGpuBuffer right, IGpuBuffer output, int outerSize, int innerSize)
-        => LaunchResidentAxis("broadcast_mul_last", left, right, output, outerSize, innerSize, outerSize * innerSize);
+        => BroadcastLastOp("broadcast_mul_last", left, right, output, outerSize, innerSize);
 
     public void BroadcastDivLast(IGpuBuffer left, IGpuBuffer right, IGpuBuffer output, int outerSize, int innerSize)
-        => LaunchResidentAxis("broadcast_div_last", left, right, output, outerSize, innerSize, outerSize * innerSize);
+        => BroadcastLastOp("broadcast_div_last", left, right, output, outerSize, innerSize);
+
+    private void BroadcastLastOp(string kernelName, IGpuBuffer left, IGpuBuffer right, IGpuBuffer output, int outerSize, int innerSize)
+    {
+        if (outerSize <= 0 || innerSize <= 0) return;
+        bool aligned = ((left.Handle.ToInt64() | right.Handle.ToInt64() | output.Handle.ToInt64()) & 15) == 0;
+        if ((innerSize & 3) == 0 && aligned)
+        {
+            int innerSize4 = innerSize >> 2;
+            LaunchResidentAxis(kernelName + "_vec4", left, right, output, outerSize, innerSize4, checked(outerSize * innerSize4));
+            return;
+        }
+        LaunchResidentAxis(kernelName, left, right, output, outerSize, innerSize, outerSize * innerSize);
+    }
     // result = sum(a[i] * b[i]). The non-deterministic kernel accumulates block partials with atomicAdd, so the result
     // is zeroed first (as CudaBackend does); the deterministic one is a single block that stores its sum.
     public unsafe void DotProduct(IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int size)

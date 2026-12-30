@@ -103,8 +103,22 @@ extern ""C"" __global__ __launch_bounds__(256) void reduce_mean(
     const float* __restrict__ input, float* __restrict__ output, int size)
 {
     float sum = 0.0f;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < size; i += blockDim.x * gridDim.x)
-        sum += input[i];
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int stride = blockDim.x * gridDim.x;
+    if ((((unsigned long long)input) & 15ULL) == 0ULL) {
+        int size4 = size >> 2;
+        const float4* __restrict__ in4 = (const float4*)input;
+        for (int i = tid; i < size4; i += stride) {
+            float4 v = in4[i];
+            sum += (v.x + v.y) + (v.z + v.w);
+        }
+        int tailStart = size4 << 2;
+        for (int i = tailStart + tid; i < size; i += stride)
+            sum += input[i];
+    } else {
+        for (int i = tid; i < size; i += stride)
+            sum += input[i];
+    }
     sum = block_reduce_sum(sum);
     // NON-DETERMINISTIC (issue #382): inter-block atomicAdd ordering is scheduler-
     // dependent. See *_deterministic variants below — launch with grid=1, single block
@@ -314,6 +328,108 @@ extern ""C"" __global__ __launch_bounds__(256) void std_axis(
         var_sum += diff * diff;
     }
     output[idx] = sqrtf(var_sum / (float)reduceSize);
+}
+
+// Block-per-row Welford parallel variance / std reduction (single-pass, coalesced, float4 vectorized).
+__device__ __forceinline__ void welford_combine(
+    float& countA, float& meanA, float& m2A,
+    float countB, float meanB, float m2B)
+{
+    if (countB == 0.0f) return;
+    if (countA == 0.0f) {
+        countA = countB; meanA = meanB; m2A = m2B;
+        return;
+    }
+    float newCount = countA + countB;
+    float delta = meanB - meanA;
+    meanA += delta * (countB / newCount);
+    m2A += m2B + delta * delta * (countA * countB / newCount);
+    countA = newCount;
+}
+
+__device__ __forceinline__ void welford_add(float& count, float& mean, float& m2, float x)
+{
+    count += 1.0f;
+    float delta = x - mean;
+    mean += delta / count;
+    float delta2 = x - mean;
+    m2 += delta * delta2;
+}
+
+__device__ __forceinline__ float block_reduce_variance_row(const float* __restrict__ row, int reduceSize)
+{
+    float count = 0.0f, mean = 0.0f, m2 = 0.0f;
+    if ((((unsigned long long)row) & 15ULL) == 0ULL) {
+        int size4 = reduceSize >> 2;
+        const float4* __restrict__ row4 = (const float4*)row;
+        for (int j = threadIdx.x; j < size4; j += blockDim.x) {
+            float4 v = row4[j];
+            welford_add(count, mean, m2, v.x);
+            welford_add(count, mean, m2, v.y);
+            welford_add(count, mean, m2, v.z);
+            welford_add(count, mean, m2, v.w);
+        }
+        int tailStart = size4 << 2;
+        for (int j = tailStart + threadIdx.x; j < reduceSize; j += blockDim.x)
+            welford_add(count, mean, m2, row[j]);
+    } else {
+        for (int j = threadIdx.x; j < reduceSize; j += blockDim.x)
+            welford_add(count, mean, m2, row[j]);
+    }
+
+    // Warp-level Welford merge
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float oCount = AIDOTNET_SHFL_DOWN(0xffffffff, count, offset);
+        float oMean  = AIDOTNET_SHFL_DOWN(0xffffffff, mean,  offset);
+        float oM2    = AIDOTNET_SHFL_DOWN(0xffffffff, m2,    offset);
+        welford_combine(count, mean, m2, oCount, oMean, oM2);
+    }
+
+    __shared__ float sCount[32];
+    __shared__ float sMean[32];
+    __shared__ float sM2[32];
+    int lane = threadIdx.x & 31;
+    int wid  = threadIdx.x >> 5;
+    if (lane == 0) {
+        sCount[wid] = count;
+        sMean[wid]  = mean;
+        sM2[wid]    = m2;
+    }
+    __syncthreads();
+
+    int numWarps = blockDim.x >> 5;
+    if (wid == 0) {
+        count = (lane < numWarps) ? sCount[lane] : 0.0f;
+        mean  = (lane < numWarps) ? sMean[lane]  : 0.0f;
+        m2    = (lane < numWarps) ? sM2[lane]    : 0.0f;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            float oCount = AIDOTNET_SHFL_DOWN(0xffffffff, count, offset);
+            float oMean  = AIDOTNET_SHFL_DOWN(0xffffffff, mean,  offset);
+            float oM2    = AIDOTNET_SHFL_DOWN(0xffffffff, m2,    offset);
+            welford_combine(count, mean, m2, oCount, oMean, oM2);
+        }
+    }
+    return m2 / (float)reduceSize;
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void variance_axis_rows(
+    const float* __restrict__ input, float* __restrict__ output,
+    int outerSize, int reduceSize)
+{
+    int rowIdx = blockIdx.x;
+    if (rowIdx >= outerSize) return;
+    float var = block_reduce_variance_row(input + (size_t)rowIdx * reduceSize, reduceSize);
+    if (threadIdx.x == 0) output[rowIdx] = var;
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void std_axis_rows(
+    const float* __restrict__ input, float* __restrict__ output,
+    int outerSize, int reduceSize)
+{
+    int rowIdx = blockIdx.x;
+    if (rowIdx >= outerSize) return;
+    float var = block_reduce_variance_row(input + (size_t)rowIdx * reduceSize, reduceSize);
+    if (threadIdx.x == 0) output[rowIdx] = sqrtf(var);
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void product_axis(
@@ -544,6 +660,8 @@ extern ""C"" __global__ __launch_bounds__(256) void reduce_log_variance_backward
             "mean_axis",
             "variance_axis",
             "std_axis",
+            "variance_axis_rows",
+            "std_axis_rows",
             "product_axis",
             "norm_axis",
             "logsumexp_axis",

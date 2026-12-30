@@ -11189,6 +11189,100 @@ fn broadcast_div_last(@builtin(global_invocation_id) gid: vec3u) {
 }
 ";
 
+    internal const string BroadcastExtVec4Source = @"
+@group(0) @binding(0) var<storage, read> bx4_a: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> bx4_b: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> bx4_c: array<vec4<f32>>;
+struct Bx4Params { outer_size: u32, inner_size4: u32 }
+@group(0) @binding(3) var<uniform> bx4_params: Bx4Params;
+
+@compute @workgroup_size(256)
+fn broadcast_add_last_vec4(@builtin(global_invocation_id) gid: vec3u) {
+    let idx = gid.x;
+    if (idx >= bx4_params.outer_size * bx4_params.inner_size4) { return; }
+    bx4_c[idx] = bx4_a[idx] + bx4_b[idx % bx4_params.inner_size4];
+}
+
+@compute @workgroup_size(256)
+fn broadcast_sub_last_vec4(@builtin(global_invocation_id) gid: vec3u) {
+    let idx = gid.x;
+    if (idx >= bx4_params.outer_size * bx4_params.inner_size4) { return; }
+    bx4_c[idx] = bx4_a[idx] - bx4_b[idx % bx4_params.inner_size4];
+}
+
+@compute @workgroup_size(256)
+fn broadcast_mul_last_vec4(@builtin(global_invocation_id) gid: vec3u) {
+    let idx = gid.x;
+    if (idx >= bx4_params.outer_size * bx4_params.inner_size4) { return; }
+    bx4_c[idx] = bx4_a[idx] * bx4_b[idx % bx4_params.inner_size4];
+}
+
+@compute @workgroup_size(256)
+fn broadcast_div_last_vec4(@builtin(global_invocation_id) gid: vec3u) {
+    let idx = gid.x;
+    if (idx >= bx4_params.outer_size * bx4_params.inner_size4) { return; }
+    bx4_c[idx] = bx4_a[idx] / (bx4_b[idx % bx4_params.inner_size4] + vec4<f32>(1e-12));
+}
+";
+
+    internal const string LogSoftmaxBlockSource = @"
+@group(0) @binding(0) var<storage, read> lsm_in: array<f32>;
+@group(0) @binding(1) var<storage, read_write> lsm_out: array<f32>;
+struct LsmParams { outer_size: u32, inner_size: u32 }
+@group(0) @binding(2) var<uniform> lsm_params: LsmParams;
+
+var<workgroup> sm_m: array<f32, 256>;
+var<workgroup> sm_s: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn log_softmax_block(
+    @builtin(workgroup_id) wid: vec3u,
+    @builtin(local_invocation_id) lid: vec3u)
+{
+    let row = wid.x;
+    if (row >= lsm_params.outer_size) { return; }
+    let tid = lid.x;
+    let inner = lsm_params.inner_size;
+    let base_idx = row * inner;
+    var m: f32 = -3.402823466e+38;
+    var s: f32 = 0.0;
+    for (var i: u32 = tid; i < inner; i += 256u) {
+        let x = lsm_in[base_idx + i];
+        if (x > m) {
+            s = select(s * exp(m - x) + 1.0, 1.0, s == 0.0);
+            m = x;
+        } else {
+            s += exp(x - m);
+        }
+    }
+    sm_m[tid] = m;
+    sm_s[tid] = s;
+    workgroupBarrier();
+    for (var stride: u32 = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            let m2 = sm_m[tid + stride];
+            let s2 = sm_s[tid + stride];
+            if (s2 > 0.0) {
+                if (sm_s[tid] == 0.0) {
+                    sm_m[tid] = m2;
+                    sm_s[tid] = s2;
+                } else if (m2 > sm_m[tid]) {
+                    sm_s[tid] = sm_s[tid] * exp(sm_m[tid] - m2) + s2;
+                    sm_m[tid] = m2;
+                } else {
+                    sm_s[tid] = sm_s[tid] + s2 * exp(m2 - sm_m[tid]);
+                }
+            }
+        }
+        workgroupBarrier();
+    }
+    let lse = sm_m[0] + log(sm_s[0]);
+    for (var i: u32 = tid; i < inner; i += 256u) {
+        lsm_out[base_idx + i] = lsm_in[base_idx + i] - lse;
+    }
+}
+";
+
     // ============================================================================
     // OuterProduct, BatchDotProduct, MaskedFill (3-buffer ops)
     // ============================================================================

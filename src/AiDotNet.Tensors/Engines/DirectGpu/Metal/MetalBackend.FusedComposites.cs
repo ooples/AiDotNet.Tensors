@@ -72,22 +72,75 @@ kernel void scaled_difference(
     if (gid < size) G[gid] = (P[gid] - T[gid]) * scale;
 }
 
-// (softmax(logits) - target) / batch per element: the cross-entropy gradient from logits (as CUDA and OpenCL).
+// (softmax(logits) - target) / batch per element: 1 threadgroup (256 threads) per batch row, O(B * C).
 kernel void cross_entropy_backward_logits(
     device const float* logits [[buffer(0)]],
     device const float* targets [[buffer(1)]],
     device float* grad [[buffer(2)]],
     constant uint& batchSize [[buffer(3)]],
     constant uint& numClasses [[buffer(4)]],
-    uint gid [[thread_position_in_grid]])
+    uint b [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
 {
-    if (gid >= batchSize * numClasses) return;
-    uint row = (gid / numClasses) * numClasses;
-    float maxVal = -INFINITY;
-    for (uint i = 0; i < numClasses; i++) maxVal = max(maxVal, logits[row + i]);
-    float sumExp = 0.0f;
-    for (uint i = 0; i < numClasses; i++) sumExp += exp(logits[row + i] - maxVal);
-    grad[gid] = (exp(logits[gid] - maxVal) / sumExp - targets[gid]) / (float)batchSize;
+    if (b >= batchSize) return;
+    uint row = b * numClasses;
+    threadgroup float sbuf[256];
+
+    float localMax = -INFINITY;
+    for (uint i = tid; i < numClasses; i += 256) localMax = max(localMax, logits[row + i]);
+    sbuf[tid] = localMax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) sbuf[tid] = max(sbuf[tid], sbuf[tid + s]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float maxVal = sbuf[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float localSum = 0.0f;
+    for (uint i = tid; i < numClasses; i += 256) localSum += exp(logits[row + i] - maxVal);
+    sbuf[tid] = localSum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) sbuf[tid] += sbuf[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float invSum = 1.0f / sbuf[0];
+    float invBatch = 1.0f / (float)batchSize;
+
+    for (uint i = tid; i < numClasses; i += 256) {
+        uint idx = row + i;
+        grad[idx] = (exp(logits[idx] - maxVal) * invSum - targets[idx]) * invBatch;
+    }
+}
+
+// Huber Loss forward: smooth L1 per batch sample (1 threadgroup of 256 threads per row)
+kernel void huber_loss_batch_rows(
+    device const float* predictions [[buffer(0)]],
+    device const float* targets [[buffer(1)]],
+    device float* loss [[buffer(2)]],
+    constant float& delta [[buffer(3)]],
+    constant uint& batchSize [[buffer(4)]],
+    constant uint& numFeatures [[buffer(5)]],
+    uint b [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    if (b >= batchSize) return;
+    threadgroup float sdata[256];
+    uint base_idx = b * numFeatures;
+    float sum = 0.0f;
+    for (uint f = tid; f < numFeatures; f += 256) {
+        float d = predictions[base_idx + f] - targets[base_idx + f];
+        float ad = abs(d);
+        sum += (ad <= delta) ? (0.5f * d * d) : (delta * (ad - 0.5f * delta));
+    }
+    sdata[tid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) loss[b] = sdata[0] / float(numFeatures);
 }
 
 // -sum(target * log_softmax(row)) per row, from logits and dense targets: the shifted logits minus log(sumExp).
@@ -205,9 +258,7 @@ kernel void csr_spmm_bias(
     {
         ThrowIfDisposed();
         if (batchSize <= 0 || numClasses <= 0) return;
-        int total = checked(batchSize * numClasses);
         var pipeline = FusedCompositesPipeline("cross_entropy_backward_logits");
-        var (threadgroups, threadsPerGroup) = pipeline.Calculate1DDispatch(total);
         using var encoder = _commandQueue.CreateScopedComputeEncoder();
         encoder.SetPipelineState(pipeline.Handle);
         encoder.SetBuffer((MetalGpuBuffer)predictions, 0);
@@ -215,7 +266,7 @@ kernel void csr_spmm_bias(
         encoder.SetBuffer((MetalGpuBuffer)gradInput, 2);
         encoder.SetBytes((uint)batchSize, 3);
         encoder.SetBytes((uint)numClasses, 4);
-        encoder.DispatchThreadgroups(threadgroups, threadsPerGroup);
+        encoder.DispatchThreadgroups(new MetalNativeBindings.MTLSize((ulong)batchSize, 1, 1), new MetalNativeBindings.MTLSize(256, 1, 1));
     }
 
     private void ScaledDifference(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer gradInput, int size, float scale)

@@ -6553,4 +6553,147 @@ kernel void pac_phase_bin_mi(
 ";
 
     #endregion
+
+    internal const string ElementWisePerfKernels = @"
+
+kernel void broadcast_add_last_vec4(
+    device const float4* A [[buffer(0)]],
+    device const float4* B [[buffer(1)]],
+    device float4* C [[buffer(2)]],
+    constant uint& outer_size [[buffer(3)]],
+    constant uint& inner_size4 [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint i = gid.y;
+    uint j = gid.x;
+    if (i < outer_size && j < inner_size4) {
+        uint idx = i * inner_size4 + j;
+        C[idx] = A[idx] + B[j];
+    }
+}
+
+kernel void broadcast_sub_last_vec4(
+    device const float4* A [[buffer(0)]],
+    device const float4* B [[buffer(1)]],
+    device float4* C [[buffer(2)]],
+    constant uint& outer_size [[buffer(3)]],
+    constant uint& inner_size4 [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint i = gid.y;
+    uint j = gid.x;
+    if (i < outer_size && j < inner_size4) {
+        uint idx = i * inner_size4 + j;
+        C[idx] = A[idx] - B[j];
+    }
+}
+
+kernel void broadcast_mul_last_vec4(
+    device const float4* A [[buffer(0)]],
+    device const float4* B [[buffer(1)]],
+    device float4* C [[buffer(2)]],
+    constant uint& outer_size [[buffer(3)]],
+    constant uint& inner_size4 [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint i = gid.y;
+    uint j = gid.x;
+    if (i < outer_size && j < inner_size4) {
+        uint idx = i * inner_size4 + j;
+        C[idx] = A[idx] * B[j];
+    }
+}
+
+kernel void broadcast_div_last_vec4(
+    device const float4* A [[buffer(0)]],
+    device const float4* B [[buffer(1)]],
+    device float4* C [[buffer(2)]],
+    constant uint& outer_size [[buffer(3)]],
+    constant uint& inner_size4 [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint i = gid.y;
+    uint j = gid.x;
+    if (i < outer_size && j < inner_size4) {
+        uint idx = i * inner_size4 + j;
+        C[idx] = A[idx] / (B[j] + float4(1e-12f));
+    }
+}
+
+inline void mtl_online_softmax_update(thread float& m, thread float& s, float x) {
+    if (x > m) {
+        s = (m == -INFINITY) ? 1.0f : (s * exp(m - x) + 1.0f);
+        m = x;
+    } else if (x != -INFINITY) {
+        s += exp(x - m);
+    }
+}
+
+inline void mtl_online_softmax_combine(threadgroup float& m, threadgroup float& s, float m2, float s2) {
+    if (m2 == -INFINITY) return;
+    if (m == -INFINITY) { m = m2; s = s2; return; }
+    if (m2 > m) {
+        s = s * exp(m - m2) + s2;
+        m = m2;
+    } else {
+        s = s + s2 * exp(m2 - m);
+    }
+}
+
+kernel void log_softmax_block(
+    device const float* input [[buffer(0)]],
+    device float* output [[buffer(1)]],
+    constant uint& outerSize [[buffer(2)]],
+    constant uint& innerSize [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint bdim [[threads_per_threadgroup]])
+{
+    if (row >= outerSize) return;
+    device const float* in_row = input + (ulong)row * innerSize;
+    device float* out_row = output + (ulong)row * innerSize;
+    float m = -INFINITY;
+    float s = 0.0f;
+    if ((innerSize & 3u) == 0u) {
+        uint n4 = innerSize >> 2;
+        device const float4* in4 = (device const float4*)in_row;
+        for (uint i = tid; i < n4; i += bdim) {
+            float4 v = in4[i];
+            mtl_online_softmax_update(m, s, v.x);
+            mtl_online_softmax_update(m, s, v.y);
+            mtl_online_softmax_update(m, s, v.z);
+            mtl_online_softmax_update(m, s, v.w);
+        }
+    } else {
+        for (uint i = tid; i < innerSize; i += bdim) {
+            mtl_online_softmax_update(m, s, in_row[i]);
+        }
+    }
+    threadgroup float sm_m[256];
+    threadgroup float sm_s[256];
+    sm_m[tid] = m;
+    sm_s[tid] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = bdim >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            mtl_online_softmax_combine(sm_m[tid], sm_s[tid], sm_m[tid + stride], sm_s[tid + stride]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float lse = sm_m[0] + log(sm_s[0]);
+    if ((innerSize & 3u) == 0u) {
+        uint n4 = innerSize >> 2;
+        device const float4* in4 = (device const float4*)in_row;
+        device float4* out4 = (device float4*)out_row;
+        float4 vlse = float4(lse);
+        for (uint i = tid; i < n4; i += bdim) {
+            out4[i] = in4[i] - vlse;
+        }
+    } else {
+        for (uint i = tid; i < innerSize; i += bdim) {
+            out_row[i] = in_row[i] - lse;
+        }
+    }
+}
+";
 }

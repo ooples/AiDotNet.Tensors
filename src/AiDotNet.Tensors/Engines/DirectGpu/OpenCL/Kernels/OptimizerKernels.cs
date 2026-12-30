@@ -186,15 +186,47 @@ __kernel void adam_update_guarded(
     const float learningRate,
     const float beta1,
     const float beta2,
+    const float bc1,
+    const float bc2,
     const float epsilon,
     const float weightDecay,
-    const int step,
     const int size,
     __global const uint* guard)
 {
-    const int idx = get_global_id(0);
-    if (idx >= size || guard_not_finite(guard)) return;
-    adam_body(param, gradient, m, v, learningRate, beta1, beta2, epsilon, weightDecay, step, idx);
+    if (guard_not_finite(guard)) return;
+    const int vecIdx = get_global_id(0);
+    const int vecCount = size >> 2;
+    const float oneMinusBeta1 = 1.0f - beta1;
+    const float oneMinusBeta2 = 1.0f - beta2;
+    if (vecIdx < vecCount) {
+        float4 p = vload4(vecIdx, param);
+        float4 g = vload4(vecIdx, gradient);
+        float4 mv = vload4(vecIdx, m);
+        float4 vv = vload4(vecIdx, v);
+        if (weightDecay > 0.0f) g += weightDecay * p;
+        mv = beta1 * mv + oneMinusBeta1 * g;
+        vv = beta2 * vv + oneMinusBeta2 * g * g;
+        float4 mHat = mv / bc1;
+        float4 vHat = vv / bc2;
+        p -= learningRate * mHat / (sqrt(vHat) + epsilon);
+        vstore4(mv, vecIdx, m);
+        vstore4(vv, vecIdx, v);
+        vstore4(p, vecIdx, param);
+        return;
+    }
+    const int tailIdx = (vecCount << 2) + (vecIdx - vecCount);
+    if (tailIdx < size) {
+        float p = param[tailIdx];
+        float g = gradient[tailIdx];
+        if (weightDecay > 0.0f) g += weightDecay * p;
+        float mv = beta1 * m[tailIdx] + oneMinusBeta1 * g;
+        float vv = beta2 * v[tailIdx] + oneMinusBeta2 * g * g;
+        m[tailIdx] = mv;
+        v[tailIdx] = vv;
+        float mHat = mv / bc1;
+        float vHat = vv / bc2;
+        param[tailIdx] = p - learningRate * mHat / (sqrt(vHat) + epsilon);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -247,6 +279,164 @@ __kernel void adamw_update(
     adamw_body(param, gradient, m, v, learningRate, beta1, beta2, epsilon, weightDecay, step, idx);
 }
 
+// 128-bit float4 vectorized optimizer kernels with host-precomputed double-precision bias corrections
+__kernel void sgd_momentum_update_vec4(
+    __global float* param,
+    __global const float* gradient,
+    __global float* velocity,
+    const float learningRate,
+    const float momentum,
+    const float weightDecay,
+    const int size)
+{
+    const int vecIdx = get_global_id(0);
+    const int vecCount = size >> 2;
+    if (vecIdx < vecCount) {
+        float4 p = vload4(vecIdx, param);
+        float4 g = vload4(vecIdx, gradient);
+        float4 v = vload4(vecIdx, velocity);
+        if (weightDecay > 0.0f) g += weightDecay * p;
+        v = momentum * v + g;
+        p -= learningRate * v;
+        vstore4(v, vecIdx, velocity);
+        vstore4(p, vecIdx, param);
+        return;
+    }
+    const int tailIdx = (vecCount << 2) + (vecIdx - vecCount);
+    if (tailIdx < size) {
+        float p = param[tailIdx];
+        float g = gradient[tailIdx];
+        if (weightDecay > 0.0f) g += weightDecay * p;
+        float v = momentum * velocity[tailIdx] + g;
+        velocity[tailIdx] = v;
+        param[tailIdx] = p - learningRate * v;
+    }
+}
+
+__kernel void sgd_update_vec4(
+    __global float* param,
+    __global const float* gradient,
+    const float learningRate,
+    const float weightDecay,
+    const int size)
+{
+    const int vecIdx = get_global_id(0);
+    const int vecCount = size >> 2;
+    if (vecIdx < vecCount) {
+        float4 p = vload4(vecIdx, param);
+        float4 g = vload4(vecIdx, gradient);
+        if (weightDecay > 0.0f) g += weightDecay * p;
+        p -= learningRate * g;
+        vstore4(p, vecIdx, param);
+        return;
+    }
+    const int tailIdx = (vecCount << 2) + (vecIdx - vecCount);
+    if (tailIdx < size) {
+        float p = param[tailIdx];
+        float g = gradient[tailIdx];
+        if (weightDecay > 0.0f) g += weightDecay * p;
+        param[tailIdx] = p - learningRate * g;
+    }
+}
+
+__kernel void adam_update_vec4(
+    __global float* param,
+    __global const float* gradient,
+    __global float* m,
+    __global float* v,
+    const float learningRate,
+    const float beta1,
+    const float beta2,
+    const float bc1,
+    const float bc2,
+    const float epsilon,
+    const float weightDecay,
+    const int size)
+{
+    const int vecIdx = get_global_id(0);
+    const int vecCount = size >> 2;
+    const float oneMinusBeta1 = 1.0f - beta1;
+    const float oneMinusBeta2 = 1.0f - beta2;
+    if (vecIdx < vecCount) {
+        float4 p = vload4(vecIdx, param);
+        float4 g = vload4(vecIdx, gradient);
+        float4 mv = vload4(vecIdx, m);
+        float4 vv = vload4(vecIdx, v);
+        if (weightDecay > 0.0f) g += weightDecay * p;
+        mv = beta1 * mv + oneMinusBeta1 * g;
+        vv = beta2 * vv + oneMinusBeta2 * g * g;
+        float4 mHat = mv / bc1;
+        float4 vHat = vv / bc2;
+        p -= learningRate * mHat / (sqrt(vHat) + epsilon);
+        vstore4(mv, vecIdx, m);
+        vstore4(vv, vecIdx, v);
+        vstore4(p, vecIdx, param);
+        return;
+    }
+    const int tailIdx = (vecCount << 2) + (vecIdx - vecCount);
+    if (tailIdx < size) {
+        float p = param[tailIdx];
+        float g = gradient[tailIdx];
+        if (weightDecay > 0.0f) g += weightDecay * p;
+        float mv = beta1 * m[tailIdx] + oneMinusBeta1 * g;
+        float vv = beta2 * v[tailIdx] + oneMinusBeta2 * g * g;
+        m[tailIdx] = mv;
+        v[tailIdx] = vv;
+        float mHat = mv / bc1;
+        float vHat = vv / bc2;
+        param[tailIdx] = p - learningRate * mHat / (sqrt(vHat) + epsilon);
+    }
+}
+
+__kernel void adamw_update_vec4(
+    __global float* param,
+    __global const float* gradient,
+    __global float* m,
+    __global float* v,
+    const float learningRate,
+    const float beta1,
+    const float beta2,
+    const float bc1,
+    const float bc2,
+    const float epsilon,
+    const float weightDecay,
+    const int size)
+{
+    const int vecIdx = get_global_id(0);
+    const int vecCount = size >> 2;
+    const float oneMinusBeta1 = 1.0f - beta1;
+    const float oneMinusBeta2 = 1.0f - beta2;
+    if (vecIdx < vecCount) {
+        float4 p = vload4(vecIdx, param);
+        float4 g = vload4(vecIdx, gradient);
+        float4 mv = vload4(vecIdx, m);
+        float4 vv = vload4(vecIdx, v);
+        if (weightDecay > 0.0f) p *= (1.0f - learningRate * weightDecay);
+        mv = beta1 * mv + oneMinusBeta1 * g;
+        vv = beta2 * vv + oneMinusBeta2 * g * g;
+        float4 mHat = mv / bc1;
+        float4 vHat = vv / bc2;
+        p -= learningRate * mHat / (sqrt(vHat) + epsilon);
+        vstore4(mv, vecIdx, m);
+        vstore4(vv, vecIdx, v);
+        vstore4(p, vecIdx, param);
+        return;
+    }
+    const int tailIdx = (vecCount << 2) + (vecIdx - vecCount);
+    if (tailIdx < size) {
+        float p = param[tailIdx];
+        if (weightDecay > 0.0f) p *= (1.0f - learningRate * weightDecay);
+        float g = gradient[tailIdx];
+        float mv = beta1 * m[tailIdx] + oneMinusBeta1 * g;
+        float vv = beta2 * v[tailIdx] + oneMinusBeta2 * g * g;
+        m[tailIdx] = mv;
+        v[tailIdx] = vv;
+        float mHat = mv / bc1;
+        float vHat = vv / bc2;
+        param[tailIdx] = p - learningRate * mHat / (sqrt(vHat) + epsilon);
+    }
+}
+
 // adamw_update that writes nothing when the guard is not finite.
 __kernel void adamw_update_guarded(
     __global float* param,
@@ -256,15 +446,47 @@ __kernel void adamw_update_guarded(
     const float learningRate,
     const float beta1,
     const float beta2,
+    const float bc1,
+    const float bc2,
     const float epsilon,
     const float weightDecay,
-    const int step,
     const int size,
     __global const uint* guard)
 {
-    const int idx = get_global_id(0);
-    if (idx >= size || guard_not_finite(guard)) return;
-    adamw_body(param, gradient, m, v, learningRate, beta1, beta2, epsilon, weightDecay, step, idx);
+    if (guard_not_finite(guard)) return;
+    const int vecIdx = get_global_id(0);
+    const int vecCount = size >> 2;
+    const float oneMinusBeta1 = 1.0f - beta1;
+    const float oneMinusBeta2 = 1.0f - beta2;
+    if (vecIdx < vecCount) {
+        float4 p = vload4(vecIdx, param);
+        float4 g = vload4(vecIdx, gradient);
+        float4 mv = vload4(vecIdx, m);
+        float4 vv = vload4(vecIdx, v);
+        if (weightDecay > 0.0f) p *= (1.0f - learningRate * weightDecay);
+        mv = beta1 * mv + oneMinusBeta1 * g;
+        vv = beta2 * vv + oneMinusBeta2 * g * g;
+        float4 mHat = mv / bc1;
+        float4 vHat = vv / bc2;
+        p -= learningRate * mHat / (sqrt(vHat) + epsilon);
+        vstore4(mv, vecIdx, m);
+        vstore4(vv, vecIdx, v);
+        vstore4(p, vecIdx, param);
+        return;
+    }
+    const int tailIdx = (vecCount << 2) + (vecIdx - vecCount);
+    if (tailIdx < size) {
+        float p = param[tailIdx];
+        if (weightDecay > 0.0f) p *= (1.0f - learningRate * weightDecay);
+        float g = gradient[tailIdx];
+        float mv = beta1 * m[tailIdx] + oneMinusBeta1 * g;
+        float vv = beta2 * v[tailIdx] + oneMinusBeta2 * g * g;
+        m[tailIdx] = mv;
+        v[tailIdx] = vv;
+        float mHat = mv / bc1;
+        float vHat = vv / bc2;
+        param[tailIdx] = p - learningRate * mHat / (sqrt(vHat) + epsilon);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1253,6 +1475,10 @@ __kernel void scale_by_device_scalar_inplace(__global float* x, const int n, __g
             "sgd_update",
             "adam_update",
             "adamw_update",
+            "sgd_momentum_update_vec4",
+            "sgd_update_vec4",
+            "adam_update_vec4",
+            "adamw_update_vec4",
             "adam_bf16_update",
             "adamw_bf16_update",
             "adam8bit_update",

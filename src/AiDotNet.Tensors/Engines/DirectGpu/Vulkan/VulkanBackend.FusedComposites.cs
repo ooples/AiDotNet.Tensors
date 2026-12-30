@@ -111,21 +111,42 @@ void main() {
     rowLoss[b] = log(sumExp) * targetSum - shifted;
 }";
 
-    // (softmax(logits) - target) / batch per element, the row's max and sum recomputed by each element (as CUDA and OpenCL).
+    // (softmax(logits) - target) / batch per element: 1 workgroup (256 threads) per batch row, O(B * C).
     private const string DenseCrossEntropyBackwardSource = FusedCompositeHeader + @"
 layout(std430, binding = 0) readonly buffer P { float logits[]; };
 layout(std430, binding = 1) readonly buffer T { float targets[]; };
 layout(std430, binding = 2) writeonly buffer G { float grad[]; };
 layout(push_constant) uniform Params { uint batchSize; uint numClasses; };
+shared float sbuf[256];
 void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx >= batchSize * numClasses) return;
-    uint row = (idx / numClasses) * numClasses;
-    float maxVal = -3.402823466e+38;
-    for (uint i = 0u; i < numClasses; i++) maxVal = max(maxVal, logits[row + i]);
-    float sumExp = 0.0;
-    for (uint i = 0u; i < numClasses; i++) sumExp += exp(logits[row + i] - maxVal);
-    grad[idx] = (exp(logits[idx] - maxVal) / sumExp - targets[idx]) / float(batchSize);
+    uint b = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (b >= batchSize) return;
+    uint row = b * numClasses;
+    float localMax = -3.402823466e+38;
+    for (uint i = tid; i < numClasses; i += 256u) localMax = max(localMax, logits[row + i]);
+    sbuf[tid] = localMax;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) sbuf[tid] = max(sbuf[tid], sbuf[tid + s]);
+        barrier();
+    }
+    float maxVal = sbuf[0];
+    barrier();
+    float localSum = 0.0;
+    for (uint i = tid; i < numClasses; i += 256u) localSum += exp(logits[row + i] - maxVal);
+    sbuf[tid] = localSum;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) sbuf[tid] += sbuf[tid + s];
+        barrier();
+    }
+    float invSum = 1.0 / sbuf[0];
+    float invBatch = 1.0 / float(batchSize);
+    for (uint i = tid; i < numClasses; i += 256u) {
+        uint idx = row + i;
+        grad[idx] = (exp(logits[idx] - maxVal) * invSum - targets[idx]) * invBatch;
+    }
 }";
 
     // VulkanSparseKernels.CsrSpMM with the bias of the output column added before the store.

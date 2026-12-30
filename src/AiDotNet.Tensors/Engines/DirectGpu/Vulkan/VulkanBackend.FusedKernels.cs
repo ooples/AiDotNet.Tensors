@@ -16,8 +16,8 @@ public sealed partial class VulkanBackend
     // Reduce* methods: dispatch 1 workgroup, push {outerSize=1, reduceSize=sz}
     public void ReduceMean(IGpuBuffer i, IGpuBuffer o, int sz) => GlslUnaryOp(VulkanGlslKernels.MeanAxis, i, o, 1, new uint[] { 1, (uint)sz }, 2 * sizeof(uint));
     // Axis methods: dispatch os workgroups, push {outerSize=os, reduceSize=rs}
-    public void VarianceAxis(IGpuBuffer i, IGpuBuffer o, int os, int rs) => GlslUnaryOp(VulkanGlslKernels.VarianceAxis, i, o, os, new uint[] { (uint)os, (uint)rs }, 2 * sizeof(uint));
-    public void StdAxis(IGpuBuffer i, IGpuBuffer o, int os, int rs) => GlslUnaryOp(VulkanGlslKernels.StdAxis, i, o, os, new uint[] { (uint)os, (uint)rs }, 2 * sizeof(uint));
+    public void VarianceAxis(IGpuBuffer i, IGpuBuffer o, int os, int rs) { if (os <= 0 || rs <= 0) return; GlslUnaryOp(VulkanGlslKernels.VarianceAxis, i, o, checked(os * 256), new uint[] { (uint)os, (uint)rs }, 2 * sizeof(uint)); }
+    public void StdAxis(IGpuBuffer i, IGpuBuffer o, int os, int rs) { if (os <= 0 || rs <= 0) return; GlslUnaryOp(VulkanGlslKernels.StdAxis, i, o, checked(os * 256), new uint[] { (uint)os, (uint)rs }, 2 * sizeof(uint)); }
     public void ProductAxis(IGpuBuffer i, IGpuBuffer o, int os, int rs) => GlslUnaryOp(VulkanGlslKernels.ProductAxis, i, o, os, new uint[] { (uint)os, (uint)rs }, 2 * sizeof(uint));
     public void NormAxis(IGpuBuffer i, IGpuBuffer o, int os, int rs) => GlslUnaryOp(VulkanGlslKernels.NormAxis, i, o, os, new uint[] { (uint)os, (uint)rs }, 2 * sizeof(uint));
     public void LogSumExpAxis(IGpuBuffer i, IGpuBuffer o, int os, int rs) => GlslUnaryOp(VulkanGlslKernels.LogSumExpAxis, i, o, os, new uint[] { (uint)os, (uint)rs }, 2 * sizeof(uint));
@@ -46,10 +46,21 @@ public sealed partial class VulkanBackend
 
     #region Fused Broadcast / Scalar
 
-    public void BroadcastAddLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int os, int isz) => GlslBinaryOp(VulkanGlslKernels.BroadcastAddLast, a, b, o, os * isz, new uint[] { (uint)os, (uint)isz }, 2 * sizeof(uint));
-    public void BroadcastSubLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int os, int isz) => GlslBinaryOp(VulkanGlslKernels.BroadcastSubLast, a, b, o, os * isz, new uint[] { (uint)os, (uint)isz }, 2 * sizeof(uint));
-    public void BroadcastMulLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int os, int isz) => GlslBinaryOp(VulkanGlslKernels.BroadcastMulLast, a, b, o, os * isz, new uint[] { (uint)os, (uint)isz }, 2 * sizeof(uint));
-    public void BroadcastDivLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int os, int isz) => GlslBinaryOp(VulkanGlslKernels.BroadcastDivLast, a, b, o, os * isz, new uint[] { (uint)os, (uint)isz }, 2 * sizeof(uint));
+    public void BroadcastAddLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int os, int isz) => BroadcastLastOp(VulkanGlslKernels.BroadcastAddLast, VulkanGlslKernels.BroadcastAddLastVec4, a, b, o, os, isz);
+    public void BroadcastSubLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int os, int isz) => BroadcastLastOp(VulkanGlslKernels.BroadcastSubLast, VulkanGlslKernels.BroadcastSubLastVec4, a, b, o, os, isz);
+    public void BroadcastMulLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int os, int isz) => BroadcastLastOp(VulkanGlslKernels.BroadcastMulLast, VulkanGlslKernels.BroadcastMulLastVec4, a, b, o, os, isz);
+    public void BroadcastDivLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int os, int isz) => BroadcastLastOp(VulkanGlslKernels.BroadcastDivLast, VulkanGlslKernels.BroadcastDivLastVec4, a, b, o, os, isz);
+    private void BroadcastLastOp(string scalarShader, string vec4Shader, IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int os, int isz)
+    {
+        if (os <= 0 || isz <= 0) return;
+        if ((isz & 3) == 0)
+        {
+            int isz4 = isz >> 2;
+            GlslBinaryOp(vec4Shader, a, b, o, checked(os * isz4), new uint[] { (uint)os, (uint)isz4 }, 2 * sizeof(uint));
+            return;
+        }
+        GlslBinaryOp(scalarShader, a, b, o, os * isz, new uint[] { (uint)os, (uint)isz }, 2 * sizeof(uint));
+    }
     public void BroadcastAddFirst(IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int os, int isz) => GlslBinaryOp(VulkanGlslKernels.BroadcastAddFirst, a, b, o, os * isz, new uint[] { (uint)os, (uint)isz }, 2 * sizeof(uint));
     public void BroadcastMulFirst(IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int os, int isz) => GlslBinaryOp(VulkanGlslKernels.BroadcastMulFirst, a, b, o, os * isz, new uint[] { (uint)os, (uint)isz }, 2 * sizeof(uint));
     public void AddScalar(IGpuBuffer i, IGpuBuffer o, float sc, int sz) => GlslUnaryOp(VulkanGlslKernels.AddScalar, i, o, sz, new uint[] { FloatBits(sc), (uint)sz }, sizeof(float) + sizeof(uint));

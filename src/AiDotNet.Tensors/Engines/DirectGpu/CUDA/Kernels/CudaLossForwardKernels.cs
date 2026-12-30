@@ -195,16 +195,34 @@ extern ""C"" __global__ __launch_bounds__(256) void huber_loss(
     float* __restrict__ loss,
     int batchSize, int numFeatures, float delta)
 {
-    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.x;
     if (b >= batchSize) return;
 
+    int baseIdx = b * numFeatures;
     float sum = 0.0f;
-    for (int f = 0; f < numFeatures; f++) {
-        float diff = predictions[b * numFeatures + f] - targets[b * numFeatures + f];
+    for (int f = threadIdx.x; f < numFeatures; f += blockDim.x) {
+        float diff = predictions[baseIdx + f] - targets[baseIdx + f];
         float abs_diff = fabsf(diff);
         sum += (abs_diff <= delta) ? (0.5f * diff * diff) : (delta * (abs_diff - 0.5f * delta));
     }
-    loss[b] = sum / (float)numFeatures;
+
+    // Warp-shuffle + shared memory reduction across 256 threads (8 warps)
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sum += __shfl_down_sync(0xffffffff, sum, offset);
+
+    __shared__ float warpSums[8];
+    int lane = threadIdx.x & 31;
+    int warpId = threadIdx.x >> 5;
+    if (lane == 0) warpSums[warpId] = sum;
+    __syncthreads();
+
+    if (warpId == 0) {
+        float val = (lane < 8) ? warpSums[lane] : 0.0f;
+        for (int offset = 4; offset > 0; offset >>= 1)
+            val += __shfl_down_sync(0xffffffff, val, offset);
+        if (lane == 0)
+            loss[b] = val / (float)numFeatures;
+    }
 }
 
 // ============================================================================
@@ -418,6 +436,275 @@ extern ""C"" __global__ __launch_bounds__(256) void bce_with_logits_backward(
     float sig = 1.0f / (1.0f + expf(-logits[idx]));
     gradInput[idx] = gradOutput[0] * (sig - targets[idx]) * inv_n;
 }
+
+// ============================================================================
+// Fused Single-Pass Scalar Loss Reduction Kernels (Warp-Shuffle + Grid-Stride)
+// ============================================================================
+
+extern ""C"" __global__ __launch_bounds__(256) void mse_loss_reduce_sum(
+    const float* __restrict__ predictions,
+    const float* __restrict__ targets,
+    float* __restrict__ partialSums,
+    int size)
+{
+    int tid = threadIdx.x;
+    int stride = gridDim.x * blockDim.x;
+    float sum = 0.0f;
+    for (int idx = blockIdx.x * blockDim.x + tid; idx < size; idx += stride) {
+        float diff = predictions[idx] - targets[idx];
+        sum += diff * diff;
+    }
+
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sum += __shfl_down_sync(0xffffffff, sum, offset);
+
+    __shared__ float warpSums[8];
+    int lane = tid & 31;
+    int warpId = tid >> 5;
+    if (lane == 0) warpSums[warpId] = sum;
+    __syncthreads();
+
+    if (warpId == 0) {
+        float val = (lane < 8) ? warpSums[lane] : 0.0f;
+        for (int offset = 4; offset > 0; offset >>= 1)
+            val += __shfl_down_sync(0xffffffff, val, offset);
+        if (lane == 0)
+            partialSums[blockIdx.x] = val;
+    }
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void huber_loss_reduce_sum(
+    const float* __restrict__ predictions,
+    const float* __restrict__ targets,
+    float* __restrict__ partialSums,
+    int size, float delta)
+{
+    int tid = threadIdx.x;
+    int stride = gridDim.x * blockDim.x;
+    float halfDelta = 0.5f * delta;
+    float sum = 0.0f;
+    for (int idx = blockIdx.x * blockDim.x + tid; idx < size; idx += stride) {
+        float diff = predictions[idx] - targets[idx];
+        float abs_diff = fabsf(diff);
+        sum += (abs_diff <= delta) ? (0.5f * diff * diff) : (delta * (abs_diff - halfDelta));
+    }
+
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sum += __shfl_down_sync(0xffffffff, sum, offset);
+
+    __shared__ float warpSums[8];
+    int lane = tid & 31;
+    int warpId = tid >> 5;
+    if (lane == 0) warpSums[warpId] = sum;
+    __syncthreads();
+
+    if (warpId == 0) {
+        float val = (lane < 8) ? warpSums[lane] : 0.0f;
+        for (int offset = 4; offset > 0; offset >>= 1)
+            val += __shfl_down_sync(0xffffffff, val, offset);
+        if (lane == 0)
+            partialSums[blockIdx.x] = val;
+    }
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void bce_with_logits_loss_reduce_sum(
+    const float* __restrict__ logits,
+    const float* __restrict__ targets,
+    float* __restrict__ partialSums,
+    int size)
+{
+    int tid = threadIdx.x;
+    int stride = gridDim.x * blockDim.x;
+    float sum = 0.0f;
+    for (int idx = blockIdx.x * blockDim.x + tid; idx < size; idx += stride) {
+        float x = logits[idx];
+        float t = targets[idx];
+        sum += fmaxf(x, 0.0f) - x * t + log1pf(expf(-fabsf(x)));
+    }
+
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sum += __shfl_down_sync(0xffffffff, sum, offset);
+
+    __shared__ float warpSums[8];
+    int lane = tid & 31;
+    int warpId = tid >> 5;
+    if (lane == 0) warpSums[warpId] = sum;
+    __syncthreads();
+
+    if (warpId == 0) {
+        float val = (lane < 8) ? warpSums[lane] : 0.0f;
+        for (int offset = 4; offset > 0; offset >>= 1)
+            val += __shfl_down_sync(0xffffffff, val, offset);
+        if (lane == 0)
+            partialSums[blockIdx.x] = val;
+    }
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_row_reduce(
+    const float* __restrict__ predictions,
+    const float* __restrict__ targets,
+    float* __restrict__ loss,
+    int batchSize, int numClasses)
+{
+    int b = blockIdx.x;
+    if (b >= batchSize) return;
+
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warpId = tid >> 5;
+    int rowOffset = b * numClasses;
+    __shared__ float warpBuf[8];
+    __shared__ float sMax;
+
+    // Pass 1: row max
+    float localMax = -INFINITY;
+    for (int c = tid; c < numClasses; c += blockDim.x)
+        localMax = fmaxf(localMax, predictions[rowOffset + c]);
+    for (int offset = 16; offset > 0; offset >>= 1)
+        localMax = fmaxf(localMax, __shfl_down_sync(0xffffffff, localMax, offset));
+    if (lane == 0) warpBuf[warpId] = localMax;
+    __syncthreads();
+    if (warpId == 0) {
+        float v = (lane < 8) ? warpBuf[lane] : -INFINITY;
+        for (int offset = 4; offset > 0; offset >>= 1)
+            v = fmaxf(v, __shfl_down_sync(0xffffffff, v, offset));
+        if (lane == 0) sMax = v;
+    }
+    __syncthreads();
+    float maxVal = sMax;
+
+    // Pass 2: sumExp, shifted, targetSum in a single coalesced pass
+    float sumExp = 0.0f, shifted = 0.0f, targetSum = 0.0f;
+    for (int c = tid; c < numClasses; c += blockDim.x) {
+        float d = predictions[rowOffset + c] - maxVal;
+        float t = targets[rowOffset + c];
+        sumExp += expf(d);
+        shifted += t * d;
+        targetSum += t;
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sumExp += __shfl_down_sync(0xffffffff, sumExp, offset);
+        shifted += __shfl_down_sync(0xffffffff, shifted, offset);
+        targetSum += __shfl_down_sync(0xffffffff, targetSum, offset);
+    }
+    __shared__ float warpShifted[8];
+    __shared__ float warpTarget[8];
+    if (lane == 0) {
+        warpBuf[warpId] = sumExp;
+        warpShifted[warpId] = shifted;
+        warpTarget[warpId] = targetSum;
+    }
+    __syncthreads();
+    if (warpId == 0) {
+        float se = (lane < 8) ? warpBuf[lane] : 0.0f;
+        float sh = (lane < 8) ? warpShifted[lane] : 0.0f;
+        float ts = (lane < 8) ? warpTarget[lane] : 0.0f;
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            se += __shfl_down_sync(0xffffffff, se, offset);
+            sh += __shfl_down_sync(0xffffffff, sh, offset);
+            ts += __shfl_down_sync(0xffffffff, ts, offset);
+        }
+        if (lane == 0)
+            loss[b] = logf(se) * ts - sh;
+    }
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_clamped_row_reduce(
+    const float* __restrict__ predictions,
+    const float* __restrict__ targets,
+    float* __restrict__ loss,
+    int batchSize, int numClasses)
+{
+    int b = blockIdx.x;
+    if (b >= batchSize) return;
+
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warpId = tid >> 5;
+    int rowOffset = b * numClasses;
+    __shared__ float warpBuf[8];
+    __shared__ float sMax;
+
+    // Pass 1: row max
+    float localMax = -INFINITY;
+    for (int c = tid; c < numClasses; c += blockDim.x)
+        localMax = fmaxf(localMax, predictions[rowOffset + c]);
+    for (int offset = 16; offset > 0; offset >>= 1)
+        localMax = fmaxf(localMax, __shfl_down_sync(0xffffffff, localMax, offset));
+    if (lane == 0) warpBuf[warpId] = localMax;
+    __syncthreads();
+    if (warpId == 0) {
+        float v = (lane < 8) ? warpBuf[lane] : -INFINITY;
+        for (int offset = 4; offset > 0; offset >>= 1)
+            v = fmaxf(v, __shfl_down_sync(0xffffffff, v, offset));
+        if (lane == 0) sMax = v;
+    }
+    __syncthreads();
+    float maxVal = sMax;
+
+    // Pass 2: sumExp, shifted, targetSum with targets clamped to >= 0 (matches TensorCrossEntropyLoss)
+    float sumExp = 0.0f, shifted = 0.0f, targetSum = 0.0f;
+    for (int c = tid; c < numClasses; c += blockDim.x) {
+        float d = predictions[rowOffset + c] - maxVal;
+        float t = fmaxf(targets[rowOffset + c], 0.0f);
+        sumExp += expf(d);
+        shifted += t * d;
+        targetSum += t;
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sumExp += __shfl_down_sync(0xffffffff, sumExp, offset);
+        shifted += __shfl_down_sync(0xffffffff, shifted, offset);
+        targetSum += __shfl_down_sync(0xffffffff, targetSum, offset);
+    }
+    __shared__ float warpShifted[8];
+    __shared__ float warpTarget[8];
+    if (lane == 0) {
+        warpBuf[warpId] = sumExp;
+        warpShifted[warpId] = shifted;
+        warpTarget[warpId] = targetSum;
+    }
+    __syncthreads();
+    if (warpId == 0) {
+        float se = (lane < 8) ? warpBuf[lane] : 0.0f;
+        float sh = (lane < 8) ? warpShifted[lane] : 0.0f;
+        float ts = (lane < 8) ? warpTarget[lane] : 0.0f;
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            se += __shfl_down_sync(0xffffffff, se, offset);
+            sh += __shfl_down_sync(0xffffffff, sh, offset);
+            ts += __shfl_down_sync(0xffffffff, ts, offset);
+        }
+        if (lane == 0)
+            loss[b] = logf(se) * ts - sh;
+    }
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void scalar_mean_from_partials(
+    const float* __restrict__ partialSums,
+    float* __restrict__ outputScalar,
+    int count, float invTotal)
+{
+    int tid = threadIdx.x;
+    float sum = 0.0f;
+    for (int i = tid; i < count; i += blockDim.x)
+        sum += partialSums[i];
+
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sum += __shfl_down_sync(0xffffffff, sum, offset);
+
+    __shared__ float warpSums[8];
+    int lane = tid & 31;
+    int warpId = tid >> 5;
+    if (lane == 0) warpSums[warpId] = sum;
+    __syncthreads();
+
+    if (warpId == 0) {
+        float val = (lane < 8) ? warpSums[lane] : 0.0f;
+        for (int offset = 4; offset > 0; offset >>= 1)
+            val += __shfl_down_sync(0xffffffff, val, offset);
+        if (lane == 0)
+            outputScalar[0] = val * invTotal;
+    }
+}
 ";
     }
 
@@ -443,7 +730,14 @@ extern ""C"" __global__ __launch_bounds__(256) void bce_with_logits_backward(
             "mse_loss_backward",
             "l1_loss_backward",
             "huber_loss_backward",
-            "bce_with_logits_backward"
+            "bce_with_logits_backward",
+            // Fused scalar loss reduction kernels
+            "mse_loss_reduce_sum",
+            "huber_loss_reduce_sum",
+            "bce_with_logits_loss_reduce_sum",
+            "cross_entropy_loss_row_reduce",
+            "cross_entropy_loss_clamped_row_reduce",
+            "scalar_mean_from_partials"
         ];
     }
 }

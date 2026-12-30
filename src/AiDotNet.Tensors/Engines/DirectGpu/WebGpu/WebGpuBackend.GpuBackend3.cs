@@ -521,10 +521,43 @@ public sealed partial class WebGpuBackend
             predictions, targets, loss, MakeUniform4(batchSize, BitConverter.Int32BitsToSingle(numFeatures), 0f, 0f), batchSize).GetAwaiter().GetResult();
     }
 
+    private const string HuberLossBatchRowsWgsl = @"
+@group(0) @binding(0) var<storage, read> lf_pred: array<f32>;
+@group(0) @binding(1) var<storage, read> lf_target: array<f32>;
+@group(0) @binding(2) var<storage, read_write> lf_loss: array<f32>;
+struct Params { size: u32, param1: f32, param2: f32, param3: f32 }
+@group(0) @binding(3) var<uniform> lf_params: Params;
+var<workgroup> lf_huber_sbuf: array<f32, 256>;
+@compute @workgroup_size(256)
+fn huber_loss_batch_rows(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let b = wid.x;
+    let tid = lid.x;
+    let batchSize = lf_params.size;
+    let numFeatures = bitcast<u32>(lf_params.param1);
+    let delta = lf_params.param2;
+    if (b >= batchSize) { return; }
+    var sum: f32 = 0.0;
+    let base_idx = b * numFeatures;
+    for (var f: u32 = tid; f < numFeatures; f = f + 256u) {
+        let d = lf_pred[base_idx + f] - lf_target[base_idx + f];
+        let ad = abs(d);
+        sum += select(delta * (ad - 0.5 * delta), 0.5 * d * d, ad <= delta);
+    }
+    lf_huber_sbuf[tid] = sum;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (tid < s) { lf_huber_sbuf[tid] = lf_huber_sbuf[tid] + lf_huber_sbuf[tid + s]; }
+        workgroupBarrier();
+    }
+    if (tid == 0u) { lf_loss[b] = lf_huber_sbuf[0] / f32(numFeatures); }
+}
+";
+
     public void HuberLoss(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer loss, int batchSize, int numFeatures, float delta)
     {
-        Dispatch3BufferAsync("LossForward", WebGpuKernels.LossForwardSource, "huber_loss_batch",
-            predictions, targets, loss, MakeUniform4(batchSize, BitConverter.Int32BitsToSingle(numFeatures), delta, 0f), batchSize).GetAwaiter().GetResult();
+        if (batchSize <= 0 || numFeatures <= 0) return;
+        Dispatch3BufferAsync("LossForwardRows", HuberLossBatchRowsWgsl, "huber_loss_batch_rows",
+            predictions, targets, loss, MakeUniform4(batchSize, BitConverter.Int32BitsToSingle(numFeatures), delta, 0f), checked(batchSize * 256)).GetAwaiter().GetResult();
     }
 
     public void BceWithLogitsLoss(IGpuBuffer logits, IGpuBuffer targets, IGpuBuffer loss, int size)
@@ -650,10 +683,49 @@ public sealed partial class WebGpuBackend
             throw new ArgumentOutOfRangeException(nameof(numClasses), "Number of classes must be positive.");
         // CONTRACT (CUDA, OpenCL and CpuEngine.CrossEntropyBackward): `predictions` are logits and `targets` is dense [batch, classes]; the gradient is (softmax(predictions) - targets) / batchSize.
         // The targets went through a one-hot conversion first, which read them as class indices.
-        int total = batchSize * numClasses;
+        const string CrossEntropyBackwardRowsWgsl = @"
+@group(0) @binding(0) var<storage, read> predictions: array<f32>;
+@group(0) @binding(1) var<storage, read> targets: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
+struct Params { batch_size: u32, num_classes: u32, _pad0: u32, _pad1: u32 }
+@group(0) @binding(3) var<uniform> params: Params;
+var<workgroup> ce_bwd_sbuf: array<f32, 256>;
+@compute @workgroup_size(256)
+fn cross_entropy_backward_rows(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let b = wid.x;
+    let tid = lid.x;
+    if (b >= params.batch_size) { return; }
+    let base = b * params.num_classes;
+    var local_max: f32 = -3.402823e+38;
+    for (var i: u32 = tid; i < params.num_classes; i = i + 256u) { local_max = max(local_max, predictions[base + i]); }
+    ce_bwd_sbuf[tid] = local_max;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (tid < s) { ce_bwd_sbuf[tid] = max(ce_bwd_sbuf[tid], ce_bwd_sbuf[tid + s]); }
+        workgroupBarrier();
+    }
+    let max_val = ce_bwd_sbuf[0];
+    workgroupBarrier();
+    var local_sum: f32 = 0.0;
+    for (var i: u32 = tid; i < params.num_classes; i = i + 256u) { local_sum = local_sum + exp(predictions[base + i] - max_val); }
+    ce_bwd_sbuf[tid] = local_sum;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (tid < s) { ce_bwd_sbuf[tid] = ce_bwd_sbuf[tid] + ce_bwd_sbuf[tid + s]; }
+        workgroupBarrier();
+    }
+    let inv_sum = 1.0 / ce_bwd_sbuf[0];
+    let inv_batch = 1.0 / f32(params.batch_size);
+    for (var i: u32 = tid; i < params.num_classes; i = i + 256u) {
+        let idx = base + i;
+        output[idx] = (exp(predictions[idx] - max_val) * inv_sum - targets[idx]) * inv_batch;
+    }
+}
+";
+
         var uniforms = MakeUniformInts2(batchSize, numClasses);
-        Dispatch3BufferAsync("CrossEntropy", WebGpuKernels.CrossEntropySource, "cross_entropy_backward",
-            predictions, targets, gradInput, uniforms, total).GetAwaiter().GetResult();
+        Dispatch3BufferAsync("CrossEntropyRows", CrossEntropyBackwardRowsWgsl, "cross_entropy_backward_rows",
+            predictions, targets, gradInput, uniforms, checked(batchSize * 256)).GetAwaiter().GetResult();
     }
 
     public float BinaryCrossEntropyLoss(IGpuBuffer predictions, IGpuBuffer targets, int size) =>

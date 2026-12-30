@@ -16,7 +16,7 @@ public static class CudaSoftmaxVariantKernels
 
 // ============================================================================
 // LogSoftmax: log(softmax(x)) = x - max(x) - log(sum(exp(x - max(x))))
-// Numerically stable, single-pass per row
+// Numerically stable, single-pass per row (small innerSize fallback)
 // ============================================================================
 
 extern ""C"" __global__ __launch_bounds__(256) void log_softmax(
@@ -26,8 +26,8 @@ extern ""C"" __global__ __launch_bounds__(256) void log_softmax(
     int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= outerSize) return;
 
-    const float* in_row = input + row * innerSize;
-    float* out_row = output + row * innerSize;
+    const float* in_row = input + (size_t)row * innerSize;
+    float* out_row = output + (size_t)row * innerSize;
 
     // Pass 1: find max
     float max_val = -INFINITY;
@@ -43,6 +43,116 @@ extern ""C"" __global__ __launch_bounds__(256) void log_softmax(
     // Pass 3: write output
     for (int j = 0; j < innerSize; j++)
         out_row[j] = in_row[j] - max_val - log_sum;
+}
+
+__device__ __forceinline__ void online_softmax_update(float& m, float& s, float x)
+{
+    if (x > m) {
+        s = (m == -INFINITY) ? 1.0f : (s * expf(m - x) + 1.0f);
+        m = x;
+    } else if (x != -INFINITY) {
+        s += expf(x - m);
+    }
+}
+
+__device__ __forceinline__ void online_softmax_combine(float& m, float& s, float m2, float s2)
+{
+    if (m2 == -INFINITY) return;
+    if (m == -INFINITY) { m = m2; s = s2; return; }
+    if (m2 > m) {
+        s = s * expf(m - m2) + s2;
+        m = m2;
+    } else {
+        s = s + s2 * expf(m2 - m);
+    }
+}
+
+// Block-cooperative online LogSoftmax: 1 block (256 threads) per row,
+// float4 vectorized when innerSize % 4 == 0 and 16-byte aligned.
+extern ""C"" __global__ __launch_bounds__(256) void log_softmax_block(
+    const float* __restrict__ input, float* __restrict__ output,
+    int outerSize, int innerSize)
+{
+    int row = blockIdx.x;
+    if (row >= outerSize) return;
+
+    int tid = threadIdx.x;
+    const float* in_row = input + (size_t)row * innerSize;
+    float* out_row = output + (size_t)row * innerSize;
+
+    bool vec4 = ((innerSize & 3) == 0) &&
+                ((((size_t)in_row | (size_t)out_row) & 15u) == 0u);
+
+    float m = -INFINITY;
+    float s = 0.0f;
+
+    if (vec4) {
+        int n4 = innerSize >> 2;
+        const float4* in4 = reinterpret_cast<const float4*>(in_row);
+        for (int i = tid; i < n4; i += blockDim.x) {
+            float4 v = in4[i];
+            online_softmax_update(m, s, v.x);
+            online_softmax_update(m, s, v.y);
+            online_softmax_update(m, s, v.z);
+            online_softmax_update(m, s, v.w);
+        }
+    } else {
+        for (int i = tid; i < innerSize; i += blockDim.x) {
+            online_softmax_update(m, s, in_row[i]);
+        }
+    }
+
+    // Intra-warp reduction
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float m2 = __shfl_down_sync(0xffffffffu, m, offset);
+        float s2 = __shfl_down_sync(0xffffffffu, s, offset);
+        online_softmax_combine(m, s, m2, s2);
+    }
+
+    __shared__ float sm_m[8];
+    __shared__ float sm_s[8];
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    if (lane == 0) {
+        sm_m[warp] = m;
+        sm_s[warp] = s;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        m = (lane < 8) ? sm_m[lane] : -INFINITY;
+        s = (lane < 8) ? sm_s[lane] : 0.0f;
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            float m2 = __shfl_down_sync(0xffffffffu, m, offset);
+            float s2 = __shfl_down_sync(0xffffffffu, s, offset);
+            online_softmax_combine(m, s, m2, s2);
+        }
+        if (lane == 0) {
+            sm_m[0] = m + logf(s);
+        }
+    }
+    __syncthreads();
+
+    float lse = sm_m[0];
+    if (vec4) {
+        int n4 = innerSize >> 2;
+        const float4* in4 = reinterpret_cast<const float4*>(in_row);
+        float4* out4 = reinterpret_cast<float4*>(out_row);
+        for (int i = tid; i < n4; i += blockDim.x) {
+            float4 v = in4[i];
+            v.x -= lse;
+            v.y -= lse;
+            v.z -= lse;
+            v.w -= lse;
+            out4[i] = v;
+        }
+    } else {
+        for (int i = tid; i < innerSize; i += blockDim.x) {
+            out_row[i] = in_row[i] - lse;
+        }
+    }
 }
 
 // ============================================================================
@@ -331,6 +441,7 @@ extern ""C"" __global__ __launch_bounds__(256) void pairwise_distance_squared(
         return
         [
             "log_softmax",
+            "log_softmax_block",
             "gumbel_softmax",
             "sparsemax",
             "taylor_softmax",

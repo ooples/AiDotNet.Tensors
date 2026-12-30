@@ -392,10 +392,10 @@ public sealed partial class MetalBackend
     public void HuberLoss(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer loss, int batchSize, int numFeatures, float delta)
     {
         ThrowIfDisposed();
+        if (batchSize <= 0 || numFeatures <= 0) return;
         if (predictions is not MetalGpuBuffer pBuffer || targets is not MetalGpuBuffer tBuffer || loss is not MetalGpuBuffer lBuffer)
             throw new ArgumentException("Buffers must be MetalGpuBuffer");
-        var pipeline = GetPipeline("Loss", _lossLibrary, "huber_loss_batch");
-        var (threadgroups, threadsPerGroup) = pipeline.Calculate1DDispatch(batchSize);
+        var pipeline = FusedCompositesPipeline("huber_loss_batch_rows");
         using var encoder = _commandQueue.CreateScopedComputeEncoder();
         encoder.SetPipelineState(pipeline.Handle);
         encoder.SetBuffer(pBuffer, 0);
@@ -404,7 +404,7 @@ public sealed partial class MetalBackend
         encoder.SetBytes(delta, 3);
         encoder.SetBytes((uint)batchSize, 4);
         encoder.SetBytes((uint)numFeatures, 5);
-        encoder.DispatchThreadgroups(threadgroups, threadsPerGroup);
+        encoder.DispatchThreadgroups(new MetalNativeBindings.MTLSize((ulong)batchSize, 1, 1), new MetalNativeBindings.MTLSize(256, 1, 1));
     }
 
     public void BceWithLogitsLoss(IGpuBuffer logits, IGpuBuffer targets, IGpuBuffer loss, int size)

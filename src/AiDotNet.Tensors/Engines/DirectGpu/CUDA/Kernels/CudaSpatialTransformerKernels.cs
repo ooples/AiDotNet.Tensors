@@ -72,10 +72,141 @@ __device__ void topk_rows_select(
     }
 }
 
+__device__ __forceinline__ unsigned int topk_float_key(float x)
+{
+    if (x != x) return 0xFFFFFFFFu;
+    if (x == 0.0f) return 0x80000000u;
+    unsigned int bits = __float_as_uint(x);
+    return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+}
+
+// 8-bit radix select for TopK when 8 < k <= 256 and reduceSize >= 256.
+// 4 histogram passes find the exact k-th largest key in O(4 * reduceSize), followed by a single
+// collect pass and shared-memory sort of the k winners. Preserves exact topk_before order
+// (value descending, NaN above every number, ties to lower index).
+__device__ void topk_rows_radix(
+    const float* input, float* values, int* indices, int outerSize, int reduceSize, int k)
+{
+    __shared__ unsigned int sHist[256];
+    __shared__ float sVal[256];
+    __shared__ int sIdx[256];
+    __shared__ unsigned int sPrefix;
+    __shared__ int sRemaining;
+    __shared__ int sCount;
+
+    int row = blockIdx.x;
+    if (row >= outerSize) return;
+    int tid = threadIdx.x;
+    const float* rowData = input + (long long)row * reduceSize;
+    float* outValues = values + (long long)row * k;
+    int* outIndices = indices + (long long)row * k;
+
+    if (tid == 0) {
+        sPrefix = 0u;
+        sRemaining = k;
+        sCount = 0;
+    }
+    __syncthreads();
+
+    unsigned int prefixMask = 0u;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        sHist[tid] = 0u;
+        __syncthreads();
+
+        unsigned int prefix = sPrefix;
+        for (int i = tid; i < reduceSize; i += 256) {
+            unsigned int key = topk_float_key(rowData[i]);
+            if ((key & prefixMask) == prefix) {
+                atomicAdd(&sHist[(key >> shift) & 0xFFu], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int rem = sRemaining;
+            int chosen = 0;
+            for (int b = 255; b >= 0; b--) {
+                int c = (int)sHist[b];
+                if (rem <= c) {
+                    chosen = b;
+                    break;
+                }
+                rem -= c;
+            }
+            sPrefix = prefix | ((unsigned int)chosen << shift);
+            sRemaining = rem;
+        }
+        prefixMask |= (0xFFu << shift);
+        __syncthreads();
+    }
+
+    unsigned int thresh = sPrefix;
+    int tieBudget = sRemaining;
+
+    // Collect all elements strictly greater than thresh
+    for (int i = tid; i < reduceSize; i += 256) {
+        float x = rowData[i];
+        if (topk_float_key(x) > thresh) {
+            int pos = atomicAdd(&sCount, 1);
+            if (pos < 256) {
+                sVal[pos] = x;
+                sIdx[pos] = i;
+            }
+        }
+    }
+    __syncthreads();
+
+    // Collect the first `tieBudget` elements with key == thresh (lowest indices first)
+    if (tieBudget > 0) {
+        for (int base = 0; base < reduceSize && sCount < k; base += 256) {
+            int i = base + tid;
+            int isTie = (i < reduceSize && topk_float_key(rowData[i]) == thresh) ? 1 : 0;
+            sHist[tid] = (unsigned int)isTie;
+            __syncthreads();
+            if (tid == 0) {
+                int cnt = sCount;
+                for (int j = 0; j < 256 && cnt < k; j++) {
+                    if (sHist[j]) {
+                        int idx = base + j;
+                        sVal[cnt] = rowData[idx];
+                        sIdx[cnt] = idx;
+                        cnt++;
+                    }
+                }
+                sCount = cnt;
+            }
+            __syncthreads();
+        }
+    }
+
+    // Odd-even transposition sort in shared memory (k <= 256, 128 parallel steps)
+    for (int phase = 0; phase < k; phase++) {
+        int pair = (tid << 1) + (phase & 1);
+        if (pair + 1 < k) {
+            float va = sVal[pair], vb = sVal[pair + 1];
+            int ia = sIdx[pair], ib = sIdx[pair + 1];
+            if (topk_before(vb, ib, va, ia)) {
+                sVal[pair] = vb; sIdx[pair] = ib;
+                sVal[pair + 1] = va; sIdx[pair + 1] = ia;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid < k) {
+        outValues[tid] = sVal[tid];
+        outIndices[tid] = sIdx[tid];
+    }
+}
+
 extern ""C"" __global__ __launch_bounds__(256) void topk(
     const float* input, float* values, int* indices,
     int outerSize, int reduceSize, int k, int sorted)
 {
+    if (k > 8 && k <= 256 && reduceSize >= 256) {
+        topk_rows_radix(input, values, indices, outerSize, reduceSize, k);
+        return;
+    }
     topk_rows_select(input, values, indices, outerSize, reduceSize, k);
 }
 

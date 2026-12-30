@@ -112,9 +112,35 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         public void ReduceLogSumExp(IGpuBuffer input, IGpuBuffer output, float maxVal, int size) => FullReduce(input, output, size, 5, maxVal);
 
         public void VarianceAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize)
-            => LaunchBatch("variance_axis", outerSize, input, output, outerSize, reduceSize);
+        {
+            if (outerSize <= 0 || reduceSize <= 0) return;
+            if (reduceSize >= 64 && _kernelCache.TryGetValue("variance_axis_rows", out var kr))
+            {
+                uint arg = 0;
+                kr.SetArg(arg++, ((DirectOpenClGpuBuffer)input).Buffer.Handle);
+                kr.SetArg(arg++, ((DirectOpenClGpuBuffer)output).Buffer.Handle);
+                kr.SetArg(arg++, outerSize);
+                kr.SetArg(arg++, reduceSize);
+                kr.Execute1D(outerSize * 256, 256);
+                return;
+            }
+            LaunchBatch("variance_axis", outerSize, input, output, outerSize, reduceSize);
+        }
         public void StdAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize)
-            => LaunchBatch("std_axis", outerSize, input, output, outerSize, reduceSize);
+        {
+            if (outerSize <= 0 || reduceSize <= 0) return;
+            if (reduceSize >= 64 && _kernelCache.TryGetValue("std_axis_rows", out var kr))
+            {
+                uint arg = 0;
+                kr.SetArg(arg++, ((DirectOpenClGpuBuffer)input).Buffer.Handle);
+                kr.SetArg(arg++, ((DirectOpenClGpuBuffer)output).Buffer.Handle);
+                kr.SetArg(arg++, outerSize);
+                kr.SetArg(arg++, reduceSize);
+                kr.Execute1D(outerSize * 256, 256);
+                return;
+            }
+            LaunchBatch("std_axis", outerSize, input, output, outerSize, reduceSize);
+        }
         public void ProductAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize)
             => LaunchBatch("product_axis", outerSize, input, output, outerSize, reduceSize);
         public void NormAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize)
@@ -216,7 +242,20 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             => LaunchBatch("gaussian_noise", size, output, size, mean, stdDev, seed);
 
         public void LogSoftmax(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)
-            => LaunchBatch("log_softmax", outerSize, input, output, outerSize, innerSize);
+        {
+            if (outerSize <= 0 || innerSize <= 0) return;
+            if (innerSize >= 32 && _context != null && _kernelCache.TryGetValue("log_softmax_block", out var blockKernel))
+            {
+                const int localSize = 256;
+                blockKernel.SetArg(0, ((DirectOpenClGpuBuffer)input).Buffer.Handle);
+                blockKernel.SetArg(1, ((DirectOpenClGpuBuffer)output).Buffer.Handle);
+                blockKernel.SetArg(2, outerSize);
+                blockKernel.SetArg(3, innerSize);
+                blockKernel.Execute1D(checked(outerSize * localSize), localSize);
+                return;
+            }
+            LaunchBatch("log_softmax", outerSize, input, output, outerSize, innerSize);
+        }
         public void GumbelSoftmax(IGpuBuffer logits, IGpuBuffer output, int outerSize, int innerSize, float temperature, ulong seed)
             => LaunchBatch("gumbel_softmax", outerSize, logits, output, outerSize, innerSize, temperature, seed);
         public void Sparsemax(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)

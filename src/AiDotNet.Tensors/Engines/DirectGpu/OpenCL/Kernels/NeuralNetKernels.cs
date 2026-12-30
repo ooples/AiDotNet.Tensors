@@ -261,6 +261,7 @@ __kernel void hardswish_forward(
 
 
 // Cross-entropy backward (combined softmax + cross-entropy gradient)
+// 1 workgroup (256 threads) per batch row: O(batchSize * numClasses) instead of O(batchSize * numClasses^2).
 __kernel void cross_entropy_backward(
     __global const float* predictions,
     __global const float* targets,
@@ -268,27 +269,47 @@ __kernel void cross_entropy_backward(
     const int batchSize,
     const int numClasses)
 {
-    const int idx = get_global_id(0);
-    const int c = idx % numClasses;
-    const int b = idx / numClasses;
-
+    const int b = get_group_id(0);
+    const int tid = get_local_id(0);
     if (b >= batchSize) return;
 
-    // Find max for numerical stability
-    float maxVal = -INFINITY;
-    for (int i = 0; i < numClasses; i++) {
-        maxVal = fmax(maxVal, predictions[b * numClasses + i]);
-    }
+    const int rowOffset = b * numClasses;
+    __local float sbuf[256];
 
-    // Compute softmax
-    float sumExp = 0.0f;
-    for (int i = 0; i < numClasses; i++) {
-        sumExp += exp(predictions[b * numClasses + i] - maxVal);
+    // Pass 1: parallel row max
+    float localMax = -INFINITY;
+    for (int i = tid; i < numClasses; i += 256) {
+        localMax = fmax(localMax, predictions[rowOffset + i]);
     }
-    float softmax = exp(predictions[idx] - maxVal) / sumExp;
+    sbuf[tid] = localMax;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sbuf[tid] = fmax(sbuf[tid], sbuf[tid + s]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const float maxVal = sbuf[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
 
-    // Gradient is (softmax - target) / batchSize
-    gradInput[idx] = (softmax - targets[idx]) / (float)batchSize;
+    // Pass 2: parallel row sumExp
+    float localSum = 0.0f;
+    for (int i = tid; i < numClasses; i += 256) {
+        localSum += exp(predictions[rowOffset + i] - maxVal);
+    }
+    sbuf[tid] = localSum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sbuf[tid] += sbuf[tid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const float invSum = 1.0f / sbuf[0];
+    const float invBatch = 1.0f / (float)batchSize;
+
+    // Pass 3: coalesced gradient write
+    for (int i = tid; i < numClasses; i += 256) {
+        const int idx = rowOffset + i;
+        const float softmax = exp(predictions[idx] - maxVal) * invSum;
+        gradInput[idx] = (softmax - targets[idx]) * invBatch;
+    }
 }
 
 

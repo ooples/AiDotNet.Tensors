@@ -10614,6 +10614,7 @@ KERNEL VARIANTS (A/B testing):
 
         public void HuberLoss(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer loss, int batchSize, int numFeatures, float delta)
         {
+            if (batchSize <= 0 || numFeatures <= 0) return;
             var k = _kernelCache["huber_loss"]; uint arg = 0;
             k.SetArg(arg++, ((DirectOpenClGpuBuffer)predictions).Buffer.Handle);
             k.SetArg(arg++, ((DirectOpenClGpuBuffer)targets).Buffer.Handle);
@@ -10621,7 +10622,7 @@ KERNEL VARIANTS (A/B testing):
             k.SetArg(arg++, batchSize);
             k.SetArg(arg++, numFeatures);
             k.SetArg(arg++, delta);
-            k.Execute1D(batchSize, Math.Min(256, batchSize));
+            k.Execute1D(batchSize * 256, 256);
         }
 
         public void BceWithLogitsLoss(IGpuBuffer logits, IGpuBuffer targets, IGpuBuffer loss, int size)
@@ -10827,6 +10828,7 @@ KERNEL VARIANTS (A/B testing):
 
         public void CrossEntropyBackward(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer gradInput, int batchSize, int numClasses)
         {
+            if (batchSize <= 0 || numClasses <= 0) return;
             var k = _kernelCache["cross_entropy_backward"];
             uint arg = 0;
             k.SetArg(arg++, ((DirectOpenClGpuBuffer)predictions).Buffer.Handle);
@@ -10835,11 +10837,8 @@ KERNEL VARIANTS (A/B testing):
             k.SetArg(arg++, batchSize);
             k.SetArg(arg++, numClasses);
 
-            // The kernel is per-element over batchSize * numClasses (idx = b*numClasses + c).
-            // Without this dispatch gradInput was never written, so the GPU returned all-zero
-            // gradients (op-parity #775 quarantine "GPU CrossEntropyBackward returns 0").
-            int total = batchSize * numClasses;
-            k.Execute1D(total, Math.Min(256, total));
+            // 1 workgroup (256 threads) per batch row: O(batchSize * numClasses).
+            k.Execute1D(batchSize * 256, 256);
         }
 
         public float BinaryCrossEntropyLoss(IGpuBuffer predictions, IGpuBuffer targets, int size)
@@ -12064,6 +12063,21 @@ KERNEL VARIANTS (A/B testing):
         public void SgdMomentumUpdate(IGpuBuffer param, IGpuBuffer gradient, IGpuBuffer velocity,
             float learningRate, float momentum, float weightDecay, int size)
         {
+            if (size <= 0) return;
+            if (size >= 4 && _kernelCache.TryGetValue("sgd_momentum_update_vec4", out var kv))
+            {
+                uint argV = 0;
+                kv.SetArg(argV++, ((DirectOpenClGpuBuffer)param).Buffer.Handle);
+                kv.SetArg(argV++, ((DirectOpenClGpuBuffer)gradient).Buffer.Handle);
+                kv.SetArg(argV++, ((DirectOpenClGpuBuffer)velocity).Buffer.Handle);
+                kv.SetArg(argV++, learningRate);
+                kv.SetArg(argV++, momentum);
+                kv.SetArg(argV++, weightDecay);
+                kv.SetArg(argV++, size);
+                int work = (size >> 2) + (size & 3);
+                kv.Execute1D(work, Math.Min(256, work));
+                return;
+            }
             var k = _kernelCache["sgd_momentum_update"];
             uint arg = 0;
             k.SetArg(arg++, ((DirectOpenClGpuBuffer)param).Buffer.Handle);
@@ -12077,9 +12091,38 @@ KERNEL VARIANTS (A/B testing):
             k.Execute1D(size, Math.Min(256, size));
         }
 
+        private static double ComputeOpenClBiasCorrection(float beta, int step)
+        {
+            if (beta <= 0f) return 1.0;
+            int safeStep = step < 1 ? 1 : step;
+            return 1.0 - Math.Pow((double)beta, safeStep);
+        }
+
         public void AdamUpdate(IGpuBuffer param, IGpuBuffer gradient, IGpuBuffer m, IGpuBuffer v,
             float learningRate, float beta1, float beta2, float epsilon, float weightDecay, int step, int size)
         {
+            if (size <= 0) return;
+            if (size >= 4 && _kernelCache.TryGetValue("adam_update_vec4", out var kv))
+            {
+                float bc1 = (float)ComputeOpenClBiasCorrection(beta1, step);
+                float bc2 = (float)ComputeOpenClBiasCorrection(beta2, step);
+                uint argV = 0;
+                kv.SetArg(argV++, ((DirectOpenClGpuBuffer)param).Buffer.Handle);
+                kv.SetArg(argV++, ((DirectOpenClGpuBuffer)gradient).Buffer.Handle);
+                kv.SetArg(argV++, ((DirectOpenClGpuBuffer)m).Buffer.Handle);
+                kv.SetArg(argV++, ((DirectOpenClGpuBuffer)v).Buffer.Handle);
+                kv.SetArg(argV++, learningRate);
+                kv.SetArg(argV++, beta1);
+                kv.SetArg(argV++, beta2);
+                kv.SetArg(argV++, bc1);
+                kv.SetArg(argV++, bc2);
+                kv.SetArg(argV++, epsilon);
+                kv.SetArg(argV++, weightDecay);
+                kv.SetArg(argV++, size);
+                int work = (size >> 2) + (size & 3);
+                kv.Execute1D(work, Math.Min(256, work));
+                return;
+            }
             var k = _kernelCache["adam_update"];
             uint arg = 0;
             k.SetArg(arg++, ((DirectOpenClGpuBuffer)param).Buffer.Handle);
@@ -12100,6 +12143,28 @@ KERNEL VARIANTS (A/B testing):
         public void AdamWUpdate(IGpuBuffer param, IGpuBuffer gradient, IGpuBuffer m, IGpuBuffer v,
             float learningRate, float beta1, float beta2, float epsilon, float weightDecay, int step, int size)
         {
+            if (size <= 0) return;
+            if (size >= 4 && _kernelCache.TryGetValue("adamw_update_vec4", out var kv))
+            {
+                float bc1 = (float)ComputeOpenClBiasCorrection(beta1, step);
+                float bc2 = (float)ComputeOpenClBiasCorrection(beta2, step);
+                uint argV = 0;
+                kv.SetArg(argV++, ((DirectOpenClGpuBuffer)param).Buffer.Handle);
+                kv.SetArg(argV++, ((DirectOpenClGpuBuffer)gradient).Buffer.Handle);
+                kv.SetArg(argV++, ((DirectOpenClGpuBuffer)m).Buffer.Handle);
+                kv.SetArg(argV++, ((DirectOpenClGpuBuffer)v).Buffer.Handle);
+                kv.SetArg(argV++, learningRate);
+                kv.SetArg(argV++, beta1);
+                kv.SetArg(argV++, beta2);
+                kv.SetArg(argV++, bc1);
+                kv.SetArg(argV++, bc2);
+                kv.SetArg(argV++, epsilon);
+                kv.SetArg(argV++, weightDecay);
+                kv.SetArg(argV++, size);
+                int work = (size >> 2) + (size & 3);
+                kv.Execute1D(work, Math.Min(256, work));
+                return;
+            }
             var k = _kernelCache["adamw_update"];
             uint arg = 0;
             k.SetArg(arg++, ((DirectOpenClGpuBuffer)param).Buffer.Handle);
@@ -12284,6 +12349,19 @@ KERNEL VARIANTS (A/B testing):
         public void SgdUpdate(IGpuBuffer param, IGpuBuffer gradient,
             float learningRate, float weightDecay, int size)
         {
+            if (size <= 0) return;
+            if (size >= 4 && _kernelCache.TryGetValue("sgd_update_vec4", out var kv))
+            {
+                uint argV = 0;
+                kv.SetArg(argV++, ((DirectOpenClGpuBuffer)param).Buffer.Handle);
+                kv.SetArg(argV++, ((DirectOpenClGpuBuffer)gradient).Buffer.Handle);
+                kv.SetArg(argV++, learningRate);
+                kv.SetArg(argV++, weightDecay);
+                kv.SetArg(argV++, size);
+                int work = (size >> 2) + (size & 3);
+                kv.Execute1D(work, Math.Min(256, work));
+                return;
+            }
             var k = _kernelCache["sgd_update"];
             uint arg = 0;
             k.SetArg(arg++, ((DirectOpenClGpuBuffer)param).Buffer.Handle);
@@ -14923,10 +15001,33 @@ KERNEL VARIANTS (A/B testing):
         public void BceLoss(IGpuBuffer p, IGpuBuffer t, IGpuBuffer l, int sz) { ExecuteElementwise("bce_loss", p, t, l, sz); }
         public void AddScalar(IGpuBuffer i, IGpuBuffer o, float sc, int sz) { if (_context == null) return; var k = _kernelCache["add_scalar"]; k.SetArg(0, ((DirectOpenClGpuBuffer)i).Buffer.Handle); k.SetArg(1, ((DirectOpenClGpuBuffer)o).Buffer.Handle); k.SetArg(2, sc); k.SetArg(3, sz); k.Execute1D(sz, CalculateOptimalWorkGroupSize1D(sz)); }
         public void SubScalar(IGpuBuffer i, IGpuBuffer o, float sc, int sz) { if (_context == null) return; var k = _kernelCache["sub_scalar"]; k.SetArg(0, ((DirectOpenClGpuBuffer)i).Buffer.Handle); k.SetArg(1, ((DirectOpenClGpuBuffer)o).Buffer.Handle); k.SetArg(2, sc); k.SetArg(3, sz); k.Execute1D(sz, CalculateOptimalWorkGroupSize1D(sz)); }
-        public void BroadcastAddLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int os, int isz) { if (_context == null) return; var k = _kernelCache["broadcast_add_last"]; k.SetArg(0, ((DirectOpenClGpuBuffer)a).Buffer.Handle); k.SetArg(1, ((DirectOpenClGpuBuffer)b).Buffer.Handle); k.SetArg(2, ((DirectOpenClGpuBuffer)o).Buffer.Handle); k.SetArg(3, os); k.SetArg(4, isz); k.Execute1D(os * isz, CalculateOptimalWorkGroupSize1D(os * isz)); }
-        public void BroadcastSubLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int os, int isz) { if (_context == null) return; var k = _kernelCache["broadcast_sub_last"]; k.SetArg(0, ((DirectOpenClGpuBuffer)a).Buffer.Handle); k.SetArg(1, ((DirectOpenClGpuBuffer)b).Buffer.Handle); k.SetArg(2, ((DirectOpenClGpuBuffer)o).Buffer.Handle); k.SetArg(3, os); k.SetArg(4, isz); k.Execute1D(os * isz, CalculateOptimalWorkGroupSize1D(os * isz)); }
-        public void BroadcastMulLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int os, int isz) { if (_context == null) return; var k = _kernelCache["broadcast_mul_last"]; k.SetArg(0, ((DirectOpenClGpuBuffer)a).Buffer.Handle); k.SetArg(1, ((DirectOpenClGpuBuffer)b).Buffer.Handle); k.SetArg(2, ((DirectOpenClGpuBuffer)o).Buffer.Handle); k.SetArg(3, os); k.SetArg(4, isz); k.Execute1D(os * isz, CalculateOptimalWorkGroupSize1D(os * isz)); }
-        public void BroadcastDivLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int os, int isz) { if (_context == null) return; var k = _kernelCache["broadcast_div_last"]; k.SetArg(0, ((DirectOpenClGpuBuffer)a).Buffer.Handle); k.SetArg(1, ((DirectOpenClGpuBuffer)b).Buffer.Handle); k.SetArg(2, ((DirectOpenClGpuBuffer)o).Buffer.Handle); k.SetArg(3, os); k.SetArg(4, isz); k.Execute1D(os * isz, CalculateOptimalWorkGroupSize1D(os * isz)); }
+        public void BroadcastAddLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int os, int isz) => BroadcastLastOp("broadcast_add_last", a, b, o, os, isz);
+        public void BroadcastSubLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int os, int isz) => BroadcastLastOp("broadcast_sub_last", a, b, o, os, isz);
+        public void BroadcastMulLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int os, int isz) => BroadcastLastOp("broadcast_mul_last", a, b, o, os, isz);
+        public void BroadcastDivLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int os, int isz) => BroadcastLastOp("broadcast_div_last", a, b, o, os, isz);
+        private void BroadcastLastOp(string kernelName, IGpuBuffer a, IGpuBuffer b, IGpuBuffer o, int os, int isz)
+        {
+            if (_context == null || os <= 0 || isz <= 0) return;
+            if ((isz & 3) == 0 && _kernelCache.TryGetValue(kernelName + "_vec4", out var vk))
+            {
+                int isz4 = isz >> 2;
+                int total4 = checked(os * isz4);
+                vk.SetArg(0, ((DirectOpenClGpuBuffer)a).Buffer.Handle);
+                vk.SetArg(1, ((DirectOpenClGpuBuffer)b).Buffer.Handle);
+                vk.SetArg(2, ((DirectOpenClGpuBuffer)o).Buffer.Handle);
+                vk.SetArg(3, os);
+                vk.SetArg(4, isz4);
+                vk.Execute1D(total4, CalculateOptimalWorkGroupSize1D(total4));
+                return;
+            }
+            var k = _kernelCache[kernelName];
+            k.SetArg(0, ((DirectOpenClGpuBuffer)a).Buffer.Handle);
+            k.SetArg(1, ((DirectOpenClGpuBuffer)b).Buffer.Handle);
+            k.SetArg(2, ((DirectOpenClGpuBuffer)o).Buffer.Handle);
+            k.SetArg(3, os);
+            k.SetArg(4, isz);
+            k.Execute1D(os * isz, CalculateOptimalWorkGroupSize1D(os * isz));
+        }
     }
 
     /// <summary>
