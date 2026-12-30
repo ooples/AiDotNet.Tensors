@@ -50,10 +50,12 @@ internal static class PlanFormatConstants
     /// to the fused-optimizer extras. It selects the update rule, so version 13 plans are rejected rather than read misaligned.
     /// </remarks>
     // Version 15 preserves gradient boundaries, accepted parameter ages and coupled optimizers' fixed active domains.
-    internal const ushort CurrentFormatVersion = 15;
-    // Same plan layout as v15, with marker 2 in the optimizer section. Older training
+    // Version 17 adds element-wise gradient value clipping (MaxGradValue) and TF-RMSProp extras
+    // (InitialMeanSquare, EpsilonInsideRoot).
+    internal const ushort CurrentFormatVersion = 17;
+    // Same plan layout as v17, with marker 2 in the optimizer section. Older training
     // readers must reject these files at the header, before rebuilding a graph.
-    internal const ushort DoubleOptimizerFormatVersion = 16;
+    internal const ushort DoubleOptimizerFormatVersion = 18;
 
     /// <summary>
     /// Tensor-codec version. Semantically distinct from the format version:

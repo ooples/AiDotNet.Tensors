@@ -131,6 +131,96 @@ internal static partial class FusedOptimizer
         }
     }
 
+    /// <summary>Double version of the generalized <c>RMSpropUpdateSimd</c> (TF 1 / PyTorch momentum RMSprop).</summary>
+    [MethodImpl(HotInline)]
+    internal static unsafe void RMSpropUpdateSimd(
+        double* param, double* grad, double* v, double* m, int length,
+        double lr, double rho, double eps, double momentum,
+        bool epsilonInsideRoot, bool velocityIncludesLearningRate)
+    {
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (Fma.IsSupported && length >= 4)
+        {
+            var vRho = Vector256.Create(rho);
+            var v1mRho = Vector256.Create(1.0 - rho);
+            var vLr = Vector256.Create(lr);
+            var vNegLr = Vector256.Create(-lr);
+            var vEps = Vector256.Create(eps);
+            var vMom = Vector256.Create(momentum);
+            int simdLen = length & ~3;
+            if (momentum == 0.0)
+            {
+                for (; i < simdLen; i += 4)
+                {
+                    var g = Avx.LoadVector256(grad + i);
+                    var vNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(v + i), Avx.Multiply(Avx.Multiply(v1mRho, g), g));
+                    Avx.Store(v + i, vNew);
+                    var denom = epsilonInsideRoot ? Avx.Sqrt(Avx.Add(vNew, vEps)) : Avx.Add(Avx.Sqrt(vNew), vEps);
+                    var update = Avx.Divide(g, denom);
+                    Avx.Store(param + i, Fma.MultiplyAdd(vNegLr, update, Avx.LoadVector256(param + i)));
+                }
+            }
+            else if (velocityIncludesLearningRate)
+            {
+                for (; i < simdLen; i += 4)
+                {
+                    var g = Avx.LoadVector256(grad + i);
+                    var vNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(v + i), Avx.Multiply(Avx.Multiply(v1mRho, g), g));
+                    Avx.Store(v + i, vNew);
+                    var denom = epsilonInsideRoot ? Avx.Sqrt(Avx.Add(vNew, vEps)) : Avx.Add(Avx.Sqrt(vNew), vEps);
+                    var step = Avx.Divide(Avx.Multiply(vLr, g), denom);
+                    var mNew = Fma.MultiplyAdd(vMom, Avx.LoadVector256(m + i), step);
+                    Avx.Store(m + i, mNew);
+                    Avx.Store(param + i, Avx.Subtract(Avx.LoadVector256(param + i), mNew));
+                }
+            }
+            else
+            {
+                for (; i < simdLen; i += 4)
+                {
+                    var g = Avx.LoadVector256(grad + i);
+                    var vNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(v + i), Avx.Multiply(Avx.Multiply(v1mRho, g), g));
+                    Avx.Store(v + i, vNew);
+                    var denom = epsilonInsideRoot ? Avx.Sqrt(Avx.Add(vNew, vEps)) : Avx.Add(Avx.Sqrt(vNew), vEps);
+                    var mNew = Fma.MultiplyAdd(vMom, Avx.LoadVector256(m + i), Avx.Divide(g, denom));
+                    Avx.Store(m + i, mNew);
+                    Avx.Store(param + i, Fma.MultiplyAdd(vNegLr, mNew, Avx.LoadVector256(param + i)));
+                }
+            }
+        }
+#endif
+        if (momentum == 0.0)
+        {
+            for (; i < length; i++)
+            {
+                v[i] = rho * v[i] + (1.0 - rho) * grad[i] * grad[i];
+                double denom = epsilonInsideRoot ? System.Math.Sqrt(v[i] + eps) : (System.Math.Sqrt(v[i]) + eps);
+                param[i] -= lr * grad[i] / denom;
+            }
+        }
+        else if (velocityIncludesLearningRate)
+        {
+            for (; i < length; i++)
+            {
+                v[i] = rho * v[i] + (1.0 - rho) * grad[i] * grad[i];
+                double denom = epsilonInsideRoot ? System.Math.Sqrt(v[i] + eps) : (System.Math.Sqrt(v[i]) + eps);
+                m[i] = momentum * m[i] + (lr * grad[i]) / denom;
+                param[i] -= m[i];
+            }
+        }
+        else
+        {
+            for (; i < length; i++)
+            {
+                v[i] = rho * v[i] + (1.0 - rho) * grad[i] * grad[i];
+                double denom = epsilonInsideRoot ? System.Math.Sqrt(v[i] + eps) : (System.Math.Sqrt(v[i]) + eps);
+                m[i] = momentum * m[i] + grad[i] / denom;
+                param[i] -= lr * m[i];
+            }
+        }
+    }
+
     /// <summary>Double version of the float <c>LionUpdateSimd</c>: the same update, four values at a time.</summary>
     [MethodImpl(HotInline)]
     internal static unsafe void LionUpdateSimd(

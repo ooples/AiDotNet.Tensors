@@ -3737,7 +3737,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     internal T[]? GetCpuBackingForStridedRead(out int storageOffset)
     {
         EnsureMaterialized();
-        if (_device != TensorDevice.CPU)
+        if (_device != TensorDevice.CPU || this is SparseTensor<T>)
         {
             storageOffset = 0;
             return null;
@@ -3746,6 +3746,31 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
         {
             // The caller reads the array directly: run a pending device download first (a no-op field read when
             // nothing is pending), as the read accessors do.
+            _storage.GetVector().SyncHostFromDevice();
+            storageOffset = checked(baseOffset + _storageOffset);
+            return array;
+        }
+
+        storageOffset = 0;
+        return null;
+    }
+
+    /// <summary>
+    /// Scoped internal variant of <see cref="GetCpuBackingForStridedRead"/> that does not mark a pooled
+    /// result buffer as escaped. Callers MUST keep this tensor alive (e.g. via <see cref="GC.KeepAlive"/>)
+    /// for the entire lifetime of any reads from the returned array and MUST NOT expose the array outside
+    /// the kernel call.
+    /// </summary>
+    internal T[]? GetCpuBackingForStridedReadUnmarked(out int storageOffset)
+    {
+        EnsureMaterialized();
+        if (_device != TensorDevice.CPU || this is SparseTensor<T>)
+        {
+            storageOffset = 0;
+            return null;
+        }
+        if (_storage.TryGetBackingArrayIdentity(out var array, out int baseOffset) && array is not null)
+        {
             _storage.GetVector().SyncHostFromDevice();
             storageOffset = checked(baseOffset + _storageOffset);
             return array;

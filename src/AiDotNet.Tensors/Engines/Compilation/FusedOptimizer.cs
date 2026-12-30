@@ -1707,6 +1707,102 @@ internal static partial class FusedOptimizer
         }
     }
 
+    /// <summary>
+    /// Generalized AVX2 RMSprop supporting TensorFlow 1's <c>RMSPropOptimizer</c> (<c>epsilonInsideRoot=true</c>,
+    /// <c>momentum&gt;0</c>, <c>velocityIncludesLearningRate=true</c>) and PyTorch's <c>RMSprop(momentum=...)</c>:
+    /// <c>v = rho*v + (1-rho)*g^2</c>, <c>d = epsilonInsideRoot ? sqrt(v + eps) : sqrt(v) + eps</c>, then either
+    /// plain update (<c>momentum == 0</c>), TF velocity (<c>m = mu*m + lr*g/d; p -= m</c>), or PyTorch velocity
+    /// (<c>m = mu*m + g/d; p -= lr*m</c>).
+    /// </summary>
+    [MethodImpl(HotInline)]
+    internal static unsafe void RMSpropUpdateSimd(
+        float* param, float* grad, float* v, float* m, int length,
+        float lr, float rho, float eps, float momentum,
+        bool epsilonInsideRoot, bool velocityIncludesLearningRate)
+    {
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (Fma.IsSupported && length >= 8)
+        {
+            var vRho = Vector256.Create(rho);
+            var v1mRho = Vector256.Create(1f - rho);
+            var vLr = Vector256.Create(lr);
+            var vNegLr = Vector256.Create(-lr);
+            var vEps = Vector256.Create(eps);
+            var vMom = Vector256.Create(momentum);
+            int simdLen = length & ~7;
+            if (momentum == 0f)
+            {
+                for (; i < simdLen; i += 8)
+                {
+                    var g = Avx.LoadVector256(grad + i);
+                    var vNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(v + i), Avx.Multiply(Avx.Multiply(v1mRho, g), g));
+                    Avx.Store(v + i, vNew);
+                    var denom = epsilonInsideRoot ? Avx.Sqrt(Avx.Add(vNew, vEps)) : Avx.Add(Avx.Sqrt(vNew), vEps);
+                    var update = Avx.Divide(g, denom);
+                    Avx.Store(param + i, Fma.MultiplyAdd(vNegLr, update, Avx.LoadVector256(param + i)));
+                }
+            }
+            else if (velocityIncludesLearningRate)
+            {
+                for (; i < simdLen; i += 8)
+                {
+                    var g = Avx.LoadVector256(grad + i);
+                    var vNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(v + i), Avx.Multiply(Avx.Multiply(v1mRho, g), g));
+                    Avx.Store(v + i, vNew);
+                    var denom = epsilonInsideRoot ? Avx.Sqrt(Avx.Add(vNew, vEps)) : Avx.Add(Avx.Sqrt(vNew), vEps);
+                    var step = Avx.Divide(Avx.Multiply(vLr, g), denom);
+                    var mNew = Fma.MultiplyAdd(vMom, Avx.LoadVector256(m + i), step);
+                    Avx.Store(m + i, mNew);
+                    Avx.Store(param + i, Avx.Subtract(Avx.LoadVector256(param + i), mNew));
+                }
+            }
+            else
+            {
+                for (; i < simdLen; i += 8)
+                {
+                    var g = Avx.LoadVector256(grad + i);
+                    var vNew = Fma.MultiplyAdd(vRho, Avx.LoadVector256(v + i), Avx.Multiply(Avx.Multiply(v1mRho, g), g));
+                    Avx.Store(v + i, vNew);
+                    var denom = epsilonInsideRoot ? Avx.Sqrt(Avx.Add(vNew, vEps)) : Avx.Add(Avx.Sqrt(vNew), vEps);
+                    var mNew = Fma.MultiplyAdd(vMom, Avx.LoadVector256(m + i), Avx.Divide(g, denom));
+                    Avx.Store(m + i, mNew);
+                    Avx.Store(param + i, Fma.MultiplyAdd(vNegLr, mNew, Avx.LoadVector256(param + i)));
+                }
+            }
+        }
+#endif
+        if (momentum == 0f)
+        {
+            for (; i < length; i++)
+            {
+                v[i] = rho * v[i] + (1f - rho) * grad[i] * grad[i];
+                float denom = epsilonInsideRoot ? MathF.Sqrt(v[i] + eps) : (MathF.Sqrt(v[i]) + eps);
+                param[i] -= lr * grad[i] / denom;
+            }
+        }
+        else if (velocityIncludesLearningRate)
+        {
+            for (; i < length; i++)
+            {
+                v[i] = rho * v[i] + (1f - rho) * grad[i] * grad[i];
+                float denom = epsilonInsideRoot ? MathF.Sqrt(v[i] + eps) : (MathF.Sqrt(v[i]) + eps);
+                m[i] = momentum * m[i] + (lr * grad[i]) / denom;
+                param[i] -= m[i];
+            }
+        }
+        else
+        {
+            for (; i < length; i++)
+            {
+                v[i] = rho * v[i] + (1f - rho) * grad[i] * grad[i];
+                float denom = epsilonInsideRoot ? MathF.Sqrt(v[i] + eps) : (MathF.Sqrt(v[i]) + eps);
+                m[i] = momentum * m[i] + grad[i] / denom;
+                param[i] -= lr * m[i];
+            }
+        }
+    }
+
     /// <summary>AVX2 Lion: sign-based optimizer (Chen et al., 2023)</summary>
     [MethodImpl(HotInline)]
     internal static unsafe void LionUpdateSimd(
@@ -3427,8 +3523,24 @@ internal static partial class FusedOptimizer
 /// </remarks>
 public sealed class FusedOptimizerExtras
 {
-    /// <summary>LARS momentum coefficient. Default 0.9.</summary>
-    public float Momentum { get; init; } = 0.9f;
+    private float _momentum = 0.9f;
+    internal bool HasExplicitMomentum { get; set; }
+
+    /// <summary>
+    /// Momentum coefficient (LARS default 0.9; RMSprop uses momentum only when set explicitly,
+    /// preserving PyTorch's default 0 for plain RMSprop and legacy v3–v6 checkpoints).
+    /// </summary>
+    public float Momentum
+    {
+        get => _momentum;
+        init
+        {
+            _momentum = value;
+            HasExplicitMomentum = true;
+        }
+    }
+
+    internal float EffectiveRmspropMomentum => HasExplicitMomentum ? _momentum : 0f;
     /// <summary>LARS trust coefficient (η in the layer-wise trust ratio). Default 0.001.</summary>
     public float TrustCoefficient { get; init; } = 0.001f;
     /// <summary>FTRL L1 regularization strength. Default 0.</summary>
@@ -3501,12 +3613,25 @@ public sealed class FusedOptimizerExtras
     public bool Nesterov { get; init; }
 
     /// <summary>
-    /// SGD-momentum only: the velocity carries the learning rate (v = momentum*v + lr*g; p -= v) instead of the classical
-    /// v = momentum*v + g; p -= lr*v. The two agree at a constant rate; under a learning-rate schedule only this form
-    /// matches an optimizer that scales each gradient as it arrives (AiDotNet's MomentumOptimizer). Not combinable with
-    /// <see cref="Nesterov"/>.
+    /// SGD-momentum and RMSprop: the velocity carries the learning rate (SGD: <c>v = momentum*v + lr*g; p -= v</c>;
+    /// RMSprop: <c>m = momentum*m + lr*g/denom; p -= m</c>) instead of factoring the learning rate out at the
+    /// parameter update. Matches TensorFlow 1's <c>RMSPropOptimizer</c> and optimizers that scale each gradient as it
+    /// arrives under a learning-rate schedule. Not combinable with <see cref="Nesterov"/>.
     /// </summary>
     public bool VelocityIncludesLearningRate { get; init; }
+
+    /// <summary>
+    /// RMSprop only: starting value of the running mean-square buffer <c>v</c>. Default <c>0</c> (PyTorch
+    /// <c>RMSprop</c>). TensorFlow 1's <c>RMSPropOptimizer</c> starts the mean square at <c>1</c>. Must be finite
+    /// and &gt;= 0.
+    /// </summary>
+    public float InitialMeanSquare { get; init; }
+
+    /// <summary>
+    /// RMSprop only: when <c>true</c>, adds <c>eps</c> inside the square root (<c>sqrt(v + eps)</c>, matching
+    /// TensorFlow 1's <c>RMSPropOptimizer</c>) instead of outside (<c>sqrt(v) + eps</c>, PyTorch's default).
+    /// </summary>
+    public bool EpsilonInsideRoot { get; init; }
 
     /// <summary>
     /// FTRL-Proximal's β term in the per-coordinate learning rate <c>α / (β + √n)</c>. Default 0.
@@ -3605,6 +3730,12 @@ public sealed class FusedOptimizerExtras
         if (!(LambMaxTrustRatio >= 0f) || float.IsInfinity(LambMaxTrustRatio))
             throw new ArgumentOutOfRangeException(nameof(LambMaxTrustRatio), LambMaxTrustRatio,
                 "LAMB LambMaxTrustRatio must be finite and >= 0 (0 disables the clip).");
+        if (!(InitialMeanSquare >= 0f) || float.IsInfinity(InitialMeanSquare))
+            throw new ArgumentOutOfRangeException(nameof(InitialMeanSquare), InitialMeanSquare,
+                "RMSprop InitialMeanSquare must be finite and >= 0.");
+        if (!(Momentum >= 0f) || float.IsInfinity(Momentum))
+            throw new ArgumentOutOfRangeException(nameof(Momentum), Momentum,
+                "Momentum must be finite and >= 0.");
         // The exact betas divide (1 - beta) by (1 - (float)beta) and take a square root of the beta2 ratio: a value
         // of 1 zeroes the learning rate and one above 1 makes it NaN. The negated range check also rejects NaN.
         if (AmsgradExactBeta1 is double exactBeta1 && !(exactBeta1 >= 0.0 && exactBeta1 < 1.0))

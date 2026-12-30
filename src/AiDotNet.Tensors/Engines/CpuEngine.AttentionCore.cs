@@ -208,8 +208,8 @@ public partial class CpuEngine
 
     // Query rows and key columns per tile. A tile's score block, its Q rows and the transposed K block stay in L1/L2
     // for the head dims transformers use (<= 128).
-    private const int AttentionCoreQueryBlock = 32;
-    private const int AttentionCoreKeyBlock = 64;
+    internal const int AttentionCoreQueryBlock = 32;
+    internal const int AttentionCoreKeyBlock = 64;
 
     /// <summary>
     /// out[b, i, h*dv:(h+1)*dv] = softmax(scale * q_bh,i . K_bh^T) V_bh for every batch row b and head h, read straight
@@ -496,7 +496,7 @@ public partial class CpuEngine
     /// 33 threads that contention was ~80% of the attention time. A slot grows to the largest size requested and is
     /// kept for the thread's lifetime (a few KB per slot at typical head sizes; dK/dV slots are seqK x headDim).
     /// </summary>
-    private sealed class AttentionScratch
+    internal sealed class AttentionScratch
     {
         [ThreadStatic] private static AttentionScratch? t_instance;
         private readonly float[][] _slots = new float[9][];
@@ -527,7 +527,7 @@ public partial class CpuEngine
     // ---- small vector helpers (System.Numerics.Vector<float>: AVX2 on x64, every target framework) ----
 
     /// <summary>dst[dOff..+n] = a * src[sOff..+n].</summary>
-    private static void ScaleCopy(float[] src, int sOff, float[] dst, int dOff, int n, float a)
+    internal static void ScaleCopy(float[] src, int sOff, float[] dst, int dOff, int n, float a)
     {
         int w = System.Numerics.Vector<float>.Count, i = 0;
         var va = new System.Numerics.Vector<float>(a);
@@ -536,7 +536,7 @@ public partial class CpuEngine
     }
 
     /// <summary>x[off..+n] *= a.</summary>
-    private static void Scale(float[] x, int off, int n, float a)
+    internal static void Scale(float[] x, int off, int n, float a)
     {
         int w = System.Numerics.Vector<float>.Count, i = 0;
         var va = new System.Numerics.Vector<float>(a);
@@ -555,7 +555,7 @@ public partial class CpuEngine
         for (; i < n; i++) y[yOff + i] += a * x[xOff + i];
     }
 
-    private static float Dot(float[] x, int xOff, float[] y, int yOff, int n)
+    internal static float Dot(float[] x, int xOff, float[] y, int yOff, int n)
     {
         int w = System.Numerics.Vector<float>.Count, i = 0;
         var acc = System.Numerics.Vector<float>.Zero;
@@ -574,7 +574,7 @@ public partial class CpuEngine
     /// A[i, p] sits at a[aOff + i * lda + p * aStep]: aStep = 1 is row-major A, and lda = 1 with aStep = the row stride
     /// reads A transposed in place (the backward's P^T dO and dS^T Q), so no transposed copy of the tile is made.
     /// </summary>
-    private static unsafe void TileGemm(
+    internal static unsafe void TileGemm(
         [ReadOnlyOperand] float[] a, int aOff, int lda, [ReadOnlyOperand] float[] b, int bOff, int ldb, float[] c, int cOff, int ldc,
         int M, int N, int K, bool accumulate, int aStep = 1)
     {
@@ -708,7 +708,7 @@ public partial class CpuEngine
 #endif
 
     /// <summary>block[d * stride + c] = src[srcOff + c * rowStride + d] for d &lt; depth, c &lt; cols.</summary>
-    private static void TransposeKeyBlock(float[] src, int srcOff, int rowStride, float[] block, int depth, int cols, int stride) =>
+    internal static void TransposeKeyBlock(float[] src, int srcOff, int rowStride, float[] block, int depth, int cols, int stride) =>
         Simd.SimdGemm.Transpose(src, srcOff, rowStride, block, 0, stride, cols, depth);
 
     /// <summary><see cref="TransposeKeyBlock"/> with every element multiplied by <paramref name="scale"/>.</summary>
@@ -722,7 +722,7 @@ public partial class CpuEngine
     /// eight lanes, then the lanes in order, then the tail -- one pass instead of the exp pass plus a scalar sum whose
     /// dependent adds were most of the forward's per-row cost at seqK 32.
     /// </summary>
-    private static unsafe float ExpShiftedSum(float[] x, int off, int n, float shift)
+    internal static unsafe float ExpShiftedSum(float[] x, int off, int n, float shift)
     {
 #if NET5_0_OR_GREATER
         if (Avx2.IsSupported && Fma.IsSupported && n >= 8)
@@ -760,7 +760,7 @@ public partial class CpuEngine
 
     /// <summary>max of x[off..+n] (NegativeInfinity when n is 0); max is order-independent, so for finite scores this
     /// equals the scalar scan exactly. A NaN score makes its row's output NaN whichever NaN rule the max follows.</summary>
-    private static float RowMax(float[] x, int off, int n)
+    internal static float RowMax(float[] x, int off, int n)
     {
         int w = System.Numerics.Vector<float>.Count, i = 0;
         float max = float.NegativeInfinity;

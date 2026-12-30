@@ -41,6 +41,7 @@ internal static class FusedOptimizerCheckpointSerializer
         // Which parameters hold int8 rather than fp32 moments (format version 7).
         writer.Write(checkpoint.Int8MinQuantizedLength);
         writer.Write(checkpoint.MaxGradNorm);
+        writer.Write(checkpoint.MaxGradValue);
         WriteExtras(writer, checkpoint.Extras);
         WriteLrSchedules(writer, checkpoint.Schedules);
         WriteIntArray(writer, checkpoint.ParamToGroup);
@@ -68,12 +69,14 @@ internal static class FusedOptimizerCheckpointSerializer
     /// <param name="doubleHyperparameters">Whether beta1, beta2, epsilon and weight decay were written as double.</param>
     /// <param name="hasVelocityIncludesLearningRate">Whether the extras end with the VelocityIncludesLearningRate flag.</param>
     /// <param name="hasEnrollmentMetadata">Whether fixed active domain, per-parameter accepted-update ages, and L-BFGS history are serialized.</param>
+    /// <param name="hasRmspropAndGradValueClip">Whether MaxGradValue and the RMSprop extras (InitialMeanSquare, EpsilonInsideRoot) are serialized.</param>
     /// <param name="expectedParameterLengths">Optional canonical parameter element lengths known by the caller before reading.</param>
     internal static FusedOptimizerCheckpoint? Read(
         BinaryReader reader,
         bool doubleHyperparameters = true,
         bool hasVelocityIncludesLearningRate = true,
         bool hasEnrollmentMetadata = true,
+        bool hasRmspropAndGradValueClip = true,
         int[]? expectedParameterLengths = null)
     {
         if (!reader.ReadBoolean()) return null;
@@ -102,8 +105,15 @@ internal static class FusedOptimizerCheckpointSerializer
             Int8MomentBlockSize = reader.ReadInt32(),
             Int8MinQuantizedLength = reader.ReadInt32(),
             MaxGradNorm = reader.ReadDouble(),
-            Extras = ReadExtras(reader, hasVelocityIncludesLearningRate),
+            MaxGradValue = hasRmspropAndGradValueClip ? reader.ReadDouble() : 0.0,
+            Extras = ReadExtras(reader, hasVelocityIncludesLearningRate, hasRmspropAndGradValueClip),
         };
+        if (!(checkpoint.MaxGradValue >= 0.0) || double.IsInfinity(checkpoint.MaxGradValue))
+            throw new InvalidDataException($"Fused optimizer MaxGradValue {checkpoint.MaxGradValue} must be finite and >= 0.");
+        if (!(checkpoint.Extras.InitialMeanSquare >= 0f) || float.IsInfinity(checkpoint.Extras.InitialMeanSquare))
+            throw new InvalidDataException($"Fused optimizer InitialMeanSquare {checkpoint.Extras.InitialMeanSquare} must be finite and >= 0.");
+        if (!(checkpoint.Extras.Momentum >= 0f) || float.IsInfinity(checkpoint.Extras.Momentum))
+            throw new InvalidDataException($"Fused optimizer Momentum {checkpoint.Extras.Momentum} must be finite and >= 0.");
         checkpoint.Schedules = ReadLrSchedules(reader, expectedParamCount);
         int maxParamGroupEntries = expectedParamCount ?? MaxUntrustedParameterCount;
         checkpoint.ParamToGroup = ReadIntArray(reader, maxParamGroupEntries);
@@ -440,6 +450,10 @@ internal static class FusedOptimizerCheckpointSerializer
         WriteNullableDouble(writer, extras.AmsgradExactBeta2);
         // Format version 14: SGD momentum whose velocity carries the learning rate - a different rule under a schedule.
         writer.Write(extras.VelocityIncludesLearningRate);
+        // Format version 17: TensorFlow 1 RMSProp starting mean-square, epsilon-inside-sqrt, and explicit-momentum flag.
+        writer.Write(extras.InitialMeanSquare);
+        writer.Write(extras.EpsilonInsideRoot);
+        writer.Write(extras.HasExplicitMomentum);
     }
 
     private static void WriteNullableDouble(BinaryWriter writer, double? value)
@@ -455,7 +469,10 @@ internal static class FusedOptimizerCheckpointSerializer
         return present ? value : null;
     }
 
-    private static FusedOptimizerExtras ReadExtras(BinaryReader reader, bool hasVelocityIncludesLearningRate)
+    private static FusedOptimizerExtras ReadExtras(
+        BinaryReader reader,
+        bool hasVelocityIncludesLearningRate,
+        bool hasRmspropAndGradValueClip)
         => new FusedOptimizerExtras
         {
             Momentum = reader.ReadSingle(),
@@ -487,6 +504,9 @@ internal static class FusedOptimizerCheckpointSerializer
             AmsgradExactBeta1 = ReadNullableDouble(reader),
             AmsgradExactBeta2 = ReadNullableDouble(reader),
             VelocityIncludesLearningRate = hasVelocityIncludesLearningRate && reader.ReadBoolean(),
+            InitialMeanSquare = hasRmspropAndGradValueClip ? reader.ReadSingle() : 0f,
+            EpsilonInsideRoot = hasRmspropAndGradValueClip && reader.ReadBoolean(),
+            HasExplicitMomentum = hasRmspropAndGradValueClip && reader.ReadBoolean(),
         };
 
     private static void WriteLrSchedules(BinaryWriter writer, FusedLrScheduleCheckpoint[] schedules)

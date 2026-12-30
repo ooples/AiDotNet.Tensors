@@ -181,6 +181,96 @@ public partial class CpuEngine
     }
 
     [MethodImpl(Hot)]
+    private static unsafe void RmsNormForwardFloatRowPtr(
+        [ReadOnlyOperand] float* x,
+        [ReadOnlyOperand] float* gamma,
+        float* y,
+        float* rmsOut,
+        int fs,
+        float invFs,
+        float eps)
+    {
+        float sumSq = 0f;
+        int f = 0;
+#if NET8_0_OR_GREATER
+        if (Avx2.IsSupported && Fma.IsSupported && fs >= 32)
+        {
+            var acc0 = Vector256<float>.Zero;
+            var acc1 = Vector256<float>.Zero;
+            var acc2 = Vector256<float>.Zero;
+            var acc3 = Vector256<float>.Zero;
+            int simd32 = fs & ~31;
+            for (; f < simd32; f += 32)
+            {
+                var v0 = Avx.LoadVector256(x + f);
+                var v1 = Avx.LoadVector256(x + f + 8);
+                var v2 = Avx.LoadVector256(x + f + 16);
+                var v3 = Avx.LoadVector256(x + f + 24);
+                acc0 = Fma.MultiplyAdd(v0, v0, acc0);
+                acc1 = Fma.MultiplyAdd(v1, v1, acc1);
+                acc2 = Fma.MultiplyAdd(v2, v2, acc2);
+                acc3 = Fma.MultiplyAdd(v3, v3, acc3);
+            }
+            var acc = Avx.Add(Avx.Add(acc0, acc1), Avx.Add(acc2, acc3));
+            for (; f + 8 <= fs; f += 8)
+            {
+                var v = Avx.LoadVector256(x + f);
+                acc = Fma.MultiplyAdd(v, v, acc);
+            }
+            sumSq = Vector256.Sum(acc);
+        }
+        else if (Vector256.IsHardwareAccelerated && fs >= Vector256<float>.Count)
+        {
+            var acc0 = Vector256<float>.Zero;
+            for (; f + 8 <= fs; f += 8)
+            {
+                var v = Vector256.Load(x + f);
+                acc0 += v * v;
+            }
+            sumSq = Vector256.Sum(acc0);
+        }
+#endif
+        for (; f < fs; f++)
+        {
+            float val = x[f];
+            sumSq += val * val;
+        }
+
+#if NET8_0_OR_GREATER
+        float rmsVal = MathF.Sqrt(sumSq * invFs + eps);
+#else
+        float rmsVal = (float)Math.Sqrt(sumSq * invFs + eps);
+#endif
+        if (rmsOut != null)
+            *rmsOut = rmsVal;
+
+        float invRms = 1f / rmsVal;
+        f = 0;
+#if NET8_0_OR_GREATER
+        if (Vector256.IsHardwareAccelerated && fs >= Vector256<float>.Count)
+        {
+            var vInv = Vector256.Create(invRms);
+            int simd32 = fs & ~31;
+            for (; f < simd32; f += 32)
+            {
+                (Vector256.Load(gamma + f) * (Vector256.Load(x + f) * vInv)).Store(y + f);
+                (Vector256.Load(gamma + f + 8) * (Vector256.Load(x + f + 8) * vInv)).Store(y + f + 8);
+                (Vector256.Load(gamma + f + 16) * (Vector256.Load(x + f + 16) * vInv)).Store(y + f + 16);
+                (Vector256.Load(gamma + f + 24) * (Vector256.Load(x + f + 24) * vInv)).Store(y + f + 24);
+            }
+            for (; f + 8 <= fs; f += 8)
+            {
+                (Vector256.Load(gamma + f) * (Vector256.Load(x + f) * vInv)).Store(y + f);
+            }
+        }
+#endif
+        for (; f < fs; f++)
+        {
+            y[f] = gamma[f] * (x[f] * invRms);
+        }
+    }
+
+    [MethodImpl(Hot)]
     private static void RmsNormForwardDoubleRow(
         [ReadOnlyOperand] double[] x,
         int xRowOff,
