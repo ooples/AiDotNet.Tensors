@@ -248,8 +248,10 @@ jobs:
         function Free-Gb { [math]::Round((Get-PSDrive ($drive.TrimEnd(':'))).Free / 1GB, 1) }
         function Size-Gb([string] $path) {
           if (-not (Test-Path -LiteralPath $path)) { return 0 }
-          $sum = (Get-ChildItem -LiteralPath $path -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
-          [math]::Round([double]$sum / 1GB, 2)
+          try {
+            $sum = (Get-ChildItem -LiteralPath $path -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+            return [math]::Round([double]$sum / 1GB, 2)
+          } catch { return 0 }
         }
         $caches = [ordered]@{
           'torch compile cache' = "$drive\ti"
