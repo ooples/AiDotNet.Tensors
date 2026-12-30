@@ -384,7 +384,7 @@ public partial class CpuEngine
     }
 
     private static FusedGradTarget GradTarget(
-        bool needed, Tensor<float> input, Dictionary<Tensor<float>, Tensor<float>> grads, IEngine engine, bool distinct)
+        bool needed, Tensor<float> input, Dictionary<Tensor<float>, Tensor<float>> grads, IEngine engine, bool distinct, bool uninitialized = false)
     {
         var target = new FusedGradTarget { Length = input.Length };
         if (!needed) return target;
@@ -400,7 +400,9 @@ public partial class CpuEngine
                 return target;
             }
         }
-        var contribution = new Tensor<float>(input._shape);
+        var contribution = uninitialized
+            ? TensorAllocator.RentUninitialized<float>(input._shape)
+            : new Tensor<float>(input._shape);
         target.Array = contribution.GetCpuBackingForContiguousWrite(out target.Offset);
         target.Overwrite = true;
         target.Contribution = contribution;
