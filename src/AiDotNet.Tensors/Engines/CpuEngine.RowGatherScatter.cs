@@ -163,6 +163,7 @@ public partial class CpuEngine
     }
 
     private const int MinParallelClearChunkElements = 65536;
+    private const int MaxScatterRowPartitions = 16;
 
     /// <summary>
     /// Backward of <see cref="TensorGatherRows{T}"/>: the table's gradient is zero except at the gathered rows, which
@@ -303,11 +304,11 @@ public partial class CpuEngine
         {
             int vecW = System.Numerics.Vector<float>.Count;
             long work = (long)ids.Length * rowSize;
-            int partitions = Math.Min(16, Math.Min(Environment.ProcessorCount, vocab));
+            int partitions = Math.Min(MaxScatterRowPartitions, Math.Min(Environment.ProcessorCount, vocab));
             if (partitions >= 2 && work >= MinParallelClearChunkElements)
             {
-                int rowsPerPart = (vocab + partitions - 1) / partitions;
-                int actualParts = (vocab + rowsPerPart - 1) / rowsPerPart;
+                int rowsPerPart = (int)(((long)vocab + partitions - 1) / partitions);
+                int actualParts = (int)(((long)vocab + rowsPerPart - 1) / rowsPerPart);
                 CpuParallelSettings.ParallelForOrSerial(0, actualParts, work, p =>
                 {
                     int rStart = p * rowsPerPart;
@@ -346,11 +347,11 @@ public partial class CpuEngine
         {
             int vecW = System.Numerics.Vector<double>.Count;
             long work = (long)ids.Length * rowSize;
-            int partitions = Math.Min(16, Math.Min(Environment.ProcessorCount, vocab));
+            int partitions = Math.Min(MaxScatterRowPartitions, Math.Min(Environment.ProcessorCount, vocab));
             if (partitions >= 2 && work >= MinParallelClearChunkElements)
             {
-                int rowsPerPart = (vocab + partitions - 1) / partitions;
-                int actualParts = (vocab + rowsPerPart - 1) / rowsPerPart;
+                int rowsPerPart = (int)(((long)vocab + partitions - 1) / partitions);
+                int actualParts = (int)(((long)vocab + rowsPerPart - 1) / rowsPerPart);
                 CpuParallelSettings.ParallelForOrSerial(0, actualParts, work, p =>
                 {
                     int rStart = p * rowsPerPart;

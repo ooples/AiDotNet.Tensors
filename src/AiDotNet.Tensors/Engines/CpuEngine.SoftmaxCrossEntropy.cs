@@ -124,12 +124,13 @@ public partial class CpuEngine
         public SoftmaxCrossEntropyState(int rows, int cols, bool useArena = false)
         {
             _signatureLength = rows * cols;
-            if (useArena && _signatureLength > 0)
+            if (useArena && _signatureLength > 0 && TensorArena.Current is { OwnedByTape: true } arena)
             {
+                // Only rent from a tape-owned arena (never Reset() until GradientTape.Dispose()) so an external
+                // TensorArena.Reset() between persistent tape replays can never reissue this buffer.
                 // Internal saved state never escapes to the caller: suspend escape-watch so Dispose() recycles
                 // the backing slab directly to the cross-arena pool while keeping it pinned for all tape replays.
-                var arena = TensorArena.Current;
-                arena?.SuspendEscapeWatch();
+                arena.SuspendEscapeWatch();
                 Tensor<float> probTensor;
                 try
                 {
@@ -137,7 +138,7 @@ public partial class CpuEngine
                 }
                 finally
                 {
-                    arena?.ResumeEscapeWatch();
+                    arena.ResumeEscapeWatch();
                 }
                 if (probTensor.GetCpuBackingForContiguousWrite(out int probOff) is { } probArr && probOff == 0)
                 {
