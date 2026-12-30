@@ -12,7 +12,9 @@ public sealed partial class CudaBackend : IFusedScalarLossBackend
     {
         if (_scalarLossPartials is not null && _scalarLossPartials.Size >= minSize)
             return _scalarLossPartials;
-        _scalarLossPartials?.Dispose();
+        var old = _scalarLossPartials;
+        _scalarLossPartials = null;
+        old?.Dispose();
         _scalarLossPartials = AllocateBuffer(Math.Max(minSize, ScalarLossMaxBlocks));
         return _scalarLossPartials;
     }

@@ -12163,7 +12163,10 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         }
 
         // Fast 4D permute with scalar stride args (no global memory stride loads or metadata cache allocs)
-        if (shape.Length == 4 && permutation.Length == 4 && _kernelCache.TryGetValue("permute_4d", out var kernel4d))
+        if (shape.Length == 4 && permutation.Length == 4
+            && (uint)permutation[0] < 4u && (uint)permutation[1] < 4u
+            && (uint)permutation[2] < 4u && (uint)permutation[3] < 4u
+            && _kernelCache.TryGetValue("permute_4d", out var kernel4d))
         {
             using var ctx4d = PushContext();
             int s3 = 1;

@@ -463,7 +463,7 @@ public static class Fft
 
         int batch = 1;
         for (int i = 0; i < rank - 1; i++) batch *= input._shape[i];
-        using var inDLease = input.LeaseReadMemory();
+        using var inDLease = input.LeaseReadRealized();
         var inD = ReadOnlyKernelArray.Of(inDLease.Memory);
         using var rDLease = result.LeaseArray();
         var rD = rDLease.Array;
@@ -474,7 +474,7 @@ public static class Fft
         {
             if (FftBatchFloat.IsPowerOfTwo(n) && n >= 2)
             {
-                var inArr = (float[])(object)ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked());
+                var inArr = (float[])(object)inD;
                 var rArr = (float[])(object)rD;
                 bool handled = !inverse
                     ? FftBatchFloat.TryRealForward(inArr, inStride, rArr, outStride, batch, last, n, norm)

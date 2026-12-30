@@ -233,13 +233,7 @@ public sealed partial class CudaBackend
             {
                 int pass = weightGradient ? 2 : 1;
                 string prefix = weightGradient ? "cudnn.conv2d_dw.algo" : "cudnn.conv2d_dx.algo";
-                string defaultName = weightGradient ? "cudnn.conv2d_dw.default" : "cudnn.conv2d_dx.default";
-                var candidates = new List<ITunedKernelCandidate<TunedConv2DBackwardArgs>>
-                {
-                    new CudaTunedKernelCandidate<TunedConv2DBackwardArgs>(defaultName, TunedKernelOrigin.Vendor, true,
-                        _ => true, (in TunedConv2DBackwardArgs a) => RunCudnnBackward(a, -1)),
-                };
-                candidates.AddRange(
+                var candidates = new List<ITunedKernelCandidate<TunedConv2DBackwardArgs>>(
                     (weightGradient ? slots.Conv2DBackwardFilterCandidateList : slots.Conv2DBackwardDataCandidateList)
                     ?? Array.Empty<ITunedKernelCandidate<TunedConv2DBackwardArgs>>());
                 int count = weightGradient ? (int)CuDnnNative.CudnnConvolutionBwdFilterAlgo.Count

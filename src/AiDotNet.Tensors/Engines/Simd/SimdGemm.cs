@@ -1966,6 +1966,15 @@ internal static partial class SimdGemm
         Span<float> c,
         int m, int k, int n)
     {
+#if NET5_0_OR_GREATER
+        // Direct-2D kernel overwrites every output element without reading c, so skip the redundant c.Clear().
+        if (m > 0 && n > 0 && k > 0 && UsesDirect2D(m, k, n))
+        {
+            ValidateGemmOperands(a.Length, k, false, b.Length, n, false, c.Length, m, k, n);
+            if (TrySgemmDirectParallel2D(a, k, b, n, c, m, k, n, allowParallel: false))
+                return;
+        }
+#endif
         c.Clear();
         SgemmAddInternal(a, k, false, b, n, false, c, m, k, n, allowParallel: false, clearedOutput: true);
     }
@@ -2161,7 +2170,11 @@ internal static partial class SimdGemm
                 PackA(aSpanSource.Span, packedA[block], k, false, ic, Math.Min(mc0, m - ic), pc, Math.Min(Kc, k - pc));
             }, deterministicSafe: true);
 
-            int packedBSize = Math.Min(Kc, k) * (((n + Nr - 1) / Nr) * Nr);   // one panel: at most Kc deep
+            // Tile N into L2-resident panels so packedB stays hot in L2 across all rowBlocks of A.
+            // Target ~64-128 KB per thread for packedB: e.g. kc=64 * 256 * 4 = 64 KB.
+            const int SharedANcTile = 256;
+            int ncTile = Math.Min(n, SharedANcTile);
+            int packedBSize = Math.Min(Kc, k) * (((ncTile + Nr - 1) / Nr) * Nr);
             Helpers.CpuParallelSettings.ParallelForOrSerial(0, count, 2L * count * m * k * n, pair =>
             {
                 var packedB = t_sharedAPackedB;
@@ -2172,11 +2185,15 @@ internal static partial class SimdGemm
                 for (int pBlock = 0; pBlock < depthBlocks; pBlock++)
                 {
                     int pc = pBlock * Kc, kc = Math.Min(Kc, k - pc);
-                    PackB(bPair, packedB, n, false, pc, kc, 0, n);
-                    for (int rBlock = 0; rBlock < rowBlocks; rBlock++)
+                    for (int jc = 0; jc < n; jc += ncTile)
                     {
-                        int ic = rBlock * mc0;
-                        MacroKernel(packedA[pBlock * rowBlocks + rBlock], packedB, cPair, Math.Min(mc0, m - ic), n, kc, n, ic, 0);
+                        int nc = Math.Min(ncTile, n - jc);
+                        PackB(bPair, packedB, n, false, pc, kc, jc, nc);
+                        for (int rBlock = 0; rBlock < rowBlocks; rBlock++)
+                        {
+                            int ic = rBlock * mc0;
+                            MacroKernel(packedA[pBlock * rowBlocks + rBlock], packedB, cPair, Math.Min(mc0, m - ic), nc, kc, n, ic, jc);
+                        }
                     }
                 }
             }, deterministicSafe: true);

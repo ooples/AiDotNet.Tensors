@@ -73,7 +73,7 @@ public sealed partial class VulkanBackend : IMeshgridBackend
     public void LogSoftmax(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)
     {
         if (outerSize <= 0 || innerSize <= 0) return;
-        if (innerSize >= 32)
+        if (innerSize >= 32 && outerSize <= 65535)
         {
             GlslUnaryOp(VulkanGlslKernels.LogSoftmaxBlock, input, output, checked(outerSize * 256), new uint[] { (uint)outerSize, (uint)innerSize }, 2 * sizeof(uint));
             return;

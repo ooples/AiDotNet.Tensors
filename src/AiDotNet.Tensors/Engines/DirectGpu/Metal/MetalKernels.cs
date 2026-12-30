@@ -6680,18 +6680,20 @@ kernel void log_softmax_block(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    float lse = sm_m[0] + log(sm_s[0]);
+    float max_val = sm_m[0];
+    float log_sum = log(sm_s[0]);
     if ((innerSize & 3u) == 0u) {
         uint n4 = innerSize >> 2;
         device const float4* in4 = (device const float4*)in_row;
         device float4* out4 = (device float4*)out_row;
-        float4 vlse = float4(lse);
+        float4 vmax = float4(max_val);
+        float4 vlog = float4(log_sum);
         for (uint i = tid; i < n4; i += bdim) {
-            out4[i] = in4[i] - vlse;
+            out4[i] = (in4[i] - vmax) - vlog;
         }
     } else {
         for (uint i = tid; i < innerSize; i += bdim) {
-            out_row[i] = in_row[i] - lse;
+            out_row[i] = (in_row[i] - max_val) - log_sum;
         }
     }
 }

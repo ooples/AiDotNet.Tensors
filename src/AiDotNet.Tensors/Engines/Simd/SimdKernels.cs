@@ -7511,30 +7511,31 @@ namespace AiDotNet.Tensors.Engines.Simd
 #endif
             }
 
-            // Step 3: single write pass output[i] = input[i] - (maxVal + log(sumExp))
+            // Step 3: single write pass output[i] = (input[i] - maxVal) - log(sumExp)
 #if NET5_0_OR_GREATER
-            float lse = maxVal + MathF.Log(sumExp);
+            float logSum = MathF.Log(sumExp);
 #else
-            float lse = maxVal + (float)Math.Log(sumExp);
+            float logSum = (float)Math.Log(sumExp);
 #endif
             i = 0;
 #if NET5_0_OR_GREATER
             if (Avx.IsSupported && length >= 32)
             {
-                var vLse = Vector256.Create(lse);
+                var vMax = Vector256.Create(maxVal);
+                var vLog = Vector256.Create(logSum);
                 int simdLen = length & ~31;
                 for (; i < simdLen; i += 32)
                 {
-                    Avx.Store(output + i, Avx.Subtract(Avx.LoadVector256(input + i), vLse));
-                    Avx.Store(output + i + 8, Avx.Subtract(Avx.LoadVector256(input + i + 8), vLse));
-                    Avx.Store(output + i + 16, Avx.Subtract(Avx.LoadVector256(input + i + 16), vLse));
-                    Avx.Store(output + i + 24, Avx.Subtract(Avx.LoadVector256(input + i + 24), vLse));
+                    Avx.Store(output + i, Avx.Subtract(Avx.Subtract(Avx.LoadVector256(input + i), vMax), vLog));
+                    Avx.Store(output + i + 8, Avx.Subtract(Avx.Subtract(Avx.LoadVector256(input + i + 8), vMax), vLog));
+                    Avx.Store(output + i + 16, Avx.Subtract(Avx.Subtract(Avx.LoadVector256(input + i + 16), vMax), vLog));
+                    Avx.Store(output + i + 24, Avx.Subtract(Avx.Subtract(Avx.LoadVector256(input + i + 24), vMax), vLog));
                 }
             }
 #endif
             for (; i < length; i++)
             {
-                output[i] = input[i] - lse;
+                output[i] = (input[i] - maxVal) - logSum;
             }
         }
 

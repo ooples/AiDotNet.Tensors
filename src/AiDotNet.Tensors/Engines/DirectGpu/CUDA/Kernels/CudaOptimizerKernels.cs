@@ -172,8 +172,8 @@ extern ""C"" __global__ __launch_bounds__(256) void sgd_momentum_update_vec4(
         ((float4*)param)[idx4] = p;
     }
     int tailStart = size4 << 2;
-    int tailIdx = tailStart + idx4;
-    if (tailIdx < size) {
+    if (idx4 < size - tailStart) {
+        int tailIdx = tailStart + idx4;
         float p = param[tailIdx];
         float g = gradient[tailIdx];
         if (weightDecay > 0.0f) g = fmaf(weightDecay, p, g);
@@ -205,8 +205,8 @@ extern ""C"" __global__ __launch_bounds__(256) void sgd_update_vec4(
         ((float4*)param)[idx4] = p;
     }
     int tailStart = size4 << 2;
-    int tailIdx = tailStart + idx4;
-    if (tailIdx < size) {
+    if (idx4 < size - tailStart) {
+        int tailIdx = tailStart + idx4;
         float p = param[tailIdx];
         float g = gradient[tailIdx];
         if (weightDecay > 0.0f) g = fmaf(weightDecay, p, g);
@@ -251,8 +251,8 @@ extern ""C"" __global__ __launch_bounds__(256) void adam_update_vec4(
         ((float4*)param)[idx4] = p;
     }
     int tailStart = size4 << 2;
-    int tailIdx = tailStart + idx4;
-    if (tailIdx < size) {
+    if (idx4 < size - tailStart) {
+        int tailIdx = tailStart + idx4;
         float p = param[tailIdx];
         float g = gradient[tailIdx];
         if (weightDecay > 0.0f) g = fmaf(weightDecay, p, g);
@@ -295,8 +295,8 @@ extern ""C"" __global__ __launch_bounds__(256) void adamw_update_vec4(
         ((float4*)param)[idx4] = p;
     }
     int tailStart = size4 << 2;
-    int tailIdx = tailStart + idx4;
-    if (tailIdx < size) {
+    if (idx4 < size - tailStart) {
+        int tailIdx = tailStart + idx4;
         float p = param[tailIdx];
         float g = gradient[tailIdx];
         float mv = fmaf(beta1, m[tailIdx], oneMinusBeta1 * g);

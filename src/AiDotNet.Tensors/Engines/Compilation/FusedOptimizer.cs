@@ -182,15 +182,36 @@ internal static partial class FusedOptimizer
     }
 
     /// <summary>AVX2 SGD: param -= lr * grad</summary>
-    [MethodImpl(HotInline)]
+    [MethodImpl(Hot)]
     internal static unsafe void SgdUpdateSimd(float* param, float* grad, int length, float lr)
     {
-        int i = 0;
+        int nChunks = ChunkPlan(length, FloatSimdWidth, out int chunk);
+        if (nChunks <= 1)
+        {
+            SgdUpdateRangeF(param, grad, 0, length, lr);
+            return;
+        }
+        nint pP = (nint)param, pG = (nint)grad;
+        AiDotNet.Tensors.Helpers.PersistentParallelExecutor.Instance.Execute(nChunks, c =>
+        {
+            int s = c * chunk;
+            int e = s + chunk; if (e > length) e = length;
+            unsafe
+            {
+                SgdUpdateRangeF((float*)pP, (float*)pG, s, e, lr);
+            }
+        });
+    }
+
+    [MethodImpl(Hot)]
+    private static unsafe void SgdUpdateRangeF(float* param, float* grad, int start, int end, float lr)
+    {
+        int i = start;
 #if NET5_0_OR_GREATER
-        if (Fma.IsSupported && length >= 32)
+        if (Fma.IsSupported && end - start >= 32)
         {
             var vLr = Vector256.Create(-lr);
-            int simdLen = length & ~31;
+            int simdLen = start + ((end - start) & ~31);
             for (; i < simdLen; i += 32)
             {
                 Avx.Store(param + i, Fma.MultiplyAdd(vLr, Avx.LoadVector256(grad + i), Avx.LoadVector256(param + i)));
@@ -199,31 +220,54 @@ internal static partial class FusedOptimizer
                 Avx.Store(param + i + 24, Fma.MultiplyAdd(vLr, Avx.LoadVector256(grad + i + 24), Avx.LoadVector256(param + i + 24)));
             }
         }
-        else if (Fma.IsSupported && length >= 8)
+        if (Fma.IsSupported && end - i >= 8)
         {
             var vLr = Vector256.Create(-lr);
-            int simdLen = length & ~7;
+            int simdLen = i + ((end - i) & ~7);
             for (; i < simdLen; i += 8)
                 Avx.Store(param + i, Fma.MultiplyAdd(vLr, Avx.LoadVector256(grad + i), Avx.LoadVector256(param + i)));
         }
 #endif
-        for (; i < length; i++)
+        for (; i < end; i++)
             param[i] -= lr * grad[i];
     }
 
     /// <summary>AVX2 SGD+Momentum: v = mu*v + grad; param -= lr*v</summary>
-    [MethodImpl(HotInline)]
+    [MethodImpl(Hot)]
     internal static unsafe void SgdMomentumUpdateSimd(
         float* param, float* grad, float* velocity, int length,
         float lr, float momentum, bool nesterov, float weightDecay = 0f)
     {
-        int i = 0;
+        int nChunks = ChunkPlan(length, FloatSimdWidth, out int chunk);
+        if (nChunks <= 1)
+        {
+            SgdMomentumUpdateRangeF(param, grad, velocity, 0, length, lr, momentum, nesterov, weightDecay);
+            return;
+        }
+        nint pP = (nint)param, pG = (nint)grad, pV = (nint)velocity;
+        AiDotNet.Tensors.Helpers.PersistentParallelExecutor.Instance.Execute(nChunks, c =>
+        {
+            int s = c * chunk;
+            int e = s + chunk; if (e > length) e = length;
+            unsafe
+            {
+                SgdMomentumUpdateRangeF((float*)pP, (float*)pG, (float*)pV, s, e, lr, momentum, nesterov, weightDecay);
+            }
+        });
+    }
+
+    [MethodImpl(Hot)]
+    private static unsafe void SgdMomentumUpdateRangeF(
+        float* param, float* grad, float* velocity, int start, int end,
+        float lr, float momentum, bool nesterov, float weightDecay)
+    {
+        int i = start;
 #if NET5_0_OR_GREATER
-        if (Fma.IsSupported && length >= 8)
+        if (Fma.IsSupported && end - start >= 8)
         {
             var vMu = Vector256.Create(momentum);
             var vLr = Vector256.Create(-lr);
-            int simdLen = length & ~7;
+            int simdLen = start + ((end - start) & ~7);
             if (weightDecay == 0f)
             {
                 for (; i < simdLen; i += 8)
@@ -254,7 +298,7 @@ internal static partial class FusedOptimizer
 #endif
         if (weightDecay == 0f)
         {
-            for (; i < length; i++)
+            for (; i < end; i++)
             {
                 velocity[i] = momentum * velocity[i] + grad[i];
                 float update = nesterov ? grad[i] + momentum * velocity[i] : velocity[i];
@@ -263,7 +307,7 @@ internal static partial class FusedOptimizer
         }
         else
         {
-            for (; i < length; i++)
+            for (; i < end; i++)
             {
                 float g = grad[i] + weightDecay * param[i];
                 velocity[i] = momentum * velocity[i] + g;

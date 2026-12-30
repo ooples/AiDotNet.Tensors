@@ -3932,8 +3932,8 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
                 for (int row = r0; row < r1; row++)
                 {
                     System.Runtime.CompilerServices.Unsafe.CopyBlockUnaligned(
-                        ref System.Runtime.CompilerServices.Unsafe.Add(ref dstBase, dst * elemSize),
-                        ref System.Runtime.CompilerServices.Unsafe.Add(ref srcBase, src * elemSize),
+                        ref System.Runtime.CompilerServices.Unsafe.Add(ref dstBase, (IntPtr)((long)dst * elemSize)),
+                        ref System.Runtime.CompilerServices.Unsafe.Add(ref srcBase, (IntPtr)((long)src * elemSize)),
                         innerBytes);
                     dst += inner;
                     for (int d = 1; d < n; d++)

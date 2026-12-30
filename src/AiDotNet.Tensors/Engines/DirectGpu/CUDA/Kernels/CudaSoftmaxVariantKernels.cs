@@ -130,27 +130,29 @@ extern ""C"" __global__ __launch_bounds__(256) void log_softmax_block(
             online_softmax_combine(m, s, m2, s2);
         }
         if (lane == 0) {
-            sm_m[0] = m + logf(s);
+            sm_m[0] = m;
+            sm_s[0] = logf(s);
         }
     }
     __syncthreads();
 
-    float lse = sm_m[0];
+    float max_val = sm_m[0];
+    float log_sum = sm_s[0];
     if (vec4) {
         int n4 = innerSize >> 2;
         const float4* in4 = reinterpret_cast<const float4*>(in_row);
         float4* out4 = reinterpret_cast<float4*>(out_row);
         for (int i = tid; i < n4; i += blockDim.x) {
             float4 v = in4[i];
-            v.x -= lse;
-            v.y -= lse;
-            v.z -= lse;
-            v.w -= lse;
+            v.x = (v.x - max_val) - log_sum;
+            v.y = (v.y - max_val) - log_sum;
+            v.z = (v.z - max_val) - log_sum;
+            v.w = (v.w - max_val) - log_sum;
             out4[i] = v;
         }
     } else {
         for (int i = tid; i < innerSize; i += blockDim.x) {
-            out_row[i] = in_row[i] - lse;
+            out_row[i] = (in_row[i] - max_val) - log_sum;
         }
     }
 }

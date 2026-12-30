@@ -154,29 +154,52 @@ internal static class NchwcBatchNorm
                 $"gamma/beta/mean/variance must each hold at least C = {C} floats.");
 
         int spatial = H * W;
-        var packedScale = System.Buffers.ArrayPool<float>.Shared.Rent(C);
-        var packedBias = System.Buffers.ArrayPool<float>.Shared.Rent(C);
+        bool unclamped = float.IsNegativeInfinity(clampLow) && float.IsPositiveInfinity(clampHigh);
+        float[]? rentedScale = null;
+        float[]? rentedBias = null;
+        Span<float> packedScaleSpan = C <= 256 ? stackalloc float[C] : (rentedScale = System.Buffers.ArrayPool<float>.Shared.Rent(C)).AsSpan(0, C);
+        Span<float> packedBiasSpan = C <= 256 ? stackalloc float[C] : (rentedBias = System.Buffers.ArrayPool<float>.Shared.Rent(C)).AsSpan(0, C);
         try
         {
-            PackScaleBias(gamma, beta, mean, variance, epsilon, C, packedScale, packedBias);
+            for (int c = 0; c < C; c++)
+            {
+                double s = gamma[c] / Math.Sqrt((double)variance[c] + epsilon);
+                packedScaleSpan[c] = (float)s;
+                packedBiasSpan[c] = beta[c] - (float)(s * mean[c]);
+            }
             fixed (float* inPtr = input)
             fixed (float* outPtr = output)
+            fixed (float* scalePtr = packedScaleSpan)
+            fixed (float* biasPtr = packedBiasSpan)
             {
                 // ParallelForOrSerial returns after every task has run, so the pinned addresses outlive the work.
-                nint inAddr = (nint)inPtr, outAddr = (nint)outPtr;
-                AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, N * C, expected, task =>
+                nint inAddr = (nint)inPtr, outAddr = (nint)outPtr, scaleAddr = (nint)scalePtr, biasAddr = (nint)biasPtr;
+                if (unclamped)
                 {
-                    int c = task % C;
-                    long chanBase = (long)task * spatial;
-                    ScaleBiasClamp((float*)inAddr + chanBase, (float*)outAddr + chanBase, spatial,
-                        packedScale[c], packedBias[c], clampLow, clampHigh);
-                }, deterministicSafe: true);   // each element is one FMA and clamp, whatever the thread count
+                    AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, N * C, expected, task =>
+                    {
+                        int c = task % C;
+                        long chanBase = (long)task * spatial;
+                        ScaleBiasUnclamped((float*)inAddr + chanBase, (float*)outAddr + chanBase, spatial,
+                            ((float*)scaleAddr)[c], ((float*)biasAddr)[c]);
+                    }, deterministicSafe: true);
+                }
+                else
+                {
+                    AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, N * C, expected, task =>
+                    {
+                        int c = task % C;
+                        long chanBase = (long)task * spatial;
+                        ScaleBiasClamp((float*)inAddr + chanBase, (float*)outAddr + chanBase, spatial,
+                            ((float*)scaleAddr)[c], ((float*)biasAddr)[c], clampLow, clampHigh);
+                    }, deterministicSafe: true);   // each element is one FMA and clamp, whatever the thread count
+                }
             }
         }
         finally
         {
-            System.Buffers.ArrayPool<float>.Shared.Return(packedBias);
-            System.Buffers.ArrayPool<float>.Shared.Return(packedScale);
+            if (rentedBias is not null) System.Buffers.ArrayPool<float>.Shared.Return(rentedBias);
+            if (rentedScale is not null) System.Buffers.ArrayPool<float>.Shared.Return(rentedScale);
         }
     }
 
@@ -212,6 +235,45 @@ internal static class NchwcBatchNorm
         if (Fma.IsSupported) return MathF.FusedMultiplyAdd(x, s, b);
 #endif
         return x * s + b;
+    }
+
+    // One NCHW channel plane (unclamped): out[i] = in[i] * s + b, 4x8 AVX2/FMA unrolled.
+    [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
+    private static unsafe void ScaleBiasUnclamped([ReadOnlyOperand] float* input, float* output, int count, float s, float b)
+    {
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (Avx.IsSupported && Fma.IsSupported)
+        {
+            var vS = Vector256.Create(s);
+            var vB = Vector256.Create(b);
+            for (; i + 32 <= count; i += 32)
+            {
+                Avx.Store(output + i, Fma.MultiplyAdd(Avx.LoadVector256(input + i), vS, vB));
+                Avx.Store(output + i + 8, Fma.MultiplyAdd(Avx.LoadVector256(input + i + 8), vS, vB));
+                Avx.Store(output + i + 16, Fma.MultiplyAdd(Avx.LoadVector256(input + i + 16), vS, vB));
+                Avx.Store(output + i + 24, Fma.MultiplyAdd(Avx.LoadVector256(input + i + 24), vS, vB));
+            }
+            for (; i + 8 <= count; i += 8)
+            {
+                Avx.Store(output + i, Fma.MultiplyAdd(Avx.LoadVector256(input + i), vS, vB));
+            }
+        }
+#else
+        int lanes = System.Numerics.Vector<float>.Count;
+        if (System.Numerics.Vector.IsHardwareAccelerated && count >= lanes)
+        {
+            var vS = new System.Numerics.Vector<float>(s);
+            var vB = new System.Numerics.Vector<float>(b);
+            for (; i + lanes <= count; i += lanes)
+            {
+                Unsafe.WriteUnaligned(output + i,
+                    Unsafe.ReadUnaligned<System.Numerics.Vector<float>>(input + i) * vS + vB);
+            }
+        }
+#endif
+        for (; i < count; i++)
+            output[i] = MulAdd(input[i], s, b);
     }
 
     // One NCHW channel plane: out[i] = clamp(in[i] * s + b).

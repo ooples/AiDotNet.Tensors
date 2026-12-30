@@ -17751,7 +17751,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
         var outBuf = AllocateFullyWrittenOutputBuffer(backend, totalElements);
         backend.Permute(input.Buffer, outBuf.Buffer, input.Shape._dims, permutation);
 
-        return Tensor<T>.FromGpuBuffer(backend, outBuf.Buffer, outputShape, GpuTensorRole.Activation, true);
+        return Tensor<T>.FromGpuBuffer(backend, outBuf.Buffer, outputShape, GpuTensorRole.Activation, outBuf.OwnsBuffer);
     }
 
     /// <summary>
@@ -21362,7 +21362,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             backend.Gather(input.Buffer, indicesBuffer, outBuf.Buffer, totalOutputSize, 1);
         }
 
-        return Tensor<T>.FromGpuBuffer(backend, outBuf.Buffer, outputShape, GpuTensorRole.Activation, true);
+        return Tensor<T>.FromGpuBuffer(backend, outBuf.Buffer, outputShape, GpuTensorRole.Activation, outBuf.OwnsBuffer);
     }
 
     /// <summary>
@@ -25487,18 +25487,33 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             }
             else if (spatialSize == 1)
             {
-                using var transposed = AllocateDeviceBufferUninitialized(backend, batch * outChannels);
-                backend.Transpose(gradOutput.Buffer, transposed, batch, outChannels);
-                backend.SumAxis(transposed, gradBiasBuffer, outChannels, batch);
+                var transposed = AllocateDeviceBufferUninitialized(backend, batch * outChannels);
+                try
+                {
+                    backend.Transpose(gradOutput.Buffer, transposed, batch, outChannels);
+                    backend.SumAxis(transposed, gradBiasBuffer, outChannels, batch);
+                }
+                finally
+                {
+                    DisposeBufferAfterQueuedUse(backend, transposed);
+                }
             }
             else
             {
                 int batchChannels = batch * outChannels;
-                using var perBatchChannel = AllocateDeviceBufferUninitialized(backend, batchChannels);
-                using var transposed = AllocateDeviceBufferUninitialized(backend, batchChannels);
-                backend.SumAxis(gradOutput.Buffer, perBatchChannel, batchChannels, spatialSize);
-                backend.Transpose(perBatchChannel, transposed, batch, outChannels);
-                backend.SumAxis(transposed, gradBiasBuffer, outChannels, batch);
+                var perBatchChannel = AllocateDeviceBufferUninitialized(backend, batchChannels);
+                var transposed = AllocateDeviceBufferUninitialized(backend, batchChannels);
+                try
+                {
+                    backend.SumAxis(gradOutput.Buffer, perBatchChannel, batchChannels, spatialSize);
+                    backend.Transpose(perBatchChannel, transposed, batch, outChannels);
+                    backend.SumAxis(transposed, gradBiasBuffer, outChannels, batch);
+                }
+                finally
+                {
+                    DisposeBufferAfterQueuedUse(backend, transposed);
+                    DisposeBufferAfterQueuedUse(backend, perBatchChannel);
+                }
             }
 
             return Tensor<T>.FromGpuBuffer(backend, gradBiasBuffer, [outChannels], GpuTensorRole.Gradient, true);
@@ -29209,11 +29224,8 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             mean = DeferTensorResult<T>(backend, bufMean.Buffer, outerSize, batchShape);
             variance = DeferTensorResult<T>(backend, bufVar.Buffer, outerSize, batchShape);
             ownershipTransferred = true;
-            if (IsTapeActive<T>())
-            {
-                Autodiff.DifferentiableOps.RecordIfActive("LayerNorm", result, new[] { input, gamma, beta },
-                    Autodiff.BackwardFunctions<T>.LayerNormBackward, new object[] { mean, variance, epsilon });
-            }
+            Autodiff.DifferentiableOps.RecordIfActive("LayerNorm", result, new[] { input, gamma, beta },
+                Autodiff.BackwardFunctions<T>.LayerNormBackward, new object[] { mean, variance, epsilon });
             return result;
         }
         catch (NotSupportedException capabilityGap) { GpuLaunchProbe.OnFallback("LayerNorm", capabilityGap);

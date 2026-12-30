@@ -2162,7 +2162,7 @@ public sealed partial class CuDnnConvolution : IDisposable
     {
         if (!HeuristicForwardEnabled) return CuDnnNative.CudnnConvolutionFwdAlgo.ImplicitPrecompGemm;
         if (_heuristicForward.TryGetValue(key, out var cached)) return cached;
-        if (IsContextStreamCapturing())
+        if (IsContextStreamCapturing() || DirectGpu.GpuDeterminism.IsActive)
             return HeuristicForwardAlgorithm(xDesc, wDesc, convDesc, yDesc, mathType, key);
 
         var chosen = CuDnnNative.CudnnConvolutionFwdAlgo.ImplicitPrecompGemm;

@@ -66,20 +66,26 @@ __kernel void log_softmax_block(__global const float* input, __global float* out
     barrier(CLK_LOCAL_MEM_FENCE);
     for (int stride = bdim >> 1; stride > 0; stride >>= 1) {
         if (tid < stride) {
-            online_softmax_combine(&sm_m[tid], &sm_s[tid], sm_m[tid + stride], sm_s[tid + stride]);
+            float am = sm_m[tid];
+            float as_ = sm_s[tid];
+            online_softmax_combine(&am, &as_, sm_m[tid + stride], sm_s[tid + stride]);
+            sm_m[tid] = am;
+            sm_s[tid] = as_;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
-    float lse = sm_m[0] + log(sm_s[0]);
+    float max_val = sm_m[0];
+    float log_sum = log(sm_s[0]);
     if ((innerSize & 3) == 0) {
         int n4 = innerSize >> 2;
-        float4 vlse = (float4)(lse, lse, lse, lse);
+        float4 vmax = (float4)(max_val, max_val, max_val, max_val);
+        float4 vlog = (float4)(log_sum, log_sum, log_sum, log_sum);
         for (int i = tid; i < n4; i += bdim) {
-            vstore4(vload4(i, in_row) - vlse, i, out_row);
+            vstore4((vload4(i, in_row) - vmax) - vlog, i, out_row);
         }
     } else {
         for (int i = tid; i < innerSize; i += bdim) {
-            out_row[i] = in_row[i] - lse;
+            out_row[i] = (in_row[i] - max_val) - log_sum;
         }
     }
 }
