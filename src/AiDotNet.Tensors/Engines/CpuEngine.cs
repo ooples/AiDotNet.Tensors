@@ -32192,10 +32192,21 @@ public partial class CpuEngine : ITensorLevelEngine
         var numOps = MathHelper.GetNumericOperations<T>();
         int normalizedDims = gamma._shape.Length;
         int inputRank = input._shape.Length;
+        if (normalizedDims > inputRank)
+            throw new ArgumentException("Gamma shape has more dimensions than input shape.", nameof(gamma));
+        for (int i = 0; i < normalizedDims; i++)
+        {
+            if (gamma._shape[i] != input._shape[inputRank - normalizedDims + i])
+                throw new ArgumentException("Gamma shape does not match input trailing dimensions.", nameof(gamma));
+        }
+        if (gradOutput.Length != input.Length)
+            throw new ArgumentException($"gradOutput length {gradOutput.Length} must match input length {input.Length}.", nameof(gradOutput));
         int batchDims = inputRank - normalizedDims;
         int batchSize = 1;
         for (int i = 0; i < batchDims; i++) batchSize *= input._shape[i];
         if (batchDims == 0) batchSize = 1;
+        if (rms.Length < batchSize)
+            throw new ArgumentException($"rms length {rms.Length} must be at least batch size {batchSize}.", nameof(rms));
 
         int featureSize = gamma.Length;
         using var gradOutputDataLease = gradOutput.LeaseArray();
@@ -49675,41 +49686,9 @@ public partial class CpuEngine : ITensorLevelEngine
         using var iDataLease = input.LeaseReadMemory();
         var iData = ReadOnlyKernelArray.Of(iDataLease.Memory);
 
-        // #294 NumericFastPath: bypass per-element ToDouble/FromDouble
-        // for the float / double primitives. Same audit-driven pattern
-        // as BCE backward (4× win measured there).
-        if (gData is float[] gF && iData is float[] iF && result is float[] rF)
-        {
-            int i = 0;
-#if NET5_0_OR_GREATER
-            // FastExp256 runs Avx2 and Fma intrinsics unguarded; Vector256.IsHardwareAccelerated is true on AVX alone,
-            // so a CPU with AVX but not AVX2/FMA threw out of every float Swish/SiLU backward.
-            if (System.Runtime.Intrinsics.X86.Avx2.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported)
-            {
-                // sig = 1/(1+exp(-x)); deriv = sig + x*sig*(1-sig); out = g*deriv.
-                // FastExp256 (~1e-6 rel err, within float32 precision) — SiLU/Swish is in
-                // every diffusion ResBlock + many transformers, so the per-element scalar
-                // MathF.Exp here was a real per-train-step cost.
-                var one = Vector256.Create(1f);
-                int n = rF.Length;
-                for (; i + 8 <= n; i += 8)
-                {
-                    var x = Vector256.LoadUnsafe(ref iF[i]);
-                    var sig = one / (one + SimdKernels.FastExp256(-x));
-                    var deriv = sig + x * sig * (one - sig);
-                    (Vector256.LoadUnsafe(ref gF[i]) * deriv).StoreUnsafe(ref rF[i]);
-                }
-            }
-#endif
-            for (; i < rF.Length; i++)
-            {
-                float x = iF[i];
-                float sig = 1f / (1f + MathF.Exp(-x));
-                float deriv = sig + x * sig * (1f - sig);
-                rF[i] = gF[i] * deriv;
-            }
-        }
-        else if (gData is double[] gD && iData is double[] iD && result is double[] rD)
+        // #294 NumericFastPath: float already dispatched through RunPooledBinary above;
+        // bypass per-element ToDouble/FromDouble for double primitive here.
+        if (gData is double[] gD && iData is double[] iD && result is double[] rD)
         {
             for (int i = 0; i < rD.Length; i++)
             {
@@ -49738,8 +49717,9 @@ public partial class CpuEngine : ITensorLevelEngine
 #if NET5_0_OR_GREATER
         if (System.Runtime.Intrinsics.X86.Avx2.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported)
         {
+            int simdWidth = Vector256<float>.Count;
             var one = Vector256.Create(1f);
-            for (; i + 8 <= count; i += 8)
+            for (; i + simdWidth <= count; i += simdWidth)
             {
                 var x = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i);
                 var sig = one / (one + SimdKernels.FastExp256(-x));

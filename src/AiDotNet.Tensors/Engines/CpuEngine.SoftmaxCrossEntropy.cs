@@ -63,7 +63,8 @@ public partial class CpuEngine
                 Array.Empty<int>());
         }
 
-        var eagerState = new SoftmaxCrossEntropyState(rows, cols, pooled: true);
+        // Keep saved state unpooled so persistent GradientTape replays always see the original forward state.
+        var eagerState = new SoftmaxCrossEntropyState(rows, cols);
         var result = new Tensor<float>(new[] { SoftmaxCrossEntropyForwardFloat(zc, tc, rows, cols, eagerState) },
             Array.Empty<int>());
         var resultT = (Tensor<T>)(object)result;
@@ -295,28 +296,53 @@ public partial class CpuEngine
         for (; c < cols; c++) max = Math.Max(max, z[zo + c]);
 
         // exp(z - max) goes straight into this row's softmax slot; normalized below, the backward reads it back, so
-        // each logit is exponentiated once per step.
+        // each logit is exponentiated once per step. Fused AVX2+FMA pass combines (z - max), FastExp256, and sum
+        // in one memory sweep over the row.
         var p = state.Probabilities;
         int po = r * cols;
-        c = 0;
-        if (cols >= w)
-        {
-            var vMax = new System.Numerics.Vector<float>(max);
-            for (; c + w <= cols; c += w)
-                (new System.Numerics.Vector<float>(z, zo + c) - vMax).CopyTo(p, po + c);
-        }
-        for (; c < cols; c++) p[po + c] = z[zo + c] - max;
-        var pSpan = new Span<float>(p, po, cols);
-        Simd.SimdKernels.Exp(pSpan, pSpan);
         float sum = 0f;
         c = 0;
-        if (cols >= w)
+#if NET8_0_OR_GREATER
+        if (System.Runtime.Intrinsics.X86.Avx2.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported && cols >= System.Runtime.Intrinsics.Vector256<float>.Count)
         {
-            var acc = System.Numerics.Vector<float>.Zero;
-            for (; c + w <= cols; c += w) acc += new System.Numerics.Vector<float>(p, po + c);
-            sum = System.Numerics.Vector.Dot(acc, System.Numerics.Vector<float>.One);
+            int simdWidth = System.Runtime.Intrinsics.Vector256<float>.Count;
+            var vMax256 = System.Runtime.Intrinsics.Vector256.Create(max);
+            var vSum256 = System.Runtime.Intrinsics.Vector256<float>.Zero;
+            for (; c + simdWidth <= cols; c += simdWidth)
+            {
+                var ev = Simd.SimdKernels.FastExp256(System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref z[zo + c]) - vMax256);
+                System.Runtime.Intrinsics.Vector256.StoreUnsafe(ev, ref p[po + c]);
+                vSum256 += ev;
+            }
+            sum = System.Runtime.Intrinsics.Vector256.Sum(vSum256);
+            for (; c < cols; c++)
+            {
+                float ev = MathF.Exp(z[zo + c] - max);
+                p[po + c] = ev;
+                sum += ev;
+            }
         }
-        for (; c < cols; c++) sum += p[po + c];
+        else
+#endif
+        {
+            if (cols >= w)
+            {
+                var vMax = new System.Numerics.Vector<float>(max);
+                for (; c + w <= cols; c += w)
+                    (new System.Numerics.Vector<float>(z, zo + c) - vMax).CopyTo(p, po + c);
+            }
+            for (; c < cols; c++) p[po + c] = z[zo + c] - max;
+            var pSpan = new Span<float>(p, po, cols);
+            Simd.SimdKernels.Exp(pSpan, pSpan);
+            c = 0;
+            if (cols >= w)
+            {
+                var acc = System.Numerics.Vector<float>.Zero;
+                for (; c + w <= cols; c += w) acc += new System.Numerics.Vector<float>(p, po + c);
+                sum = System.Numerics.Vector.Dot(acc, System.Numerics.Vector<float>.One);
+            }
+            for (; c < cols; c++) sum += p[po + c];
+        }
         float lse = max + (float)Math.Log(sum);
         float inv = 1f / sum;
         c = 0;

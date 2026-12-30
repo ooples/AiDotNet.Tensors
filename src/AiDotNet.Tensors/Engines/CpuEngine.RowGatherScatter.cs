@@ -162,6 +162,8 @@ public partial class CpuEngine
         return (vocab, rowSize, shape);
     }
 
+    private const int MinParallelClearChunkElements = 65536;
+
     /// <summary>
     /// Backward of <see cref="TensorGatherRows{T}"/>: the table's gradient is zero except at the gathered rows, which
     /// accumulate their output rows' gradients (a row gathered twice gets both): an index-add of the in-range rows.
@@ -178,49 +180,34 @@ public partial class CpuEngine
 
         // Direct host zero-copy scatter-add into grads[table]: avoids allocating a second [vocab, rowSize]
         // table and avoids TensorIndexSelect + TensorIndexAdd temporary copies (~100 MB/call saved on 32k x 768).
-        if (engine.Is<CpuEngine>() && !IsDeviceResident(table) && !IsDeviceResident(gradOutput)
+        // Skip when createGraph is active so higher-order differentiation records index-select/index-add on the tape.
+        if (!DifferentiableOps._isBackwardCreateGraph
+            && engine.Is<CpuEngine>() && !IsDeviceResident(table) && !IsDeviceResident(gradOutput)
             && (typeof(T) == typeof(float) || typeof(T) == typeof(double)))
         {
-            Tensor<T> target;
-            if (grads.TryGetValue(table, out var existing) && existing.IsContiguous && !IsDeviceResident(existing)
-                && existing.GetCpuBackingForContiguousWrite(out int dstOff) is { } existingArr)
+            var direct = DifferentiableOps.TryGetDirectGradTarget(grads, table, engine, out bool overwrite);
+            if (direct is not null && direct.IsContiguous && !IsDeviceResident(direct)
+                && direct.GetCpuBackingForContiguousWrite(out int dstOff) is { } directArr)
             {
-                target = existing;
-                AccumulateGatherRowsDirect(gradOutput, ids, existingArr, dstOff, vocab, rowSize);
-                target.IncrementVersion();
+                if (overwrite)
+                    ParallelClearArray(directArr, dstOff, direct.Length);
+                if (ids.Length > 0 && rowSize > 0)
+                    AccumulateGatherRowsDirect(gradOutput, ids, directArr, dstOff, vocab, rowSize);
+                direct.IncrementVersion();
+                if (overwrite)
+                    DifferentiableOps.CommitDirectGradWrite(grads, table, direct);
                 return;
             }
 
-            target = TensorAllocator.RentUninitialized<T>((int[])table._shape.Clone());
+            var target = TensorAllocator.RentUninitialized<T>((int[])table._shape.Clone());
             if (target.GetCpuBackingForContiguousWrite(out int newOff) is { } newArr)
             {
-                int totalLen = target.Length;
-                if (totalLen > 0)
-                {
-                    int chunkLen = Math.Max(65536, (totalLen + Environment.ProcessorCount - 1) / Environment.ProcessorCount);
-                    int nChunks = (totalLen + chunkLen - 1) / chunkLen;
-                    if (nChunks >= 2)
-                    {
-                        CpuParallelSettings.ParallelForOrSerial(0, nChunks, totalLen, ch =>
-                        {
-                            int s = ch * chunkLen;
-                            int c = Math.Min(chunkLen, totalLen - s);
-                            if (c > 0) Array.Clear(newArr, newOff + s, c);
-                        }, deterministicSafe: true);
-                    }
-                    else
-                    {
-                        Array.Clear(newArr, newOff, totalLen);
-                    }
-                }
+                ParallelClearArray(newArr, newOff, target.Length);
                 if (ids.Length > 0 && rowSize > 0)
                     AccumulateGatherRowsDirect(gradOutput, ids, newArr, newOff, vocab, rowSize);
                 target.IncrementVersion();
             }
-            if (grads.ContainsKey(table))
-                DifferentiableOps.AccumulateGrad(grads, table, target, engine);
-            else
-                grads[table] = target;
+            DifferentiableOps.AccumulateGrad(grads, table, target, engine);
             return;
         }
 
@@ -241,6 +228,26 @@ public partial class CpuEngine
             grad = engine.TensorIndexAdd(zeros, 0, new Tensor<int>(keptRows.ToArray(), new[] { keptRows.Count }), picked);
         }
         DifferentiableOps.AccumulateGrad(grads, table, engine.Reshape(grad, (int[])table._shape.Clone()), engine);
+    }
+
+    private static void ParallelClearArray<T>(T[] array, int offset, int length)
+    {
+        if (length <= 0) return;
+        int chunkLen = Math.Max(MinParallelClearChunkElements, (length + Environment.ProcessorCount - 1) / Environment.ProcessorCount);
+        int nChunks = (length + chunkLen - 1) / chunkLen;
+        if (nChunks >= 2)
+        {
+            CpuParallelSettings.ParallelForOrSerial(0, nChunks, length, ch =>
+            {
+                int s = ch * chunkLen;
+                int c = Math.Min(chunkLen, length - s);
+                if (c > 0) Array.Clear(array, offset + s, c);
+            }, deterministicSafe: true);
+        }
+        else
+        {
+            Array.Clear(array, offset, length);
+        }
     }
 
     private static void AccumulateGatherRowsDirect<T>(
