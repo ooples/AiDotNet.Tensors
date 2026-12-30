@@ -2932,7 +2932,6 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         }
         buffer ??= TryRentIdleLoan(size);
         if (buffer is null)
-        if (buffer is null)
         {
             int allocCapacity = ResolvePooledAllocationCapacity(size, sizeof(float));
             buffer = new CudaGpuBuffer(_cudaContext, AllocDeviceMemoryAsync((ulong)allocCapacity * sizeof(float)), size,
@@ -11379,7 +11378,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (attentionWeights is null && mask is null && softcap == 0f && kvHeads == numHeads &&
             headDim <= FlashAttentionMaxHeadDim && (!isCausal || seqQ == seqK) && !IsStreamCapturing())
         {
-            using var softmaxStats = AllocateBuffer(checked(batch * numHeads * seqQ));
+            using var softmaxStats = AllocateStreamOrderedScratchBufferUninitialized(checked(batch * numHeads * seqQ));
             LaunchFlashAttentionV2Kernel(query, key, value, output, softmaxStats, batch, numHeads, seqQ, seqK, headDim,
                 scale, isCausal, null, 0, default);
             return;
@@ -11531,12 +11530,12 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         int batchHeads = checked(batch * numHeads);
         int qkSize = checked(seqQ * seqK);
 
-        // Allocate temporary buffers
-        using var gradScores = AllocateBuffer(batchHeads * qkSize);
-        using var tempScores = AllocateBuffer(batchHeads * qkSize);
-        using var attnTransposed = AllocateBuffer(batchHeads * qkSize);
-        using var valueTransposed = AllocateBuffer(checked(batchHeads * seqK * headDim));
-        using var gradScoresTransposed = AllocateBuffer(batchHeads * qkSize);
+        // Allocate temporary scratch buffers (all five fully overwritten before read)
+        using var gradScores = AllocateStreamOrderedScratchBufferUninitialized(batchHeads * qkSize);
+        using var tempScores = AllocateStreamOrderedScratchBufferUninitialized(batchHeads * qkSize);
+        using var attnTransposed = AllocateStreamOrderedScratchBufferUninitialized(batchHeads * qkSize);
+        using var valueTransposed = AllocateStreamOrderedScratchBufferUninitialized(checked(batchHeads * seqK * headDim));
+        using var gradScoresTransposed = AllocateStreamOrderedScratchBufferUninitialized(batchHeads * qkSize);
 
         // Transpose attention weights: [batch*heads, seqQ, seqK]
         BatchedTranspose(attentionWeights, attnTransposed, batchHeads, seqQ, seqK);

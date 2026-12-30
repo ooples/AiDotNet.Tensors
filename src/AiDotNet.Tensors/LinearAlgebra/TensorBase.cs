@@ -3923,17 +3923,42 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
             int src = offset, rem = r0;
             for (int d = 1; d < n; d++) { counter[d] = rem % dims[d]; rem /= dims[d]; src += counter[d] * steps[d]; }
             int dst = destOffset + r0 * inner;
-            for (int row = r0; row < r1; row++)
+            if (innerStep == 1 && (typeof(T) == typeof(float) || typeof(T) == typeof(double) || typeof(T) == typeof(int) || typeof(T) == typeof(long) || typeof(T) == typeof(byte)))
             {
-                if (innerStep == 1) Array.Copy(source, src, destination, dst, inner);
-                else { int s = src; for (int i = 0; i < inner; i++, s += innerStep) destination[dst + i] = source[s]; }
-                dst += inner;
-                for (int d = 1; d < n; d++)
+                int elemSize = System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
+                uint innerBytes = (uint)(inner * elemSize);
+                ref byte srcBase = ref System.Runtime.CompilerServices.Unsafe.As<T, byte>(ref source[0]);
+                ref byte dstBase = ref System.Runtime.CompilerServices.Unsafe.As<T, byte>(ref destination[0]);
+                for (int row = r0; row < r1; row++)
                 {
-                    src += steps[d];
-                    if (++counter[d] < dims[d]) break;
-                    counter[d] = 0;
-                    src -= steps[d] * dims[d];
+                    System.Runtime.CompilerServices.Unsafe.CopyBlockUnaligned(
+                        ref System.Runtime.CompilerServices.Unsafe.Add(ref dstBase, dst * elemSize),
+                        ref System.Runtime.CompilerServices.Unsafe.Add(ref srcBase, src * elemSize),
+                        innerBytes);
+                    dst += inner;
+                    for (int d = 1; d < n; d++)
+                    {
+                        src += steps[d];
+                        if (++counter[d] < dims[d]) break;
+                        counter[d] = 0;
+                        src -= steps[d] * dims[d];
+                    }
+                }
+            }
+            else
+            {
+                for (int row = r0; row < r1; row++)
+                {
+                    if (innerStep == 1) Array.Copy(source, src, destination, dst, inner);
+                    else { int s = src; for (int i = 0; i < inner; i++, s += innerStep) destination[dst + i] = source[s]; }
+                    dst += inner;
+                    for (int d = 1; d < n; d++)
+                    {
+                        src += steps[d];
+                        if (++counter[d] < dims[d]) break;
+                        counter[d] = 0;
+                        src -= steps[d] * dims[d];
+                    }
                 }
             }
         }, deterministicSafe: true);
