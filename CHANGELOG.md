@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.158.0](https://github.com/ooples/AiDotNet.Tensors/compare/v0.157.1...v0.158.0) (2026-12-30)
+
+
+### Features
+
+* **gpu:** add Block-RHT-128, Lloyd-Max 4/3/2-bit Dequant-GEMV, RMSNorm, SwiGLU, and MoE accum kernels across all 6 GPU backends ([#2002](https://github.com/ooples/AiDotNet.Tensors/issues/2002)) ([3cc67f1](https://github.com/ooples/AiDotNet.Tensors/commit/3cc67f181a9c36733d8f0267639f22a771765516))
+
+
+### Bug Fixes
+
+* **cpu:** match eager reductions in residual LayerNorm and transposed products ([#2011](https://github.com/ooples/AiDotNet.Tensors/issues/2011)) ([64fc351](https://github.com/ooples/AiDotNet.Tensors/commit/64fc351fc8850f8624b7c489e458e4093b04580d))
+* preserve model replay accuracy and reduce CPU and CUDA memory use ([#2013](https://github.com/ooples/AiDotNet.Tensors/issues/2013)) ([3c7dcf6](https://github.com/ooples/AiDotNet.Tensors/commit/3c7dcf6cdd187c828534c09b4107abcdc7a343c6))
+
+
+### Performance
+
+* **cpu:** copy whole runs in padding and other shape operations ([#2009](https://github.com/ooples/AiDotNet.Tensors/issues/2009)) ([b8f0182](https://github.com/ooples/AiDotNet.Tensors/commit/b8f0182905c6f19283cd3a3c6e54341c779a04ac))
+* **cpu:** parallelize FlashAttention/GQA and add clip & TF RMSProp ([#2014](https://github.com/ooples/AiDotNet.Tensors/issues/2014)) ([a8c03ba](https://github.com/ooples/AiDotNet.Tensors/commit/a8c03ba82cb0a4eb12d0bde4e48a105dae4c164b))
+
 ## [0.157.1](https://github.com/ooples/AiDotNet.Tensors/compare/v0.157.0...v0.157.1) (2026-12-26)
 
 
