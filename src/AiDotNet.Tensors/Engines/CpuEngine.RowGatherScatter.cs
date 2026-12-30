@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using AiDotNet.Tensors.Engines.Autodiff;
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines;
@@ -21,15 +22,7 @@ public partial class CpuEngine
             var ids = ReadAll(rows);
             if (ids.Length > 0 && rowSize > 0)
             {
-                using var source = table.Lease();
-                var src = source.Span;
-                var dst = result.GetDataArray().AsSpan();
-                for (int k = 0; k < ids.Length; k++)
-                {
-                    long row = ids[k];
-                    if (row < 0 || row >= vocab) continue;   // the result is zero-initialised
-                    src.Slice((int)row * rowSize, rowSize).CopyTo(dst.Slice(k * rowSize, rowSize));
-                }
+                GatherRowsCopy(table, ids, result, vocab, rowSize);
             }
             RecordGatherRows(result, table, ids);
             return result;
@@ -37,19 +30,35 @@ public partial class CpuEngine
 
         if (rows.Length > 0 && rowSize > 0)
         {
-            using var rowLease = rows.Lease();
-            var ids = rowLease.Span;
-            using var source = table.Lease();
-            var src = source.Span;
-            var dst = result.GetDataArray().AsSpan();
-            for (int k = 0; k < ids.Length; k++)
-            {
-                long row = ids[k];
-                if (row < 0 || row >= vocab) continue;   // the result is zero-initialised
-                src.Slice((int)row * rowSize, rowSize).CopyTo(dst.Slice(k * rowSize, rowSize));
-            }
+            var ids = ReadAll(rows);
+            GatherRowsCopy(table, ids, result, vocab, rowSize);
         }
         return result;
+    }
+
+    private static void GatherRowsCopy<T>(Tensor<T> table, long[] ids, Tensor<T> result, int vocab, int rowSize)
+    {
+        var dstArr = result.GetDataArray();
+        if (table.IsContiguous && table.GetCpuBackingForStridedRead(out int srcOff) is { } srcArr)
+        {
+            CpuParallelSettings.ParallelForOrSerial(0, ids.Length, (long)ids.Length * rowSize, k =>
+            {
+                long row = ids[k];
+                if (row < 0 || row >= vocab) return;
+                Array.Copy(srcArr, srcOff + (int)row * rowSize, dstArr, k * rowSize, rowSize);
+            }, deterministicSafe: true);
+            return;
+        }
+
+        using var source = table.Lease();
+        var src = source.Span;
+        var dst = dstArr.AsSpan();
+        for (int k = 0; k < ids.Length; k++)
+        {
+            long row = ids[k];
+            if (row < 0 || row >= vocab) continue;   // the result is zero-initialised
+            src.Slice((int)row * rowSize, rowSize).CopyTo(dst.Slice(k * rowSize, rowSize));
+        }
     }
 
     /// <summary>Records the gather's tape node (the table; the ids are saved state).</summary>
@@ -153,6 +162,8 @@ public partial class CpuEngine
         return (vocab, rowSize, shape);
     }
 
+    private const int MinParallelClearChunkElements = 65536;
+
     /// <summary>
     /// Backward of <see cref="TensorGatherRows{T}"/>: the table's gradient is zero except at the gathered rows, which
     /// accumulate their output rows' gradients (a row gathered twice gets both): an index-add of the in-range rows.
@@ -166,6 +177,40 @@ public partial class CpuEngine
         var ids = (long[])savedState[0];
         int vocab = table._shape[0];
         int rowSize = vocab == 0 ? 0 : table.Length / vocab;
+
+        // Direct host zero-copy scatter-add into grads[table]: avoids allocating a second [vocab, rowSize]
+        // table and avoids TensorIndexSelect + TensorIndexAdd temporary copies (~100 MB/call saved on 32k x 768).
+        // Skip when createGraph is active so higher-order differentiation records index-select/index-add on the tape.
+        if (!DifferentiableOps._isBackwardCreateGraph
+            && engine.Is<CpuEngine>() && !IsDeviceResident(table) && !IsDeviceResident(gradOutput)
+            && (typeof(T) == typeof(float) || typeof(T) == typeof(double)))
+        {
+            var direct = DifferentiableOps.TryGetDirectGradTarget(grads, table, engine, out bool overwrite, gradOutput);
+            if (direct is not null && direct.IsContiguous && !IsDeviceResident(direct)
+                && direct.GetCpuBackingForContiguousWrite(out int dstOff) is { } directArr)
+            {
+                if (overwrite)
+                    ParallelClearArray(directArr, dstOff, direct.Length);
+                if (ids.Length > 0 && rowSize > 0)
+                    AccumulateGatherRowsDirect(gradOutput, ids, directArr, dstOff, vocab, rowSize);
+                direct.IncrementVersion();
+                if (overwrite)
+                    DifferentiableOps.CommitDirectGradWrite(grads, table, direct);
+                return;
+            }
+
+            var target = TensorAllocator.RentUninitialized<T>((int[])table._shape.Clone());
+            if (target.GetCpuBackingForContiguousWrite(out int newOff) is { } newArr)
+            {
+                ParallelClearArray(newArr, newOff, target.Length);
+                if (ids.Length > 0 && rowSize > 0)
+                    AccumulateGatherRowsDirect(gradOutput, ids, newArr, newOff, vocab, rowSize);
+                target.IncrementVersion();
+            }
+            DifferentiableOps.AccumulateGrad(grads, table, target, engine);
+            return;
+        }
+
         var keptPositions = new List<int>(ids.Length);
         var keptRows = new List<int>(ids.Length);
         for (int k = 0; k < ids.Length; k++)
@@ -183,5 +228,71 @@ public partial class CpuEngine
             grad = engine.TensorIndexAdd(zeros, 0, new Tensor<int>(keptRows.ToArray(), new[] { keptRows.Count }), picked);
         }
         DifferentiableOps.AccumulateGrad(grads, table, engine.Reshape(grad, (int[])table._shape.Clone()), engine);
+    }
+
+    private static void ParallelClearArray<T>(T[] array, int offset, int length)
+    {
+        if (length <= 0) return;
+        int chunkLen = Math.Max(MinParallelClearChunkElements, (length + Environment.ProcessorCount - 1) / Environment.ProcessorCount);
+        int nChunks = (length + chunkLen - 1) / chunkLen;
+        if (nChunks >= 2)
+        {
+            CpuParallelSettings.ParallelForOrSerial(0, nChunks, length, ch =>
+            {
+                int s = ch * chunkLen;
+                int c = Math.Min(chunkLen, length - s);
+                if (c > 0) Array.Clear(array, offset + s, c);
+            }, deterministicSafe: true);
+        }
+        else
+        {
+            Array.Clear(array, offset, length);
+        }
+    }
+
+    private static void AccumulateGatherRowsDirect<T>(
+        Tensor<T> gradOutput, long[] ids, T[] dstArr, int dstOff, int vocab, int rowSize)
+    {
+        if (ids.Length == 0 || rowSize == 0) return;
+        var gContig = gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous();
+        var srcArr = gContig.GetCpuBackingForStridedRead(out int srcOff);
+        if (srcArr is null)
+        {
+            srcArr = ReadOnlyKernelArray.Of(gContig.ReadFlattened());
+            srcOff = 0;
+        }
+
+        if (srcArr is float[] srcF && dstArr is float[] dstF)
+        {
+            int vecW = System.Numerics.Vector<float>.Count;
+            for (int k = 0; k < ids.Length; k++)
+            {
+                long row = ids[k];
+                if (row < 0 || row >= vocab) continue;
+                int s = srcOff + k * rowSize;
+                int d = dstOff + (int)row * rowSize;
+                int j = 0;
+                for (; j + vecW <= rowSize; j += vecW)
+                    (new System.Numerics.Vector<float>(dstF, d + j) + new System.Numerics.Vector<float>(srcF, s + j)).CopyTo(dstF, d + j);
+                for (; j < rowSize; j++)
+                    dstF[d + j] += srcF[s + j];
+            }
+        }
+        else if (srcArr is double[] srcD && dstArr is double[] dstD)
+        {
+            int vecW = System.Numerics.Vector<double>.Count;
+            for (int k = 0; k < ids.Length; k++)
+            {
+                long row = ids[k];
+                if (row < 0 || row >= vocab) continue;
+                int s = srcOff + k * rowSize;
+                int d = dstOff + (int)row * rowSize;
+                int j = 0;
+                for (; j + vecW <= rowSize; j += vecW)
+                    (new System.Numerics.Vector<double>(dstD, d + j) + new System.Numerics.Vector<double>(srcD, s + j)).CopyTo(dstD, d + j);
+                for (; j < rowSize; j++)
+                    dstD[d + j] += srcD[s + j];
+            }
+        }
     }
 }

@@ -32192,10 +32192,21 @@ public partial class CpuEngine : ITensorLevelEngine
         var numOps = MathHelper.GetNumericOperations<T>();
         int normalizedDims = gamma._shape.Length;
         int inputRank = input._shape.Length;
+        if (normalizedDims > inputRank)
+            throw new ArgumentException("Gamma shape has more dimensions than input shape.", nameof(gamma));
+        for (int i = 0; i < normalizedDims; i++)
+        {
+            if (gamma._shape[i] != input._shape[inputRank - normalizedDims + i])
+                throw new ArgumentException("Gamma shape does not match input trailing dimensions.", nameof(gamma));
+        }
+        if (gradOutput.Length != input.Length)
+            throw new ArgumentException($"gradOutput length {gradOutput.Length} must match input length {input.Length}.", nameof(gradOutput));
         int batchDims = inputRank - normalizedDims;
         int batchSize = 1;
         for (int i = 0; i < batchDims; i++) batchSize *= input._shape[i];
         if (batchDims == 0) batchSize = 1;
+        if (rms.Length < batchSize)
+            throw new ArgumentException($"rms length {rms.Length} must be at least batch size {batchSize}.", nameof(rms));
 
         int featureSize = gamma.Length;
         using var gradOutputDataLease = gradOutput.LeaseArray();
@@ -32205,7 +32216,9 @@ public partial class CpuEngine : ITensorLevelEngine
         using var rmsDataLease = rms.LeaseArray();
         var rmsData = rmsDataLease.Array;
         var gradGammaData = new T[featureSize];
-        var gradInputData = new T[input.Length];
+        var gradInputTensor = TensorAllocator.RentUninitialized<T>(input._shape);
+        using var gradInputLease = gradInputTensor.LeaseArray();
+        var gradInputData = gradInputLease.Array;
 
         // ────────────────────────────────────────────────────────────────────
         // Primitive fast paths — method stays generic <T>; float and double
@@ -32280,7 +32293,7 @@ public partial class CpuEngine : ITensorLevelEngine
         }
 
         gradGamma = TensorAllocator.Rent<T>(gamma._shape, gradGammaData);
-        return TensorAllocator.Rent<T>(input._shape, gradInputData);
+        return gradInputTensor;
     }
 
     #endregion
@@ -49275,7 +49288,7 @@ public partial class CpuEngine : ITensorLevelEngine
             unsafe
             {
                 fixed (double* pG = gArr, pO = oArr, pR = rArr)
-                    SimdKernels.SigmoidBackwardDouble(pG, pO, pR, length);
+                    ParallelComputeBoundBinary(pG, pO, pR, length, SimdKernels.SigmoidBackwardDouble);
             }
             return resultTensor;
         }
@@ -49472,7 +49485,7 @@ public partial class CpuEngine : ITensorLevelEngine
             unsafe
             {
                 fixed (double* pG = gArr, pO = oArr, pR = rArr)
-                    SimdKernels.TanhBackwardDouble(pG, pO, pR, length);
+                    ParallelComputeBoundBinary(pG, pO, pR, length, SimdKernels.TanhBackwardDouble);
             }
             return resultTensor;
         }
@@ -49563,23 +49576,23 @@ public partial class CpuEngine : ITensorLevelEngine
             float* pG = (float*)pinG.Pointer;
             float* pI = (float*)pinI.Pointer;
             float* pR = (float*)pinR.Pointer;
-            SimdKernels.GeluBackwardUnsafe(pG, pI, pR, length);
+            ParallelComputeBoundBinary(pG, pI, pR, length, SimdKernels.GeluBackwardUnsafe);
         }
         else if (typeof(T) == typeof(double))
         {
             // Stage 4 (#415): SIMD FP64 path — Vector256<double> with
             // FastExpDouble256-based tanh. Same accuracy envelope as the
             // forward GELU SIMD kernel.
-            using var gArrLease = gradOutput.LeaseArray();
-            var gArr = (double[])(object)gArrLease.Array;
-            using var iArrLease = input.LeaseArray();
-            var iArr = (double[])(object)iArrLease.Array;
-            using var rArrLease = resultTensor.LeaseArray();
-            var rArr = (double[])(object)rArrLease.Array;
-            fixed (double* pG = gArr, pI = iArr, pR = rArr)
-            {
-                SimdKernels.GeluBackwardDouble(pG, pI, pR, length);
-            }
+            using var gradOutputDataKeepD = new KeepAliveScope(gradOutput);
+            var gMemD = AsDoubleReadOnlyMemory(gradOutput.ReadOnlyDataUnmarked);
+            using var inputDataKeepD = new KeepAliveScope(input);
+            var iMemD = AsDoubleReadOnlyMemory(input.ReadOnlyDataUnmarked);
+            using var resultTensorDataKeepD = new KeepAliveScope(resultTensor);
+            var rMemD = AsDoubleMemory(resultTensor.DataUnmarked);
+            using var pinGD = gMemD.Pin();
+            using var pinID = iMemD.Pin();
+            using var pinRD = rMemD.Pin();
+            ParallelComputeBoundBinary((double*)pinGD.Pointer, (double*)pinID.Pointer, (double*)pinRD.Pointer, length, SimdKernels.GeluBackwardDouble);
         }
         else
         {
@@ -49654,6 +49667,14 @@ public partial class CpuEngine : ITensorLevelEngine
     public virtual Tensor<T> SwishBackward<T>(Tensor<T> gradOutput, Tensor<T> input)
     {
         ValidateElementwisePair("SwishBackward", gradOutput, input);
+        if (gradOutput is Tensor<float> gF && input is Tensor<float> iF)
+        {
+            unsafe
+            {
+                if (RunPooledBinary(gF, iF, SwishBackwardPtr) is Tensor<T> rT)
+                    return rT;
+            }
+        }
         var numOps = MathHelper.GetNumericOperations<T>();
         // A pooled result, so a caller that is done with it (a compiled backward copies it into its planned gradient)
         // can hand the buffer to the next one instead of each call allocating a fresh activation-sized array.
@@ -49665,41 +49686,9 @@ public partial class CpuEngine : ITensorLevelEngine
         using var iDataLease = input.LeaseReadMemory();
         var iData = ReadOnlyKernelArray.Of(iDataLease.Memory);
 
-        // #294 NumericFastPath: bypass per-element ToDouble/FromDouble
-        // for the float / double primitives. Same audit-driven pattern
-        // as BCE backward (4× win measured there).
-        if (gData is float[] gF && iData is float[] iF && result is float[] rF)
-        {
-            int i = 0;
-#if NET5_0_OR_GREATER
-            // FastExp256 runs Avx2 and Fma intrinsics unguarded; Vector256.IsHardwareAccelerated is true on AVX alone,
-            // so a CPU with AVX but not AVX2/FMA threw out of every float Swish/SiLU backward.
-            if (System.Runtime.Intrinsics.X86.Avx2.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported)
-            {
-                // sig = 1/(1+exp(-x)); deriv = sig + x*sig*(1-sig); out = g*deriv.
-                // FastExp256 (~1e-6 rel err, within float32 precision) — SiLU/Swish is in
-                // every diffusion ResBlock + many transformers, so the per-element scalar
-                // MathF.Exp here was a real per-train-step cost.
-                var one = Vector256.Create(1f);
-                int n = rF.Length;
-                for (; i + 8 <= n; i += 8)
-                {
-                    var x = Vector256.LoadUnsafe(ref iF[i]);
-                    var sig = one / (one + SimdKernels.FastExp256(-x));
-                    var deriv = sig + x * sig * (one - sig);
-                    (Vector256.LoadUnsafe(ref gF[i]) * deriv).StoreUnsafe(ref rF[i]);
-                }
-            }
-#endif
-            for (; i < rF.Length; i++)
-            {
-                float x = iF[i];
-                float sig = 1f / (1f + MathF.Exp(-x));
-                float deriv = sig + x * sig * (1f - sig);
-                rF[i] = gF[i] * deriv;
-            }
-        }
-        else if (gData is double[] gD && iData is double[] iD && result is double[] rD)
+        // #294 NumericFastPath: float already dispatched through RunPooledBinary above;
+        // bypass per-element ToDouble/FromDouble for double primitive here.
+        if (gData is double[] gD && iData is double[] iD && result is double[] rD)
         {
             for (int i = 0; i < rD.Length; i++)
             {
@@ -49720,6 +49709,36 @@ public partial class CpuEngine : ITensorLevelEngine
             }
         }
         return resultTensor;
+    }
+
+    private static unsafe void SwishBackwardPtr([ReadOnlyOperand] float* grad, [ReadOnlyOperand] float* input, float* result, int count)
+    {
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (System.Runtime.Intrinsics.X86.Avx2.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported)
+        {
+            int simdWidth = Vector256<float>.Count;
+            var one = Vector256.Create(1f);
+            for (; i + simdWidth <= count; i += simdWidth)
+            {
+                var x = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i);
+                var sig = one / (one + SimdKernels.FastExp256(-x));
+                var deriv = sig + x * sig * (one - sig);
+                System.Runtime.Intrinsics.X86.Avx.Store(result + i, System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i) * deriv);
+            }
+        }
+#endif
+        for (; i < count; i++)
+        {
+            float x = input[i];
+#if NET5_0_OR_GREATER
+            float sig = 1f / (1f + MathF.Exp(-x));
+#else
+            float sig = 1f / (1f + (float)Math.Exp(-x));
+#endif
+            float deriv = sig + x * sig * (1f - sig);
+            result[i] = grad[i] * deriv;
+        }
     }
 
     /// <inheritdoc/>
@@ -52013,6 +52032,64 @@ public partial class CpuEngine : ITensorLevelEngine
     /// Threshold: 256K elements (~1MB of floats).
     /// </summary>
     private unsafe delegate void UnsafeUnaryKernel([ReadOnlyOperand] float* input, float* output, int length);
+    private unsafe delegate void UnsafeBinaryKernel([ReadOnlyOperand] float* a, [ReadOnlyOperand] float* b, float* output, int length);
+    private unsafe delegate void UnsafeBinaryKernelDouble([ReadOnlyOperand] double* a, [ReadOnlyOperand] double* b, double* output, int length);
+
+    private static unsafe void ParallelComputeBoundBinary([ReadOnlyOperand] float* a, [ReadOnlyOperand] float* b, float* output, int length, UnsafeBinaryKernel kernel)
+    {
+        int nChunks = CpuParallelSettings.ElementwiseChunkCount(length);
+        t_lastElementwiseDispatchChunks = nChunks >= 2 ? nChunks : 0;
+        if (nChunks >= 2)
+        {
+            int chunkSize = (length + nChunks - 1) / nChunks;
+            chunkSize = (chunkSize + 31) & ~31;
+
+            IntPtr pA = (IntPtr)a;
+            IntPtr pB = (IntPtr)b;
+            IntPtr pOut = (IntPtr)output;
+            int totalLength = length;
+
+            Helpers.PersistentParallelExecutor.Instance.Execute(nChunks, chunk =>
+            {
+                int start = chunk * chunkSize;
+                int count = Math.Min(chunkSize, totalLength - start);
+                if (count > 0)
+                    kernel((float*)pA + start, (float*)pB + start, (float*)pOut + start, count);
+            });
+        }
+        else
+        {
+            kernel(a, b, output, length);
+        }
+    }
+
+    private static unsafe void ParallelComputeBoundBinary([ReadOnlyOperand] double* a, [ReadOnlyOperand] double* b, double* output, int length, UnsafeBinaryKernelDouble kernel)
+    {
+        int nChunks = CpuParallelSettings.ElementwiseChunkCount(length);
+        t_lastElementwiseDispatchChunks = nChunks >= 2 ? nChunks : 0;
+        if (nChunks >= 2)
+        {
+            int chunkSize = (length + nChunks - 1) / nChunks;
+            chunkSize = (chunkSize + 15) & ~15;
+
+            IntPtr pA = (IntPtr)a;
+            IntPtr pB = (IntPtr)b;
+            IntPtr pOut = (IntPtr)output;
+            int totalLength = length;
+
+            Helpers.PersistentParallelExecutor.Instance.Execute(nChunks, chunk =>
+            {
+                int start = chunk * chunkSize;
+                int count = Math.Min(chunkSize, totalLength - start);
+                if (count > 0)
+                    kernel((double*)pA + start, (double*)pB + start, (double*)pOut + start, count);
+            });
+        }
+        else
+        {
+            kernel(a, b, output, length);
+        }
+    }
 
     private static unsafe void ParallelComputeBound([ReadOnlyOperand] float* input, float* output, int length, UnsafeUnaryKernel kernel)
     {

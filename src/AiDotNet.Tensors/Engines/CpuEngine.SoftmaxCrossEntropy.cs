@@ -63,6 +63,7 @@ public partial class CpuEngine
                 Array.Empty<int>());
         }
 
+        // Keep saved state unpooled so persistent GradientTape replays always see the original forward state.
         var eagerState = new SoftmaxCrossEntropyState(rows, cols);
         var result = new Tensor<float>(new[] { SoftmaxCrossEntropyForwardFloat(zc, tc, rows, cols, eagerState) },
             Array.Empty<int>());
@@ -111,12 +112,15 @@ public partial class CpuEngine
     /// the supervised-row count the loss was divided by. A compiled step reuses one instance on every replay.</summary>
     internal sealed class SoftmaxCrossEntropyState : ISignatureScratch
     {
+        private readonly int _signatureLength;
+
         // Every forward rewrites all of it from the logits and the target, which are the node's inputs, before the
         // backward reads any of it. So a closure-objective signature compares only the size.
-        int ISignatureScratch.SignatureLength => Probabilities.Length;
+        int ISignatureScratch.SignatureLength => _signatureLength;
 
         public SoftmaxCrossEntropyState(int rows, int cols)
         {
+            _signatureLength = rows * cols;
             Probabilities = new float[rows * cols];
             LogSumExp = new float[rows];
             RowMass = new float[rows];
@@ -182,7 +186,14 @@ public partial class CpuEngine
                 var p = pool.Rent(cols);
                 try
                 {
-                    for (c = 0; c < cols; c++) p[c] = z[zo + c] - max;
+                    c = 0;
+                    if (cols >= w)
+                    {
+                        var vMax = new System.Numerics.Vector<float>(max);
+                        for (; c + w <= cols; c += w)
+                            (new System.Numerics.Vector<float>(z, zo + c) - vMax).CopyTo(p, c);
+                    }
+                    for (; c < cols; c++) p[c] = z[zo + c] - max;
                     var pSpan = new Span<float>(p, 0, cols);
                     Simd.SimdKernels.Exp(pSpan, pSpan);
                     float sum = 0f;
@@ -197,7 +208,22 @@ public partial class CpuEngine
                     float lse = max + (float)Math.Log(sum);
 
                     float rowLoss = 0f, absMass = 0f;
-                    for (c = 0; c < cols; c++)
+                    c = 0;
+                    if (cols >= w)
+                    {
+                        var vLse = new System.Numerics.Vector<float>(lse);
+                        var vLoss = System.Numerics.Vector<float>.Zero;
+                        var vAbs = System.Numerics.Vector<float>.Zero;
+                        for (; c + w <= cols; c += w)
+                        {
+                            var vt = new System.Numerics.Vector<float>(t, to + c);
+                            vLoss += vt * (new System.Numerics.Vector<float>(z, zo + c) - vLse);
+                            vAbs += System.Numerics.Vector.Abs(vt);
+                        }
+                        rowLoss = System.Numerics.Vector.Dot(vLoss, System.Numerics.Vector<float>.One);
+                        absMass = System.Numerics.Vector.Dot(vAbs, System.Numerics.Vector<float>.One);
+                    }
+                    for (; c < cols; c++)
                     {
                         float tv = t[to + c];
                         rowLoss += tv * (z[zo + c] - lse);
@@ -243,27 +269,84 @@ public partial class CpuEngine
         for (; c < cols; c++) max = Math.Max(max, z[zo + c]);
 
         // exp(z - max) goes straight into this row's softmax slot; normalized below, the backward reads it back, so
-        // each logit is exponentiated once per step.
+        // each logit is exponentiated once per step. Fused AVX2+FMA pass combines (z - max), FastExp256, and sum
+        // in one memory sweep over the row.
         var p = state.Probabilities;
         int po = r * cols;
-        for (c = 0; c < cols; c++) p[po + c] = z[zo + c] - max;
-        var pSpan = new Span<float>(p, po, cols);
-        Simd.SimdKernels.Exp(pSpan, pSpan);
         float sum = 0f;
+        c = 0;
+#if NET8_0_OR_GREATER
+        if (System.Runtime.Intrinsics.X86.Avx2.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported && cols >= System.Runtime.Intrinsics.Vector256<float>.Count)
+        {
+            int simdWidth = System.Runtime.Intrinsics.Vector256<float>.Count;
+            var vMax256 = System.Runtime.Intrinsics.Vector256.Create(max);
+            var vSum256 = System.Runtime.Intrinsics.Vector256<float>.Zero;
+            for (; c + simdWidth <= cols; c += simdWidth)
+            {
+                var ev = Simd.SimdKernels.FastExp256(System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref z[zo + c]) - vMax256);
+                System.Runtime.Intrinsics.Vector256.StoreUnsafe(ev, ref p[po + c]);
+                vSum256 += ev;
+            }
+            sum = System.Runtime.Intrinsics.Vector256.Sum(vSum256);
+            for (; c < cols; c++)
+            {
+                float ev = MathF.Exp(z[zo + c] - max);
+                p[po + c] = ev;
+                sum += ev;
+            }
+        }
+        else
+#endif
+        {
+            if (cols >= w)
+            {
+                var vMax = new System.Numerics.Vector<float>(max);
+                for (; c + w <= cols; c += w)
+                    (new System.Numerics.Vector<float>(z, zo + c) - vMax).CopyTo(p, po + c);
+            }
+            for (; c < cols; c++) p[po + c] = z[zo + c] - max;
+            var pSpan = new Span<float>(p, po, cols);
+            Simd.SimdKernels.Exp(pSpan, pSpan);
+            c = 0;
+            if (cols >= w)
+            {
+                var acc = System.Numerics.Vector<float>.Zero;
+                for (; c + w <= cols; c += w) acc += new System.Numerics.Vector<float>(p, po + c);
+                sum = System.Numerics.Vector.Dot(acc, System.Numerics.Vector<float>.One);
+            }
+            for (; c < cols; c++) sum += p[po + c];
+        }
+        float lse = max + (float)Math.Log(sum);
+        float inv = 1f / sum;
         c = 0;
         if (cols >= w)
         {
-            var acc = System.Numerics.Vector<float>.Zero;
-            for (; c + w <= cols; c += w) acc += new System.Numerics.Vector<float>(p, po + c);
-            sum = System.Numerics.Vector.Dot(acc, System.Numerics.Vector<float>.One);
+            var vInv = new System.Numerics.Vector<float>(inv);
+            for (; c + w <= cols; c += w)
+                (new System.Numerics.Vector<float>(p, po + c) * vInv).CopyTo(p, po + c);
         }
-        for (; c < cols; c++) sum += p[po + c];
-        float lse = max + (float)Math.Log(sum);
-        float inv = 1f / sum;
-        for (c = 0; c < cols; c++) p[po + c] *= inv;
+        for (; c < cols; c++) p[po + c] *= inv;
 
         float rowLoss = 0f, mass = 0f, absMass = 0f;
-        for (c = 0; c < cols; c++)
+        c = 0;
+        if (cols >= w)
+        {
+            var vLse = new System.Numerics.Vector<float>(lse);
+            var vLoss = System.Numerics.Vector<float>.Zero;
+            var vMass = System.Numerics.Vector<float>.Zero;
+            var vAbs = System.Numerics.Vector<float>.Zero;
+            for (; c + w <= cols; c += w)
+            {
+                var vt = new System.Numerics.Vector<float>(t, to + c);
+                vLoss += vt * (new System.Numerics.Vector<float>(z, zo + c) - vLse);
+                vMass += vt;
+                vAbs += System.Numerics.Vector.Abs(vt);
+            }
+            rowLoss = System.Numerics.Vector.Dot(vLoss, System.Numerics.Vector<float>.One);
+            mass = System.Numerics.Vector.Dot(vMass, System.Numerics.Vector<float>.One);
+            absMass = System.Numerics.Vector.Dot(vAbs, System.Numerics.Vector<float>.One);
+        }
+        for (; c < cols; c++)
         {
             float tv = t[to + c];
             rowLoss += tv * (z[zo + c] - lse);
@@ -298,32 +381,57 @@ public partial class CpuEngine
         int cols = logits._shape[logits.Rank - 1];
         int rows = logits.Length / cols;
         bool distinct = !ReferenceEquals(logits, target);
-        var dZ = GradTarget(needZ, logits, grads, engine, distinct);
-        var dT = GradTarget(needT, target, grads, engine, distinct);
+        var dZ = GradTarget(needZ, logits, grads, engine, distinct, uninitialized: true);
+        var dT = GradTarget(needT, target, grads, engine, distinct, uninitialized: true);
         if (distinct && dZ.Array is not null && Overlap(dZ, dT))
-            dZ = GradTarget(needZ, logits, grads, engine, distinct: false);
+            dZ = GradTarget(needZ, logits, grads, engine, distinct: false, uninitialized: true);
 
+        int vecW = System.Numerics.Vector<float>.Count;
+        var vScale = new System.Numerics.Vector<float>(scale);
+        var vNegScale = new System.Numerics.Vector<float>(-scale);
         CpuParallelSettings.ParallelForOrSerial(0, rows, 2L * rows * cols, r =>
         {
             int zo = zOff + r * cols, to = tOff + r * cols, po = r * cols;
             if (dZ.Array is { } dz)
             {
                 float rowScale = scale * state.RowMass[r];
+                var vRowScale = new System.Numerics.Vector<float>(rowScale);
                 int o = dZ.Offset + r * cols;
-                for (int c = 0; c < cols; c++)
+                int c = 0;
+                if (dZ.Overwrite)
                 {
-                    float v = rowScale * p[po + c] - scale * t[to + c];
-                    dz[o + c] = dZ.Overwrite ? v : dz[o + c] + v;
+                    for (; c + vecW <= cols; c += vecW)
+                        (vRowScale * new System.Numerics.Vector<float>(p, po + c) - vScale * new System.Numerics.Vector<float>(t, to + c)).CopyTo(dz, o + c);
+                    for (; c < cols; c++)
+                        dz[o + c] = rowScale * p[po + c] - scale * t[to + c];
+                }
+                else
+                {
+                    for (; c + vecW <= cols; c += vecW)
+                        (new System.Numerics.Vector<float>(dz, o + c) + (vRowScale * new System.Numerics.Vector<float>(p, po + c) - vScale * new System.Numerics.Vector<float>(t, to + c))).CopyTo(dz, o + c);
+                    for (; c < cols; c++)
+                        dz[o + c] += rowScale * p[po + c] - scale * t[to + c];
                 }
             }
             if (dT.Array is { } dt)
             {
                 float lse = state.LogSumExp[r];
+                var vLse = new System.Numerics.Vector<float>(lse);
                 int o = dT.Offset + r * cols;
-                for (int c = 0; c < cols; c++)
+                int c = 0;
+                if (dT.Overwrite)
                 {
-                    float v = -scale * (z[zo + c] - lse);
-                    dt[o + c] = dT.Overwrite ? v : dt[o + c] + v;
+                    for (; c + vecW <= cols; c += vecW)
+                        (vNegScale * (new System.Numerics.Vector<float>(z, zo + c) - vLse)).CopyTo(dt, o + c);
+                    for (; c < cols; c++)
+                        dt[o + c] = -scale * (z[zo + c] - lse);
+                }
+                else
+                {
+                    for (; c + vecW <= cols; c += vecW)
+                        (new System.Numerics.Vector<float>(dt, o + c) + vNegScale * (new System.Numerics.Vector<float>(z, zo + c) - vLse)).CopyTo(dt, o + c);
+                    for (; c < cols; c++)
+                        dt[o + c] += -scale * (z[zo + c] - lse);
                 }
             }
         }, deterministicSafe: true);
