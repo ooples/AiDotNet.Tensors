@@ -943,10 +943,11 @@ internal static partial class BackwardFunctions<T>
             DifferentiableOps.AccumulateGrad(grads, inputs[0], engine.TensorMultiply(gradOutput, slope), engine);
             return;
         }
-        if (typeof(T) == typeof(float) && engine.Is<DirectGpuTensorEngine>())
+        if (typeof(T) == typeof(float))
         {
-            var deviceGrad = engine.EluBackward(gradOutput, inputs[0], output, (double)savedState[0]);
-            DifferentiableOps.AccumulateGrad(grads, inputs[0], deviceGrad, engine);
+            var eluGrad = engine.EluBackward(gradOutput, inputs[0], output, (double)savedState[0]);
+            if (DifferentiableOps.AccumulateGradPoolable(grads, inputs[0], eluGrad, engine))
+                TensorPool<T>.Return(eluGrad);
             return;
         }
 

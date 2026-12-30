@@ -281,6 +281,99 @@ internal static unsafe partial class DepthwiseConv3x3
             int rowLen = PaddedRowLength(oW, stride);
             int planeLen = (h + 2) * rowLen;
             var scratch = Scratch(planeLen * stride + vw);
+#if NET5_0_OR_GREATER
+            if (Fma.IsSupported && Avx.IsSupported && vw == 8)
+            {
+                Vector256<float> v0 = Vector256<float>.Zero, v1 = v0, v2 = v0, v3 = v0, v4 = v0, v5 = v0, v6 = v0, v7 = v0, v8 = v0;
+                fixed (float* s = scratch)
+                {
+                    float* g = s + planeLen * stride;
+                    new Span<float>(s, planeLen * stride).Clear();
+                    for (int b = 0; b < batch; b++)
+                    {
+                        long p = (long)b * channels + c;
+                        fixed (float* px = &x[p * h * wd])
+                        fixed (float* pdy = &dy[p * oH * oW])
+                        {
+                            Pad(px, h, wd, stride, rowLen, s);
+                            float* e = s, o = s + planeLen;
+                            if (stride == 1)
+                            {
+                                for (int oh = 0; oh < oH; oh++)
+                                {
+                                    float* dyRow = pdy + oh * oW;
+                                    float* r0 = e + oh * rowLen, r1 = r0 + rowLen, r2 = r1 + rowLen;
+                                    int ow = 0;
+                                    for (; ow + 8 <= oW; ow += 8)
+                                    {
+                                        var gv = Avx.LoadVector256(dyRow + ow);
+                                        v0 = Avx.Add(v0, Avx.Multiply(gv, Avx.LoadVector256(r0 + ow)));
+                                        v1 = Avx.Add(v1, Avx.Multiply(gv, Avx.LoadVector256(r0 + ow + 1)));
+                                        v2 = Avx.Add(v2, Avx.Multiply(gv, Avx.LoadVector256(r0 + ow + 2)));
+                                        v3 = Avx.Add(v3, Avx.Multiply(gv, Avx.LoadVector256(r1 + ow)));
+                                        v4 = Avx.Add(v4, Avx.Multiply(gv, Avx.LoadVector256(r1 + ow + 1)));
+                                        v5 = Avx.Add(v5, Avx.Multiply(gv, Avx.LoadVector256(r1 + ow + 2)));
+                                        v6 = Avx.Add(v6, Avx.Multiply(gv, Avx.LoadVector256(r2 + ow)));
+                                        v7 = Avx.Add(v7, Avx.Multiply(gv, Avx.LoadVector256(r2 + ow + 1)));
+                                        v8 = Avx.Add(v8, Avx.Multiply(gv, Avx.LoadVector256(r2 + ow + 2)));
+                                    }
+                                    if (ow < oW)
+                                    {
+                                        for (int i = 0; i < 8; i++) g[i] = ow + i < oW ? dyRow[ow + i] : 0f;
+                                        var gv = Avx.LoadVector256(g);
+                                        v0 = Avx.Add(v0, Avx.Multiply(gv, Avx.LoadVector256(r0 + ow)));
+                                        v1 = Avx.Add(v1, Avx.Multiply(gv, Avx.LoadVector256(r0 + ow + 1)));
+                                        v2 = Avx.Add(v2, Avx.Multiply(gv, Avx.LoadVector256(r0 + ow + 2)));
+                                        v3 = Avx.Add(v3, Avx.Multiply(gv, Avx.LoadVector256(r1 + ow)));
+                                        v4 = Avx.Add(v4, Avx.Multiply(gv, Avx.LoadVector256(r1 + ow + 1)));
+                                        v5 = Avx.Add(v5, Avx.Multiply(gv, Avx.LoadVector256(r1 + ow + 2)));
+                                        v6 = Avx.Add(v6, Avx.Multiply(gv, Avx.LoadVector256(r2 + ow)));
+                                        v7 = Avx.Add(v7, Avx.Multiply(gv, Avx.LoadVector256(r2 + ow + 1)));
+                                        v8 = Avx.Add(v8, Avx.Multiply(gv, Avx.LoadVector256(r2 + ow + 2)));
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                for (int oh = 0; oh < oH; oh++)
+                                {
+                                    float* dyRow = pdy + oh * oW;
+                                    int rBase = 2 * oh * rowLen;
+                                    for (int ow = 0; ow < oW; ow += 8)
+                                    {
+                                        Vector256<float> gv;
+                                        if (ow + 8 <= oW) gv = Avx.LoadVector256(dyRow + ow);
+                                        else
+                                        {
+                                            for (int i = 0; i < 8; i++) g[i] = ow + i < oW ? dyRow[ow + i] : 0f;
+                                            gv = Avx.LoadVector256(g);
+                                        }
+                                        int r = rBase + ow;
+                                        float* e0 = e + r, o0 = o + r, e1 = e0 + rowLen, o1 = o0 + rowLen, e2 = e1 + rowLen, o2 = o1 + rowLen;
+                                        v0 = Avx.Add(v0, Avx.Multiply(gv, Avx.LoadVector256(e0)));
+                                        v1 = Avx.Add(v1, Avx.Multiply(gv, Avx.LoadVector256(o0)));
+                                        v2 = Avx.Add(v2, Avx.Multiply(gv, Avx.LoadVector256(e0 + 1)));
+                                        v3 = Avx.Add(v3, Avx.Multiply(gv, Avx.LoadVector256(e1)));
+                                        v4 = Avx.Add(v4, Avx.Multiply(gv, Avx.LoadVector256(o1)));
+                                        v5 = Avx.Add(v5, Avx.Multiply(gv, Avx.LoadVector256(e1 + 1)));
+                                        v6 = Avx.Add(v6, Avx.Multiply(gv, Avx.LoadVector256(e2)));
+                                        v7 = Avx.Add(v7, Avx.Multiply(gv, Avx.LoadVector256(o2)));
+                                        v8 = Avx.Add(v8, Avx.Multiply(gv, Avx.LoadVector256(e2 + 1)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                int kIdx = c * 9;
+                dw[kIdx] = Vector256.Sum(v0); dw[kIdx + 1] = Vector256.Sum(v1);
+                dw[kIdx + 2] = Vector256.Sum(v2); dw[kIdx + 3] = Vector256.Sum(v3);
+                dw[kIdx + 4] = Vector256.Sum(v4); dw[kIdx + 5] = Vector256.Sum(v5);
+                dw[kIdx + 6] = Vector256.Sum(v6); dw[kIdx + 7] = Vector256.Sum(v7);
+                dw[kIdx + 8] = Vector256.Sum(v8);
+                return;
+            }
+#endif
             Vector<float> a0 = Vector<float>.Zero, a1 = a0, a2 = a0, a3 = a0, a4 = a0, a5 = a0, a6 = a0, a7 = a0, a8 = a0;
             fixed (float* s = scratch)
             {
@@ -413,6 +506,49 @@ internal static unsafe partial class DepthwiseConv3x3
     /// <summary>Stride-1 3x3 product over a zero-bordered plane P (row length rowLen) into y [oH, oW].</summary>
     private static void Stride1FromPadded(float* p, int rowLen, float* k, float* y, int oH, int oW, Epilogue epi)
     {
+#if NET5_0_OR_GREATER
+        if (Fma.IsSupported && Avx.IsSupported && VW == 8 && !epi.IsOn)
+        {
+            var vk0 = Vector256.Create(k[0]); var vk1 = Vector256.Create(k[1]); var vk2 = Vector256.Create(k[2]);
+            var vk3 = Vector256.Create(k[3]); var vk4 = Vector256.Create(k[4]); var vk5 = Vector256.Create(k[5]);
+            var vk6 = Vector256.Create(k[6]); var vk7 = Vector256.Create(k[7]); var vk8 = Vector256.Create(k[8]);
+            float* tail256 = stackalloc float[8];
+            for (int oh = 0; oh < oH; oh++)
+            {
+                float* yRow = y + oh * oW;
+                float* r0 = p + oh * rowLen, r1 = r0 + rowLen, r2 = r1 + rowLen;
+                int ow = 0;
+                for (; ow + 8 <= oW; ow += 8)
+                {
+                    var acc = Avx.Multiply(Avx.LoadVector256(r0 + ow), vk0);
+                    acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(r0 + ow + 1), vk1));
+                    acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(r0 + ow + 2), vk2));
+                    acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(r1 + ow), vk3));
+                    acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(r1 + ow + 1), vk4));
+                    acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(r1 + ow + 2), vk5));
+                    acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(r2 + ow), vk6));
+                    acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(r2 + ow + 1), vk7));
+                    acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(r2 + ow + 2), vk8));
+                    Avx.Store(yRow + ow, acc);
+                }
+                if (ow < oW)
+                {
+                    var acc = Avx.Multiply(Avx.LoadVector256(r0 + ow), vk0);
+                    acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(r0 + ow + 1), vk1));
+                    acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(r0 + ow + 2), vk2));
+                    acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(r1 + ow), vk3));
+                    acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(r1 + ow + 1), vk4));
+                    acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(r1 + ow + 2), vk5));
+                    acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(r2 + ow), vk6));
+                    acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(r2 + ow + 1), vk7));
+                    acc = Avx.Add(acc, Avx.Multiply(Avx.LoadVector256(r2 + ow + 2), vk8));
+                    Avx.Store(tail256, acc);
+                    for (int i = 0; ow + i < oW; i++) yRow[ow + i] = tail256[i];
+                }
+            }
+            return;
+        }
+#endif
         int vw = VW;
         float* tail = stackalloc float[vw];
         Vector<float> k0 = new(k[0]), k1 = new(k[1]), k2 = new(k[2]), k3 = new(k[3]), k4 = new(k[4]),
@@ -442,6 +578,7 @@ internal static unsafe partial class DepthwiseConv3x3
     {
         private readonly float _scale, _bias, _low, _high;
         private readonly bool _on;
+        internal bool IsOn => _on;
 #if NET5_0_OR_GREATER
         private readonly bool _fused;
 #endif

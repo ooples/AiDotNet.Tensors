@@ -1910,29 +1910,69 @@ internal static class Im2ColHelper
     // their outputs are sW apart, so the inner loop has no division, modulo or bounds test. col is [kmkn, colStride];
     // this image's columns start at colSample.
     [MethodImpl(Hot)]
-    private static void GatherConvTransposePlane(float[] col, int colStride, int colSample, int oc,
+    private static unsafe void GatherConvTransposePlane(float[] col, int colStride, int colSample, int oc,
         float[] output, int outBase, int inputHeight, int inputWidth, int kernelH, int kernelW,
         int strideH, int strideW, int padH, int padW, int outputHeight, int outputWidth, bool accumulate = false)
     {
         if (!accumulate) Array.Clear(output, outBase, outputHeight * outputWidth);
-        for (int oh = 0; oh < outputHeight; oh++)
+        fixed (float* pCol = col)
+        fixed (float* pOut = output)
         {
-            int rowBase = outBase + oh * outputWidth;
-            for (int kh = (oh + padH) % strideH; kh < kernelH; kh += strideH)
+            for (int oh = 0; oh < outputHeight; oh++)
             {
-                int ih = (oh + padH - kh) / strideH;
-                if ((uint)ih >= (uint)inputHeight) continue;
-                for (int kw = 0; kw < kernelW; kw++)
+                float* outRow = pOut + outBase + oh * outputWidth;
+                for (int kh = (oh + padH) % strideH; kh < kernelH; kh += strideH)
                 {
-                    int lead = padW - kw;
-                    int iwStart = lead <= 0 ? 0 : (lead + strideW - 1) / strideW;
-                    int tail = outputWidth - 1 + padW - kw;
-                    if (tail < 0) continue;
-                    int iwEnd = Math.Min(inputWidth - 1, tail / strideW);
-                    int colRow = ((oc * kernelH + kh) * kernelW + kw) * colStride + colSample + ih * inputWidth;
-                    int o = rowBase + iwStart * strideW - padW + kw;
-                    for (int iw = iwStart; iw <= iwEnd; iw++, o += strideW)
-                        output[o] += col[colRow + iw];
+                    int ih = (oh + padH - kh) / strideH;
+                    if ((uint)ih >= (uint)inputHeight) continue;
+                    int ocKhBase = (oc * kernelH + kh) * kernelW;
+                    int sampleRowOff = colSample + ih * inputWidth;
+                    for (int kw = 0; kw < kernelW; kw++)
+                    {
+                        int lead = padW - kw;
+                        int iwStart = lead <= 0 ? 0 : (lead + strideW - 1) / strideW;
+                        int tail = outputWidth - 1 + padW - kw;
+                        if (tail < 0) continue;
+                        int iwEnd = Math.Min(inputWidth - 1, tail / strideW);
+                        int count = iwEnd - iwStart + 1;
+                        if (count <= 0) continue;
+                        float* src = pCol + (ocKhBase + kw) * colStride + sampleRowOff + iwStart;
+                        float* dst = outRow + iwStart * strideW - padW + kw;
+                        if (strideW == 1)
+                        {
+                            int i = 0;
+#if NET5_0_OR_GREATER
+                            if (System.Runtime.Intrinsics.X86.Avx.IsSupported)
+                            {
+                                for (; i + 8 <= count; i += 8)
+                                {
+                                    var v = System.Runtime.Intrinsics.X86.Avx.Add(
+                                        System.Runtime.Intrinsics.X86.Avx.LoadVector256(dst + i),
+                                        System.Runtime.Intrinsics.X86.Avx.LoadVector256(src + i));
+                                    System.Runtime.Intrinsics.X86.Avx.Store(dst + i, v);
+                                }
+                            }
+#endif
+                            for (; i < count; i++) dst[i] += src[i];
+                        }
+                        else if (strideW == 2)
+                        {
+                            int i = 0;
+                            for (; i + 4 <= count; i += 4)
+                            {
+                                dst[0] += src[i];
+                                dst[2] += src[i + 1];
+                                dst[4] += src[i + 2];
+                                dst[6] += src[i + 3];
+                                dst += 8;
+                            }
+                            for (; i < count; i++, dst += 2) *dst += src[i];
+                        }
+                        else
+                        {
+                            for (int i = 0; i < count; i++, dst += strideW) *dst += src[i];
+                        }
+                    }
                 }
             }
         }
