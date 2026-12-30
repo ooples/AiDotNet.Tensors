@@ -81,13 +81,13 @@ jobs:
             -H "Authorization: Bearer $PROBE_TOKEN" \
             "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runners?per_page=100" || true)
           CODE=$(printf "%s" "$RESP" | tail -n1)
-          BODY=$(printf "%s" "$RESP" | sed "$d")
+          BODY=$(printf "%s" "$RESP" | sed '$d')
           if [ "$CODE" != "200" ]; then
             echo "use_self_hosted=false" >> "$GITHUB_OUTPUT"
             echo "Runner probe returned HTTP $CODE; falling back to ubuntu-24.04."
             exit 0
           fi
-          ONLINE=$(printf "%s" "$BODY" | jq -r '[.runners[]? | select(.status == "online" and ((.labels | map(.name | ascii_downcase)) as $l | ($l | index("linux")) and ($l | index("linux-ci"))))] | length' 2>/dev/null || echo 0)
+          ONLINE=$(printf "%s" "$BODY" | jq -r '[.runners[]? | select(.status == "online" and ((.labels | map(.name | ascii_downcase)) as $l | ($l | any(. == "linux")) and ($l | any(. == "linux-ci"))))] | length' 2>/dev/null || echo 0)
           if [ "${ONLINE:-0}" -gt 0 ]; then
             echo "use_self_hosted=true" >> "$GITHUB_OUTPUT"
             echo "Found $ONLINE online self-hosted linux-ci runner(s); routing POCL_SELF_HOSTED_SHARDS to self-hosted."
