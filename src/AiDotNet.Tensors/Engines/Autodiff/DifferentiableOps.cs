@@ -1512,12 +1512,12 @@ internal static class DifferentiableOps
             leftStart = left._storageOffset;
             rightStart = right._storageOffset;
         }
-        else if (left.GetCpuBackingForStridedRead(out int lOff) is { } lArr
-            && right.GetCpuBackingForStridedRead(out int rOff) is { } rArr
+        else if (left._storage.TryGetBackingArrayIdentity(out var lArr, out int lBase) && lArr is not null
+            && right._storage.TryGetBackingArrayIdentity(out var rArr, out int rBase) && rArr is not null
             && ReferenceEquals(lArr, rArr))
         {
-            leftStart = lOff;
-            rightStart = rOff;
+            leftStart = (long)lBase + left._storageOffset;
+            rightStart = (long)rBase + right._storageOffset;
         }
         else
         {
