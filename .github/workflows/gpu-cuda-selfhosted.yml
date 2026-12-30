@@ -300,6 +300,17 @@ jobs:
           $packages = Join-Path $env:USERPROFILE '.nuget\packages'
           if (Test-Path -LiteralPath $packages) { Write-Output "Still low on space: clearing $packages"; Remove-Item -LiteralPath $packages -Recurse -Force -ErrorAction SilentlyContinue }
         }
+        if ((Free-Gb) -lt $minFreeGb) {
+          # Still short: prune stale (>2h old) items from account temp while leaving active files untouched.
+          $accountTemp = [IO.Path]::GetTempPath()
+          if (Test-Path -LiteralPath $accountTemp) {
+            Write-Output "Still low on space: pruning stale (>2h) items in $accountTemp"
+            $cutoff = (Get-Date).AddHours(-2)
+            Get-ChildItem -LiteralPath $accountTemp -Force -ErrorAction SilentlyContinue |
+              Where-Object { $_.LastWriteTime -lt $cutoff } |
+              ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+          }
+        }
         $free = Free-Gb
         if ($free -lt $minFreeGb) {
           & $report
