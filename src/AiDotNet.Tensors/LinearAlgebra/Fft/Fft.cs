@@ -472,6 +472,16 @@ public static class Fft
 
         if (typeof(T) == typeof(float))
         {
+            if (FftBatchFloat.IsPowerOfTwo(n) && n >= 2)
+            {
+                using var inArrLease = input.LeaseArray();
+                var inArr = (float[])(object)inArrLease.Array;
+                var rArr = (float[])(object)rD;
+                bool handled = !inverse
+                    ? FftBatchFloat.TryRealForward(inArr, inStride, rArr, outStride, batch, last, n, norm)
+                    : FftBatchFloat.TryRealInverse(inArr, inStride, rArr, outStride, batch, last / 2, n, norm);
+                if (handled) return result;
+            }
             RealTransform1DFloat(input, result, batch, last, n, numFreqs, inStride, outStride, inverse, norm);
             return result;
         }

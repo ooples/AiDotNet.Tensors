@@ -53,6 +53,7 @@ public sealed class SgdOptimizer : OptimizerBase
             float dampening = (float)g.GetOption("dampening", 0.0);
             float wd = (float)g.GetOption("weight_decay", 0.0);
             bool nesterov = g.GetOption("nesterov", 0.0) != 0.0;
+            bool maximize = g.GetOption("maximize", 0.0) != 0.0;
 
             for (int pi = 0; pi < g.Parameters.Count; pi++)
             {
@@ -72,7 +73,6 @@ public sealed class SgdOptimizer : OptimizerBase
                     continue;
                 }
 
-                var grad = DenseGradient(gi, pi, p, wd);
                 if (momentum != 0f)
                 {
                     // PyTorch starts the buffer at the first gradient itself (buf = grad.clone()), undamped.
@@ -82,6 +82,10 @@ public sealed class SgdOptimizer : OptimizerBase
                     float damping = firstStep ? 0f : dampening;
                     if (damping == 0f)
                     {
+                        // Fuse weight decay directly into SgdMomentumUpdateSimd when not maximizing,
+                        // avoiding a scratch array rental and an extra full-memory pass.
+                        float fusedWd = maximize ? 0f : wd;
+                        var grad = DenseGradient(gi, pi, p, maximize ? wd : 0f);
                         // The kernel computes v = momentum·v + g, which with v still zero is the first-step clone.
                         ForEachChunk(p.Length, (start, count) =>
                         {
@@ -89,12 +93,13 @@ public sealed class SgdOptimizer : OptimizerBase
                             {
                                 fixed (float* pp = p, pg = grad.Array, pv = v)
                                     FusedOptimizer.SgdMomentumUpdateSimd(pp + start, pg + grad.Offset + start, pv + start,
-                                        count, lr, momentum, nesterov);
+                                        count, lr, momentum, nesterov, fusedWd);
                             }
                         });
                     }
                     else
                     {
+                        var grad = DenseGradient(gi, pi, p, wd);
                         float oneMinusDamping = 1f - damping;
                         ForEachChunk(p.Length, (start, count) =>
                         {
@@ -129,6 +134,7 @@ public sealed class SgdOptimizer : OptimizerBase
                 }
                 else
                 {
+                    var grad = DenseGradient(gi, pi, p, wd);
                     ForEachChunk(p.Length, (start, count) =>
                     {
                         unsafe
@@ -243,6 +249,8 @@ public sealed class AdamOptimizer : OptimizerBase
                 var grad = DenseGradient(gi, pi, p, wd);
 
                 var vmax = amsgrad ? slot["max_exp_avg_sq"].Tensor! : null;
+                float bc1 = (float)(1.0 - Math.Pow(b1, step));
+                float bc2 = (float)(1.0 - Math.Pow(b2, step));
                 ForEachChunk(p.Length, (start, count) =>
                 {
                     unsafe
@@ -253,8 +261,8 @@ public sealed class AdamOptimizer : OptimizerBase
                                 FusedOptimizer.AMSGradUpdateSimd(pp + start, pg + grad.Offset + start, pm + start, pv + start,
                                     pvm + start, count, lr, b1, b2, eps, step);
                             else
-                                FusedOptimizer.AdamUpdateSimd(pp + start, pg + grad.Offset + start, pm + start, pv + start,
-                                    count, lr, b1, b2, eps, step);
+                                FusedOptimizer.AdamUpdateRangeF(pp + start, pg + grad.Offset + start, pm + start, pv + start,
+                                    0, count, lr, b1, b2, eps, bc1, bc2);
                         }
                     }
                 });
@@ -328,12 +336,15 @@ public sealed class AdamWOptimizer : OptimizerBase
                 }
 
                 var grad = DenseGradient(gi, pi, p);
+                float bc1 = (float)(1.0 - Math.Pow(b1, step));
+                float bc2 = (float)(1.0 - Math.Pow(b2, step));
                 ForEachChunk(p.Length, (start, count) =>
                 {
                     unsafe
                     {
                         fixed (float* pp = p, pg = grad.Array, pm = m, pv = v)
-                            FusedOptimizer.AdamWUpdateSimd(pp + start, pg + grad.Offset + start, pm + start, pv + start, count, lr, b1, b2, eps, wd, step);
+                            FusedOptimizer.AdamWUpdateRangeF(pp + start, pg + grad.Offset + start, pm + start, pv + start,
+                                0, count, lr, b1, b2, eps, wd, bc1, bc2);
                     }
                 });
             }

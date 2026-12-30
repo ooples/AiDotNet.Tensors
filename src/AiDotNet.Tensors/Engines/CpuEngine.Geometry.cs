@@ -61,7 +61,7 @@ public partial class CpuEngine
     private Tensor<T> InterpolateImpl<T>(Tensor<T> input, int[] sizes, InterpolateMode mode, bool alignCorners)
     {
         var outShape = ValidateInterpolate(input, sizes, mode);
-        var output = new Tensor<T>(outShape);
+        var output = AutoTensorCache.RentOrAllocate<T>(outShape);
         if (input.Length == 0 || output.Length == 0) return output;
         if (InterpolateKernels.Handles(mode) && InterpolateKernels.TryForward(input, output, mode, alignCorners)) return output;
 

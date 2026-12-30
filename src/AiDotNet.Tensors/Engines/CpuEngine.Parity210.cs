@@ -4608,13 +4608,54 @@ public partial class CpuEngine
     {
         if (typeof(T) == typeof(float))
         {
-            for (int i = 0; i < src.Length; i++)
-                dst[i] = (T)(object)(float)ErrorFunction.Erfc((float)(object)src[i]!);
+            ref float sRef = ref Unsafe.As<T, float>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(src));
+            ref float dRef = ref Unsafe.As<T, float>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(dst));
+            int len = src.Length;
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (System.Runtime.Intrinsics.X86.Avx2.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported && len >= 8)
+            {
+                var vSignMask = System.Runtime.Intrinsics.Vector256.Create(-0.0f);
+                var vZero = System.Runtime.Intrinsics.Vector256<float>.Zero;
+                var vOne = System.Runtime.Intrinsics.Vector256.Create(1.0f);
+                var vTwo = System.Runtime.Intrinsics.Vector256.Create(2.0f);
+                var vP = System.Runtime.Intrinsics.Vector256.Create(0.3275911f);
+                var vA1 = System.Runtime.Intrinsics.Vector256.Create(0.254829592f);
+                var vA2 = System.Runtime.Intrinsics.Vector256.Create(-0.284496736f);
+                var vA3 = System.Runtime.Intrinsics.Vector256.Create(1.421413741f);
+                var vA4 = System.Runtime.Intrinsics.Vector256.Create(-1.453152027f);
+                var vA5 = System.Runtime.Intrinsics.Vector256.Create(1.061405429f);
+                int simdEnd = len - 7;
+                for (; i < simdEnd; i += 8)
+                {
+                    var x = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref sRef, (nuint)i);
+                    var ax = System.Runtime.Intrinsics.X86.Avx.AndNot(vSignMask, x);
+                    var t = System.Runtime.Intrinsics.X86.Avx.Divide(vOne, System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vP, ax, vOne));
+                    var poly = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vA5, t, vA4);
+                    poly = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(poly, t, vA3);
+                    poly = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(poly, t, vA2);
+                    poly = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(poly, t, vA1);
+                    poly = System.Runtime.Intrinsics.X86.Avx.Multiply(poly, t);
+                    var negX2 = System.Runtime.Intrinsics.X86.Avx.Xor(System.Runtime.Intrinsics.X86.Avx.Multiply(ax, ax), vSignMask);
+                    var erfcPos = System.Runtime.Intrinsics.X86.Avx.Multiply(poly, Simd.SimdKernels.FastExp256(negX2));
+                    var isNeg = System.Runtime.Intrinsics.X86.Avx.CompareLessThan(x, vZero);
+                    var erfcNeg = System.Runtime.Intrinsics.X86.Avx.Subtract(vTwo, erfcPos);
+                    var res = System.Runtime.Intrinsics.X86.Avx.BlendVariable(erfcPos, erfcNeg, isNeg);
+                    var isNan = System.Runtime.Intrinsics.X86.Avx.CompareUnordered(x, x);
+                    res = System.Runtime.Intrinsics.X86.Avx.BlendVariable(res, x, isNan);
+                    System.Runtime.Intrinsics.Vector256.StoreUnsafe(res, ref dRef, (nuint)i);
+                }
+            }
+#endif
+            for (; i < len; i++)
+                Unsafe.Add(ref dRef, i) = (float)ErrorFunction.Erfc(Unsafe.Add(ref sRef, i));
         }
         else if (typeof(T) == typeof(double))
         {
+            ref double sRef = ref Unsafe.As<T, double>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(src));
+            ref double dRef = ref Unsafe.As<T, double>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(dst));
             for (int i = 0; i < src.Length; i++)
-                dst[i] = (T)(object)ErrorFunction.Erfc((double)(object)src[i]!);
+                Unsafe.Add(ref dRef, i) = ErrorFunction.Erfc(Unsafe.Add(ref sRef, i));
         }
         else
         {

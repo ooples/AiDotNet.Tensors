@@ -571,7 +571,7 @@ internal static class Im2ColHelper
     /// slice of a shared <c>[colH, batch*colW]</c> GEMM result in place.
     /// </summary>
     [MethodImpl(Hot)]
-    public static void Col2ImAccumulateStrided(
+    public static unsafe void Col2ImAccumulateStrided(
         ReadOnlySpan<float> colData, int colRowStride, int colColOffset,
         Span<float> imageData,
         int channels, int height, int width,
@@ -581,29 +581,95 @@ internal static class Im2ColHelper
         int dilationH, int dilationW,
         int outputH, int outputW)
     {
-        int row = 0;
-        for (int c = 0; c < channels; c++)
+        if (channels <= 0 || outputH <= 0 || outputW <= 0 || height <= 0 || width <= 0)
+            return;
+
+        int planeSize = height * width;
+        fixed (float* pCol = colData)
+        fixed (float* pImg = imageData)
         {
-            for (int kh = 0; kh < kernelH; kh++)
+            int row = 0;
+            if (strideW == 1)
             {
-                for (int kw = 0; kw < kernelW; kw++)
+                for (int c = 0; c < channels; c++)
                 {
-                    int rowBase = row * colRowStride + colColOffset;
-                    int col = 0;
-                    for (int oh = 0; oh < outputH; oh++)
+                    float* pImgC = pImg + (long)c * planeSize;
+                    for (int kh = 0; kh < kernelH; kh++)
                     {
-                        int ih = oh * strideH + kh * dilationH - padH;
-                        for (int ow = 0; ow < outputW; ow++)
+                        int khDil = kh * dilationH - padH;
+                        for (int kw = 0; kw < kernelW; kw++, row++)
                         {
-                            int iw = ow * strideW + kw * dilationW - padW;
-                            if (ih >= 0 && ih < height && iw >= 0 && iw < width)
+                            int kwDil = kw * dilationW - padW;
+                            int owStart = kwDil < 0 ? -kwDil : 0;
+                            int owEnd = width - kwDil;
+                            if (owEnd > outputW) owEnd = outputW;
+                            int validW = owEnd - owStart;
+                            if (validW <= 0) continue;
+
+                            float* pColRow = pCol + (long)row * colRowStride + colColOffset + owStart;
+                            int iwStart = owStart + kwDil;
+
+                            for (int oh = 0; oh < outputH; oh++)
                             {
-                                imageData[c * height * width + ih * width + iw] += colData[rowBase + col];
+                                int ih = oh * strideH + khDil;
+                                if ((uint)ih >= (uint)height) continue;
+
+                                float* dst = pImgC + (long)ih * width + iwStart;
+                                float* src = pColRow + (long)oh * outputW;
+                                int i = 0;
+#if NET5_0_OR_GREATER
+                                if (Avx.IsSupported)
+                                {
+                                    for (; i + 16 <= validW; i += 16)
+                                    {
+                                        Avx.Store(dst + i, Avx.Add(Avx.LoadVector256(dst + i), Avx.LoadVector256(src + i)));
+                                        Avx.Store(dst + i + 8, Avx.Add(Avx.LoadVector256(dst + i + 8), Avx.LoadVector256(src + i + 8)));
+                                    }
+                                    for (; i + 8 <= validW; i += 8)
+                                    {
+                                        Avx.Store(dst + i, Avx.Add(Avx.LoadVector256(dst + i), Avx.LoadVector256(src + i)));
+                                    }
+                                }
+#endif
+                                for (; i < validW; i++)
+                                    dst[i] += src[i];
                             }
-                            col++;
                         }
                     }
-                    row++;
+                }
+            }
+            else
+            {
+                for (int c = 0; c < channels; c++)
+                {
+                    float* pImgC = pImg + (long)c * planeSize;
+                    for (int kh = 0; kh < kernelH; kh++)
+                    {
+                        int khDil = kh * dilationH - padH;
+                        for (int kw = 0; kw < kernelW; kw++, row++)
+                        {
+                            int kwDil = kw * dilationW - padW;
+                            int owStart = kwDil < 0 ? (-kwDil + strideW - 1) / strideW : 0;
+                            int owEnd = kwDil >= width ? 0 : (width - 1 - kwDil) / strideW + 1;
+                            if (owEnd > outputW) owEnd = outputW;
+                            if (owStart >= owEnd) continue;
+
+                            float* pColRow = pCol + (long)row * colRowStride + colColOffset;
+                            int iwStart = owStart * strideW + kwDil;
+
+                            for (int oh = 0; oh < outputH; oh++)
+                            {
+                                int ih = oh * strideH + khDil;
+                                if ((uint)ih >= (uint)height) continue;
+
+                                float* dstRow = pImgC + (long)ih * width;
+                                float* srcRow = pColRow + (long)oh * outputW;
+                                int iw = iwStart;
+                                for (int ow = owStart; ow < owEnd; ow++, iw += strideW)
+                                    dstRow[iw] += srcRow[ow];
+                            }
+                        }
+                    }
                 }
             }
         }

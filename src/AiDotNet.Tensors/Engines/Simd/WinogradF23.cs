@@ -411,9 +411,26 @@ internal static unsafe partial class WinogradF23
         int padW = tilesW * Tile + 2, hw = height * width;
         int firstRow = r0 * Tile - 1;                       // input row of the band's padded row 0
         int bandPadRows = (r1 - r0) * Tile + 2;
+        int rightPadCols = padW - 1 - width;
+        // Zero only the border cells (out-of-bounds rows + left/right padding columns) once before the
+        // channel-block loop; ToBlocked overwrites all interior [1..width] columns on every cb iteration.
+        for (int pr = 0; pr < bandPadRows; pr++)
+        {
+            int h = firstRow + pr;
+            float* rowPtr = tp + pr * padW * 8;
+            if (h < 0 || h >= height)
+            {
+                new Span<float>(rowPtr, padW * 8).Clear();
+            }
+            else
+            {
+                new Span<float>(rowPtr, 8).Clear();
+                if (rightPadCols > 0)
+                    new Span<float>(rowPtr + (width + 1) * 8, rightPadCols * 8).Clear();
+            }
+        }
         for (int cb = 0; cb < cIn / 8; cb++)
         {
-            new Span<float>(tp, bandPadRows * padW * 8).Clear();
             float* planes = x + ((long)n * cIn + cb * 8) * hw;
             for (int pr = 0; pr < bandPadRows; pr++)
             {
@@ -474,11 +491,23 @@ internal static unsafe partial class WinogradF23
     {
         int outW = tilesW * Tile, hw = height * width;
         int rowLo = r0 * Tile, rowHi = Math.Min(height, r1 * Tile);
-        int bandFloats = (r1 - r0) * Tile * outW * 8;
+        int bandRows = (r1 - r0) * Tile;
+        int validRows = Math.Max(0, rowHi - rowLo);
+        // Zero only trailing out-of-bounds rows/columns once before the channel-block loop;
+        // ToBlocked overwrites all [0..validRows) x [0..width) cells on every kb iteration.
+        if (outW > width)
+        {
+            int rightPadFloats = (outW - width) * 8;
+            for (int pr = 0; pr < validRows; pr++)
+                new Span<float>(tp + (pr * outW + width) * 8, rightPadFloats).Clear();
+        }
+        if (validRows < bandRows)
+        {
+            new Span<float>(tp + validRows * outW * 8, (bandRows - validRows) * outW * 8).Clear();
+        }
         var r = stackalloc Vector256<float>[16];
         for (int kb = 0; kb < cOut / 8; kb++)
         {
-            new Span<float>(tp, bandFloats).Clear();
             float* planes = dy + ((long)n * cOut + kb * 8) * hw;
             for (int h = rowLo; h < rowHi; h++) ToBlocked(planes + h * width, hw, width, tp + (h - rowLo) * outW * 8);
             for (int th = 0; th < r1 - r0; th++)

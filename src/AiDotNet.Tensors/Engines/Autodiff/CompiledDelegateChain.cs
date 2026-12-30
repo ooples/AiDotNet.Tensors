@@ -111,7 +111,6 @@ internal sealed class CompiledDelegateChain<T>
     {
         _steps = steps;
         _count = count;
-        _storageReleasePlan = BackwardStorageReleasePlan<T>.Create(steps, count);
     }
 
     /// <summary>
@@ -214,8 +213,13 @@ internal sealed class CompiledDelegateChain<T>
         // On the CPU, the buffers backward rents go back to the step's arena once no gradient references them.
         var recycler = BackwardRecycler<T>.Begin(engine, loss, sources, retainedTensors);
         // On the GPU, bundle protected storages, last-use activation release, and dead intermediate-gradient release.
-        var gpuRelease = GpuBackwardRelease<T>.BeginChain(
-            engine, _storageReleasePlan, _steps, _count, loss, sources, retainedTensors);
+        // Lazily build _storageReleasePlan only on GPU engines so CPU backwards avoid per-step plan/dictionary/note allocations.
+        var gpuRelease = engine.Is<DirectGpuTensorEngine>()
+            ? GpuBackwardRelease<T>.BeginChain(
+                engine,
+                _storageReleasePlan ??= BackwardStorageReleasePlan<T>.Create(_steps, _count),
+                _steps, _count, loss, sources, retainedTensors)
+            : null;
         // Every gradient key a step writes, so its step scope keeps each one: an opaque backward (a checkpoint segment)
         // writes the gradients of leaves that are not among the step's inputs, and releasing those left freed device
         // buffers in grads. Only allocate on GPU release paths; CPU backward never opens a stepScope.

@@ -40,6 +40,108 @@ public partial class CpuEngine
 #endif
         int rows = Math.Min(outChannels, Math.Max(1, (aBudget / reduction) / 16 * 16));
         int totalColumns = checked(batch * outputWidth);
+
+        // Short/medium-sequence batched Conv1D (e.g. TS2Vec / Audio / TimeSeries with
+        // outputWidth <= 256): partition one image per task so each worker writes its
+        // [outChannels, outputWidth] GEMM directly into `output` (zero product buffer,
+        // zero copy-back, zero per-row division, and full batch parallelism).
+        if (batch > 1 && outputWidth <= 256 && rows == outChannels
+            && reduction * outputWidth <= workerBudget
+            && totalColumns <= 4096)
+        {
+            int imageWorkers = Math.Min(Math.Max(1, CpuParallelSettings.MaxDegreeOfParallelism), batch);
+            var packedFilter = CpuStorageAllocationDiagnostics.RentWorkspace<float>(checked(outChannels * reduction), "workspace.conv1d_channel_block_filter");
+            try
+            {
+                for (int oc = 0; oc < outChannels; oc++)
+                {
+                    int packedRow = 0;
+                    int kBase = kernelOffset + oc * reduction;
+                    for (int block = 0; block < inChannels; block += channelBlock)
+                    {
+                        int blockEnd = Math.Min(inChannels, block + channelBlock);
+                        for (int tap = 0; tap < kernelWidth; tap++)
+                            for (int channel = block; channel < blockEnd; channel++, packedRow++)
+                                packedFilter[oc * reduction + packedRow] = kernel[kBase + channel * kernelWidth + tap];
+                    }
+                }
+
+                using var filterPackingImg = new BlasManaged.ConvGemmPacking<float>(packedFilter, outChannels, reduction, imageWorkers);
+                CpuParallelSettings.ParallelForOrSerial(0, imageWorkers, (long)outChannels * reduction * totalColumns, worker =>
+                {
+                    using var packing = new BlasManaged.ConvGemmPacking<float>.Worker(filterPackingImg, worker);
+                    var options = new BlasManaged.BlasOptions<float>
+                    {
+                        ConvPacking = packing,
+                        NumThreads = imageWorkers == 1 ? 0 : 1,
+                        PackingMode = outputWidth % 16 == 0 ? BlasManaged.PackingMode.DisableAutotune : BlasManaged.PackingMode.ForcePackBoth,
+                        BetaZero = true,
+                    };
+                    var panel = CpuStorageAllocationDiagnostics.RentWorkspace<float>(checked(reduction * outputWidth), "workspace.conv1d_channel_block_columns");
+                    try
+                    {
+                        int inImageStride = inChannels * width;
+                        int outImageStride = outChannels * outputWidth;
+                        for (int image = worker; image < batch; image += imageWorkers)
+                        {
+                            int imgInBase = inputOffset + image * inImageStride;
+                            int row = 0;
+                            if (stride == 1)
+                            {
+                                for (int block = 0; block < inChannels; block += channelBlock)
+                                {
+                                    int blockEnd = Math.Min(inChannels, block + channelBlock);
+                                    for (int tap = 0; tap < kernelWidth; tap++)
+                                    {
+                                        int first = tap * dilation - padding;
+                                        int left = first < 0 ? Math.Min(outputWidth, -first) : 0;
+                                        int right = Math.Max(left, Math.Min(outputWidth, width - first));
+                                        int copyLen = right - left;
+                                        int srcShift = first + left;
+                                        for (int channel = block; channel < blockEnd; channel++, row++)
+                                        {
+                                            var dst = panel.AsSpan(row * outputWidth, outputWidth);
+                                            if (left > 0) dst.Slice(0, left).Clear();
+                                            if (copyLen > 0)
+                                                new ReadOnlySpan<float>(input, imgInBase + channel * width + srcShift, copyLen).CopyTo(dst.Slice(left, copyLen));
+                                            if (right < outputWidth) dst.Slice(right, outputWidth - right).Clear();
+                                        }
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                int from = image * outputWidth;
+                                for (int block = 0; block < inChannels; block += channelBlock)
+                                {
+                                    int blockEnd = Math.Min(inChannels, block + channelBlock);
+                                    for (int tap = 0; tap < kernelWidth; tap++)
+                                        for (int channel = block; channel < blockEnd; channel++, row++)
+                                            FillConv1DChannelBlockRow(input, inputOffset, panel.AsSpan(row * outputWidth, outputWidth),
+                                                from, outputWidth, inChannels, channel, width, tap, stride, padding, dilation);
+                                }
+                            }
+
+                            BlasManaged.BlasManaged.Gemm<float>(
+                                packedFilter.AsSpan(0, outChannels * reduction), reduction, false,
+                                panel.AsSpan(0, reduction * outputWidth), outputWidth, false,
+                                output.AsSpan(outputOffset + image * outImageStride, outImageStride), outputWidth,
+                                outChannels, outputWidth, reduction, options);
+                        }
+                    }
+                    finally
+                    {
+                        ArrayPool<float>.Shared.Return(panel);
+                    }
+                }, deterministicSafe: true);
+
+                t_conv1DChannelBlockRuns++;
+                t_conv1DColumnPanelRuns++;
+                return true;
+            }
+            finally { ArrayPool<float>.Shared.Return(packedFilter); }
+        }
+
         int columns = Math.Min(256, Math.Min(workerBudget / reduction, workerBudget / rows));
         if (totalColumns > columns && columns >= 16) columns = columns / 16 * 16;
         columns = Math.Min(columns, totalColumns);

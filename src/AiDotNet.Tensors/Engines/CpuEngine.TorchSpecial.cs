@@ -156,7 +156,123 @@ public partial class CpuEngine
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorErf<T>(Tensor<T> tensor)
-        => SpecialUnary("TensorErf", tensor, Erf, (x, _) => TwoOverSqrtPi * Math.Exp(-x * x), e => e.TensorErf(tensor), DErf<T>);
+    {
+        if (tensor is null) throw new ArgumentNullException(nameof(tensor));
+        if (GraphMode.IsActive && GraphMode.Current is { } scope)
+        {
+            return scope.RecordUnary(LazyNodeType.Custom, "TensorErf", tensor, (int[])tensor._shape.Clone(),
+                (engine, output) =>
+                {
+                    if (engine.Unwrap().GetType() == typeof(CpuEngine) && !tensor.IsSparse && !output.IsSparse
+                        && tensor.IsContiguous && output.IsContiguous && tensor.Length == output.Length
+                        && !ReferenceEquals(tensor.StorageIdentity, output.StorageIdentity))
+                    {
+                        ErfInto(tensor, output);
+                        return;
+                    }
+                    var computed = engine.TensorErf(tensor);
+                    DirectGpuTensorEngine.CopyResultInto(engine, computed, output);
+                }, BackwardFunctions<T>.ErfBackward);
+        }
+        Tensor<T> result;
+        if (tensor.IsSparse)
+            result = ElementwiseUnary(tensor, MathHelper.Erf, "TensorErf");
+        else
+        {
+            var source = tensor.IsContiguous ? tensor : tensor.Contiguous();
+            result = AutoTensorCache.RentOrAllocate<T>(tensor._shape);
+            ErfInto(source, result);
+        }
+        DifferentiableOps.RecordUnary("TensorErf", result, tensor, BackwardFunctions<T>.ErfBackward);
+        return result;
+    }
+
+    private static void ErfInto<T>(Tensor<T> input, Tensor<T> output)
+    {
+        using var keepInput = new KeepAliveScope(input);
+        using var keepOutput = new KeepAliveScope(output);
+        var src = input.ReadOnlyDataUnmarked;
+        var dst = output.DataUnmarked;
+        int chunks = ElementwiseChunks(src.Length);
+        if (chunks == 1)
+            ErfRange(src.Span, dst.Span);
+        else
+        {
+            CpuParallelSettings.ParallelForOrSerial(0, chunks, src.Length, chunk =>
+            {
+                int start = (int)((long)src.Length * chunk / chunks);
+                int end = (int)((long)src.Length * (chunk + 1) / chunks);
+                ErfRange(src.Span.Slice(start, end - start), dst.Span.Slice(start, end - start));
+            });
+        }
+        output.IncrementVersion();
+    }
+
+    private static void ErfRange<T>(ReadOnlySpan<T> src, Span<T> dst)
+    {
+        if (typeof(T) == typeof(float))
+        {
+            ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(src));
+            ref float dRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dst));
+            int len = src.Length;
+            int i = 0;
+#if NET5_0_OR_GREATER
+            if (System.Runtime.Intrinsics.X86.Avx2.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported && len >= 8)
+            {
+                var vSignMask = System.Runtime.Intrinsics.Vector256.Create(-0.0f);
+                var vOne = System.Runtime.Intrinsics.Vector256.Create(1.0f);
+                var vP = System.Runtime.Intrinsics.Vector256.Create(0.3275911f);
+                var vA1 = System.Runtime.Intrinsics.Vector256.Create(0.254829592f);
+                var vA2 = System.Runtime.Intrinsics.Vector256.Create(-0.284496736f);
+                var vA3 = System.Runtime.Intrinsics.Vector256.Create(1.421413741f);
+                var vA4 = System.Runtime.Intrinsics.Vector256.Create(-1.453152027f);
+                var vA5 = System.Runtime.Intrinsics.Vector256.Create(1.061405429f);
+                int simdEnd = len - 7;
+                for (; i < simdEnd; i += 8)
+                {
+                    var x = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref sRef, (nuint)i);
+                    var sign = System.Runtime.Intrinsics.X86.Avx.And(x, vSignMask);
+                    var ax = System.Runtime.Intrinsics.X86.Avx.AndNot(vSignMask, x);
+                    var t = System.Runtime.Intrinsics.X86.Avx.Divide(vOne, System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vP, ax, vOne));
+                    var poly = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vA5, t, vA4);
+                    poly = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(poly, t, vA3);
+                    poly = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(poly, t, vA2);
+                    poly = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(poly, t, vA1);
+                    poly = System.Runtime.Intrinsics.X86.Avx.Multiply(poly, t);
+                    var negX2 = System.Runtime.Intrinsics.X86.Avx.Xor(System.Runtime.Intrinsics.X86.Avx.Multiply(ax, ax), vSignMask);
+                    var expNegX2 = Simd.SimdKernels.FastExp256(negX2);
+                    var mag = System.Runtime.Intrinsics.X86.Fma.MultiplyAddNegated(poly, expNegX2, vOne);
+                    var res = System.Runtime.Intrinsics.X86.Avx.Or(mag, sign);
+                    // Preserve NaN
+                    var isNan = System.Runtime.Intrinsics.X86.Avx.CompareUnordered(x, x);
+                    res = System.Runtime.Intrinsics.X86.Avx.BlendVariable(res, x, isNan);
+                    System.Runtime.Intrinsics.Vector256.StoreUnsafe(res, ref dRef, (nuint)i);
+                }
+            }
+#endif
+            for (; i < len; i++)
+                Unsafe.Add(ref dRef, i) = (float)ErrorFunction.Erf(Unsafe.Add(ref sRef, i));
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(src));
+            ref double dRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dst));
+            for (int i = 0; i < src.Length; i++)
+                Unsafe.Add(ref dRef, i) = ErrorFunction.Erf(Unsafe.Add(ref sRef, i));
+        }
+        else
+        {
+            ErfRangeGeneric(src, dst);
+        }
+    }
+
+    [ScalarKernel("Generic T fallback for TensorErf; float uses AVX2+FMA SIMD and double uses specialized loop")]
+    private static void ErfRangeGeneric<T>(ReadOnlySpan<T> src, Span<T> dst)
+    {
+        var ops = MathHelper.GetNumericOperations<T>();
+        for (int i = 0; i < src.Length; i++)
+            dst[i] = ops.FromDouble(ErrorFunction.Erf(ops.ToDouble(src[i])));
+    }
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorLogit<T>(Tensor<T> tensor, double? eps = null)

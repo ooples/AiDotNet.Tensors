@@ -24,7 +24,7 @@ internal sealed class OptimizedBackwardPlan<T>
     private readonly Tensor<T>[]? _sources;
     private readonly IEngine _engine;
     private readonly GradientAccumulationPrecision _accumulationPrecision;
-    private readonly BackwardStorageReleasePlan<T> _storageReleasePlan;
+    private BackwardStorageReleasePlan<T>? _storageReleasePlan;
 
     /// <summary>
     /// Optional reference to the owning tape's RetainGrad set. Same parity rule
@@ -58,7 +58,6 @@ internal sealed class OptimizedBackwardPlan<T>
         _engine = engine;
         _accumulationPrecision = accumulationPrecision;
         _retainGrad = retainGrad;
-        _storageReleasePlan = BackwardStorageReleasePlan<T>.Create(entries, reachableIndices);
         _ = analysis; // Retained for future backward optimization passes
     }
 
@@ -122,8 +121,13 @@ internal sealed class OptimizedBackwardPlan<T>
 
         // Reclaim graph-owned activation storages and intermediate/dead dw gradients progressively
         // after their final declared backward use. Loss/source/retain-grad storages remain protected.
-        var gpuRelease = GpuBackwardRelease<T>.BeginEntries(
-            _engine, _storageReleasePlan, _entries, _reachableIndices, _loss, _sources, _retainGrad, persistentTape: true);
+        // Lazily build _storageReleasePlan only on GPU engines so CPU backwards avoid per-step plan/dictionary/note allocations.
+        var gpuRelease = _engine.Is<DirectGpuTensorEngine>()
+            ? GpuBackwardRelease<T>.BeginEntries(
+                _engine,
+                _storageReleasePlan ??= BackwardStorageReleasePlan<T>.Create(_entries, _reachableIndices),
+                _entries, _reachableIndices, _loss, _sources, _retainGrad, persistentTape: true)
+            : null;
         var stepWrites = gpuRelease is not null ? new List<Tensor<T>>() : null;
 
         try

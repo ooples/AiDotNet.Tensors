@@ -1970,6 +1970,22 @@ internal static partial class SimdGemm
         SgemmAddInternal(a, k, false, b, n, false, c, m, k, n, allowParallel: false, clearedOutput: true);
     }
 
+    /// <summary>
+    /// Sequential (single-threaded) SGEMM with optional transpose flags for A and/or B.
+    /// Used by batched matmul backward to compute dA = grad @ B^T and dB = A^T @ grad
+    /// without materializing transposed copies.
+    /// </summary>
+    [MethodImpl(Hot)]
+    public static void SgemmSequential(
+        ReadOnlySpan<float> a, int lda, bool transA,
+        ReadOnlySpan<float> b, int ldb, bool transB,
+        Span<float> c,
+        int m, int k, int n)
+    {
+        c.Clear();
+        SgemmAddInternal(a, lda, transA, b, ldb, transB, c, m, k, n, allowParallel: false, clearedOutput: true);
+    }
+
 #if NET5_0_OR_GREATER
     // The packing kernels these share are .NET 5+ only.
     /// <summary>

@@ -1846,11 +1846,12 @@ internal static partial class DirectConvAvx2
         bool accumulate, int ob, int ib, int batchBegin, int batchEnd, int inChannels, int outBlocks, int paddedW, int planeIn,
         int kernelHeight, int kernelWidth, int dilationH, int dilationW, int positions)
     {
+        if (batchBegin >= batchEnd || positions <= 0)
+            return;
         int columnGroups = (kernelWidth + 2) / 3;
         int passes = kernelHeight * columnGroups * 2;
         const int AccumulatorsPerPass = 12;
         float* parked = stackalloc float[passes * AccumulatorsPerPass * Block];
-        new Span<float>(parked, passes * AccumulatorsPerPass * Block).Clear();
         int step = dilationW * Block;
         fixed (float* px = packedInput)
         fixed (float* pg = packedGrad)
@@ -1864,6 +1865,7 @@ internal static partial class DirectConvAvx2
                 int* oImage = pOff + b * positions;
                 for (int q0 = 0; q0 < positions; q0 += KernelGradPositionChunk)
                 {
+                    bool firstChunk = b == batchBegin && q0 == 0;
                     int q1 = Math.Min(positions, q0 + KernelGradPositionChunk);
                     int pass = 0;
                     for (int y = 0; y < kernelHeight; y++)
@@ -1875,10 +1877,18 @@ internal static partial class DirectConvAvx2
                             {
                                 // Accumulator (j, k): output channel o0+j, kernel column x0+k; lanes = input channels.
                                 float* park = parked + pass * AccumulatorsPerPass * Block;
-                                var a00 = Avx.LoadVector256(park); var a01 = Avx.LoadVector256(park + 8); var a02 = Avx.LoadVector256(park + 16);
-                                var a10 = Avx.LoadVector256(park + 24); var a11 = Avx.LoadVector256(park + 32); var a12 = Avx.LoadVector256(park + 40);
-                                var a20 = Avx.LoadVector256(park + 48); var a21 = Avx.LoadVector256(park + 56); var a22 = Avx.LoadVector256(park + 64);
-                                var a30 = Avx.LoadVector256(park + 72); var a31 = Avx.LoadVector256(park + 80); var a32 = Avx.LoadVector256(park + 88);
+                                Vector256<float> a00, a01, a02, a10, a11, a12, a20, a21, a22, a30, a31, a32;
+                                if (firstChunk)
+                                {
+                                    a00 = a01 = a02 = a10 = a11 = a12 = a20 = a21 = a22 = a30 = a31 = a32 = Vector256<float>.Zero;
+                                }
+                                else
+                                {
+                                    a00 = Avx.LoadVector256(park); a01 = Avx.LoadVector256(park + 8); a02 = Avx.LoadVector256(park + 16);
+                                    a10 = Avx.LoadVector256(park + 24); a11 = Avx.LoadVector256(park + 32); a12 = Avx.LoadVector256(park + 40);
+                                    a20 = Avx.LoadVector256(park + 48); a21 = Avx.LoadVector256(park + 56); a22 = Avx.LoadVector256(park + 64);
+                                    a30 = Avx.LoadVector256(park + 72); a31 = Avx.LoadVector256(park + 80); a32 = Avx.LoadVector256(park + 88);
+                                }
                                 float* xTap = xb + (y * dilationH * paddedW + x0 * dilationW) * Block;
                                 float* gq = gImage + q0 * Block + o0;
                                 if (columns == 3)

@@ -2020,7 +2020,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// <see cref="MaxUnsafe(float*,int)"/> contract on float64.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe double MaxUnsafe(double* data, int length)
+        public static unsafe double MaxUnsafe([ReadOnlyOperand] double* data, int length)
         {
             int i = 0;
             double max = double.NegativeInfinity;
