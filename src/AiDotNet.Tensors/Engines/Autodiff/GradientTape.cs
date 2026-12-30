@@ -3729,7 +3729,8 @@ public sealed class GradientTape<T> : IDisposable
         {
             _ownedArena?.DisposeKeeping(handedToCaller);
         }
-        else if (_parent is null && !_options.SuppressArenaScope)
+        else if (_parent is null && !_options.SuppressArenaScope
+            && Helpers.TensorArena.Current is { OwnedByTape: false } externalArena)
         {
             // #734: a transient INNER tape (the GradientCheckpointing recompute tape) is
             // created mid-backward when the outer tape has nulled the thread-current tape,
@@ -3737,7 +3738,10 @@ public sealed class GradientTape<T> : IDisposable
             // rewinds the OUTER tape's arena ring cursors mid-backward and the outer walk
             // then reuses buffers still holding live gradients, corrupting them. Inner tapes
             // set SuppressArenaScope so only the genuine step-boundary tape resets per step.
-            Helpers.TensorArena.Current?.ResetKeeping(handedToCaller);
+            // Likewise, a tape of another element type (e.g. GradientTape<double> nested inside
+            // GradientTape<float>) sees _parent == null and _ownsArena == false; never reset an
+            // arena owned by an enclosing tape (OwnedByTape == true).
+            externalArena.ResetKeeping(handedToCaller);
         }
         // Run the step-boundary device collection AFTER _entries.Reset(), saved-state unpinning, and arena disposal
         // have dropped every reference to this step's dead intermediates (running earlier promoted live _entries

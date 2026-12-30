@@ -76,6 +76,46 @@ public sealed class CpuBackwardWave3Tests
     }
 
     [Fact]
+    public void SoftmaxCrossEntropy_PersistentTapeWithNestedOtherTypeTape_PreservesGradients()
+    {
+        var engine = new CpuEngine();
+        var rng = new Random(101);
+        int rows = 32, cols = 128;
+        var zData = new float[rows * cols];
+        var tData = new float[rows * cols];
+        for (int r = 0; r < rows; r++)
+        {
+            for (int c = 0; c < cols; c++)
+                zData[r * cols + c] = (float)(rng.NextDouble() * 4.0 - 2.0);
+            tData[r * cols + rng.Next(cols)] = 1f;
+        }
+
+        var z = new Tensor<float>(new[] { rows, cols }, new Vector<float>(zData));
+        var t = new Tensor<float>(new[] { rows, cols }, new Vector<float>(tData));
+
+        using var tape = new GradientTape<float>(new GradientTapeOptions { Persistent = true });
+        var loss = engine.TensorSoftmaxCrossEntropy(z, t);
+        var g1 = tape.ComputeGradients(loss, new[] { z })[z].GetDataArray().ToArray();
+
+        // A nested tape of a different element type must not reset the outer tape's owned arena.
+        using (var otherTypeTape = new GradientTape<double>())
+        {
+            var d = new Tensor<double>(new[] { 4 }, new Vector<double>(new double[] { 1.0, 2.0, 3.0, 4.0 }));
+            var dOut = engine.ReduceSum(d, null, keepDims: false);
+            _ = otherTypeTape.ComputeGradients(dOut, new[] { d });
+        }
+
+        var clobber = AiDotNet.Tensors.Helpers.TensorAllocator.RentUninitialized<float>(new[] { rows * cols });
+        var clobberArr = clobber.GetDataArray();
+        for (int i = 0; i < clobberArr.Length; i++) clobberArr[i] = -777f;
+
+        var g2 = tape.ComputeGradients(loss, new[] { z })[z].GetDataArray().ToArray();
+        Assert.Equal(g1.Length, g2.Length);
+        for (int i = 0; i < g1.Length; i++)
+            Assert.Equal(g1[i], g2[i]);
+    }
+
+    [Fact]
     public void GatherRowsBackward_LargeVocabParallelPartition_MatchesReferenceWithDuplicatesAndOutOfRange()
     {
         var engine = new CpuEngine();
