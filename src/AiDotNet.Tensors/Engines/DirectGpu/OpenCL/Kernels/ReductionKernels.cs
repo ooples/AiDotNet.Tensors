@@ -315,12 +315,18 @@ __kernel void variance_axis_rows(
         if (tid < s) {
             float cA = s_cnt[tid];
             float cB = s_cnt[tid + s];
-            float cAB = cA + cB;
-            if (cAB > 0.0f) {
-                float delta = s_mean[tid + s] - s_mean[tid];
-                s_mean[tid] = s_mean[tid] + delta * (cB / cAB);
-                s_m2[tid] = s_m2[tid] + s_m2[tid + s] + delta * delta * (cA * cB / cAB);
-                s_cnt[tid] = cAB;
+            if (cB > 0.0f) {
+                if (cA == 0.0f) {
+                    s_mean[tid] = s_mean[tid + s];
+                    s_m2[tid] = s_m2[tid + s];
+                    s_cnt[tid] = cB;
+                } else {
+                    float cAB = cA + cB;
+                    float delta = s_mean[tid + s] - s_mean[tid];
+                    s_mean[tid] = s_mean[tid] + delta * (cB / cAB);
+                    s_m2[tid] = s_m2[tid] + s_m2[tid + s] + delta * delta * (cA * cB / cAB);
+                    s_cnt[tid] = cAB;
+                }
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -360,12 +366,18 @@ __kernel void std_axis_rows(
         if (tid < s) {
             float cA = s_cnt[tid];
             float cB = s_cnt[tid + s];
-            float cAB = cA + cB;
-            if (cAB > 0.0f) {
-                float delta = s_mean[tid + s] - s_mean[tid];
-                s_mean[tid] = s_mean[tid] + delta * (cB / cAB);
-                s_m2[tid] = s_m2[tid] + s_m2[tid + s] + delta * delta * (cA * cB / cAB);
-                s_cnt[tid] = cAB;
+            if (cB > 0.0f) {
+                if (cA == 0.0f) {
+                    s_mean[tid] = s_mean[tid + s];
+                    s_m2[tid] = s_m2[tid + s];
+                    s_cnt[tid] = cB;
+                } else {
+                    float cAB = cA + cB;
+                    float delta = s_mean[tid + s] - s_mean[tid];
+                    s_mean[tid] = s_mean[tid] + delta * (cB / cAB);
+                    s_m2[tid] = s_m2[tid] + s_m2[tid + s] + delta * delta * (cA * cB / cAB);
+                    s_cnt[tid] = cAB;
+                }
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);

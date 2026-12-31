@@ -107,6 +107,16 @@ internal static class CpuIm2Col3DHelper
                 $"Im2Col3D destination is too short: expected at least {expectedColumns}, got {columns.Length}.",
                 nameof(columns));
 
+        if (rowCount > 0)
+        {
+            int maxBatch = (rowStart + rowCount - 1) / rowsPerBatch + 1;
+            long expectedInput = checked((long)maxBatch * channels * depth * height * width);
+            if (input.Length < expectedInput)
+                throw new ArgumentException(
+                    $"Im2Col3D source is too short: expected at least {expectedInput}, got {input.Length}.",
+                    nameof(input));
+        }
+
         if (typeof(T) == typeof(float))
         {
             BuildColumnsRangeFloat(

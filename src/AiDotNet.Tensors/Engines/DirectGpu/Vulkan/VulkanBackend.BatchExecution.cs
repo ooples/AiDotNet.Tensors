@@ -70,12 +70,16 @@ public sealed partial class VulkanBackend : IMeshgridBackend
     public void ReduceMinMagnitude(IGpuBuffer input, IGpuBuffer output, int size) => FullReduce(input, output, size, K.FullMinMagnitude, 0f);
     public void ReduceLogSumExp(IGpuBuffer input, IGpuBuffer output, float maxVal, int size) => FullReduce(input, output, size, K.FullLogSumExp, maxVal);
 
+    private const int LogSoftmaxBlockThreshold = 32;
+    private const int RowBlockWorkgroupSize = 256;
+    private const int MaxGuaranteedWorkgroupCountX = 65535;
+
     public void LogSoftmax(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)
     {
         if (outerSize <= 0 || innerSize <= 0) return;
-        if (innerSize >= 32 && outerSize <= 65535)
+        if (innerSize >= LogSoftmaxBlockThreshold && outerSize <= MaxGuaranteedWorkgroupCountX)
         {
-            GlslUnaryOp(VulkanGlslKernels.LogSoftmaxBlock, input, output, checked(outerSize * 256), new uint[] { (uint)outerSize, (uint)innerSize }, 2 * sizeof(uint));
+            GlslUnaryOp(VulkanGlslKernels.LogSoftmaxBlock, input, output, outerSize * RowBlockWorkgroupSize, new uint[] { (uint)outerSize, (uint)innerSize }, 2 * sizeof(uint));
             return;
         }
         RowMap(input, output, outerSize, innerSize, K.MapLogSoftmax);

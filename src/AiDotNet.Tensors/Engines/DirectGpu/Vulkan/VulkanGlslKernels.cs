@@ -1277,12 +1277,20 @@ void main() {
     barrier();
     for (uint s = 128u; s > 0u; s >>= 1u) {
         if (tid < s) {
-            float cA = s_cnt[tid]; float cB = s_cnt[tid + s]; float cAB = cA + cB;
-            if (cAB > 0.0) {
-                float delta = s_mean[tid + s] - s_mean[tid];
-                s_mean[tid] += delta * (cB / cAB);
-                s_m2[tid] += s_m2[tid + s] + delta * delta * (cA * cB / cAB);
-                s_cnt[tid] = cAB;
+            float cA = s_cnt[tid]; float cB = s_cnt[tid + s];
+            if (cB > 0.0) {
+                if (cA == 0.0) {
+                    s_mean[tid] = s_mean[tid + s];
+                    s_m2[tid] = s_m2[tid + s];
+                    s_cnt[tid] = cB;
+                } else {
+                    float cAB = cA + cB;
+                    float delta = s_mean[tid + s] - s_mean[tid];
+                    float scaledDelta = delta * sqrt((cA / cAB) * cB);
+                    s_mean[tid] += delta * (cB / cAB);
+                    s_m2[tid] += s_m2[tid + s] + scaledDelta * scaledDelta;
+                    s_cnt[tid] = cAB;
+                }
             }
         }
         barrier();
@@ -1312,12 +1320,20 @@ void main() {
     barrier();
     for (uint s = 128u; s > 0u; s >>= 1u) {
         if (tid < s) {
-            float cA = s_cnt[tid]; float cB = s_cnt[tid + s]; float cAB = cA + cB;
-            if (cAB > 0.0) {
-                float delta = s_mean[tid + s] - s_mean[tid];
-                s_mean[tid] += delta * (cB / cAB);
-                s_m2[tid] += s_m2[tid + s] + delta * delta * (cA * cB / cAB);
-                s_cnt[tid] = cAB;
+            float cA = s_cnt[tid]; float cB = s_cnt[tid + s];
+            if (cB > 0.0) {
+                if (cA == 0.0) {
+                    s_mean[tid] = s_mean[tid + s];
+                    s_m2[tid] = s_m2[tid + s];
+                    s_cnt[tid] = cB;
+                } else {
+                    float cAB = cA + cB;
+                    float delta = s_mean[tid + s] - s_mean[tid];
+                    float scaledDelta = delta * sqrt((cA / cAB) * cB);
+                    s_mean[tid] += delta * (cB / cAB);
+                    s_m2[tid] += s_m2[tid + s] + scaledDelta * scaledDelta;
+                    s_cnt[tid] = cAB;
+                }
             }
         }
         barrier();
@@ -1481,10 +1497,11 @@ void main() {
 
     internal static string BroadcastDivLastVec4 => Header + ThreeBufferVec4Layout + @"
 layout(push_constant) uniform Params { uint outerSize; uint innerSize4; };
+const float BROADCAST_DIV_EPS = 1e-12;
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= outerSize * innerSize4) return;
-    c[idx] = a[idx] / (bdata[idx % innerSize4] + vec4(1e-12));
+    c[idx] = a[idx] / (bdata[idx % innerSize4] + vec4(BROADCAST_DIV_EPS));
 }";
 
     internal static string LogSoftmaxBlock => Header + TwoBufferLayout + @"
@@ -1528,9 +1545,10 @@ void main() {
         }
         barrier();
     }
-    float lse = sm_m[0] + log(sm_s[0]);
+    float rowMax = sm_m[0];
+    float logSum = log(sm_s[0]);
     for (uint i = tid; i < innerSize; i += 256u) {
-        b[baseIdx + i] = a[baseIdx + i] - lse;
+        b[baseIdx + i] = (a[baseIdx + i] - rowMax) - logSum;
     }
 }";
 

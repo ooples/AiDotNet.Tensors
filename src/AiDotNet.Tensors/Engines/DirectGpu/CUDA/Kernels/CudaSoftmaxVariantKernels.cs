@@ -47,6 +47,11 @@ extern ""C"" __global__ __launch_bounds__(256) void log_softmax(
 
 __device__ __forceinline__ void online_softmax_update(float& m, float& s, float x)
 {
+    if (isnan(x) || isnan(m) || isnan(s)) {
+        m = NAN;
+        s = NAN;
+        return;
+    }
     if (x > m) {
         s = (m == -INFINITY) ? 1.0f : (s * expf(m - x) + 1.0f);
         m = x;
@@ -57,6 +62,11 @@ __device__ __forceinline__ void online_softmax_update(float& m, float& s, float 
 
 __device__ __forceinline__ void online_softmax_combine(float& m, float& s, float m2, float s2)
 {
+    if (isnan(m) || isnan(s) || isnan(m2) || isnan(s2)) {
+        m = NAN;
+        s = NAN;
+        return;
+    }
     if (m2 == -INFINITY) return;
     if (m == -INFINITY) { m = m2; s = s2; return; }
     if (m2 > m) {

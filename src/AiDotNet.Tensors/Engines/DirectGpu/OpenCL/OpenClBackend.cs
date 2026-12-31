@@ -10615,14 +10615,18 @@ KERNEL VARIANTS (A/B testing):
         public void HuberLoss(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer loss, int batchSize, int numFeatures, float delta)
         {
             if (batchSize <= 0 || numFeatures <= 0) return;
-            var k = _kernelCache["huber_loss"]; uint arg = 0;
+            const int localSize = 256;
+            var k = _kernelCache["huber_loss"];
+            if (_maxWorkGroupSize < localSize || (k.MaxWorkGroupSize != 0 && k.MaxWorkGroupSize < localSize))
+                throw new GpuCapabilityUnavailableException($"OpenCL kernel 'huber_loss' requires work-group size {localSize}, but device/kernel limit is {Math.Min(_maxWorkGroupSize, k.MaxWorkGroupSize == 0 ? _maxWorkGroupSize : k.MaxWorkGroupSize)}.");
+            uint arg = 0;
             k.SetArg(arg++, ((DirectOpenClGpuBuffer)predictions).Buffer.Handle);
             k.SetArg(arg++, ((DirectOpenClGpuBuffer)targets).Buffer.Handle);
             k.SetArg(arg++, ((DirectOpenClGpuBuffer)loss).Buffer.Handle);
             k.SetArg(arg++, batchSize);
             k.SetArg(arg++, numFeatures);
             k.SetArg(arg++, delta);
-            k.Execute1D(batchSize * 256, 256);
+            k.Execute1D(checked(batchSize * localSize), localSize);
         }
 
         public void BceWithLogitsLoss(IGpuBuffer logits, IGpuBuffer targets, IGpuBuffer loss, int size)
@@ -10829,7 +10833,10 @@ KERNEL VARIANTS (A/B testing):
         public void CrossEntropyBackward(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer gradInput, int batchSize, int numClasses)
         {
             if (batchSize <= 0 || numClasses <= 0) return;
+            const int localSize = 256;
             var k = _kernelCache["cross_entropy_backward"];
+            if (_maxWorkGroupSize < localSize || (k.MaxWorkGroupSize != 0 && k.MaxWorkGroupSize < localSize))
+                throw new GpuCapabilityUnavailableException($"OpenCL kernel 'cross_entropy_backward' requires work-group size {localSize}, but device/kernel limit is {Math.Min(_maxWorkGroupSize, k.MaxWorkGroupSize == 0 ? _maxWorkGroupSize : k.MaxWorkGroupSize)}.");
             uint arg = 0;
             k.SetArg(arg++, ((DirectOpenClGpuBuffer)predictions).Buffer.Handle);
             k.SetArg(arg++, ((DirectOpenClGpuBuffer)targets).Buffer.Handle);
@@ -10838,7 +10845,7 @@ KERNEL VARIANTS (A/B testing):
             k.SetArg(arg++, numClasses);
 
             // 1 workgroup (256 threads) per batch row: O(batchSize * numClasses).
-            k.Execute1D(batchSize * 256, 256);
+            k.Execute1D(checked(batchSize * localSize), localSize);
         }
 
         public float BinaryCrossEntropyLoss(IGpuBuffer predictions, IGpuBuffer targets, int size)

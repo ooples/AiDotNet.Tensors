@@ -149,6 +149,10 @@ namespace AiDotNet.Tensors.Engines.Simd
             ReLUUnsafe(input, output, length);
         }
 
+        private const float GeluTanhScale = 1.5957691216057308f;
+        private const float GeluCubicCoeff = 0.044715f;
+        private const float SwishPadeCutoff = 87.0f;
+
         /// <summary>
         /// Non-temporal streaming Fused GELU for large (&gt;L3) arrays.
         /// </summary>
@@ -162,13 +166,13 @@ namespace AiDotNet.Tensors.Engines.Simd
                 while (i < length && (((nuint)(output + i)) & 31) != 0)
                 {
                     float x = input[i];
-                    float arg = 1.5957691216057308f * (x + 0.044715f * x * x * x);
+                    float arg = GeluTanhScale * (x + GeluCubicCoeff * x * x * x);
                     output[i] = x * PadeSigmoid.Sigmoid(arg);
                     i++;
                 }
 
-                var vScale = Vector256.Create(1.5957691216057308f);
-                var vCoeff = Vector256.Create(0.044715f);
+                var vScale = Vector256.Create(GeluTanhScale);
+                var vCoeff = Vector256.Create(GeluCubicCoeff);
 
                 int simd32 = i + ((length - i) & ~31);
                 for (; i < simd32; i += 32)
@@ -202,7 +206,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                 for (; i < length; i++)
                 {
                     float x = input[i];
-                    float arg = 1.5957691216057308f * (x + 0.044715f * x * x * x);
+                    float arg = GeluTanhScale * (x + GeluCubicCoeff * x * x * x);
                     output[i] = x * PadeSigmoid.Sigmoid(arg);
                 }
                 return;
@@ -224,12 +228,12 @@ namespace AiDotNet.Tensors.Engines.Simd
                 while (i < length && (((nuint)(output + i)) & 31) != 0)
                 {
                     float x = input[i];
-                    output[i] = (x >= -87.0f && x <= 87.0f) ? x * PadeSigmoid.Sigmoid(x) : ScalarSwishExact(x);
+                    output[i] = (x >= -SwishPadeCutoff && x <= SwishPadeCutoff) ? x * PadeSigmoid.Sigmoid(x) : ScalarSwishExact(x);
                     i++;
                 }
 
                 var vAbsMask = Vector256.Create(0x7FFFFFFF).AsSingle();
-                var vLimit = Vector256.Create(87.0f);
+                var vLimit = Vector256.Create(SwishPadeCutoff);
 
                 int simd32 = i + ((length - i) & ~31);
                 for (; i < simd32; i += 32)
@@ -284,7 +288,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                 for (; i < length; i++)
                 {
                     float x = input[i];
-                    output[i] = (x >= -87.0f && x <= 87.0f) ? x * PadeSigmoid.Sigmoid(x) : ScalarSwishExact(x);
+                    output[i] = (x >= -SwishPadeCutoff && x <= SwishPadeCutoff) ? x * PadeSigmoid.Sigmoid(x) : ScalarSwishExact(x);
                 }
                 return;
             }

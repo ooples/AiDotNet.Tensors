@@ -108,13 +108,17 @@ __device__ void topk_rows_radix(
     }
     __syncthreads();
 
+    const int TopkRadixBlockSize = 256;
+    const int TopkRadixMaxK = 256;
+    const int TopkRadixBins = 256;
+
     unsigned int prefixMask = 0u;
     for (int shift = 24; shift >= 0; shift -= 8) {
         sHist[tid] = 0u;
         __syncthreads();
 
         unsigned int prefix = sPrefix;
-        for (int i = tid; i < reduceSize; i += 256) {
+        for (int i = tid; i < reduceSize; i += TopkRadixBlockSize) {
             unsigned int key = topk_float_key(rowData[i]);
             if ((key & prefixMask) == prefix) {
                 atomicAdd(&sHist[(key >> shift) & 0xFFu], 1u);
@@ -125,7 +129,7 @@ __device__ void topk_rows_radix(
         if (tid == 0) {
             int rem = sRemaining;
             int chosen = 0;
-            for (int b = 255; b >= 0; b--) {
+            for (int b = TopkRadixBins - 1; b >= 0; b--) {
                 int c = (int)sHist[b];
                 if (rem <= c) {
                     chosen = b;
@@ -144,11 +148,11 @@ __device__ void topk_rows_radix(
     int tieBudget = sRemaining;
 
     // Collect all elements strictly greater than thresh
-    for (int i = tid; i < reduceSize; i += 256) {
+    for (int i = tid; i < reduceSize; i += TopkRadixBlockSize) {
         float x = rowData[i];
         if (topk_float_key(x) > thresh) {
             int pos = atomicAdd(&sCount, 1);
-            if (pos < 256) {
+            if (pos < TopkRadixMaxK) {
                 sVal[pos] = x;
                 sIdx[pos] = i;
             }
@@ -158,7 +162,7 @@ __device__ void topk_rows_radix(
 
     // Collect the first `tieBudget` elements with key == thresh (lowest indices first)
     if (tieBudget > 0) {
-        for (int base = 0; base < reduceSize && sCount < k; base += 256) {
+        for (int base = 0; base < reduceSize && sCount < k; base += TopkRadixBlockSize) {
             int i = base + tid;
             int isTie = (i < reduceSize && topk_float_key(rowData[i]) == thresh) ? 1 : 0;
             sHist[tid] = (unsigned int)isTie;

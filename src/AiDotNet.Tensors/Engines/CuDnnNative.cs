@@ -2378,7 +2378,7 @@ public sealed partial class CuDnnConvolution : IDisposable
     {
         if (_disposed) throw new ObjectDisposedException(nameof(CuDnnConvolution));
 
-        int flags = (int)dataType | (outputNhwc ? 1 << 16 : 0);
+        int flags = (int)dataType | (outputNhwc ? 1 << 16 : 0) | (DirectGpu.GpuDeterminism.IsActive ? 1 << 17 : 0);
         var planKey = new ConvPlanKey(0, n, c, h, w, k, filterH, filterW, outputHeight, outputWidth,
             padH, padW, strideH, strideW, dilationH, dilationW, flags, algorithm, (int)mathType);
 
@@ -2459,11 +2459,11 @@ public sealed partial class CuDnnConvolution : IDisposable
 
         try
         {
-            var algo = (CuDnnNative.CudnnConvolutionFwdAlgo)plan.Algo;
-            ulong workspaceSize = plan.WorkspaceSize;
             lock (_context.StreamBindingLock)
             lock (_workspaceLock)
             {
+                var algo = (CuDnnNative.CudnnConvolutionFwdAlgo)plan.Algo;
+                ulong workspaceSize = plan.WorkspaceSize;
                 IntPtr workspace = IntPtr.Zero;
                 if (workspaceSize > 0)
                 {

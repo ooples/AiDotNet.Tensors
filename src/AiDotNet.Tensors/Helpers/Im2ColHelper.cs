@@ -581,8 +581,16 @@ internal static class Im2ColHelper
         int dilationH, int dilationW,
         int outputH, int outputW)
     {
-        if (channels <= 0 || outputH <= 0 || outputW <= 0 || height <= 0 || width <= 0)
+        if (channels <= 0 || outputH <= 0 || outputW <= 0 || height <= 0 || width <= 0 || kernelH <= 0 || kernelW <= 0)
             return;
+
+        long requiredImage = (long)channels * height * width;
+        if (imageData.Length < requiredImage)
+            throw new ArgumentException($"imageData length {imageData.Length} is less than required {requiredImage}.", nameof(imageData));
+        long rows = (long)channels * kernelH * kernelW;
+        long maxColEnd = (rows - 1) * colRowStride + colColOffset + (long)outputH * outputW;
+        if (colRowStride < 0 || colColOffset < 0 || colData.Length < maxColEnd)
+            throw new ArgumentException($"colData length {colData.Length} is insufficient for strided col2im.", nameof(colData));
 
         int planeSize = height * width;
         fixed (float* pCol = colData)
@@ -1914,6 +1922,12 @@ internal static class Im2ColHelper
         float[] output, int outBase, int inputHeight, int inputWidth, int kernelH, int kernelW,
         int strideH, int strideW, int padH, int padW, int outputHeight, int outputWidth, bool accumulate = false)
     {
+        if (outBase < 0 || (long)outBase + (long)outputHeight * outputWidth > output.Length)
+            throw new ArgumentOutOfRangeException(nameof(output), "Output buffer is too small for GatherConvTransposePlane.");
+        if (colSample < 0 || colStride < 0 || (long)colSample + (long)inputHeight * inputWidth > colStride)
+            throw new ArgumentOutOfRangeException(nameof(colSample), "Column slice exceeds colStride.");
+        if (oc < 0 || (long)(oc + 1) * kernelH * kernelW * colStride > col.Length)
+            throw new ArgumentOutOfRangeException(nameof(col), "Column buffer is too small for GatherConvTransposePlane.");
         if (!accumulate) Array.Clear(output, outBase, outputHeight * outputWidth);
         fixed (float* pCol = col)
         fixed (float* pOut = output)

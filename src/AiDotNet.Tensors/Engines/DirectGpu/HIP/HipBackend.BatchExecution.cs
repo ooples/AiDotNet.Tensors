@@ -99,15 +99,17 @@ public sealed partial class HipBackend : IGpuBatchExecution
     public void ReduceMinMagnitude(IGpuBuffer input, IGpuBuffer output, int size) => FullReduce(input, output, size, K.FullMinMagnitude, 0f);
     public void ReduceLogSumExp(IGpuBuffer input, IGpuBuffer output, float maxVal, int size) => FullReduce(input, output, size, K.FullLogSumExp, maxVal);
 
+    private const int RowReductionBlockThreshold = 64;
+    private const int LogSoftmaxBlockThreshold = 32;
+
     public unsafe void VarianceAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize)
     {
         if (outerSize <= 0 || reduceSize <= 0) return;
-        if (reduceSize >= 64 && _kernelCache.TryGetValue("variance_axis_rows", out var krnl))
+        if (reduceSize >= RowReductionBlockThreshold && _kernelCache.TryGetValue("variance_axis_rows", out var krnl))
         {
             IntPtr _p0 = input.Handle; IntPtr _p1 = output.Handle;
             void** args = stackalloc void*[4]; args[0] = &_p0; args[1] = &_p1; args[2] = &outerSize; args[3] = &reduceSize;
-            LaunchKernel(krnl, (uint)outerSize, 256u, args);
-            Synchronize();
+            LaunchKernel(krnl, (uint)outerSize, DefaultBlockSize, args);
             return;
         }
         LaunchBatch("bx_row_reduce", outerSize, input, output, outerSize, reduceSize, K.RowVariance);
@@ -115,12 +117,11 @@ public sealed partial class HipBackend : IGpuBatchExecution
     public unsafe void StdAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize)
     {
         if (outerSize <= 0 || reduceSize <= 0) return;
-        if (reduceSize >= 64 && _kernelCache.TryGetValue("std_axis_rows", out var krnl))
+        if (reduceSize >= RowReductionBlockThreshold && _kernelCache.TryGetValue("std_axis_rows", out var krnl))
         {
             IntPtr _p0 = input.Handle; IntPtr _p1 = output.Handle;
             void** args = stackalloc void*[4]; args[0] = &_p0; args[1] = &_p1; args[2] = &outerSize; args[3] = &reduceSize;
-            LaunchKernel(krnl, (uint)outerSize, 256u, args);
-            Synchronize();
+            LaunchKernel(krnl, (uint)outerSize, DefaultBlockSize, args);
             return;
         }
         LaunchBatch("bx_row_reduce", outerSize, input, output, outerSize, reduceSize, K.RowStd);
@@ -140,7 +141,7 @@ public sealed partial class HipBackend : IGpuBatchExecution
     public unsafe void LogSoftmax(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)
     {
         if (outerSize <= 0 || innerSize <= 0) return;
-        if (innerSize >= 32)
+        if (innerSize >= LogSoftmaxBlockThreshold)
         {
             IntPtr kernel = RequireResidentKernel("log_softmax_block");
             IntPtr inPtr = input.Handle, outPtr = output.Handle;

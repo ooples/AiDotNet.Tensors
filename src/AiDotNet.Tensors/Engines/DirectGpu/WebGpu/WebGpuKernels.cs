@@ -11217,11 +11217,13 @@ fn broadcast_mul_last_vec4(@builtin(global_invocation_id) gid: vec3u) {
     bx4_c[idx] = bx4_a[idx] * bx4_b[idx % bx4_params.inner_size4];
 }
 
+const BROADCAST_DIV_EPS: f32 = 1e-12;
+
 @compute @workgroup_size(256)
 fn broadcast_div_last_vec4(@builtin(global_invocation_id) gid: vec3u) {
     let idx = gid.x;
     if (idx >= bx4_params.outer_size * bx4_params.inner_size4) { return; }
-    bx4_c[idx] = bx4_a[idx] / (bx4_b[idx % bx4_params.inner_size4] + vec4<f32>(1e-12));
+    bx4_c[idx] = bx4_a[idx] / (bx4_b[idx % bx4_params.inner_size4] + vec4<f32>(BROADCAST_DIV_EPS));
 }
 ";
 
@@ -11276,9 +11278,10 @@ fn log_softmax_block(
         }
         workgroupBarrier();
     }
-    let lse = sm_m[0] + log(sm_s[0]);
+    let row_max = sm_m[0];
+    let log_sum = log(sm_s[0]);
     for (var i: u32 = tid; i < inner; i += 256u) {
-        lsm_out[base_idx + i] = lsm_in[base_idx + i] - lse;
+        lsm_out[base_idx + i] = (lsm_in[base_idx + i] - row_max) - log_sum;
     }
 }
 ";

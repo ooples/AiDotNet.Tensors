@@ -434,12 +434,19 @@ extern ""C"" __global__ __launch_bounds__(256) void variance_axis_rows(
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
         if (tid < s) {
-            float cA = s_cnt[tid], cB = s_cnt[tid + s], cAB = cA + cB;
-            if (cAB > 0.0f) {
-                float delta = s_mean[tid + s] - s_mean[tid];
-                s_mean[tid] += delta * (cB / cAB);
-                s_m2[tid] += s_m2[tid + s] + delta * delta * (cA * cB / cAB);
-                s_cnt[tid] = cAB;
+            float cA = s_cnt[tid], cB = s_cnt[tid + s];
+            if (cB > 0.0f) {
+                if (cA == 0.0f) {
+                    s_mean[tid] = s_mean[tid + s];
+                    s_m2[tid] = s_m2[tid + s];
+                    s_cnt[tid] = cB;
+                } else {
+                    float cAB = cA + cB;
+                    float delta = s_mean[tid + s] - s_mean[tid];
+                    s_mean[tid] += delta * (cB / cAB);
+                    s_m2[tid] += s_m2[tid + s] + delta * delta * (cA * cB / cAB);
+                    s_cnt[tid] = cAB;
+                }
             }
         }
         __syncthreads();
@@ -469,12 +476,19 @@ extern ""C"" __global__ __launch_bounds__(256) void std_axis_rows(
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
         if (tid < s) {
-            float cA = s_cnt[tid], cB = s_cnt[tid + s], cAB = cA + cB;
-            if (cAB > 0.0f) {
-                float delta = s_mean[tid + s] - s_mean[tid];
-                s_mean[tid] += delta * (cB / cAB);
-                s_m2[tid] += s_m2[tid + s] + delta * delta * (cA * cB / cAB);
-                s_cnt[tid] = cAB;
+            float cA = s_cnt[tid], cB = s_cnt[tid + s];
+            if (cB > 0.0f) {
+                if (cA == 0.0f) {
+                    s_mean[tid] = s_mean[tid + s];
+                    s_m2[tid] = s_m2[tid + s];
+                    s_cnt[tid] = cB;
+                } else {
+                    float cAB = cA + cB;
+                    float delta = s_mean[tid + s] - s_mean[tid];
+                    s_mean[tid] += delta * (cB / cAB);
+                    s_m2[tid] += s_m2[tid + s] + delta * delta * (cA * cB / cAB);
+                    s_cnt[tid] = cAB;
+                }
             }
         }
         __syncthreads();

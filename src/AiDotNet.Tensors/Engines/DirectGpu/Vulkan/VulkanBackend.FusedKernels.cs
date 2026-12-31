@@ -15,9 +15,24 @@ public sealed partial class VulkanBackend
 
     // Reduce* methods: dispatch 1 workgroup, push {outerSize=1, reduceSize=sz}
     public void ReduceMean(IGpuBuffer i, IGpuBuffer o, int sz) => GlslUnaryOp(VulkanGlslKernels.MeanAxis, i, o, 1, new uint[] { 1, (uint)sz }, 2 * sizeof(uint));
+    private const int RowReductionWorkgroupSize = 256;
+    private const int MaxRowReductionOuterSize = int.MaxValue / RowReductionWorkgroupSize;
+
     // Axis methods: dispatch os workgroups, push {outerSize=os, reduceSize=rs}
-    public void VarianceAxis(IGpuBuffer i, IGpuBuffer o, int os, int rs) { if (os <= 0 || rs <= 0) return; GlslUnaryOp(VulkanGlslKernels.VarianceAxis, i, o, checked(os * 256), new uint[] { (uint)os, (uint)rs }, 2 * sizeof(uint)); }
-    public void StdAxis(IGpuBuffer i, IGpuBuffer o, int os, int rs) { if (os <= 0 || rs <= 0) return; GlslUnaryOp(VulkanGlslKernels.StdAxis, i, o, checked(os * 256), new uint[] { (uint)os, (uint)rs }, 2 * sizeof(uint)); }
+    public void VarianceAxis(IGpuBuffer i, IGpuBuffer o, int os, int rs)
+    {
+        if (os <= 0 || rs <= 0) return;
+        if (os > MaxRowReductionOuterSize)
+            throw new NotSupportedException($"Vulkan VarianceAxis outerSize {os} exceeds maximum workgroup dispatch limit ({MaxRowReductionOuterSize}).");
+        GlslUnaryOp(VulkanGlslKernels.VarianceAxis, i, o, os * RowReductionWorkgroupSize, new uint[] { (uint)os, (uint)rs }, 2 * sizeof(uint));
+    }
+    public void StdAxis(IGpuBuffer i, IGpuBuffer o, int os, int rs)
+    {
+        if (os <= 0 || rs <= 0) return;
+        if (os > MaxRowReductionOuterSize)
+            throw new NotSupportedException($"Vulkan StdAxis outerSize {os} exceeds maximum workgroup dispatch limit ({MaxRowReductionOuterSize}).");
+        GlslUnaryOp(VulkanGlslKernels.StdAxis, i, o, os * RowReductionWorkgroupSize, new uint[] { (uint)os, (uint)rs }, 2 * sizeof(uint));
+    }
     public void ProductAxis(IGpuBuffer i, IGpuBuffer o, int os, int rs) => GlslUnaryOp(VulkanGlslKernels.ProductAxis, i, o, os, new uint[] { (uint)os, (uint)rs }, 2 * sizeof(uint));
     public void NormAxis(IGpuBuffer i, IGpuBuffer o, int os, int rs) => GlslUnaryOp(VulkanGlslKernels.NormAxis, i, o, os, new uint[] { (uint)os, (uint)rs }, 2 * sizeof(uint));
     public void LogSumExpAxis(IGpuBuffer i, IGpuBuffer o, int os, int rs) => GlslUnaryOp(VulkanGlslKernels.LogSumExpAxis, i, o, os, new uint[] { (uint)os, (uint)rs }, 2 * sizeof(uint));

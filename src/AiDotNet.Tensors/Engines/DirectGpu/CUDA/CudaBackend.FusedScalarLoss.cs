@@ -5,6 +5,7 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.CUDA;
 public sealed partial class CudaBackend : IFusedScalarLossBackend
 {
     private const int ScalarLossMaxBlocks = 256;
+    private readonly object _scalarLossLock = new();
     private IGpuBuffer? _scalarLossPartials;
     private IGpuBuffer? _scalarLossOut;
 
@@ -44,22 +45,25 @@ public sealed partial class CudaBackend : IFusedScalarLossBackend
         if (!_kernelCache.TryGetValue("mse_loss_reduce_sum", out var kernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: mse_loss_reduce_sum");
 
-        using var _ = PushContext();
-        int numBlocks = Math.Min(ScalarLossMaxBlocks, (size + DefaultBlockSize - 1) / DefaultBlockSize);
-        if (numBlocks < 1) numBlocks = 1;
-        var partials = GetScalarLossPartials(numBlocks);
+        lock (_scalarLossLock)
+        {
+            using var _ = PushContext();
+            int numBlocks = Math.Min(ScalarLossMaxBlocks, (size + DefaultBlockSize - 1) / DefaultBlockSize);
+            if (numBlocks < 1) numBlocks = 1;
+            var partials = GetScalarLossPartials(numBlocks);
 
-        IntPtr pPtr = predictions.Handle;
-        IntPtr tPtr = targets.Handle;
-        IntPtr partPtr = partials.Handle;
-        void** args = stackalloc void*[4];
-        args[0] = &pPtr;
-        args[1] = &tPtr;
-        args[2] = &partPtr;
-        args[3] = &size;
-        LaunchKernel(kernel, (uint)numBlocks, DefaultBlockSize, args);
+            IntPtr pPtr = predictions.Handle;
+            IntPtr tPtr = targets.Handle;
+            IntPtr partPtr = partials.Handle;
+            void** args = stackalloc void*[4];
+            args[0] = &pPtr;
+            args[1] = &tPtr;
+            args[2] = &partPtr;
+            args[3] = &size;
+            LaunchKernel(kernel, (uint)numBlocks, DefaultBlockSize, args);
 
-        LaunchScalarMeanFromPartials(partials, outputScalar, numBlocks, 1.0f / size);
+            LaunchScalarMeanFromPartials(partials, outputScalar, numBlocks, 1.0f / size);
+        }
     }
 
     internal unsafe void HuberLossScalar(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer outputScalar, int size, float delta)
@@ -67,23 +71,26 @@ public sealed partial class CudaBackend : IFusedScalarLossBackend
         if (!_kernelCache.TryGetValue("huber_loss_reduce_sum", out var kernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: huber_loss_reduce_sum");
 
-        using var _ = PushContext();
-        int numBlocks = Math.Min(ScalarLossMaxBlocks, (size + DefaultBlockSize - 1) / DefaultBlockSize);
-        if (numBlocks < 1) numBlocks = 1;
-        var partials = GetScalarLossPartials(numBlocks);
+        lock (_scalarLossLock)
+        {
+            using var _ = PushContext();
+            int numBlocks = Math.Min(ScalarLossMaxBlocks, (size + DefaultBlockSize - 1) / DefaultBlockSize);
+            if (numBlocks < 1) numBlocks = 1;
+            var partials = GetScalarLossPartials(numBlocks);
 
-        IntPtr pPtr = predictions.Handle;
-        IntPtr tPtr = targets.Handle;
-        IntPtr partPtr = partials.Handle;
-        void** args = stackalloc void*[5];
-        args[0] = &pPtr;
-        args[1] = &tPtr;
-        args[2] = &partPtr;
-        args[3] = &size;
-        args[4] = &delta;
-        LaunchKernel(kernel, (uint)numBlocks, DefaultBlockSize, args);
+            IntPtr pPtr = predictions.Handle;
+            IntPtr tPtr = targets.Handle;
+            IntPtr partPtr = partials.Handle;
+            void** args = stackalloc void*[5];
+            args[0] = &pPtr;
+            args[1] = &tPtr;
+            args[2] = &partPtr;
+            args[3] = &size;
+            args[4] = &delta;
+            LaunchKernel(kernel, (uint)numBlocks, DefaultBlockSize, args);
 
-        LaunchScalarMeanFromPartials(partials, outputScalar, numBlocks, 1.0f / size);
+            LaunchScalarMeanFromPartials(partials, outputScalar, numBlocks, 1.0f / size);
+        }
     }
 
     internal unsafe void BceWithLogitsLossScalar(IGpuBuffer logits, IGpuBuffer targets, IGpuBuffer outputScalar, int size)
@@ -91,22 +98,25 @@ public sealed partial class CudaBackend : IFusedScalarLossBackend
         if (!_kernelCache.TryGetValue("bce_with_logits_loss_reduce_sum", out var kernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: bce_with_logits_loss_reduce_sum");
 
-        using var _ = PushContext();
-        int numBlocks = Math.Min(ScalarLossMaxBlocks, (size + DefaultBlockSize - 1) / DefaultBlockSize);
-        if (numBlocks < 1) numBlocks = 1;
-        var partials = GetScalarLossPartials(numBlocks);
+        lock (_scalarLossLock)
+        {
+            using var _ = PushContext();
+            int numBlocks = Math.Min(ScalarLossMaxBlocks, (size + DefaultBlockSize - 1) / DefaultBlockSize);
+            if (numBlocks < 1) numBlocks = 1;
+            var partials = GetScalarLossPartials(numBlocks);
 
-        IntPtr lPtr = logits.Handle;
-        IntPtr tPtr = targets.Handle;
-        IntPtr partPtr = partials.Handle;
-        void** args = stackalloc void*[4];
-        args[0] = &lPtr;
-        args[1] = &tPtr;
-        args[2] = &partPtr;
-        args[3] = &size;
-        LaunchKernel(kernel, (uint)numBlocks, DefaultBlockSize, args);
+            IntPtr lPtr = logits.Handle;
+            IntPtr tPtr = targets.Handle;
+            IntPtr partPtr = partials.Handle;
+            void** args = stackalloc void*[4];
+            args[0] = &lPtr;
+            args[1] = &tPtr;
+            args[2] = &partPtr;
+            args[3] = &size;
+            LaunchKernel(kernel, (uint)numBlocks, DefaultBlockSize, args);
 
-        LaunchScalarMeanFromPartials(partials, outputScalar, numBlocks, 1.0f / size);
+            LaunchScalarMeanFromPartials(partials, outputScalar, numBlocks, 1.0f / size);
+        }
     }
 
     internal unsafe void CrossEntropyLossClampedScalar(IGpuBuffer logits, IGpuBuffer targets, IGpuBuffer outputScalar, int batchSize, int numClasses)
@@ -114,21 +124,24 @@ public sealed partial class CudaBackend : IFusedScalarLossBackend
         if (!_kernelCache.TryGetValue("cross_entropy_loss_clamped_row_reduce", out var kernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: cross_entropy_loss_clamped_row_reduce");
 
-        using var _ = PushContext();
-        var rowLosses = GetScalarLossPartials(batchSize);
+        lock (_scalarLossLock)
+        {
+            using var _ = PushContext();
+            var rowLosses = GetScalarLossPartials(batchSize);
 
-        IntPtr lPtr = logits.Handle;
-        IntPtr tPtr = targets.Handle;
-        IntPtr rowPtr = rowLosses.Handle;
-        void** args = stackalloc void*[5];
-        args[0] = &lPtr;
-        args[1] = &tPtr;
-        args[2] = &rowPtr;
-        args[3] = &batchSize;
-        args[4] = &numClasses;
-        LaunchKernel(kernel, (uint)batchSize, DefaultBlockSize, args);
+            IntPtr lPtr = logits.Handle;
+            IntPtr tPtr = targets.Handle;
+            IntPtr rowPtr = rowLosses.Handle;
+            void** args = stackalloc void*[5];
+            args[0] = &lPtr;
+            args[1] = &tPtr;
+            args[2] = &rowPtr;
+            args[3] = &batchSize;
+            args[4] = &numClasses;
+            LaunchKernel(kernel, (uint)batchSize, DefaultBlockSize, args);
 
-        LaunchScalarMeanFromPartials(rowLosses, outputScalar, batchSize, 1.0f / batchSize);
+            LaunchScalarMeanFromPartials(rowLosses, outputScalar, batchSize, 1.0f / batchSize);
+        }
     }
 
     void IFusedScalarLossBackend.MseLossScalar(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer outputScalar, int size)

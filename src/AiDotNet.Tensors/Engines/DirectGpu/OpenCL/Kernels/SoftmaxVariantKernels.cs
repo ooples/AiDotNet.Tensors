@@ -19,6 +19,11 @@ __kernel void log_softmax(__global const float* input, __global float* output, i
     for (int j = 0; j < innerSize; j++) output[base_idx + j] = input[base_idx + j] - max_val - log_sum;
 }
 inline void online_softmax_update(float* m, float* s, float x) {
+    if (isnan(x) || isnan(*m) || isnan(*s)) {
+        *m = NAN;
+        *s = NAN;
+        return;
+    }
     if (x > *m) {
         *s = (*m == -INFINITY) ? 1.0f : (*s * exp(*m - x) + 1.0f);
         *m = x;
@@ -27,6 +32,11 @@ inline void online_softmax_update(float* m, float* s, float x) {
     }
 }
 inline void online_softmax_combine(float* m, float* s, float m2, float s2) {
+    if (isnan(*m) || isnan(*s) || isnan(m2) || isnan(s2)) {
+        *m = NAN;
+        *s = NAN;
+        return;
+    }
     if (m2 == -INFINITY) return;
     if (*m == -INFINITY) { *m = m2; *s = s2; return; }
     if (m2 > *m) {

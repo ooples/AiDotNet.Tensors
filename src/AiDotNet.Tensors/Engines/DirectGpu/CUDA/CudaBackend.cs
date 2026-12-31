@@ -13860,24 +13860,27 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (!_kernelCache.TryGetValue("cross_entropy_loss_row_reduce", out var kernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: cross_entropy_loss_row_reduce");
 
-        using var _ = PushContext();
-        var temp = GetScalarLossPartials(batchSize);
-        var scalar = GetScalarLossOut();
-        IntPtr predsPtr = predictions.Handle;
-        IntPtr targetsPtr = targets.Handle;
-        IntPtr outputPtr = temp.Handle;
-        void** args = stackalloc void*[5];
-        args[0] = &predsPtr;
-        args[1] = &targetsPtr;
-        args[2] = &outputPtr;
-        args[3] = &batchSize;
-        args[4] = &numClasses;
-        LaunchKernel(kernel, (uint)batchSize, DefaultBlockSize, args);
+        lock (_scalarLossLock)
+        {
+            using var _ = PushContext();
+            var temp = GetScalarLossPartials(batchSize);
+            var scalar = GetScalarLossOut();
+            IntPtr predsPtr = predictions.Handle;
+            IntPtr targetsPtr = targets.Handle;
+            IntPtr outputPtr = temp.Handle;
+            void** args = stackalloc void*[5];
+            args[0] = &predsPtr;
+            args[1] = &targetsPtr;
+            args[2] = &outputPtr;
+            args[3] = &batchSize;
+            args[4] = &numClasses;
+            LaunchKernel(kernel, (uint)batchSize, DefaultBlockSize, args);
 
-        LaunchScalarMeanFromPartials(temp, scalar, batchSize, 1.0f / batchSize);
-        float result = 0f;
-        CuBlasNative.CheckCudaResult(CudaNativeBindings.cuMemcpyDtoH((IntPtr)(&result), scalar.Handle, sizeof(float)));
-        return result;
+            LaunchScalarMeanFromPartials(temp, scalar, batchSize, 1.0f / batchSize);
+            float result = 0f;
+            CuBlasNative.CheckCudaResult(CudaNativeBindings.cuMemcpyDtoH((IntPtr)(&result), scalar.Handle, sizeof(float)));
+            return result;
+        }
     }
 
     public unsafe void CrossEntropyBackward(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer gradInput, int batchSize, int numClasses)
@@ -13945,12 +13948,15 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     public unsafe float MseLoss(IGpuBuffer predictions, IGpuBuffer targets, int size)
     {
         if (size <= 0) return 0f;
-        using var _ = PushContext();
-        var scalar = GetScalarLossOut();
-        MseLossScalar(predictions, targets, scalar, size);
-        float result = 0f;
-        CuBlasNative.CheckCudaResult(CudaNativeBindings.cuMemcpyDtoH((IntPtr)(&result), scalar.Handle, sizeof(float)));
-        return result;
+        lock (_scalarLossLock)
+        {
+            using var _ = PushContext();
+            var scalar = GetScalarLossOut();
+            MseLossScalar(predictions, targets, scalar, size);
+            float result = 0f;
+            CuBlasNative.CheckCudaResult(CudaNativeBindings.cuMemcpyDtoH((IntPtr)(&result), scalar.Handle, sizeof(float)));
+            return result;
+        }
     }
 
     public unsafe void MseBackward(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer gradInput, int size)
@@ -14085,12 +14091,15 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (targets is null) throw new ArgumentNullException(nameof(targets));
         if (size <= 0) return 0f;
 
-        using var _ = PushContext();
-        var scalar = GetScalarLossOut();
-        HuberLossScalar(predictions, targets, scalar, size, delta);
-        float result = 0f;
-        CuBlasNative.CheckCudaResult(CudaNativeBindings.cuMemcpyDtoH((IntPtr)(&result), scalar.Handle, sizeof(float)));
-        return result;
+        lock (_scalarLossLock)
+        {
+            using var _ = PushContext();
+            var scalar = GetScalarLossOut();
+            HuberLossScalar(predictions, targets, scalar, size, delta);
+            float result = 0f;
+            CuBlasNative.CheckCudaResult(CudaNativeBindings.cuMemcpyDtoH((IntPtr)(&result), scalar.Handle, sizeof(float)));
+            return result;
+        }
     }
 
     public unsafe void HuberBackward(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer gradInput, int size, float delta)
@@ -15954,7 +15963,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             return;
 #endif
 
-        if (size >= 4
+        if (!s_noVec4 && size >= 4
             && (((long)param.Handle & 15L) == 0L)
             && (((long)gradient.Handle & 15L) == 0L)
             && (((long)velocity.Handle & 15L) == 0L)
@@ -16012,7 +16021,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (epsilon <= 0)
             throw new ArgumentOutOfRangeException(nameof(epsilon), "Epsilon must be positive.");
 
-        if (size >= 4
+        if (!s_noVec4 && size >= 4
             && (((long)param.Handle & 15L) == 0L)
             && (((long)gradient.Handle & 15L) == 0L)
             && (((long)m.Handle & 15L) == 0L)
@@ -16089,7 +16098,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (epsilon <= 0)
             throw new ArgumentOutOfRangeException(nameof(epsilon), "Epsilon must be positive.");
 
-        if (size >= 4
+        if (!s_noVec4 && size >= 4
             && (((long)param.Handle & 15L) == 0L)
             && (((long)gradient.Handle & 15L) == 0L)
             && (((long)m.Handle & 15L) == 0L)
@@ -17140,7 +17149,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (size <= 0)
             throw new ArgumentOutOfRangeException(nameof(size), "Size must be positive.");
 
-        if (size >= 4
+        if (!s_noVec4 && size >= 4
             && (((long)param.Handle & 15L) == 0L)
             && (((long)gradient.Handle & 15L) == 0L)
             && _kernelCache.TryGetValue("sgd_update_vec4", out var vec4Kernel))
@@ -22407,7 +22416,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         bool aligned = isFirst
             ? ((bPtr.ToInt64() | outPtr.ToInt64()) & 15) == 0
             : ((aPtr.ToInt64() | bPtr.ToInt64() | outPtr.ToInt64()) & 15) == 0;
-        if ((innerSize & 3) == 0 && aligned &&
+        if (!s_noVec4 && (innerSize & 3) == 0 && aligned &&
             _kernelCache.TryGetValue(kernelName + "_vec4", out var vec4Kernel))
         {
             using var _v = PushContext();

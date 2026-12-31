@@ -13213,8 +13213,7 @@ public partial class CpuEngine : ITensorLevelEngine
             // One type-safe resolver owns the JIT-vs-adaptive-SIMD decision for allocating,
             // into-buffer, in-place, and compiled execution. This prevents execution mode from
             // silently changing the numerical kernel on Linux/Intel.
-            ParallelComputeBound(pSrc, pDst, length,
-                length >= SimdKernels.NonTemporalThresholdFloats ? SimdKernels.SigmoidNonTemporalUnsafe : CpuSigmoidKernel.Execute);
+            ParallelComputeBound(pSrc, pDst, length, CpuSigmoidKernel.Execute);
             DifferentiableOps.RecordUnary("Sigmoid", result, tensor, BackwardFunctions<T>.SigmoidBackward);
             { var c = tensor; AutoTracer.RecordOp("Sigmoid", result, eng => eng.Sigmoid(c)); }
             return result;
@@ -26744,7 +26743,22 @@ public partial class CpuEngine : ITensorLevelEngine
                     float invGroupSize = 1f / groupSize;
                     float offsetMean = sumShifted * invGroupSize;
                     float groupMean = shift + offsetMean;
-                    float groupVar = Math.Max(0f, sumSqShifted * invGroupSize - offsetMean * offsetMean);
+                    float groupVar;
+                    if (float.IsInfinity(sumSqShifted) || float.IsNaN(sumSqShifted))
+                    {
+                        double dSumSq = 0.0;
+                        double dMean = groupMean;
+                        for (int i = 0; i < groupSize; i++)
+                        {
+                            double d = groupPtr[i] - dMean;
+                            dSumSq += d * d;
+                        }
+                        groupVar = (float)(dSumSq / groupSize);
+                    }
+                    else
+                    {
+                        groupVar = Math.Max(0f, sumSqShifted * invGroupSize - offsetMean * offsetMean);
+                    }
                     meanLocal[idx] = groupMean;
                     varLocal[idx] = groupVar;
 
@@ -33017,6 +33031,7 @@ public partial class CpuEngine : ITensorLevelEngine
             int fs = featureSize;
             double invFeatureSizeD = 1.0 / fs;
 
+            Array.Clear(dGradGamma, 0, fs);
             RmsNormBackwardAccumGamma(dGradOut, dInput, dRms, dGradGamma, batchSize, fs);
 
             CpuParallelSettings.ParallelForOrSerial(0, batchSize, (long)batchSize * fs,
@@ -42326,8 +42341,8 @@ public partial class CpuEngine : ITensorLevelEngine
                     for (int row = r0; row < r1; row++)
                     {
                         System.Runtime.CompilerServices.Unsafe.CopyBlockUnaligned(
-                            ref System.Runtime.CompilerServices.Unsafe.Add(ref dstBase, dstOff * elemSize),
-                            ref System.Runtime.CompilerServices.Unsafe.Add(ref srcBase, srcOff * elemSize),
+                            ref System.Runtime.CompilerServices.Unsafe.Add(ref dstBase, (IntPtr)((long)dstOff * elemSize)),
+                            ref System.Runtime.CompilerServices.Unsafe.Add(ref srcBase, (IntPtr)((long)srcOff * elemSize)),
                             runBytes);
                         srcOff += srcOuterStride;
                         dstOff += run;
@@ -51792,6 +51807,8 @@ public partial class CpuEngine : ITensorLevelEngine
     /// <inheritdoc/>
     public virtual Tensor<T> EluBackward<T>(Tensor<T> gradOutput, Tensor<T> input, Tensor<T> output, double alpha)
     {
+        ValidateElementwisePair("EluBackward", gradOutput, input);
+        ValidateElementwisePair("EluBackward", gradOutput, output);
         if (typeof(T) == typeof(float))
         {
             unsafe
@@ -52118,20 +52135,21 @@ public partial class CpuEngine : ITensorLevelEngine
                 vF[idx] = varVal;
                 float invStd = 1f / MathF.Sqrt(varVal + epsF);
                 float scale = invStd * gF[c2];
-                float bias = bF[c2] - meanVal * scale;
+                float beta = bF[c2];
 
                 s = 0;
 #if NET5_0_OR_GREATER
                 if (Vector256.IsHardwareAccelerated && spatialSize >= 8)
                 {
+                    var vMean = Vector256.Create(meanVal);
                     var vScale = Vector256.Create(scale);
-                    var vBias = Vector256.Create(bias);
+                    var vBeta = Vector256.Create(beta);
                     for (; s + 8 <= spatialSize; s += 8)
-                        (Vector256.LoadUnsafe(ref iF[offset + s]) * vScale + vBias).StoreUnsafe(ref rF[offset + s]);
+                        ((Vector256.LoadUnsafe(ref iF[offset + s]) - vMean) * vScale + vBeta).StoreUnsafe(ref rF[offset + s]);
                 }
 #endif
                 for (; s < spatialSize; s++)
-                    rF[offset + s] = iF[offset + s] * scale + bias;
+                    rF[offset + s] = (iF[offset + s] - meanVal) * scale + beta;
             });
         }
         else
@@ -52310,6 +52328,12 @@ public partial class CpuEngine : ITensorLevelEngine
         // The gradient includes correction terms for the dependency of mean and variance on input.
         // Formula: dx = (1/N) * invStd * (N * δ - sum(δ) - xNorm * sum(δ * xNorm))
         // where δ = gradOutput * γ, N = spatialSize
+
+        for (int c = 0; c < channels; c++)
+        {
+            gradGammaData[c] = numOps.Zero;
+            gradBetaData[c] = numOps.Zero;
+        }
 
         for (int b = 0; b < batch; b++)
         {

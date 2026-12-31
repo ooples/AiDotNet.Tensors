@@ -5224,7 +5224,7 @@ internal static partial class BackwardFunctions<T>
             if (typeof(T) == typeof(float))
             {
                 float go = ((float[])(object)ReadOnlyKernelArray.Of(gradOutput.ReadFlattened()))[0];
-                float scaleF = 2.0f * go / predictions.Length;
+                float scaleF = (float)(2.0 * go / predictions.Length);
                 var gradF = TensorPool<T>.Rent(predictions._shape);
                 Simd.LossKernels.MseBackwardFloat(
                     (float[])(object)predictions.GetDataArrayUnmarked(),
