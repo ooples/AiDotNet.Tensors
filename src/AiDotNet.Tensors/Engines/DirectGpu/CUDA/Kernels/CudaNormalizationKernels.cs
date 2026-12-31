@@ -708,6 +708,135 @@ extern ""C"" __global__ __launch_bounds__(256) void layernorm_forward(
     }
 }
 
+// Warp-per-row register-cached float4 LayerNorm forward (normalizedSize % 4 == 0 && normalizedSize <= 1024)
+extern ""C"" __global__ __launch_bounds__(256) void layernorm_forward_warp_vec4(
+    const float* __restrict__ input, float* __restrict__ output,
+    const float* __restrict__ gamma, const float* __restrict__ beta,
+    float* __restrict__ saveMean, float* __restrict__ saveInvVar,
+    int batchSize, int normalizedSize, float epsilon)
+{
+    int warpId = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warpId >= batchSize) return;
+
+    int vecN = normalizedSize >> 2;
+    long long rowOff = (long long)warpId * normalizedSize;
+    const float4* __restrict__ in4 = reinterpret_cast<const float4*>(input + rowOff);
+    float4* __restrict__ out4 = reinterpret_cast<float4*>(output + rowOff);
+    const float4* __restrict__ g4 = reinterpret_cast<const float4*>(gamma);
+    const float4* __restrict__ b4 = reinterpret_cast<const float4*>(beta);
+
+    float4 cache[8];
+    float sum = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        int i = lane + (k << 5);
+        if (i < vecN) {
+            float4 v = in4[i];
+            cache[k] = v;
+            sum += (v.x + v.y) + (v.z + v.w);
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sum += __shfl_xor_sync(0xffffffff, sum, offset);
+    float invN = 1.0f / (float)normalizedSize;
+    float mean = sum * invN;
+
+    float varSum = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        int i = lane + (k << 5);
+        if (i < vecN) {
+            float4 v = cache[k];
+            float d0 = v.x - mean, d1 = v.y - mean, d2 = v.z - mean, d3 = v.w - mean;
+            varSum += (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        varSum += __shfl_xor_sync(0xffffffff, varSum, offset);
+    float invVar = rsqrtf(varSum * invN + epsilon);
+
+    if (lane == 0) {
+        saveMean[warpId] = mean;
+        saveInvVar[warpId] = invVar;
+    }
+
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        int i = lane + (k << 5);
+        if (i < vecN) {
+            float4 v = cache[k];
+            float4 gv = g4[i];
+            float4 bv = b4[i];
+            float4 o;
+            o.x = gv.x * ((v.x - mean) * invVar) + bv.x;
+            o.y = gv.y * ((v.y - mean) * invVar) + bv.y;
+            o.z = gv.z * ((v.z - mean) * invVar) + bv.z;
+            o.w = gv.w * ((v.w - mean) * invVar) + bv.w;
+            out4[i] = o;
+        }
+    }
+}
+
+// Warp-per-row register-cached float4 LayerNorm backward (gradInput, normalizedSize % 4 == 0 && normalizedSize <= 1024)
+extern ""C"" __global__ __launch_bounds__(256) void layernorm_backward_warp_vec4(
+    const float* __restrict__ gradOutput, const float* __restrict__ input,
+    const float* __restrict__ gamma, const float* __restrict__ saveMean, const float* __restrict__ saveInvVar,
+    float* __restrict__ gradInput, int batchSize, int normalizedSize)
+{
+    int warpId = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warpId >= batchSize) return;
+
+    int vecN = normalizedSize >> 2;
+    long long rowOff = (long long)warpId * normalizedSize;
+    const float4* __restrict__ dy4 = reinterpret_cast<const float4*>(gradOutput + rowOff);
+    const float4* __restrict__ in4 = reinterpret_cast<const float4*>(input + rowOff);
+    const float4* __restrict__ g4 = reinterpret_cast<const float4*>(gamma);
+    float4* __restrict__ dx4 = reinterpret_cast<float4*>(gradInput + rowOff);
+
+    float mean = saveMean[warpId];
+    float invVar = saveInvVar[warpId];
+
+    float4 xmuCache[8];
+    float4 dxhatCache[8];
+    float sumDy = 0.0f, sumDyXmu = 0.0f;
+    int count = 0;
+    for (int i = lane; i < vecN; i += 32) {
+        float4 x = in4[i];
+        float4 dy = dy4[i];
+        float4 g = g4[i];
+        float4 xmu = make_float4(x.x - mean, x.y - mean, x.z - mean, x.w - mean);
+        float4 dxh = make_float4(dy.x * g.x, dy.y * g.y, dy.z * g.z, dy.w * g.w);
+        xmuCache[count] = xmu;
+        dxhatCache[count] = dxh;
+        count++;
+        sumDy += (dxh.x + dxh.y) + (dxh.z + dxh.w);
+        sumDyXmu += (dxh.x * xmu.x + dxh.y * xmu.y) + (dxh.z * xmu.z + dxh.w * xmu.w);
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sumDy += __shfl_xor_sync(0xffffffff, sumDy, offset);
+        sumDyXmu += __shfl_xor_sync(0xffffffff, sumDyXmu, offset);
+    }
+
+    float invN = 1.0f / (float)normalizedSize;
+    float c1 = sumDy * invN;
+    float c2 = sumDyXmu * invVar * invVar * invN;
+    for (int k = 0, i = lane; k < count; k++, i += 32) {
+        float4 xmu = xmuCache[k];
+        float4 dxh = dxhatCache[k];
+        float4 o;
+        o.x = invVar * (dxh.x - c1 - xmu.x * c2);
+        o.y = invVar * (dxh.y - c1 - xmu.y * c2);
+        o.z = invVar * (dxh.z - c1 - xmu.z * c2);
+        o.w = invVar * (dxh.w - c1 - xmu.w * c2);
+        dx4[i] = o;
+    }
+}
+
 // Layer Normalization backward pass
 // 1 block per batch element, 256 threads parallel reduce
 extern ""C"" __global__ __launch_bounds__(256) void layernorm_backward(
@@ -914,6 +1043,110 @@ extern ""C"" __global__ __launch_bounds__(256) void rmsnorm_forward(
     for (int i = tid; i < normalizedSize; i += blockDim.x) {
         int idx = base + i;
         output[idx] = input[idx] * invRms * gamma[i];
+    }
+}
+
+// Warp-per-row register-cached float4 RMSNorm forward (normalizedSize % 4 == 0 && normalizedSize <= 1024)
+extern ""C"" __global__ __launch_bounds__(256) void rmsnorm_forward_warp_vec4(
+    const float* __restrict__ input, float* __restrict__ output,
+    const float* __restrict__ gamma, float* __restrict__ saveRms,
+    int batchSize, int normalizedSize, float epsilon)
+{
+    int warpId = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warpId >= batchSize) return;
+
+    int vecN = normalizedSize >> 2;
+    long long rowOff = (long long)warpId * normalizedSize;
+    const float4* __restrict__ in4 = reinterpret_cast<const float4*>(input + rowOff);
+    float4* __restrict__ out4 = reinterpret_cast<float4*>(output + rowOff);
+    const float4* __restrict__ g4 = reinterpret_cast<const float4*>(gamma);
+
+    float4 cache[8];
+    float sumSq = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        int i = lane + (k << 5);
+        if (i < vecN) {
+            float4 v = in4[i];
+            cache[k] = v;
+            sumSq += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sumSq += __shfl_xor_sync(0xffffffff, sumSq, offset);
+    float rms = sqrtf(sumSq / (float)normalizedSize + epsilon);
+    float invRms = 1.0f / rms;
+
+    if (lane == 0)
+        saveRms[warpId] = rms;
+
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        int i = lane + (k << 5);
+        if (i < vecN) {
+            float4 v = cache[k];
+            float4 gv = g4[i];
+            float4 o;
+            o.x = v.x * invRms * gv.x;
+            o.y = v.y * invRms * gv.y;
+            o.z = v.z * invRms * gv.z;
+            o.w = v.w * invRms * gv.w;
+            out4[i] = o;
+        }
+    }
+}
+
+// Warp-per-row register-cached float4 RMSNorm backward (gradInput, normalizedSize % 4 == 0 && normalizedSize <= 1024)
+extern ""C"" __global__ __launch_bounds__(256) void rmsnorm_backward_warp_vec4(
+    const float* __restrict__ gradOutput, const float* __restrict__ input,
+    const float* __restrict__ gamma, const float* __restrict__ saveRms,
+    float* __restrict__ gradInput, int batchSize, int normalizedSize)
+{
+    int warpId = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warpId >= batchSize) return;
+
+    int vecN = normalizedSize >> 2;
+    long long rowOff = (long long)warpId * normalizedSize;
+    const float4* __restrict__ dy4 = reinterpret_cast<const float4*>(gradOutput + rowOff);
+    const float4* __restrict__ in4 = reinterpret_cast<const float4*>(input + rowOff);
+    const float4* __restrict__ g4 = reinterpret_cast<const float4*>(gamma);
+    float4* __restrict__ dx4 = reinterpret_cast<float4*>(gradInput + rowOff);
+
+    float rms = saveRms[warpId];
+    float invRms = 1.0f / rms;
+    float invRms3 = invRms * invRms * invRms;
+
+    float4 xCache[8];
+    float4 dygCache[8];
+    float sumGradGammaX = 0.0f;
+    int count = 0;
+    for (int i = lane; i < vecN; i += 32) {
+        float4 x = in4[i];
+        float4 dy = dy4[i];
+        float4 g = g4[i];
+        float4 dyg = make_float4(dy.x * g.x, dy.y * g.y, dy.z * g.z, dy.w * g.w);
+        xCache[count] = x;
+        dygCache[count] = dyg;
+        count++;
+        sumGradGammaX += (dyg.x * x.x + dyg.y * x.y) + (dyg.z * x.z + dyg.w * x.w);
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sumGradGammaX += __shfl_xor_sync(0xffffffff, sumGradGammaX, offset);
+
+    float scale = sumGradGammaX * invRms3 / (float)normalizedSize;
+    for (int k = 0, i = lane; k < count; k++, i += 32) {
+        float4 x = xCache[k];
+        float4 dyg = dygCache[k];
+        float4 o;
+        o.x = dyg.x * invRms - x.x * scale;
+        o.y = dyg.y * invRms - x.y * scale;
+        o.z = dyg.z * invRms - x.z * scale;
+        o.w = dyg.w * invRms - x.w * scale;
+        dx4[i] = o;
     }
 }
 
@@ -1464,12 +1697,16 @@ extern ""C"" __global__ __launch_bounds__(256) void softmax_xent_backward(
                 "batchnorm_nhwc_stats", "batchnorm_nhwc_finalize", "batchnorm_nhwc_apply",
                 "batchnorm_nhwc_bwd_reduce", "batchnorm_nhwc_bwd_finalize", "batchnorm_nhwc_bwd_apply",
                 "layernorm_forward",
+                "layernorm_forward_warp_vec4",
                 "layernorm_backward",
+                "layernorm_backward_warp_vec4",
                 "layernorm_grad_params",
                 "groupnorm_forward",
                 "instancenorm_forward",
                 "rmsnorm_forward",
+                "rmsnorm_forward_warp_vec4",
                 "rmsnorm_backward",
+                "rmsnorm_backward_warp_vec4",
                 "rmsnorm_grad_gamma",
                 "layernorm_inverse_std",
                 "layernorm_variance_from_inverse_std",

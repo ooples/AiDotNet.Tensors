@@ -185,6 +185,57 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss(
     loss[batch] = sampleLoss;
 }
 
+extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_backward_warp_vec4(
+    const float* __restrict__ predictions, const float* __restrict__ targets, float* __restrict__ gradInput,
+    int batchSize, int numClasses)
+{
+    int warpId = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warpId >= batchSize) return;
+
+    int vecN = numClasses >> 2;
+    long long rowOff = (long long)warpId * numClasses;
+    const float4* __restrict__ p4 = reinterpret_cast<const float4*>(predictions + rowOff);
+    const float4* __restrict__ t4 = reinterpret_cast<const float4*>(targets + rowOff);
+    float4* __restrict__ g4 = reinterpret_cast<float4*>(gradInput + rowOff);
+
+    float4 pCache[8];
+    float localMax = -INFINITY;
+    int count = 0;
+    for (int i = lane; i < vecN; i += 32) {
+        float4 p = p4[i];
+        pCache[count++] = p;
+        localMax = fmaxf(localMax, fmaxf(fmaxf(p.x, p.y), fmaxf(p.z, p.w)));
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        localMax = fmaxf(localMax, __shfl_xor_sync(0xffffffff, localMax, offset));
+
+    float sumExp = 0.0f;
+    for (int k = 0; k < count; k++) {
+        float4 p = pCache[k];
+        float4 e = make_float4(expf(p.x - localMax), expf(p.y - localMax), expf(p.z - localMax), expf(p.w - localMax));
+        pCache[k] = e;
+        sumExp += (e.x + e.y) + (e.z + e.w);
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sumExp += __shfl_xor_sync(0xffffffff, sumExp, offset);
+
+    float invSumExp = 1.0f / sumExp;
+    float invBatch = 1.0f / (float)batchSize;
+    for (int k = 0, i = lane; k < count; k++, i += 32) {
+        float4 e = pCache[k];
+        float4 t = t4[i];
+        float4 o;
+        o.x = (e.x * invSumExp - t.x) * invBatch;
+        o.y = (e.y * invSumExp - t.y) * invBatch;
+        o.z = (e.z * invSumExp - t.z) * invBatch;
+        o.w = (e.w * invSumExp - t.w) * invBatch;
+        g4[i] = o;
+    }
+}
+
 extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_backward(
     const float* __restrict__ predictions, const float* __restrict__ targets, float* __restrict__ gradInput,
     int batchSize, int numClasses)
@@ -3045,6 +3096,7 @@ extern ""C"" __global__ __launch_bounds__(256) void adaptive_avgpool_backward(
                 // Loss functions
                 "cross_entropy_loss",
                 "cross_entropy_backward",
+                "cross_entropy_backward_warp_vec4",
                 "bce_loss",
                 "bce_backward",
                 "mse_loss_elementwise",

@@ -10676,6 +10676,20 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     public unsafe void LayerNorm(IGpuBuffer input, IGpuBuffer output, IGpuBuffer gamma, IGpuBuffer beta,
         IGpuBuffer saveMean, IGpuBuffer saveInvVar, int batchSize, int normalizedSize, float epsilon)
     {
+        if (batchSize >= 1024 && normalizedSize > 0 && (normalizedSize & 3) == 0 && normalizedSize <= 1024 &&
+            _kernelCache.TryGetValue("layernorm_forward_warp_vec4", out var fastVec4Kernel))
+        {
+            using var _ = PushContext();
+            uint gridX = (uint)((batchSize + 7) >> 3);
+            IntPtr inputPtr = input.Handle, outputPtr = output.Handle, gammaPtr = gamma.Handle, betaPtr = beta.Handle;
+            IntPtr saveMeanPtr = saveMean.Handle, saveInvVarPtr = saveInvVar.Handle;
+            void** args = stackalloc void*[9];
+            args[0] = &inputPtr; args[1] = &outputPtr; args[2] = &gammaPtr; args[3] = &betaPtr;
+            args[4] = &saveMeanPtr; args[5] = &saveInvVarPtr; args[6] = &batchSize; args[7] = &normalizedSize; args[8] = &epsilon;
+            LaunchKernel(fastVec4Kernel, gridX, 256, args);
+            return;
+        }
+
         // The declared program first (#890 phase 4a); the hand-written kernels below serve any shape it declines.
         if (TryDeclaredLayerNorm(input, output, gamma, beta, saveMean, saveInvVar, batchSize, normalizedSize, epsilon))
             return;
@@ -10683,6 +10697,20 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             TryDirectPtxLayerNormD64(
                 input, output, gamma, beta, saveMean, saveInvVar, batchSize, epsilon))
             return;
+
+        if (batchSize > 0 && normalizedSize > 0 && (normalizedSize & 3) == 0 && normalizedSize <= 1024 &&
+            _kernelCache.TryGetValue("layernorm_forward_warp_vec4", out var vec4Kernel))
+        {
+            using var _ = PushContext();
+            uint gridX = (uint)((batchSize + 7) >> 3);
+            IntPtr inputPtr = input.Handle, outputPtr = output.Handle, gammaPtr = gamma.Handle, betaPtr = beta.Handle;
+            IntPtr saveMeanPtr = saveMean.Handle, saveInvVarPtr = saveInvVar.Handle;
+            void** args = stackalloc void*[9];
+            args[0] = &inputPtr; args[1] = &outputPtr; args[2] = &gammaPtr; args[3] = &betaPtr;
+            args[4] = &saveMeanPtr; args[5] = &saveInvVarPtr; args[6] = &batchSize; args[7] = &normalizedSize; args[8] = &epsilon;
+            LaunchKernel(vec4Kernel, gridX, 256, args);
+            return;
+        }
 
         var lnArgs = new CudaLayerNormArgs(input, output, gamma, beta, saveMean, saveInvVar,
             batchSize, normalizedSize, epsilon);
@@ -10709,7 +10737,19 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         var inputGradArgs = new CudaNormBackwardArgs(gradOutput, input, gamma, saveMean, saveInvVar,
             gradInput, null, batchSize, normalizedSize);
         bool rowsValid = batchSize > 0 && normalizedSize > 0;
-        if (!(rowsValid && LayerNormBackwardSlot.TryExecute(RowShape(batchSize, normalizedSize), inputGradArgs)))
+        if (rowsValid && (normalizedSize & 3) == 0 && normalizedSize <= 1024 &&
+            _kernelCache.TryGetValue("layernorm_backward_warp_vec4", out var bwdVec4Kernel))
+        {
+            using var _ = PushContext();
+            uint gridX = (uint)((batchSize + 7) >> 3);
+            IntPtr dyPtr = gradOutput.Handle, inPtr = input.Handle, gPtr = gamma.Handle;
+            IntPtr mPtr = saveMean.Handle, ivPtr = saveInvVar.Handle, dxPtr = gradInput.Handle;
+            void** args = stackalloc void*[8];
+            args[0] = &dyPtr; args[1] = &inPtr; args[2] = &gPtr; args[3] = &mPtr;
+            args[4] = &ivPtr; args[5] = &dxPtr; args[6] = &batchSize; args[7] = &normalizedSize;
+            LaunchKernel(bwdVec4Kernel, gridX, 256, args);
+        }
+        else if (!(rowsValid && LayerNormBackwardSlot.TryExecute(RowShape(batchSize, normalizedSize), inputGradArgs)))
             LaunchLayerNormBackwardReference(inputGradArgs);
 
         // The input-gradient kernels compute ONLY gradInput; gradGamma/gradBeta need a reduction ACROSS the
@@ -10986,6 +11026,19 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             TryDirectPtxRmsNormD64(input, output, gamma, saveRms, batchSize, epsilon))
             return;
 
+        if (batchSize > 0 && normalizedSize > 0 && (normalizedSize & 3) == 0 && normalizedSize <= 1024 &&
+            _kernelCache.TryGetValue("rmsnorm_forward_warp_vec4", out var rmsVec4Kernel))
+        {
+            using var ctx = PushContext();
+            uint vGridX = (uint)((batchSize + 7) >> 3);
+            IntPtr vInPtr = input.Handle, vOutPtr = output.Handle, vGPtr = gamma.Handle, vRmsPtr = saveRms.Handle;
+            void** vArgs = stackalloc void*[7];
+            vArgs[0] = &vInPtr; vArgs[1] = &vOutPtr; vArgs[2] = &vGPtr; vArgs[3] = &vRmsPtr;
+            vArgs[4] = &batchSize; vArgs[5] = &normalizedSize; vArgs[6] = &epsilon;
+            LaunchKernel(rmsVec4Kernel, vGridX, 256, vArgs);
+            return;
+        }
+
         if (!_kernelCache.TryGetValue("rmsnorm_forward", out var kernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: rmsnorm_forward");
 
@@ -11020,30 +11073,45 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                 gradInput, gradGamma, batchSize, epsilon))
             return;
 
-        // Compute gradInput using rmsnorm_backward kernel
-        if (!_kernelCache.TryGetValue("rmsnorm_backward", out var kernel))
-            throw new GpuCapabilityUnavailableException("CUDA kernel not found: rmsnorm_backward");
+        // Compute gradInput using rmsnorm_backward_warp_vec4 (fast path) or rmsnorm_backward
+        if (batchSize > 0 && normalizedSize > 0 && (normalizedSize & 3) == 0 && normalizedSize <= 1024 &&
+            _kernelCache.TryGetValue("rmsnorm_backward_warp_vec4", out var rmsBwdVec4Kernel))
+        {
+            using var _ = PushContext();
+            uint gridX = (uint)((batchSize + 7) >> 3);
+            IntPtr gradOutputPtr = gradOutput.Handle, inputPtr = input.Handle, gammaPtr = gamma.Handle;
+            IntPtr saveRmsPtr = saveRms.Handle, gradInputPtr = gradInput.Handle;
+            void** args = stackalloc void*[7];
+            args[0] = &gradOutputPtr; args[1] = &inputPtr; args[2] = &gammaPtr; args[3] = &saveRmsPtr;
+            args[4] = &gradInputPtr; args[5] = &batchSize; args[6] = &normalizedSize;
+            LaunchKernel(rmsBwdVec4Kernel, gridX, 256, args);
+        }
+        else
+        {
+            if (!_kernelCache.TryGetValue("rmsnorm_backward", out var kernel))
+                throw new GpuCapabilityUnavailableException("CUDA kernel not found: rmsnorm_backward");
 
-        using var _ = PushContext();
-        uint gridX = (uint)batchSize;
-        IntPtr gradOutputPtr = gradOutput.Handle;
-        IntPtr inputPtr = input.Handle;
-        IntPtr gammaPtr = gamma.Handle;
-        IntPtr saveRmsPtr = saveRms.Handle;
-        IntPtr gradInputPtr = gradInput.Handle;
-        IntPtr gradGammaPtr = gradGamma.Handle;
-        void** args = stackalloc void*[9];
-        args[0] = &gradOutputPtr;
-        args[1] = &inputPtr;
-        args[2] = &gammaPtr;
-        args[3] = &saveRmsPtr;
-        args[4] = &gradInputPtr;
-        args[5] = &gradGammaPtr;
-        args[6] = &batchSize;
-        args[7] = &normalizedSize;
-        args[8] = &epsilon;
-        // 1 block per batch element, 1 shared array
-        LaunchKernelWithSharedMem(kernel, gridX, DefaultBlockSize, (uint)(DefaultBlockSize * sizeof(float)), args);
+            using var _ = PushContext();
+            uint gridX = (uint)batchSize;
+            IntPtr gradOutputPtr = gradOutput.Handle;
+            IntPtr inputPtr = input.Handle;
+            IntPtr gammaPtr = gamma.Handle;
+            IntPtr saveRmsPtr = saveRms.Handle;
+            IntPtr gradInputPtr = gradInput.Handle;
+            IntPtr gradGammaPtr = gradGamma.Handle;
+            void** args = stackalloc void*[9];
+            args[0] = &gradOutputPtr;
+            args[1] = &inputPtr;
+            args[2] = &gammaPtr;
+            args[3] = &saveRmsPtr;
+            args[4] = &gradInputPtr;
+            args[5] = &gradGammaPtr;
+            args[6] = &batchSize;
+            args[7] = &normalizedSize;
+            args[8] = &epsilon;
+            // 1 block per batch element, 1 shared array
+            LaunchKernelWithSharedMem(kernel, gridX, DefaultBlockSize, (uint)(DefaultBlockSize * sizeof(float)), args);
+        }
 
         // Compute gradGamma (a column reduction over rows) through the tuned-kernel registry.
         var gammaArgs = new CudaNormBackwardArgs(gradOutput, input, null, saveRms, null, gradGamma, null,
@@ -13857,8 +13925,13 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (numClasses <= 0)
             throw new ArgumentOutOfRangeException(nameof(numClasses), numClasses, "numClasses must be positive.");
 
-        if (!_kernelCache.TryGetValue("cross_entropy_loss_row_reduce", out var kernel))
+        IntPtr vec4Kernel = IntPtr.Zero;
+        bool useVec4 = (numClasses & 3) == 0 && numClasses <= 1024 &&
+            _kernelCache.TryGetValue("cross_entropy_loss_warp_vec4", out vec4Kernel);
+        IntPtr fallbackKernel = IntPtr.Zero;
+        if (!useVec4 && !_kernelCache.TryGetValue("cross_entropy_loss_row_reduce", out fallbackKernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: cross_entropy_loss_row_reduce");
+        var kernel = useVec4 ? vec4Kernel : fallbackKernel;
 
         lock (_scalarLossLock)
         {
@@ -13874,7 +13947,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             args[2] = &outputPtr;
             args[3] = &batchSize;
             args[4] = &numClasses;
-            LaunchKernel(kernel, (uint)batchSize, DefaultBlockSize, args);
+            uint gridX = useVec4 ? (uint)((batchSize + 7) >> 3) : (uint)batchSize;
+            LaunchKernel(kernel, gridX, DefaultBlockSize, args);
 
             LaunchScalarMeanFromPartials(temp, scalar, batchSize, 1.0f / batchSize);
             float result = 0f;
@@ -13891,8 +13965,13 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (numClasses <= 0)
             throw new ArgumentOutOfRangeException(nameof(numClasses), numClasses, "numClasses must be positive.");
 
-        if (!_kernelCache.TryGetValue("cross_entropy_backward", out var kernel))
+        IntPtr vec4Kernel = IntPtr.Zero;
+        bool useVec4 = (numClasses & 3) == 0 && numClasses <= 256 &&
+            _kernelCache.TryGetValue("cross_entropy_backward_warp_vec4", out vec4Kernel);
+        IntPtr fallbackKernel = IntPtr.Zero;
+        if (!useVec4 && !_kernelCache.TryGetValue("cross_entropy_backward", out fallbackKernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: cross_entropy_backward");
+        var kernel = useVec4 ? vec4Kernel : fallbackKernel;
 
         using var _ = PushContext();
         IntPtr predsPtr = predictions.Handle;
@@ -13904,7 +13983,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         args[2] = &gradPtr;
         args[3] = &batchSize;
         args[4] = &numClasses;
-        LaunchKernel(kernel, (uint)batchSize, DefaultBlockSize, args);
+        uint gridX = useVec4 ? (uint)((batchSize + 7) >> 3) : (uint)batchSize;
+        LaunchKernel(kernel, gridX, DefaultBlockSize, args);
     }
 
     public unsafe float BinaryCrossEntropyLoss(IGpuBuffer predictions, IGpuBuffer targets, int size)
@@ -22818,9 +22898,27 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     }
 
     // --- Loss Forward ---
-    // Two modules define a kernel named cross_entropy_loss (logits and probabilities); bx_row_loss is unambiguous.
-    public void CrossEntropyLoss(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer loss, int batchSize, int numClasses)
-        => LaunchBatchKernel("bx_row_loss", batchSize, predictions, targets, loss, batchSize, numClasses, 0);
+    // Two modules define a kernel named cross_entropy_loss (logits and probabilities); dispatch warp_vec4 / row_reduce directly.
+    public unsafe void CrossEntropyLoss(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer loss, int batchSize, int numClasses)
+    {
+        if (batchSize <= 0 || numClasses <= 0) return;
+        IntPtr vec4Kernel = IntPtr.Zero;
+        bool useVec4 = (numClasses & 3) == 0 && numClasses <= 1024 &&
+            _kernelCache.TryGetValue("cross_entropy_loss_warp_vec4", out vec4Kernel);
+        IntPtr fallbackKernel = IntPtr.Zero;
+        if (useVec4 || _kernelCache.TryGetValue("cross_entropy_loss_row_reduce", out fallbackKernel))
+        {
+            var kernel = useVec4 ? vec4Kernel : fallbackKernel;
+            using var _ = PushContext();
+            IntPtr predsPtr = predictions.Handle, targetsPtr = targets.Handle, lossPtr = loss.Handle;
+            void** args = stackalloc void*[5];
+            args[0] = &predsPtr; args[1] = &targetsPtr; args[2] = &lossPtr; args[3] = &batchSize; args[4] = &numClasses;
+            uint gridX = useVec4 ? (uint)((batchSize + 7) >> 3) : (uint)batchSize;
+            LaunchKernel(kernel, gridX, DefaultBlockSize, args);
+            return;
+        }
+        LaunchBatchKernel("bx_row_loss", batchSize, predictions, targets, loss, batchSize, numClasses, 0);
+    }
     public void MseLoss(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer loss, int batchSize, int numFeatures)
     {
 #if NET5_0_OR_GREATER
