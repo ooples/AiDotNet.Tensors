@@ -890,7 +890,7 @@ public static partial class BlasManaged
         // The deterministic route also serves an explicit thread count (-1 or 1: on this thread; N: at most N tiles at
         // once): the same shape must give the same bits whatever count is asked for.
         if (typeof(T) == typeof(float) && !s_disableGotoGemm && !transB
-            && (!transA || (!deterministic && k >= 1024 && options.NumThreads == 0 && options.Mc == 0 && options.Nc == 0 && options.Kc == 0))
+            && (!transA || (!deterministic && k >= 1024 && options.NumThreads == 0 && options.Mc == 0 && options.Nc == 0 && options.Kc == 0 && options.ParallelismAxis is null))
             && options.PackedA is null && options.PackedB is null
             // only the default (all-core) budget; explicit -1/>0 requests honored below, except on the deterministic route
             && (options.NumThreads == 0 || deterministicGoto)
