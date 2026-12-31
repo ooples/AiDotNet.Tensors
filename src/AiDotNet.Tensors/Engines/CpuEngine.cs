@@ -32826,7 +32826,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 IntPtr ipSin = (IntPtr)pinSin.Pointer;
                 IntPtr ipOut = (IntPtr)pinOut.Pointer;
                 int hd = headDim, half = halfDim, sl = seqLen, sp = startPosition;
-                int nChunks = Math.Min(rows, CpuParallelSettings.ElementwiseChunkCount(total));
+                int nChunks = Math.Max(1, Math.Min(rows, CpuParallelSettings.ElementwiseChunkCount(total)));
                 int rowsPerChunk = (rows + nChunks - 1) / nChunks;
                 int totalRows = rows;
 
@@ -46974,6 +46974,7 @@ public partial class CpuEngine : ITensorLevelEngine
         if (typeof(T) == typeof(float) && mask.IsContiguous && mask.Length == tensor.Length)
         {
             result = AutoTensorCache.RentOrAllocate<T>(tensor._shape);
+            result.Layout = tensor.Layout;
             using var srcLease = tensor.Lease();
             using var maskSpanLease = mask.Lease();
             using var destLease = result.LeaseWritable();

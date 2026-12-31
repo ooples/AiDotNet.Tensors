@@ -133,7 +133,7 @@ public static class RoPE
                     int rows = batch * heads * seqLen;
                     int hd = headDim, half = halfDim, sl = seqLen;
                     bool interleaved = style == RoPEStyle.Interleaved;
-                    int nChunks = Math.Min(rows, CpuParallelSettings.ElementwiseChunkCount(total));
+                    int nChunks = Math.Max(1, Math.Min(rows, CpuParallelSettings.ElementwiseChunkCount(total)));
                     int rowsPerChunk = (rows + nChunks - 1) / nChunks;
 
                     void ProcessChunk(int startRow, int endRow)

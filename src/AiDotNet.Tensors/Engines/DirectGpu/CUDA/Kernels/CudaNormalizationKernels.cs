@@ -134,8 +134,8 @@ extern ""C"" __global__ __launch_bounds__(256) void batchnorm_forward(
         invVar = rsqrtf(runningVar[c] + epsilon);
     }
 
-    float scale = gamma[c] * invVar;
-    float shift = beta[c] - mean * scale;
+    float g = gamma[c];
+    float bVal = beta[c];
     bool bothVec = ((spatialSize & 3) == 0) && (((size_t)input & 15) == 0) && (((size_t)output & 15) == 0);
     int vecS = bothVec ? (spatialSize >> 2) : 0;
 
@@ -149,14 +149,14 @@ extern ""C"" __global__ __launch_bounds__(256) void batchnorm_forward(
             for (int s = tid; s < vecS; s += 256) {
                 float4 v = in4[s];
                 out4[s] = make_float4(
-                    fmaf(v.x, scale, shift),
-                    fmaf(v.y, scale, shift),
-                    fmaf(v.z, scale, shift),
-                    fmaf(v.w, scale, shift));
+                    fmaf(g, (v.x - mean) * invVar, bVal),
+                    fmaf(g, (v.y - mean) * invVar, bVal),
+                    fmaf(g, (v.z - mean) * invVar, bVal),
+                    fmaf(g, (v.w - mean) * invVar, bVal));
             }
         } else {
             for (int s = tid; s < spatialSize; s += 256) {
-                out_ptr[s] = fmaf(in_ptr[s], scale, shift);
+                out_ptr[s] = fmaf(g, (in_ptr[s] - mean) * invVar, bVal);
             }
         }
     }
@@ -176,8 +176,8 @@ extern ""C"" __global__ __launch_bounds__(256) void batchnorm_inference(
 
     float mean = runningMean[c];
     float invVar = rsqrtf(runningVar[c] + epsilon);
-    float scale = gamma[c] * invVar;
-    float shift = beta[c] - mean * scale;
+    float g = gamma[c];
+    float bVal = beta[c];
 
     size_t base = (size_t)bc * spatialSize;
     const float* in_ptr = input + base;
@@ -190,13 +190,13 @@ extern ""C"" __global__ __launch_bounds__(256) void batchnorm_inference(
     for (int s = tid; s < vecS; s += 256) {
         float4 v = in4[s];
         out4[s] = make_float4(
-            fmaf(v.x, scale, shift),
-            fmaf(v.y, scale, shift),
-            fmaf(v.z, scale, shift),
-            fmaf(v.w, scale, shift));
+            fmaf(g, (v.x - mean) * invVar, bVal),
+            fmaf(g, (v.y - mean) * invVar, bVal),
+            fmaf(g, (v.z - mean) * invVar, bVal),
+            fmaf(g, (v.w - mean) * invVar, bVal));
     }
     for (int s = (vecS << 2) + tid; s < spatialSize; s += 256) {
-        out_ptr[s] = fmaf(in_ptr[s], scale, shift);
+        out_ptr[s] = fmaf(g, (in_ptr[s] - mean) * invVar, bVal);
     }
 }
 
@@ -907,7 +907,28 @@ extern ""C"" __global__ __launch_bounds__(256) void layernorm_forward_vec4(
 
     float invN = 1.0f / (float)(n4 * 4);
     float mean = warpSum[0] * invN;
-    float var = fmaxf(warpSumSq[0] * invN - mean * mean, 0.0f);
+
+    // Centered variance pass (numerically stable for large-offset inputs)
+    float localVar = 0.0f;
+    for (int i = tid; i < n4; i += blockDim.x) {
+        float4 v = rowIn[i];
+        float d0 = v.x - mean;
+        float d1 = v.y - mean;
+        float d2 = v.z - mean;
+        float d3 = v.w - mean;
+        localVar += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+    }
+    localVar = warpReduceSumNorm(localVar);
+    if (lane == 0) warpSumSq[warpId] = localVar;
+    __syncthreads();
+    float totalVar = (tid < numWarps) ? warpSumSq[tid] : 0.0f;
+    if (warpId == 0) {
+        totalVar = warpReduceSumNorm(totalVar);
+        if (lane == 0) warpSumSq[0] = totalVar;
+    }
+    __syncthreads();
+
+    float var = warpSumSq[0] * invN;
     float invVar = rsqrtf(var + epsilon);
     if (tid == 0) {
         saveMean[b] = mean;

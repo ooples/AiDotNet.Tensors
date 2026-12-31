@@ -260,47 +260,8 @@ extern ""C"" __global__ __launch_bounds__(256) void adamw_update_vec4(
 }
 
 // ---------------------------------------------------------------------------
-// Vectorized float4 optimizer kernels (128-bit LDG/STG + host-precomputed bias corrections)
+// Vectorized float4 SGD kernel
 // ---------------------------------------------------------------------------
-extern ""C"" __global__ __launch_bounds__(256) void sgd_momentum_update_vec4(
-    float* __restrict__ param, const float* __restrict__ gradient, float* __restrict__ velocity,
-    float learningRate, float momentum, float weightDecay, int size)
-{
-    int size4 = size >> 2;
-    int idx4 = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx4 < size4) {
-        float4 p = ((float4*)param)[idx4];
-        float4 g = ((const float4*)gradient)[idx4];
-        float4 v = ((float4*)velocity)[idx4];
-        if (weightDecay > 0.0f) {
-            g.x = fmaf(weightDecay, p.x, g.x);
-            g.y = fmaf(weightDecay, p.y, g.y);
-            g.z = fmaf(weightDecay, p.z, g.z);
-            g.w = fmaf(weightDecay, p.w, g.w);
-        }
-        v.x = fmaf(momentum, v.x, g.x);
-        v.y = fmaf(momentum, v.y, g.y);
-        v.z = fmaf(momentum, v.z, g.z);
-        v.w = fmaf(momentum, v.w, g.w);
-        p.x = fmaf(-learningRate, v.x, p.x);
-        p.y = fmaf(-learningRate, v.y, p.y);
-        p.z = fmaf(-learningRate, v.z, p.z);
-        p.w = fmaf(-learningRate, v.w, p.w);
-        ((float4*)velocity)[idx4] = v;
-        ((float4*)param)[idx4] = p;
-    }
-    int tailStart = size4 << 2;
-    if (idx4 < size - tailStart) {
-        int tailIdx = tailStart + idx4;
-        float p = param[tailIdx];
-        float g = gradient[tailIdx];
-        if (weightDecay > 0.0f) g = fmaf(weightDecay, p, g);
-        float v = fmaf(momentum, velocity[tailIdx], g);
-        velocity[tailIdx] = v;
-        param[tailIdx] = fmaf(-learningRate, v, p);
-    }
-}
-
 extern ""C"" __global__ __launch_bounds__(256) void sgd_update_vec4(
     float* __restrict__ param, const float* __restrict__ gradient,
     float learningRate, float weightDecay, int size)
@@ -329,99 +290,6 @@ extern ""C"" __global__ __launch_bounds__(256) void sgd_update_vec4(
         float g = gradient[tailIdx];
         if (weightDecay > 0.0f) g = fmaf(weightDecay, p, g);
         param[tailIdx] = fmaf(-learningRate, g, p);
-    }
-}
-
-extern ""C"" __global__ __launch_bounds__(256) void adam_update_vec4(
-    float* __restrict__ param, const float* __restrict__ gradient,
-    float* __restrict__ m, float* __restrict__ v,
-    float stepSize, float beta1, float oneMinusBeta1,
-    float beta2, float oneMinusBeta2, float invBc2,
-    float epsilon, float weightDecay, int size)
-{
-    int size4 = size >> 2;
-    int idx4 = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx4 < size4) {
-        float4 p = ((float4*)param)[idx4];
-        float4 g = ((const float4*)gradient)[idx4];
-        float4 mv = ((float4*)m)[idx4];
-        float4 vv = ((float4*)v)[idx4];
-        if (weightDecay > 0.0f) {
-            g.x = fmaf(weightDecay, p.x, g.x);
-            g.y = fmaf(weightDecay, p.y, g.y);
-            g.z = fmaf(weightDecay, p.z, g.z);
-            g.w = fmaf(weightDecay, p.w, g.w);
-        }
-        mv.x = fmaf(beta1, mv.x, oneMinusBeta1 * g.x);
-        mv.y = fmaf(beta1, mv.y, oneMinusBeta1 * g.y);
-        mv.z = fmaf(beta1, mv.z, oneMinusBeta1 * g.z);
-        mv.w = fmaf(beta1, mv.w, oneMinusBeta1 * g.w);
-        vv.x = fmaf(beta2, vv.x, oneMinusBeta2 * g.x * g.x);
-        vv.y = fmaf(beta2, vv.y, oneMinusBeta2 * g.y * g.y);
-        vv.z = fmaf(beta2, vv.z, oneMinusBeta2 * g.z * g.z);
-        vv.w = fmaf(beta2, vv.w, oneMinusBeta2 * g.w * g.w);
-        ((float4*)m)[idx4] = mv;
-        ((float4*)v)[idx4] = vv;
-        p.x -= stepSize * mv.x / (sqrtf(vv.x * invBc2) + epsilon);
-        p.y -= stepSize * mv.y / (sqrtf(vv.y * invBc2) + epsilon);
-        p.z -= stepSize * mv.z / (sqrtf(vv.z * invBc2) + epsilon);
-        p.w -= stepSize * mv.w / (sqrtf(vv.w * invBc2) + epsilon);
-        ((float4*)param)[idx4] = p;
-    }
-    int tailStart = size4 << 2;
-    if (idx4 < size - tailStart) {
-        int tailIdx = tailStart + idx4;
-        float p = param[tailIdx];
-        float g = gradient[tailIdx];
-        if (weightDecay > 0.0f) g = fmaf(weightDecay, p, g);
-        float mv = fmaf(beta1, m[tailIdx], oneMinusBeta1 * g);
-        float vv = fmaf(beta2, v[tailIdx], oneMinusBeta2 * g * g);
-        m[tailIdx] = mv;
-        v[tailIdx] = vv;
-        param[tailIdx] = p - stepSize * mv / (sqrtf(vv * invBc2) + epsilon);
-    }
-}
-
-extern ""C"" __global__ __launch_bounds__(256) void adamw_update_vec4(
-    float* __restrict__ param, const float* __restrict__ gradient,
-    float* __restrict__ m, float* __restrict__ v,
-    float stepSize, float beta1, float oneMinusBeta1,
-    float beta2, float oneMinusBeta2, float invBc2,
-    float epsilon, float decayFactor, int size)
-{
-    int size4 = size >> 2;
-    int idx4 = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx4 < size4) {
-        float4 p = ((float4*)param)[idx4];
-        float4 g = ((const float4*)gradient)[idx4];
-        float4 mv = ((float4*)m)[idx4];
-        float4 vv = ((float4*)v)[idx4];
-        mv.x = fmaf(beta1, mv.x, oneMinusBeta1 * g.x);
-        mv.y = fmaf(beta1, mv.y, oneMinusBeta1 * g.y);
-        mv.z = fmaf(beta1, mv.z, oneMinusBeta1 * g.z);
-        mv.w = fmaf(beta1, mv.w, oneMinusBeta1 * g.w);
-        vv.x = fmaf(beta2, vv.x, oneMinusBeta2 * g.x * g.x);
-        vv.y = fmaf(beta2, vv.y, oneMinusBeta2 * g.y * g.y);
-        vv.z = fmaf(beta2, vv.z, oneMinusBeta2 * g.z * g.z);
-        vv.w = fmaf(beta2, vv.w, oneMinusBeta2 * g.w * g.w);
-        ((float4*)m)[idx4] = mv;
-        ((float4*)v)[idx4] = vv;
-        p.x = p.x * decayFactor - stepSize * mv.x / (sqrtf(vv.x * invBc2) + epsilon);
-        p.y = p.y * decayFactor - stepSize * mv.y / (sqrtf(vv.y * invBc2) + epsilon);
-        p.z = p.z * decayFactor - stepSize * mv.z / (sqrtf(vv.z * invBc2) + epsilon);
-        p.w = p.w * decayFactor - stepSize * mv.w / (sqrtf(vv.w * invBc2) + epsilon);
-        ((float4*)param)[idx4] = p;
-    }
-    int tailStart = size4 << 2;
-    if (idx4 < size - tailStart) {
-        int tailIdx = tailStart + idx4;
-        float p = param[tailIdx];
-        float g = gradient[tailIdx];
-        float mv = fmaf(beta1, m[tailIdx], oneMinusBeta1 * g);
-        float vv = fmaf(beta2, v[tailIdx], oneMinusBeta2 * g * g);
-        m[tailIdx] = mv;
-        v[tailIdx] = vv;
-        param[tailIdx] = p * decayFactor - stepSize * mv / (sqrtf(vv * invBc2) + epsilon);
     }
 }
 
@@ -1727,10 +1595,7 @@ extern ""C"" __global__ __launch_bounds__(256) void sgd_pingpong_update(
             "sparse_nadam_update",
             "sparse_ftrl_update",
             "sparse_proximal_l1_update",
-            "sgd_momentum_update_vec4",
             "sgd_update_vec4",
-            "adam_update_vec4",
-            "adamw_update_vec4",
         };
     }
 }

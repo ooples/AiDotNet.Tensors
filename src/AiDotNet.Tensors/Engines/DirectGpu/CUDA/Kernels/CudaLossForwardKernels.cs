@@ -78,21 +78,29 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_block(
     float shifted = 0.0f;
     float targetSum = 0.0f;
 
-    for (int c = tid; c < numClasses; c += 256) {
+    for (int c = tid; c < numClasses; c += blockDim.x) {
         float v = rowPred[c];
-        float t = rowTgt[c];
-        if (v > m) {
-            if (m != -INFINITY) {
-                float diff = m - v;
-                d *= __expf(diff);
-                shifted += targetSum * diff;
+        float rawT = rowTgt[c];
+        float t = (rawT > 0.0f) ? rawT : 0.0f;
+        if (v > -INFINITY) {
+            if (v > m) {
+                if (m != -INFINITY) {
+                    float diff = m - v;
+                    d *= __expf(diff);
+                    shifted += targetSum * diff;
+                }
+                m = v;
+                d += 1.0f;
+                targetSum += t;
+            } else {
+                d += __expf(v - m);
+                if (t > 0.0f) {
+                    shifted += t * (v - m);
+                    targetSum += t;
+                }
             }
-            m = v;
-            d += 1.0f;
-            targetSum += t;
-        } else {
-            d += __expf(v - m);
-            shifted += t * (v - m);
+        } else if (t > 0.0f) {
+            shifted = -INFINITY;
             targetSum += t;
         }
     }

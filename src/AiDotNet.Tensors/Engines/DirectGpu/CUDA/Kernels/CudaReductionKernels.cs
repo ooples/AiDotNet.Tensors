@@ -603,31 +603,43 @@ extern ""C"" __global__ __launch_bounds__(256) void logsumexp_axis_rows(
         const float4* row4 = (const float4*)rowPtr;
         for (int i = threadIdx.x; i < n4; i += blockDim.x) {
             float4 v = __ldg(&row4[i]);
-            float localMax = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
-            float newM = fmaxf(m, localMax);
-            if (newM > -INFINITY) {
-                s = (m > -INFINITY ? s * expf(m - newM) : 0.0f)
-                  + (expf(v.x - newM) + expf(v.y - newM))
-                  + (expf(v.z - newM) + expf(v.w - newM));
-                m = newM;
+            if (isnan(v.x) || isnan(v.y) || isnan(v.z) || isnan(v.w)) {
+                m = NAN; s = NAN;
+            } else {
+                float localMax = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
+                float newM = fmaxf(m, localMax);
+                if (newM > -INFINITY) {
+                    s = (m > -INFINITY ? s * expf(m - newM) : 0.0f)
+                      + (expf(v.x - newM) + expf(v.y - newM))
+                      + (expf(v.z - newM) + expf(v.w - newM));
+                    m = newM;
+                }
             }
         }
         int tailStart = n4 << 2;
         for (int i = tailStart + threadIdx.x; i < reduceSize; i += blockDim.x) {
             float x = __ldg(&rowPtr[i]);
-            float newM = fmaxf(m, x);
-            if (newM > -INFINITY) {
-                s = (m > -INFINITY ? s * expf(m - newM) : 0.0f) + expf(x - newM);
-                m = newM;
+            if (isnan(x)) {
+                m = NAN; s = NAN;
+            } else {
+                float newM = fmaxf(m, x);
+                if (newM > -INFINITY) {
+                    s = (m > -INFINITY ? s * expf(m - newM) : 0.0f) + expf(x - newM);
+                    m = newM;
+                }
             }
         }
     } else {
         for (int i = threadIdx.x; i < reduceSize; i += blockDim.x) {
             float x = __ldg(&rowPtr[i]);
-            float newM = fmaxf(m, x);
-            if (newM > -INFINITY) {
-                s = (m > -INFINITY ? s * expf(m - newM) : 0.0f) + expf(x - newM);
-                m = newM;
+            if (isnan(x)) {
+                m = NAN; s = NAN;
+            } else {
+                float newM = fmaxf(m, x);
+                if (newM > -INFINITY) {
+                    s = (m > -INFINITY ? s * expf(m - newM) : 0.0f) + expf(x - newM);
+                    m = newM;
+                }
             }
         }
     }

@@ -71,9 +71,10 @@ internal static unsafe class SimdComparisonKernels
         int chunkSize = ((length + chunks - 1) / chunks + 7) & ~7;
         PersistentParallelExecutor.Instance.Execute(chunks, chunk =>
         {
-            int start = chunk * chunkSize;
-            int end = start + chunkSize;
-            if (end > length) end = length;
+            long startL = (long)chunk * chunkSize;
+            if (startL >= length) return;
+            int start = (int)startL;
+            int end = (int)Math.Min(startL + chunkSize, (long)length);
             if (start < end)
                 CompareTensorTensorChunk(a, b, dst, start, end, op, useNt);
         });
@@ -92,9 +93,10 @@ internal static unsafe class SimdComparisonKernels
         int chunkSize = ((length + chunks - 1) / chunks + 7) & ~7;
         PersistentParallelExecutor.Instance.Execute(chunks, chunk =>
         {
-            int start = chunk * chunkSize;
-            int end = start + chunkSize;
-            if (end > length) end = length;
+            long startL = (long)chunk * chunkSize;
+            if (startL >= length) return;
+            int start = (int)startL;
+            int end = (int)Math.Min(startL + chunkSize, (long)length);
             if (start < end)
                 CompareTensorScalarChunk(a, scalar, dst, start, end, op, useNt);
         });
@@ -381,9 +383,10 @@ internal static unsafe class SimdComparisonKernels
         int chunkSize = ((length + chunks - 1) / chunks + 7) & ~7;
         PersistentParallelExecutor.Instance.Execute(chunks, chunk =>
         {
-            int start = chunk * chunkSize;
-            int end = start + chunkSize;
-            if (end > length) end = length;
+            long startL = (long)chunk * chunkSize;
+            if (startL >= length) return;
+            int start = (int)startL;
+            int end = (int)Math.Min(startL + chunkSize, (long)length);
             if (start < end)
                 MaskedFillFloatChunk(src, mask, fillValue, dst, start, end, useNt);
         });
@@ -464,9 +467,10 @@ internal static unsafe class SimdComparisonKernels
         int chunkSize = ((length + chunks - 1) / chunks + 7) & ~7;
         PersistentParallelExecutor.Instance.Execute(chunks, chunk =>
         {
-            int start = chunk * chunkSize;
-            int end = start + chunkSize;
-            if (end > length) end = length;
+            long startL = (long)chunk * chunkSize;
+            if (startL >= length) return;
+            int start = (int)startL;
+            int end = (int)Math.Min(startL + chunkSize, (long)length);
             if (start < end)
                 MultiplyFloatChunk(a, b, dst, start, end, useNt);
         });

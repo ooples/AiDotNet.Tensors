@@ -218,13 +218,16 @@ public partial class CpuEngine
                     {
                         var (gmc, gnc, gkc) = BlasManaged.GotoGemmFp32.ChooseParallelBlocks(outChannels, tileSpatial);
                         // Ensure enough (ic, jc) tiles to saturate all CPU workers when M (outChannels) is thin.
+                        const int MinTileSpatialForNcTune = 128;
+                        const int NcPanelAlign = 16;
+                        const int MinTunedNc = 64;
                         int maxWorkers = Math.Max(1, PersistentParallelExecutor.Instance.MaxParticipants);
                         int numIc = (outChannels + gmc - 1) / gmc;
-                        if (numIc * ((tileSpatial + gnc - 1) / gnc) < maxWorkers && tileSpatial >= 128)
+                        if (numIc * ((tileSpatial + gnc - 1) / gnc) < maxWorkers && tileSpatial >= MinTileSpatialForNcTune)
                         {
                             int targetJc = Math.Max(1, (maxWorkers + numIc - 1) / numIc);
-                            int tunedNc = ((tileSpatial / targetJc) / 16) * 16;
-                            if (tunedNc < 64) tunedNc = 64;
+                            int tunedNc = ((tileSpatial / targetJc) / NcPanelAlign) * NcPanelAlign;
+                            if (tunedNc < MinTunedNc) tunedNc = MinTunedNc;
                             if (tunedNc < gnc) gnc = tunedNc;
                         }
                         fixed (float* pKernel = kernelData)
@@ -361,13 +364,13 @@ public partial class CpuEngine
                                 float f = r10[iw + 1];
                                 float g = r11[iw];
                                 float h = r11[iw + 1];
-                                float m0 = a > b ? a : b;
-                                float m1 = c > d ? c : d;
-                                float m2 = e > f ? e : f;
-                                float m3 = g > h ? g : h;
-                                float m01 = m0 > m1 ? m0 : m1;
-                                float m23 = m2 > m3 ? m2 : m3;
-                                dst[ow] = m01 > m23 ? m01 : m23;
+                                float m0 = b > a ? b : a;
+                                float m1 = d > c ? d : c;
+                                float m2 = f > e ? f : e;
+                                float m3 = h > g ? h : g;
+                                float m01 = m1 > m0 ? m1 : m0;
+                                float m23 = m3 > m2 ? m3 : m2;
+                                dst[ow] = m23 > m01 ? m23 : m01;
                             }
                         }
                     }

@@ -19,7 +19,7 @@ public static class CudaSoftmaxVariantKernels
 // Numerically stable, single-pass per row (small innerSize fallback)
 // ============================================================================
 
-extern ""C"" __global__ __launch_bounds__(256) void log_softmax(
+extern ""C"" __global__ __launch_bounds__(512) void log_softmax(
     const float* __restrict__ input, float* __restrict__ output,
     int outerSize, int innerSize)
 {
@@ -31,95 +31,183 @@ extern ""C"" __global__ __launch_bounds__(256) void log_softmax(
     int tid = threadIdx.x;
     int lane = tid & 31;
     int warpId = tid >> 5;
+    int numWarps = blockDim.x >> 5;
 
-    __shared__ float sMax[8];
-    __shared__ float sSum[8];
+    __shared__ float sMax[32];
+    __shared__ float sSum[32];
 
-    if (innerSize <= 1024) {
-        // Register-cached single-read, single-write path
-        float regs[4];
-        int count = 0;
+    if (innerSize <= 1024 && (innerSize & 3) == 0 &&
+        ((((size_t)in_row | (size_t)out_row) & 15u) == 0u)) {
+        // Register-cached float4 single-read, single-write path (128 threads x up to 2 float4s = 1024 elements)
+        int vecCount = innerSize >> 2;
+        const float4* in4 = reinterpret_cast<const float4*>(in_row);
+        float4* out4 = reinterpret_cast<float4*>(out_row);
+        float4 v0 = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+        float4 v1 = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
         float localMax = -INFINITY;
-        for (int j = tid; j < innerSize; j += 256) {
-            float v = in_row[j];
-            regs[count++] = v;
-            localMax = fmaxf(localMax, v);
+        int idx0 = tid;
+        int idx1 = tid + blockDim.x;
+        if (idx0 < vecCount) {
+            v0 = __ldg(&in4[idx0]);
+            localMax = fmaxf(fmaxf(v0.x, v0.y), fmaxf(v0.z, v0.w));
+        }
+        if (idx1 < vecCount) {
+            v1 = __ldg(&in4[idx1]);
+            localMax = fmaxf(localMax, fmaxf(fmaxf(v1.x, v1.y), fmaxf(v1.z, v1.w)));
         }
         #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1)
-            localMax = fmaxf(localMax, __shfl_down_sync(0xffffffff, localMax, offset));
+            localMax = fmaxf(localMax, __shfl_down_sync(0xffffffffu, localMax, offset));
         if (lane == 0) sMax[warpId] = localMax;
         __syncthreads();
         if (warpId == 0) {
-            float m = (lane < 8) ? sMax[lane] : -INFINITY;
+            float m = (lane < numWarps) ? sMax[lane] : -INFINITY;
             #pragma unroll
-            for (int offset = 4; offset > 0; offset >>= 1)
-                m = fmaxf(m, __shfl_down_sync(0xffffffff, m, offset));
+            for (int offset = 16; offset > 0; offset >>= 1)
+                m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, offset));
             if (lane == 0) sMax[0] = m;
         }
         __syncthreads();
         float maxVal = sMax[0];
 
         float localSum = 0.0f;
-        for (int i = 0; i < count; i++) {
-            localSum += expf(regs[i] - maxVal);
+        if (idx0 < vecCount) {
+            localSum += __expf(v0.x - maxVal) + __expf(v0.y - maxVal) +
+                        __expf(v0.z - maxVal) + __expf(v0.w - maxVal);
+        }
+        if (idx1 < vecCount) {
+            localSum += __expf(v1.x - maxVal) + __expf(v1.y - maxVal) +
+                        __expf(v1.z - maxVal) + __expf(v1.w - maxVal);
         }
         #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1)
-            localSum += __shfl_down_sync(0xffffffff, localSum, offset);
+            localSum += __shfl_down_sync(0xffffffffu, localSum, offset);
         if (lane == 0) sSum[warpId] = localSum;
         __syncthreads();
         if (warpId == 0) {
-            float s = (lane < 8) ? sSum[lane] : 0.0f;
+            float s = (lane < numWarps) ? sSum[lane] : 0.0f;
             #pragma unroll
-            for (int offset = 4; offset > 0; offset >>= 1)
-                s += __shfl_down_sync(0xffffffff, s, offset);
-            if (lane == 0) sSum[0] = logf(s);
+            for (int offset = 16; offset > 0; offset >>= 1)
+                s += __shfl_down_sync(0xffffffffu, s, offset);
+            if (lane == 0) sSum[0] = __logf(s);
         }
         __syncthreads();
-        float sub = maxVal + sSum[0];
+        float logSum = sSum[0];
 
-        for (int i = 0, j = tid; i < count; i++, j += 256) {
-            out_row[j] = regs[i] - sub;
+        if (idx0 < vecCount) {
+            out4[idx0] = make_float4((v0.x - maxVal) - logSum, (v0.y - maxVal) - logSum, (v0.z - maxVal) - logSum, (v0.w - maxVal) - logSum);
+        }
+        if (idx1 < vecCount) {
+            out4[idx1] = make_float4((v1.x - maxVal) - logSum, (v1.y - maxVal) - logSum, (v1.z - maxVal) - logSum, (v1.w - maxVal) - logSum);
         }
         return;
     }
 
-    // Large-row online LogSoftmax: 2 global reads + 1 global write, float4 vectorized when aligned
+    if (innerSize <= 1024) {
+        // Explicit-register scalar path (zero local memory spilling)
+        float r0 = -INFINITY, r1 = -INFINITY, r2 = -INFINITY, r3 = -INFINITY;
+        float localMax = -INFINITY;
+        if (tid < innerSize)       { r0 = __ldg(&in_row[tid]);       localMax = fmaxf(localMax, r0); }
+        if (tid + 256 < innerSize) { r1 = __ldg(&in_row[tid + 256]); localMax = fmaxf(localMax, r1); }
+        if (tid + 512 < innerSize) { r2 = __ldg(&in_row[tid + 512]); localMax = fmaxf(localMax, r2); }
+        if (tid + 768 < innerSize) { r3 = __ldg(&in_row[tid + 768]); localMax = fmaxf(localMax, r3); }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            localMax = fmaxf(localMax, __shfl_down_sync(0xffffffffu, localMax, offset));
+        if (lane == 0) sMax[warpId] = localMax;
+        __syncthreads();
+        if (warpId == 0) {
+            float m = (lane < numWarps) ? sMax[lane] : -INFINITY;
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1)
+                m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, offset));
+            if (lane == 0) sMax[0] = m;
+        }
+        __syncthreads();
+        float maxVal = sMax[0];
+
+        float localSum = 0.0f;
+        if (tid < innerSize)       localSum += __expf(r0 - maxVal);
+        if (tid + 256 < innerSize) localSum += __expf(r1 - maxVal);
+        if (tid + 512 < innerSize) localSum += __expf(r2 - maxVal);
+        if (tid + 768 < innerSize) localSum += __expf(r3 - maxVal);
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            localSum += __shfl_down_sync(0xffffffffu, localSum, offset);
+        if (lane == 0) sSum[warpId] = localSum;
+        __syncthreads();
+        if (warpId == 0) {
+            float s = (lane < numWarps) ? sSum[lane] : 0.0f;
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1)
+                s += __shfl_down_sync(0xffffffffu, s, offset);
+            if (lane == 0) sSum[0] = __logf(s);
+        }
+        __syncthreads();
+        float logSum = sSum[0];
+
+        if (tid < innerSize)       out_row[tid]       = (r0 - maxVal) - logSum;
+        if (tid + 256 < innerSize) out_row[tid + 256] = (r1 - maxVal) - logSum;
+        if (tid + 512 < innerSize) out_row[tid + 512] = (r2 - maxVal) - logSum;
+        if (tid + 768 < innerSize) out_row[tid + 768] = (r3 - maxVal) - logSum;
+        return;
+    }
+
+    // Large-row online LogSoftmax: peel 0..3 elements so EVERY row uses 128-bit float4 loads (even odd innerSize like 50257)
     float localMax = -INFINITY;
     float localSum = 0.0f;
-    bool inAligned = (((size_t)in_row & 15) == 0);
-    int vecCount = inAligned ? (innerSize >> 2) : 0;
-    const float4* in4 = (const float4*)in_row;
-    for (int i = tid; i < vecCount; i += 256) {
-        float4 v = in4[i];
-        float m4 = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
-        float newMax = fmaxf(localMax, m4);
-        if (newMax > localMax) {
-            localSum *= expf(localMax - newMax);
-            localMax = newMax;
-        }
-        localSum += expf(v.x - localMax) + expf(v.y - localMax) + expf(v.z - localMax) + expf(v.w - localMax);
-    }
-    for (int j = (vecCount << 2) + tid; j < innerSize; j += 256) {
-        float v = in_row[j];
-        if (v > localMax) {
-            localSum = localSum * expf(localMax - v) + 1.0f;
+    int lead = (int)(((16u - ((size_t)in_row & 15u)) & 15u) >> 2);
+    if (lead > innerSize) lead = innerSize;
+    if (tid < lead) {
+        float v = __ldg(&in_row[tid]);
+        if (v > -INFINITY) {
             localMax = v;
-        } else {
-            localSum += expf(v - localMax);
+            localSum = 1.0f;
+        }
+    }
+    int rem = innerSize - lead;
+    int vecCount = rem >> 2;
+    const float4* in4 = reinterpret_cast<const float4*>(in_row + lead);
+    for (int i = tid; i < vecCount; i += blockDim.x) {
+        float4 v = __ldg(&in4[i]);
+        float m4 = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
+        if (m4 > -INFINITY) {
+            float newMax = fmaxf(localMax, m4);
+            if (newMax > localMax) {
+                localSum = (localMax > -INFINITY) ? (localSum * __expf(localMax - newMax)) : 0.0f;
+                localMax = newMax;
+            }
+            localSum += __expf(v.x - localMax) + __expf(v.y - localMax) +
+                        __expf(v.z - localMax) + __expf(v.w - localMax);
+        }
+    }
+    int tailStart = lead + (vecCount << 2);
+    for (int j = tailStart + tid; j < innerSize; j += blockDim.x) {
+        float v = __ldg(&in_row[j]);
+        if (v > -INFINITY) {
+            if (v > localMax) {
+                localSum = (localMax > -INFINITY) ? (localSum * __expf(localMax - v) + 1.0f) : 1.0f;
+                localMax = v;
+            } else {
+                localSum += __expf(v - localMax);
+            }
         }
     }
 
     // Warp online reduction
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        float oMax = __shfl_down_sync(0xffffffff, localMax, offset);
-        float oSum = __shfl_down_sync(0xffffffff, localSum, offset);
-        float newMax = fmaxf(localMax, oMax);
-        if (newMax > -INFINITY) {
-            localSum = localSum * expf(localMax - newMax) + oSum * expf(oMax - newMax);
-            localMax = newMax;
+        float oMax = __shfl_down_sync(0xffffffffu, localMax, offset);
+        float oSum = __shfl_down_sync(0xffffffffu, localSum, offset);
+        if (oMax > -INFINITY) {
+            if (localMax == -INFINITY) {
+                localMax = oMax;
+                localSum = oSum;
+            } else {
+                float newMax = fmaxf(localMax, oMax);
+                localSum = localSum * __expf(localMax - newMax) + oSum * __expf(oMax - newMax);
+                localMax = newMax;
+            }
         }
     }
     if (lane == 0) {
@@ -128,35 +216,49 @@ extern ""C"" __global__ __launch_bounds__(256) void log_softmax(
     }
     __syncthreads();
     if (warpId == 0) {
-        float m = (lane < 8) ? sMax[lane] : -INFINITY;
-        float s = (lane < 8) ? sSum[lane] : 0.0f;
+        float m = (lane < numWarps) ? sMax[lane] : -INFINITY;
+        float s = (lane < numWarps) ? sSum[lane] : 0.0f;
         #pragma unroll
-        for (int offset = 4; offset > 0; offset >>= 1) {
-            float oMax = __shfl_down_sync(0xffffffff, m, offset);
-            float oSum = __shfl_down_sync(0xffffffff, s, offset);
-            float newMax = fmaxf(m, oMax);
-            if (newMax > -INFINITY) {
-                s = s * expf(m - newMax) + oSum * expf(oMax - newMax);
-                m = newMax;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            float oMax = __shfl_down_sync(0xffffffffu, m, offset);
+            float oSum = __shfl_down_sync(0xffffffffu, s, offset);
+            if (oMax > -INFINITY) {
+                if (m == -INFINITY) {
+                    m = oMax;
+                    s = oSum;
+                } else {
+                    float newMax = fmaxf(m, oMax);
+                    s = s * __expf(m - newMax) + oSum * __expf(oMax - newMax);
+                    m = newMax;
+                }
             }
         }
         if (lane == 0) {
             sMax[0] = m;
-            sSum[0] = logf(s);
+            sSum[0] = __logf(s);
         }
     }
     __syncthreads();
-    float sub = sMax[0] + sSum[0];
+    float maxVal = sMax[0];
+    float logSum = sSum[0];
 
-    bool bothAligned = inAligned && (((size_t)out_row & 15) == 0);
-    int outVecCount = bothAligned ? (innerSize >> 2) : 0;
-    float4* out4 = (float4*)out_row;
-    for (int i = tid; i < outVecCount; i += 256) {
-        float4 v = in4[i];
-        out4[i] = make_float4(v.x - sub, v.y - sub, v.z - sub, v.w - sub);
-    }
-    for (int j = (outVecCount << 2) + tid; j < innerSize; j += 256) {
-        out_row[j] = in_row[j] - sub;
+    bool outAlignedAfterLead = ((((size_t)(out_row + lead)) & 15u) == 0u);
+    if (outAlignedAfterLead) {
+        if (tid < lead) {
+            out_row[tid] = (__ldg(&in_row[tid]) - maxVal) - logSum;
+        }
+        float4* out4 = reinterpret_cast<float4*>(out_row + lead);
+        for (int i = tid; i < vecCount; i += blockDim.x) {
+            float4 v = __ldg(&in4[i]);
+            out4[i] = make_float4((v.x - maxVal) - logSum, (v.y - maxVal) - logSum, (v.z - maxVal) - logSum, (v.w - maxVal) - logSum);
+        }
+        for (int j = tailStart + tid; j < innerSize; j += blockDim.x) {
+            out_row[j] = (__ldg(&in_row[j]) - maxVal) - logSum;
+        }
+    } else {
+        for (int j = tid; j < innerSize; j += blockDim.x) {
+            out_row[j] = (__ldg(&in_row[j]) - maxVal) - logSum;
+        }
     }
 }
 

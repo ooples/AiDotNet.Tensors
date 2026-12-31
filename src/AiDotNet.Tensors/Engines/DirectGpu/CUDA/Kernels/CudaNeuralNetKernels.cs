@@ -1075,8 +1075,8 @@ extern ""C"" __global__ __launch_bounds__(256) void greater_than(
     int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
     if (base >= size) return;
     if (base + 3 < size && ((((size_t)A | (size_t)B | (size_t)C) & 15u) == 0u)) {
-        float4 a4 = *reinterpret_cast<const float4*>(A + base);
-        float4 b4 = *reinterpret_cast<const float4*>(B + base);
+        float4 a4 = __ldg(reinterpret_cast<const float4*>(A + base));
+        float4 b4 = __ldg(reinterpret_cast<const float4*>(B + base));
         float4 c4;
         c4.x = xf_gtf(a4.x, b4.x);
         c4.y = xf_gtf(a4.y, b4.y);
@@ -1096,8 +1096,8 @@ extern ""C"" __global__ __launch_bounds__(256) void less_than(
     int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
     if (base >= size) return;
     if (base + 3 < size && ((((size_t)A | (size_t)B | (size_t)C) & 15u) == 0u)) {
-        float4 a4 = *reinterpret_cast<const float4*>(A + base);
-        float4 b4 = *reinterpret_cast<const float4*>(B + base);
+        float4 a4 = __ldg(reinterpret_cast<const float4*>(A + base));
+        float4 b4 = __ldg(reinterpret_cast<const float4*>(B + base));
         float4 c4;
         c4.x = xf_ltf(a4.x, b4.x);
         c4.y = xf_ltf(a4.y, b4.y);
@@ -1128,8 +1128,8 @@ extern ""C"" __global__ __launch_bounds__(256) void equals(
     int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
     if (base >= size) return;
     if (base + 3 < size && ((((size_t)A | (size_t)B | (size_t)C) & 15u) == 0u)) {
-        float4 a4 = *reinterpret_cast<const float4*>(A + base);
-        float4 b4 = *reinterpret_cast<const float4*>(B + base);
+        float4 a4 = __ldg(reinterpret_cast<const float4*>(A + base));
+        float4 b4 = __ldg(reinterpret_cast<const float4*>(B + base));
         float4 c4;
         c4.x = xf_eqf(a4.x, b4.x);
         c4.y = xf_eqf(a4.y, b4.y);
@@ -2042,7 +2042,7 @@ extern ""C"" __global__ __launch_bounds__(256) void dropout_fused_forward(
     float invKeep = (keepProb > 1e-7f) ? (1.0f / keepProb) : 0.0f;
 
     if (base + 3 < size && ((((size_t)input | (size_t)output | (size_t)mask) & 15u) == 0u)) {
-        float4 in4 = *reinterpret_cast<const float4*>(input + base);
+        float4 in4 = __ldg(reinterpret_cast<const float4*>(input + base));
         float4 m4;
         m4.x = dropout_philox_mask((unsigned int)(base + 0), key, keepProb, invKeep);
         m4.y = dropout_philox_mask((unsigned int)(base + 1), key, keepProb, invKeep);
@@ -2081,8 +2081,8 @@ extern ""C"" __global__ __launch_bounds__(256) void dropout_backward(
     int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
     if (base >= size) return;
     if (base + 3 < size && ((((size_t)gradOutput | (size_t)mask | (size_t)gradInput) & 15u) == 0u)) {
-        float4 g4 = *reinterpret_cast<const float4*>(gradOutput + base);
-        float4 m4 = *reinterpret_cast<const float4*>(mask + base);
+        float4 g4 = __ldg(reinterpret_cast<const float4*>(gradOutput + base));
+        float4 m4 = __ldg(reinterpret_cast<const float4*>(mask + base));
         float4 o4;
         o4.x = g4.x * m4.x * scale;
         o4.y = g4.y * m4.y * scale;
@@ -2163,8 +2163,10 @@ extern ""C"" __global__ __launch_bounds__(256) void cumsum_axis_warp_scan(
                 float n = __shfl_up_sync(0xFFFFFFFFu, wInc, offset);
                 if (lane >= offset) wInc += n;
             }
+            float wExcl = __shfl_up_sync(0xFFFFFFFFu, wInc, 1);
+            if (lane == 0) wExcl = 0.0f;
             if (lane < 8) {
-                warpOffsets[lane] = wInc - w; // exclusive prefix for each warp
+                warpOffsets[lane] = wExcl; // exclusive prefix for each warp
             }
             if (lane == 7) {
                 tileTotal = wInc;
@@ -2172,7 +2174,9 @@ extern ""C"" __global__ __launch_bounds__(256) void cumsum_axis_warp_scan(
         }
         __syncthreads();
 
-        float threadPrefix = carry + warpOffsets[warpId] + (val - s3);
+        float prevVal = __shfl_up_sync(0xFFFFFFFFu, val, 1);
+        float threadExcl = (lane == 0) ? 0.0f : prevVal;
+        float threadPrefix = carry + warpOffsets[warpId] + threadExcl;
         s0 += threadPrefix;
         s1 += threadPrefix;
         s2 += threadPrefix;

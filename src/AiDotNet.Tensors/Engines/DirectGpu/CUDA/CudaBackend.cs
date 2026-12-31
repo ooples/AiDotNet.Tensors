@@ -5488,6 +5488,12 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public void Softmax(IGpuBuffer A, IGpuBuffer B, int batchSize, int features)
     {
+        // Fast block-per-row peeled-float4 online softmax for large rows (> 1024)
+        if (features > 1024)
+        {
+            LaunchSoftmaxReference(A, B, batchSize, features);
+            return;
+        }
         // The declared program first (#890 phase 4a); the kernels below serve any shape it declines.
         if (TryDeclaredSoftmax(A, B, batchSize, features)) return;
         // Fail-closed direct-PTX fast path (issue #840); returns false until GPU-promoted.
@@ -7553,8 +7559,9 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         // 1 block per batch element, 256 threads cooperate on parallel reduction
         // Shared memory: ceil(256/32) = 8 warps * sizeof(float) = 32 bytes
         uint grid = (uint)batchSize;
-        const uint blockSize = 256;
-        uint sharedMem = (blockSize / 32) * sizeof(float);
+        uint blockSize = (features <= 1024 && (features & 3) == 0 && Vec4Aligned(input, output)) ? 128u
+            : (features >= 8192 ? 512u : 256u);
+        uint sharedMem = 0;
 
         IntPtr inputPtr = input.Handle;
         IntPtr outputPtr = output.Handle;
@@ -9768,6 +9775,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (gradOutput.Size < windows || indices.Size < windows || gradInput.Size < (long)planes * inHeight * inWidth)
             return false;
         if (kernelH == 2 && kernelW == 2 && (outWidth & 1) == 0
+            && Vec4Aligned(gradOutput, indices, gradInput)
             && _kernelCache.TryGetValue("maxpool2d_backward_2x2_s2_vec4", out var vec4Kernel))
         {
             long halfWindows = windows >> 1;
@@ -9975,7 +9983,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             long windows = (long)planes * outHeight * outWidth;
             if (gradOutput.Size >= windows && gradInput.Size >= (long)planes * inHeight * inWidth)
             {
-                if ((outWidth & 1) == 0 && _kernelCache.TryGetValue("avgpool2d_backward_2x2_s2_vec4", out var vec4Kernel))
+                if ((outWidth & 1) == 0 && Vec4Aligned(gradOutput, gradInput) && _kernelCache.TryGetValue("avgpool2d_backward_2x2_s2_vec4", out var vec4Kernel))
                 {
                     using var _v = PushContext();
                     IntPtr gPtr = gradOutput.Handle, giPtr = gradInput.Handle;
@@ -9985,7 +9993,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                     LaunchKernel(vec4Kernel, (uint)(((windows >> 1) + DefaultBlockSize - 1) / DefaultBlockSize), DefaultBlockSize, argsV);
                     return;
                 }
-                if (_kernelCache.TryGetValue("avgpool2d_backward_2x2_s2", out var vec2Kernel))
+                if ((gradInput.Handle.ToInt64() & 7) == 0 && _kernelCache.TryGetValue("avgpool2d_backward_2x2_s2", out var vec2Kernel))
                 {
                     using var _v = PushContext();
                     IntPtr gPtr = gradOutput.Handle, giPtr = gradInput.Handle;
@@ -12968,8 +12976,23 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         LaunchKernel(kernel, grid, DefaultBlockSize, args);
     }
 
-    public void Swish(IGpuBuffer A, IGpuBuffer B, int size)
+    public unsafe void Swish(IGpuBuffer A, IGpuBuffer B, int size)
     {
+        if (size >= 256 && (size & 3) == 0 && Vec4Aligned(A, B) &&
+            _kernelCache.TryGetValue("swish_vec4", out var vec4Kernel))
+        {
+            using var _v = PushContext();
+            int size4 = size >> 2;
+            uint gridV = (uint)((size4 + DefaultBlockSize - 1) / DefaultBlockSize);
+            IntPtr aPtr = A.Handle;
+            IntPtr bPtr = B.Handle;
+            void** argsV = stackalloc void*[3];
+            argsV[0] = &aPtr;
+            argsV[1] = &bPtr;
+            argsV[2] = &size4;
+            LaunchKernel(vec4Kernel, gridV, DefaultBlockSize, argsV);
+            return;
+        }
         LaunchUnaryKernel("swish", A, B, size);
     }
 
@@ -13015,8 +13038,23 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         LaunchUnaryKernel("swish", A, B, size);
     }
 
-    public void Mish(IGpuBuffer A, IGpuBuffer B, int size)
+    public unsafe void Mish(IGpuBuffer A, IGpuBuffer B, int size)
     {
+        if (size >= 256 && (size & 3) == 0 && Vec4Aligned(A, B) &&
+            _kernelCache.TryGetValue("mish_vec4", out var vec4Kernel))
+        {
+            using var _v = PushContext();
+            int size4 = size >> 2;
+            uint gridV = (uint)((size4 + DefaultBlockSize - 1) / DefaultBlockSize);
+            IntPtr aPtr = A.Handle;
+            IntPtr bPtr = B.Handle;
+            void** argsV = stackalloc void*[3];
+            argsV[0] = &aPtr;
+            argsV[1] = &bPtr;
+            argsV[2] = &size4;
+            LaunchKernel(vec4Kernel, gridV, DefaultBlockSize, argsV);
+            return;
+        }
         LaunchUnaryKernel("mish", A, B, size);
     }
 
@@ -13518,7 +13556,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             CudaNativeBindings.cuMemsetD8Async(giPtr, 0, (ulong)((long)bc * inH * inW * sizeof(float)), _stream),
             "cuMemsetD8Async(bilinear_upsample_backward gradInput)");
 
-        if (GpuDeterminism.IsActive && _kernelCache.TryGetValue("bilinear_upsample_backward_deterministic", out var detKernel))
+        if (GpuDeterminism.IsActive && (long)bc <= MaxGridDimY && _kernelCache.TryGetValue("bilinear_upsample_backward_deterministic", out var detKernel))
         {
             void** argsD = stackalloc void*[7];
             argsD[0] = &goPtr; argsD[1] = &giPtr; argsD[2] = &bc;
@@ -22668,19 +22706,22 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             && _kernelCache.TryGetValue("reduce_mean_stage1", out var s1)
             && _kernelCache.TryGetValue("reduce_mean_stage2", out var s2))
         {
-            using var _ = PushContext();
-            var scratch = GetFullReduceScratch();
-            IntPtr inPtr = input.Handle, scratchPtr = scratch.Handle, outPtr = output.Handle;
-            uint needed = (uint)((((long)size + 3L) / 4L + DefaultBlockSize - 1L) / DefaultBlockSize);
-            int numBlocks = (int)Math.Max(1u, Math.Min(needed, 256u));
+            lock (GpuDispatchLock)
+            {
+                using var _ = PushContext();
+                var scratch = GetFullReduceScratch();
+                IntPtr inPtr = input.Handle, scratchPtr = scratch.Handle, outPtr = output.Handle;
+                uint needed = (uint)((((long)size + 3L) / 4L + DefaultBlockSize - 1L) / DefaultBlockSize);
+                int numBlocks = (int)Math.Max(1u, Math.Min(needed, 256u));
 
-            void** args1 = stackalloc void*[3];
-            args1[0] = &inPtr; args1[1] = &scratchPtr; args1[2] = &size;
-            LaunchKernel(s1, (uint)numBlocks, DefaultBlockSize, args1);
+                void** args1 = stackalloc void*[3];
+                args1[0] = &inPtr; args1[1] = &scratchPtr; args1[2] = &size;
+                LaunchKernel(s1, (uint)numBlocks, DefaultBlockSize, args1);
 
-            void** args2 = stackalloc void*[4];
-            args2[0] = &scratchPtr; args2[1] = &outPtr; args2[2] = &numBlocks; args2[3] = &size;
-            LaunchKernel(s2, 1u, DefaultBlockSize, args2);
+                void** args2 = stackalloc void*[4];
+                args2[0] = &scratchPtr; args2[1] = &outPtr; args2[2] = &numBlocks; args2[3] = &size;
+                LaunchKernel(s2, 1u, DefaultBlockSize, args2);
+            }
             return;
         }
         LaunchFusedUnaryReduce(
@@ -22740,19 +22781,22 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             && _kernelCache.TryGetValue("reduce_logsumexp_stage1", out var s1)
             && _kernelCache.TryGetValue("reduce_logsumexp_stage2", out var s2))
         {
-            using var _ = PushContext();
-            var scratch = GetFullReduceScratch();
-            IntPtr inPtr = input.Handle, scratchPtr = scratch.Handle, outPtr = output.Handle;
-            uint needed = (uint)((((long)size + 3L) / 4L + DefaultBlockSize - 1L) / DefaultBlockSize);
-            int numBlocks = (int)Math.Max(1u, Math.Min(needed, 256u));
+            lock (GpuDispatchLock)
+            {
+                using var _ = PushContext();
+                var scratch = GetFullReduceScratch();
+                IntPtr inPtr = input.Handle, scratchPtr = scratch.Handle, outPtr = output.Handle;
+                uint needed = (uint)((((long)size + 3L) / 4L + DefaultBlockSize - 1L) / DefaultBlockSize);
+                int numBlocks = (int)Math.Max(1u, Math.Min(needed, 256u));
 
-            void** args1 = stackalloc void*[4];
-            args1[0] = &inPtr; args1[1] = &scratchPtr; args1[2] = &maxVal; args1[3] = &size;
-            LaunchKernel(s1, (uint)numBlocks, DefaultBlockSize, args1);
+                void** args1 = stackalloc void*[4];
+                args1[0] = &inPtr; args1[1] = &scratchPtr; args1[2] = &maxVal; args1[3] = &size;
+                LaunchKernel(s1, (uint)numBlocks, DefaultBlockSize, args1);
 
-            void** args2 = stackalloc void*[4];
-            args2[0] = &scratchPtr; args2[1] = &outPtr; args2[2] = &numBlocks; args2[3] = &maxVal;
-            LaunchKernel(s2, 1u, DefaultBlockSize, args2);
+                void** args2 = stackalloc void*[4];
+                args2[0] = &scratchPtr; args2[1] = &outPtr; args2[2] = &numBlocks; args2[3] = &maxVal;
+                LaunchKernel(s2, 1u, DefaultBlockSize, args2);
+            }
             return;
         }
         BatchFullReduce(input, output, size, BatchExecutionCudaKernels.FullLogSumExp, maxVal);
@@ -23505,8 +23549,10 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         IntPtr inPtr = input.Handle, outPtr = output.Handle;
         void** args = stackalloc void*[4];
         args[0] = &inPtr; args[1] = &outPtr; args[2] = &outerSize; args[3] = &innerSize;
-        // 1 block of 256 threads per row (register-cached <=1024, float4 online >1024)
-        LaunchKernel(kernel, (uint)outerSize, DefaultBlockSize, args);
+        // 1 block of 128 threads (aligned <=1024), 256 threads (<=8191), or 512 threads (>=8192)
+        uint blockSize = (innerSize <= 1024 && (innerSize & 3) == 0 && Vec4Aligned(input, output)) ? 128u
+            : (innerSize >= 8192 ? 512u : DefaultBlockSize);
+        LaunchKernel(kernel, (uint)outerSize, blockSize, args);
     }
 
     public unsafe void GumbelSoftmax(IGpuBuffer logits, IGpuBuffer output, int outerSize, int innerSize, float temperature, ulong seed)

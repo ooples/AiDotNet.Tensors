@@ -95,6 +95,21 @@ extern ""C"" __global__ __launch_bounds__(256) void mish(const float* __restrict
     output[idx] = x * tanhf(sp);
 }
 
+// Algebraic identity: tanh(ln(1 + e^x)) = (e^(2x) + 2e^x) / (e^(2x) + 2e^x + 2) = t / (t + 2) where t = e^x * (e^x + 2)
+// Exact to fp32 ULP for x <= 20; for x > 20, tanh(softplus(x)) == 1.0f in fp32.
+extern ""C"" __global__ __launch_bounds__(256) void mish_vec4(const float* __restrict__ input, float* __restrict__ output, int size4)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= size4) return;
+    float4 v = __ldg(reinterpret_cast<const float4*>(input) + idx);
+    float4 o;
+    { float e = __expf(v.x); float t = e * (e + 2.0f); o.x = (v.x > 20.0f) ? v.x : (v.x * __fdividef(t, t + 2.0f)); }
+    { float e = __expf(v.y); float t = e * (e + 2.0f); o.y = (v.y > 20.0f) ? v.y : (v.y * __fdividef(t, t + 2.0f)); }
+    { float e = __expf(v.z); float t = e * (e + 2.0f); o.z = (v.z > 20.0f) ? v.z : (v.z * __fdividef(t, t + 2.0f)); }
+    { float e = __expf(v.w); float t = e * (e + 2.0f); o.w = (v.w > 20.0f) ? v.w : (v.w * __fdividef(t, t + 2.0f)); }
+    reinterpret_cast<float4*>(output)[idx] = o;
+}
+
 // Softplus: ln(1 + e^x)
 extern ""C"" __global__ __launch_bounds__(256) void softplus(const float* __restrict__ input, float* __restrict__ output, int size)
 {
@@ -771,7 +786,7 @@ __device__ __forceinline__ float warpReduceSum(float val) {
 // Uses warp shuffles for the last 32 elements, shared memory tree for inter-warp
 // No __restrict__: output may be input (the chunked fused cross-entropy's in-place softmax). Every element is read
 // before this thread writes it, and no other thread reads it afterwards.
-extern ""C"" __global__ __launch_bounds__(256) void softmax(const float* input, float* output, int batchSize, int features)
+extern ""C"" __global__ __launch_bounds__(512) void softmax(const float* input, float* output, int batchSize, int features)
 {
     int batch = blockIdx.x;
     if (batch >= batchSize) return;
@@ -779,47 +794,194 @@ extern ""C"" __global__ __launch_bounds__(256) void softmax(const float* input, 
     int tid = threadIdx.x;
     int lane = tid & 31;
     int warpId = tid >> 5;
+    int numWarps = blockDim.x >> 5;
     const float* in_row = input + (size_t)batch * features;
     float* out_row = output + (size_t)batch * features;
 
-    __shared__ float sMax[8];
-    __shared__ float sSum[8];
+    __shared__ float sMax[32];
+    __shared__ float sSum[32];
 
-    // Phase 1: Online max + sum_exp in a single read pass (float4 vectorized when aligned)
+    if (features <= 1024 && (features & 3) == 0 &&
+        ((((size_t)in_row | (size_t)out_row) & 15u) == 0u)) {
+        // Register-cached float4 single-read, single-write path (128 threads x up to 2 float4s = 1024 elements, in-place safe)
+        int vecCount = features >> 2;
+        const float4* in4 = reinterpret_cast<const float4*>(in_row);
+        float4* out4 = reinterpret_cast<float4*>(out_row);
+        float4 v0 = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+        float4 v1 = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+        float localMax = -INFINITY;
+        int idx0 = tid;
+        int idx1 = tid + blockDim.x;
+        if (idx0 < vecCount) {
+            v0 = __ldg(&in4[idx0]);
+            localMax = fmaxf(fmaxf(v0.x, v0.y), fmaxf(v0.z, v0.w));
+        }
+        if (idx1 < vecCount) {
+            v1 = __ldg(&in4[idx1]);
+            localMax = fmaxf(localMax, fmaxf(fmaxf(v1.x, v1.y), fmaxf(v1.z, v1.w)));
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            localMax = fmaxf(localMax, __shfl_down_sync(0xffffffffu, localMax, offset));
+        if (lane == 0) sMax[warpId] = localMax;
+        __syncthreads();
+        if (warpId == 0) {
+            float m = (lane < numWarps) ? sMax[lane] : -INFINITY;
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1)
+                m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, offset));
+            if (lane == 0) sMax[0] = m;
+        }
+        __syncthreads();
+        float maxVal = sMax[0];
+
+        float4 e0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 e1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float localSum = 0.0f;
+        if (idx0 < vecCount) {
+            e0.x = __expf(v0.x - maxVal);
+            e0.y = __expf(v0.y - maxVal);
+            e0.z = __expf(v0.z - maxVal);
+            e0.w = __expf(v0.w - maxVal);
+            localSum += (e0.x + e0.y) + (e0.z + e0.w);
+        }
+        if (idx1 < vecCount) {
+            e1.x = __expf(v1.x - maxVal);
+            e1.y = __expf(v1.y - maxVal);
+            e1.z = __expf(v1.z - maxVal);
+            e1.w = __expf(v1.w - maxVal);
+            localSum += (e1.x + e1.y) + (e1.z + e1.w);
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            localSum += __shfl_down_sync(0xffffffffu, localSum, offset);
+        if (lane == 0) sSum[warpId] = localSum;
+        __syncthreads();
+        if (warpId == 0) {
+            float s = (lane < numWarps) ? sSum[lane] : 0.0f;
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1)
+                s += __shfl_down_sync(0xffffffffu, s, offset);
+            if (lane == 0) sSum[0] = (s > 0.0f) ? __fdividef(1.0f, s) : 1.0f;
+        }
+        __syncthreads();
+        float invSum = sSum[0];
+
+        if (idx0 < vecCount) {
+            out4[idx0] = make_float4(e0.x * invSum, e0.y * invSum, e0.z * invSum, e0.w * invSum);
+        }
+        if (idx1 < vecCount) {
+            out4[idx1] = make_float4(e1.x * invSum, e1.y * invSum, e1.z * invSum, e1.w * invSum);
+        }
+        return;
+    }
+
+    if (features <= 1024) {
+        // Explicit-register scalar path (zero local memory spilling, in-place safe)
+        float r0 = -INFINITY, r1 = -INFINITY, r2 = -INFINITY, r3 = -INFINITY;
+        float localMax = -INFINITY;
+        if (tid < features)       { r0 = __ldg(&in_row[tid]);       localMax = fmaxf(localMax, r0); }
+        if (tid + 256 < features) { r1 = __ldg(&in_row[tid + 256]); localMax = fmaxf(localMax, r1); }
+        if (tid + 512 < features) { r2 = __ldg(&in_row[tid + 512]); localMax = fmaxf(localMax, r2); }
+        if (tid + 768 < features) { r3 = __ldg(&in_row[tid + 768]); localMax = fmaxf(localMax, r3); }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            localMax = fmaxf(localMax, __shfl_down_sync(0xffffffffu, localMax, offset));
+        if (lane == 0) sMax[warpId] = localMax;
+        __syncthreads();
+        if (warpId == 0) {
+            float m = (lane < numWarps) ? sMax[lane] : -INFINITY;
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1)
+                m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, offset));
+            if (lane == 0) sMax[0] = m;
+        }
+        __syncthreads();
+        float maxVal = sMax[0];
+
+        float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f;
+        float localSum = 0.0f;
+        if (tid < features)       { e0 = __expf(r0 - maxVal); localSum += e0; }
+        if (tid + 256 < features) { e1 = __expf(r1 - maxVal); localSum += e1; }
+        if (tid + 512 < features) { e2 = __expf(r2 - maxVal); localSum += e2; }
+        if (tid + 768 < features) { e3 = __expf(r3 - maxVal); localSum += e3; }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            localSum += __shfl_down_sync(0xffffffffu, localSum, offset);
+        if (lane == 0) sSum[warpId] = localSum;
+        __syncthreads();
+        if (warpId == 0) {
+            float s = (lane < numWarps) ? sSum[lane] : 0.0f;
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1)
+                s += __shfl_down_sync(0xffffffffu, s, offset);
+            if (lane == 0) sSum[0] = (s > 0.0f) ? __fdividef(1.0f, s) : 1.0f;
+        }
+        __syncthreads();
+        float invSum = sSum[0];
+
+        if (tid < features)       out_row[tid]       = e0 * invSum;
+        if (tid + 256 < features) out_row[tid + 256] = e1 * invSum;
+        if (tid + 512 < features) out_row[tid + 512] = e2 * invSum;
+        if (tid + 768 < features) out_row[tid + 768] = e3 * invSum;
+        return;
+    }
+
+    // Phase 1: Online max + sum_exp in a single read pass (peel 0..3 elements so EVERY row uses float4)
     float localMax = -INFINITY;
     float localSum = 0.0f;
-    bool inAligned = (((size_t)in_row & 15) == 0);
-    int vecCount = inAligned ? (features >> 2) : 0;
-    const float4* in4 = (const float4*)in_row;
-    for (int i = tid; i < vecCount; i += blockDim.x) {
-        float4 v = in4[i];
-        float m4 = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
-        float newMax = fmaxf(localMax, m4);
-        if (newMax > localMax) {
-            localSum *= expf(localMax - newMax);
-            localMax = newMax;
-        }
-        localSum += expf(v.x - localMax) + expf(v.y - localMax) + expf(v.z - localMax) + expf(v.w - localMax);
-    }
-    for (int f = (vecCount << 2) + tid; f < features; f += blockDim.x) {
-        float v = in_row[f];
-        if (v > localMax) {
-            localSum = localSum * expf(localMax - v) + 1.0f;
+    int lead = (int)(((16u - ((size_t)in_row & 15u)) & 15u) >> 2);
+    if (lead > features) lead = features;
+    if (tid < lead) {
+        float v = __ldg(&in_row[tid]);
+        if (v > -INFINITY) {
             localMax = v;
-        } else {
-            localSum += expf(v - localMax);
+            localSum = 1.0f;
+        }
+    }
+    int rem = features - lead;
+    int vecCount = rem >> 2;
+    const float4* in4 = reinterpret_cast<const float4*>(in_row + lead);
+    for (int i = tid; i < vecCount; i += blockDim.x) {
+        float4 v = __ldg(&in4[i]);
+        float m4 = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
+        if (m4 > -INFINITY) {
+            float newMax = fmaxf(localMax, m4);
+            if (newMax > localMax) {
+                localSum = (localMax > -INFINITY) ? (localSum * __expf(localMax - newMax)) : 0.0f;
+                localMax = newMax;
+            }
+            localSum += __expf(v.x - localMax) + __expf(v.y - localMax) +
+                        __expf(v.z - localMax) + __expf(v.w - localMax);
+        }
+    }
+    int tailStart = lead + (vecCount << 2);
+    for (int f = tailStart + tid; f < features; f += blockDim.x) {
+        float v = __ldg(&in_row[f]);
+        if (v > -INFINITY) {
+            if (v > localMax) {
+                localSum = (localMax > -INFINITY) ? (localSum * __expf(localMax - v) + 1.0f) : 1.0f;
+                localMax = v;
+            } else {
+                localSum += __expf(v - localMax);
+            }
         }
     }
 
     // Warp-level online (max, sum) reduction
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        float oMax = __shfl_down_sync(0xffffffff, localMax, offset);
-        float oSum = __shfl_down_sync(0xffffffff, localSum, offset);
-        float newMax = fmaxf(localMax, oMax);
-        if (newMax > -INFINITY) {
-            localSum = localSum * expf(localMax - newMax) + oSum * expf(oMax - newMax);
-            localMax = newMax;
+        float oMax = __shfl_down_sync(0xffffffffu, localMax, offset);
+        float oSum = __shfl_down_sync(0xffffffffu, localSum, offset);
+        if (oMax > -INFINITY) {
+            if (localMax == -INFINITY) {
+                localMax = oMax;
+                localSum = oSum;
+            } else {
+                float newMax = fmaxf(localMax, oMax);
+                localSum = localSum * __expf(localMax - newMax) + oSum * __expf(oMax - newMax);
+                localMax = newMax;
+            }
         }
     }
     if (lane == 0) {
@@ -827,43 +989,55 @@ extern ""C"" __global__ __launch_bounds__(256) void softmax(const float* input, 
         sSum[warpId] = localSum;
     }
     __syncthreads();
-    int numWarps = (blockDim.x + 31) >> 5;
     if (warpId == 0) {
         float m = (lane < numWarps) ? sMax[lane] : -INFINITY;
         float s = (lane < numWarps) ? sSum[lane] : 0.0f;
         #pragma unroll
-        for (int offset = 4; offset > 0; offset >>= 1) {
-            float oMax = __shfl_down_sync(0xffffffff, m, offset);
-            float oSum = __shfl_down_sync(0xffffffff, s, offset);
-            float newMax = fmaxf(m, oMax);
-            if (newMax > -INFINITY) {
-                s = s * expf(m - newMax) + oSum * expf(oMax - newMax);
-                m = newMax;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            float oMax = __shfl_down_sync(0xffffffffu, m, offset);
+            float oSum = __shfl_down_sync(0xffffffffu, s, offset);
+            if (oMax > -INFINITY) {
+                if (m == -INFINITY) {
+                    m = oMax;
+                    s = oSum;
+                } else {
+                    float newMax = fmaxf(m, oMax);
+                    s = s * __expf(m - newMax) + oSum * __expf(oMax - newMax);
+                    m = newMax;
+                }
             }
         }
         if (lane == 0) {
             sMax[0] = m;
-            sSum[0] = (s > 0.0f) ? (1.0f / s) : 1.0f;
+            sSum[0] = (s > 0.0f) ? __fdividef(1.0f, s) : 1.0f;
         }
     }
     __syncthreads();
     float maxVal = sMax[0];
     float invSum = sSum[0];
 
-    // Phase 2: Write normalized exp(x - max) * invSum (in-place safe, float4 vectorized when aligned)
-    bool bothAligned = inAligned && (((size_t)out_row & 15) == 0);
-    int outVecCount = bothAligned ? (features >> 2) : 0;
-    float4* out4 = (float4*)out_row;
-    for (int i = tid; i < outVecCount; i += blockDim.x) {
-        float4 v = in4[i];
-        out4[i] = make_float4(
-            expf(v.x - maxVal) * invSum,
-            expf(v.y - maxVal) * invSum,
-            expf(v.z - maxVal) * invSum,
-            expf(v.w - maxVal) * invSum);
-    }
-    for (int f = (outVecCount << 2) + tid; f < features; f += blockDim.x) {
-        out_row[f] = expf(in_row[f] - maxVal) * invSum;
+    // Phase 2: Write normalized exp(x - max) * invSum (in-place safe, float4 vectorized on EVERY aligned-after-lead row)
+    bool outAlignedAfterLead = ((((size_t)(out_row + lead)) & 15u) == 0u);
+    if (outAlignedAfterLead) {
+        if (tid < lead) {
+            out_row[tid] = __expf(__ldg(&in_row[tid]) - maxVal) * invSum;
+        }
+        float4* out4 = reinterpret_cast<float4*>(out_row + lead);
+        for (int i = tid; i < vecCount; i += blockDim.x) {
+            float4 v = __ldg(&in4[i]);
+            out4[i] = make_float4(
+                __expf(v.x - maxVal) * invSum,
+                __expf(v.y - maxVal) * invSum,
+                __expf(v.z - maxVal) * invSum,
+                __expf(v.w - maxVal) * invSum);
+        }
+        for (int f = tailStart + tid; f < features; f += blockDim.x) {
+            out_row[f] = __expf(__ldg(&in_row[f]) - maxVal) * invSum;
+        }
+    } else {
+        for (int f = tid; f < features; f += blockDim.x) {
+            out_row[f] = __expf(__ldg(&in_row[f]) - maxVal) * invSum;
+        }
     }
 }
 
@@ -1659,12 +1833,12 @@ extern ""C"" __global__ __launch_bounds__(256) void swish_vec4(const float* __re
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= size4) return;
-    float4 v = reinterpret_cast<const float4*>(input)[idx];
+    float4 v = __ldg(reinterpret_cast<const float4*>(input) + idx);
     float4 r;
-    r.x = v.x / (1.0f + expf(-v.x));
-    r.y = v.y / (1.0f + expf(-v.y));
-    r.z = v.z / (1.0f + expf(-v.z));
-    r.w = v.w / (1.0f + expf(-v.w));
+    r.x = __fdividef(v.x, 1.0f + __expf(-v.x));
+    r.y = __fdividef(v.y, 1.0f + __expf(-v.y));
+    r.z = __fdividef(v.z, 1.0f + __expf(-v.z));
+    r.w = __fdividef(v.w, 1.0f + __expf(-v.w));
     reinterpret_cast<float4*>(output)[idx] = r;
 }
 
@@ -1873,6 +2047,7 @@ extern ""C"" __global__ __launch_bounds__(256) void max_vectors_vec4(const float
                 "scale_by_device_scalar",
                 "power_scalar",
                 // Unary math
+                "mish_vec4",
                 "abs_vector",
                 "exp_vector",
                 "log_vector",
