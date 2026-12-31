@@ -2948,7 +2948,7 @@ void main() {
     uint idx = gl_GlobalInvocationID.x;
     uint total = batch * channels * outH * outW;
     if (idx >= total) return;
-    uint ow = idx % outW; uint oh = (idx / outW) % outH; uint ch = (idx / (outW * outH)) % channels; uint batchIndex = idx / (outW * outH * channels);
+    uint ow = idx % outW; uint t = idx / outW; uint oh = t % outH; uint plane = t / outH;
     // align_corners=False (half-pixel centres), as CpuEngine.TensorUpsampleBilinear and PyTorch's default: the source
     // coordinate clamps at 0 below and the far neighbour at the last row/column.
     float srcH = (float(oh) + 0.5) * float(inH) / float(outH) - 0.5;
@@ -2956,8 +2956,12 @@ void main() {
     uint h0 = uint(max(0, int(floor(srcH)))); uint h1 = min(h0 + 1, inH - 1);
     uint w0 = uint(max(0, int(floor(srcW)))); uint w1 = min(w0 + 1, inW - 1);
     float hd = max(0.0, srcH - float(h0)); float wd = max(0.0, srcW - float(w0));
-    uint base_idx = (batchIndex * channels + ch) * inH * inW;
-    b[idx] = (1-hd)*(1-wd)*a[base_idx+h0*inW+w0] + (1-hd)*wd*a[base_idx+h0*inW+w1] + hd*(1-wd)*a[base_idx+h1*inW+w0] + hd*wd*a[base_idx+h1*inW+w1];
+    uint base_idx = plane * inH * inW;
+    uint row0 = base_idx + h0 * inW;
+    uint row1 = base_idx + h1 * inW;
+    float top = mix(a[row0 + w0], a[row0 + w1], wd);
+    float bot = mix(a[row1 + w0], a[row1 + w1], wd);
+    b[idx] = mix(top, bot, hd);
 }";
 
     // ScatterMean — atomic CAS variant. NON-DETERMINISTIC across runs (issue #382);

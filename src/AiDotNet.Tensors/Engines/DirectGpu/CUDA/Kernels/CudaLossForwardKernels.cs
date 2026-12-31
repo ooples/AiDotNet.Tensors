@@ -58,6 +58,122 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss(
     loss[b] = logf(sumExp) * targetSum - shifted;
 }
 
+// High-throughput 1-block-per-row online softmax cross-entropy loss with warp-shuffle reduction.
+// Single pass over predictions and targets, 100% coalesced across 256 threads per row.
+extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_block(
+    const float* __restrict__ predictions,
+    const float* __restrict__ targets,
+    float* __restrict__ loss,
+    int batchSize, int numClasses)
+{
+    int b = blockIdx.x;
+    if (b >= batchSize) return;
+
+    const float* rowPred = predictions + (size_t)b * numClasses;
+    const float* rowTgt = targets + (size_t)b * numClasses;
+
+    int tid = threadIdx.x;
+    float m = -INFINITY;
+    float d = 0.0f;
+    float shifted = 0.0f;
+    float targetSum = 0.0f;
+
+    for (int c = tid; c < numClasses; c += 256) {
+        float v = rowPred[c];
+        float t = rowTgt[c];
+        if (v > m) {
+            if (m != -INFINITY) {
+                float diff = m - v;
+                d *= __expf(diff);
+                shifted += targetSum * diff;
+            }
+            m = v;
+            d += 1.0f;
+            targetSum += t;
+        } else {
+            d += __expf(v - m);
+            shifted += t * (v - m);
+            targetSum += t;
+        }
+    }
+
+    // Warp-level reduction of (m, d, shifted, targetSum)
+    unsigned int mask = 0xffffffffu;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float om = __shfl_down_sync(mask, m, offset);
+        float od = __shfl_down_sync(mask, d, offset);
+        float os = __shfl_down_sync(mask, shifted, offset);
+        float ots = __shfl_down_sync(mask, targetSum, offset);
+        if (om != -INFINITY) {
+            if (m == -INFINITY) {
+                m = om; d = od; shifted = os; targetSum = ots;
+            } else if (om > m) {
+                float diff = m - om;
+                d = d * __expf(diff) + od;
+                shifted = shifted + targetSum * diff + os;
+                targetSum += ots;
+                m = om;
+            } else {
+                float diff = om - m;
+                d += od * __expf(diff);
+                shifted += os + ots * diff;
+                targetSum += ots;
+            }
+        }
+    }
+
+    __shared__ float s_m[8];
+    __shared__ float s_d[8];
+    __shared__ float s_s[8];
+    __shared__ float s_ts[8];
+
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    if (lane == 0) {
+        s_m[warp] = m;
+        s_d[warp] = d;
+        s_s[warp] = shifted;
+        s_ts[warp] = targetSum;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        m = (lane < 8) ? s_m[lane] : -INFINITY;
+        d = (lane < 8) ? s_d[lane] : 0.0f;
+        shifted = (lane < 8) ? s_s[lane] : 0.0f;
+        targetSum = (lane < 8) ? s_ts[lane] : 0.0f;
+
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            float om = __shfl_down_sync(mask, m, offset);
+            float od = __shfl_down_sync(mask, d, offset);
+            float os = __shfl_down_sync(mask, shifted, offset);
+            float ots = __shfl_down_sync(mask, targetSum, offset);
+            if (om != -INFINITY) {
+                if (m == -INFINITY) {
+                    m = om; d = od; shifted = os; targetSum = ots;
+                } else if (om > m) {
+                    float diff = m - om;
+                    d = d * __expf(diff) + od;
+                    shifted = shifted + targetSum * diff + os;
+                    targetSum += ots;
+                    m = om;
+                } else {
+                    float diff = om - m;
+                    d += od * __expf(diff);
+                    shifted += os + ots * diff;
+                    targetSum += ots;
+                }
+            }
+        }
+
+        if (lane == 0) {
+            loss[b] = logf(d) * targetSum - shifted;
+        }
+    }
+}
+
 // ============================================================================
 // MSE Loss: mean((pred - target)^2) per sample
 // ============================================================================
@@ -713,6 +829,7 @@ extern ""C"" __global__ __launch_bounds__(256) void scalar_mean_from_partials(
         return
         [
             "cross_entropy_loss",
+            "cross_entropy_loss_block",
             "mse_loss",
             "bce_loss",
             "dropout_mask",

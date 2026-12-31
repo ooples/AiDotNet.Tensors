@@ -52,14 +52,22 @@ extern ""C"" __global__ __launch_bounds__(256) void mish(
     output[idx] = x * tanhf(precise_softplus(x));
 }
 
-extern ""C"" __global__ __launch_bounds__(256) void mish_backward(
-    const float* __restrict__ gradOutput, const float* __restrict__ input,
-    float* __restrict__ gradInput, int size)
+extern ""C"" __global__ __launch_bounds__(256) void mish_vec4(
+    const float* __restrict__ input, float* __restrict__ output, int size4)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= size) return;
+    if (idx >= size4) return;
+    float4 v = reinterpret_cast<const float4*>(input)[idx];
+    float4 r;
+    r.x = v.x * tanhf(precise_softplus(v.x));
+    r.y = v.y * tanhf(precise_softplus(v.y));
+    r.z = v.z * tanhf(precise_softplus(v.z));
+    r.w = v.w * tanhf(precise_softplus(v.w));
+    reinterpret_cast<float4*>(output)[idx] = r;
+}
 
-    float x = input[idx];
+__device__ __forceinline__ float precise_mish_deriv(float x)
+{
     float tanhSoftplus = tanhf(precise_softplus(x));
     float sigmoid;
     if (x >= 0.0f) {
@@ -69,8 +77,32 @@ extern ""C"" __global__ __launch_bounds__(256) void mish_backward(
         float expPos = expf(x);
         sigmoid = expPos / (1.0f + expPos);
     }
-    float derivative = tanhSoftplus + x * (1.0f - tanhSoftplus * tanhSoftplus) * sigmoid;
-    gradInput[idx] = gradOutput[idx] * derivative;
+    return tanhSoftplus + x * (1.0f - tanhSoftplus * tanhSoftplus) * sigmoid;
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void mish_backward(
+    const float* __restrict__ gradOutput, const float* __restrict__ input,
+    float* __restrict__ gradInput, int size)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= size) return;
+    gradInput[idx] = gradOutput[idx] * precise_mish_deriv(input[idx]);
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void mish_backward_vec4(
+    const float* __restrict__ gradOutput, const float* __restrict__ input,
+    float* __restrict__ gradInput, int size4)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= size4) return;
+    float4 g = reinterpret_cast<const float4*>(gradOutput)[idx];
+    float4 x = reinterpret_cast<const float4*>(input)[idx];
+    float4 r;
+    r.x = g.x * precise_mish_deriv(x.x);
+    r.y = g.y * precise_mish_deriv(x.y);
+    r.z = g.z * precise_mish_deriv(x.z);
+    r.w = g.w * precise_mish_deriv(x.w);
+    reinterpret_cast<float4*>(gradInput)[idx] = r;
 }
 ";
         }
@@ -80,7 +112,9 @@ extern ""C"" __global__ __launch_bounds__(256) void mish_backward(
             "tanh_activation",
             "tanh_activation_vec4",
             "mish",
+            "mish_vec4",
             "mish_backward",
+            "mish_backward_vec4",
         };
     }
 }

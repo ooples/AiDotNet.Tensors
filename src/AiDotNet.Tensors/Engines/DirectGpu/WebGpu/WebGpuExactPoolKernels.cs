@@ -224,5 +224,140 @@ fn max_pool1d(@builtin(global_invocation_id) gid: vec3<u32>) {
     pool_out[idx] = max_bits;
 }
 ";
+
+    /// <summary>Specialized 2x2 stride-2 unpadded max_pool2d fast path (unrolled, exact-float bit comparisons).</summary>
+    public const string MaxPool2D_2x2s2 = ExactFloatKernels.Wgsl + @"
+@group(0) @binding(0) var<storage, read> input: array<u32>;
+@group(0) @binding(1) var<storage, read_write> output: array<u32>;
+
+struct Pool2x2Params { planes: u32, in_height: u32, in_width: u32, out_height: u32, out_width: u32, _p0: u32, _p1: u32, _p2: u32 }
+@group(0) @binding(2) var<uniform> params: Pool2x2Params;
+
+@compute @workgroup_size(256)
+fn max_pool2d_2x2s2(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let total = params.planes * params.out_height * params.out_width;
+    if (idx >= total) { return; }
+    let ow = idx % params.out_width;
+    let t = idx / params.out_width;
+    let oh = t % params.out_height;
+    let plane = t / params.out_height;
+    let row0 = (plane * params.in_height + (oh << 1u)) * params.in_width + (ow << 1u);
+    let row1 = row0 + params.in_width;
+    var m: u32 = input[row0];
+    let v1: u32 = input[row0 + 1u]; if (xf_gt(v1, m)) { m = v1; }
+    let v2: u32 = input[row1]; if (xf_gt(v2, m)) { m = v2; }
+    let v3: u32 = input[row1 + 1u]; if (xf_gt(v3, m)) { m = v3; }
+    output[idx] = m;
+}
+";
+
+    /// <summary>Specialized 2x2 stride-2 unpadded max_pool2d with indices fast path (unrolled, exact-float bit comparisons).</summary>
+    public const string MaxPool2DWithIndices_2x2s2 = ExactFloatKernels.Wgsl + @"
+@group(0) @binding(0) var<storage, read> input: array<u32>;
+@group(0) @binding(1) var<storage, read_write> output: array<u32>;
+@group(0) @binding(2) var<storage, read_write> indices_out: array<u32>;
+
+struct Pool2x2Params { planes: u32, in_height: u32, in_width: u32, out_height: u32, out_width: u32, _p0: u32, _p1: u32, _p2: u32 }
+@group(0) @binding(3) var<uniform> params: Pool2x2Params;
+
+@compute @workgroup_size(256)
+fn max_pool2d_with_indices_2x2s2(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let total = params.planes * params.out_height * params.out_width;
+    if (idx >= total) { return; }
+    let ow = idx % params.out_width;
+    let t = idx / params.out_width;
+    let oh = t % params.out_height;
+    let plane = t / params.out_height;
+    let ih = oh << 1u;
+    let iw = ow << 1u;
+    let row0 = (plane * params.in_height + ih) * params.in_width + iw;
+    let row1 = row0 + params.in_width;
+    let top = ih * params.in_width + iw;
+    let bot = top + params.in_width;
+    var m: u32 = input[row0];
+    var mi: u32 = top;
+    let v1: u32 = input[row0 + 1u]; if (xf_gt(v1, m)) { m = v1; mi = top + 1u; }
+    let v2: u32 = input[row1]; if (xf_gt(v2, m)) { m = v2; mi = bot; }
+    let v3: u32 = input[row1 + 1u]; if (xf_gt(v3, m)) { m = v3; mi = bot + 1u; }
+    output[idx] = m;
+    indices_out[idx] = mi;
+}
+";
+
+    /// <summary>Global average pooling 2D — 256-thread workgroup shared-memory parallel reduction (one workgroup per (b, c) plane).</summary>
+    public const string GlobalAvgPool2D = @"
+@group(0) @binding(0) var<storage, read> gap_input: array<f32>;
+@group(0) @binding(1) var<storage, read_write> gap_output: array<f32>;
+
+struct GapParams {
+    planes: u32,
+    spatial_size: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+@group(0) @binding(2) var<uniform> gap_params: GapParams;
+
+var<workgroup> gap_sdata: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn global_avg_pool2d(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>) {
+    let plane = wgid.x;
+    let tid = lid.x;
+    if (plane >= gap_params.planes) { return; }
+    let spatial = gap_params.spatial_size;
+    let base_off = plane * spatial;
+    var sum: f32 = 0.0;
+    for (var i: u32 = tid; i < spatial; i = i + 256u) {
+        sum = sum + gap_input[base_off + i];
+    }
+    gap_sdata[tid] = sum;
+    workgroupBarrier();
+    for (var stride: u32 = 128u; stride > 0u; stride = stride >> 1u) {
+        if (tid < stride) {
+            gap_sdata[tid] = gap_sdata[tid] + gap_sdata[tid + stride];
+        }
+        workgroupBarrier();
+    }
+    if (tid == 0u) {
+        gap_output[plane] = select(0.0, gap_sdata[0] / f32(spatial), spatial > 0u);
+    }
+}
+";
+
+    /// <summary>Specialized 2x2 stride-2 unpadded AvgPool2D fast path (unrolled, zero inner loops/bounds checks).</summary>
+    public const string AvgPool2D_2x2s2 = @"
+@group(0) @binding(0) var<storage, read> ap_input: array<f32>;
+@group(0) @binding(1) var<storage, read_write> ap_output: array<f32>;
+
+struct AvgPool2x2Params {
+    planes: u32,
+    in_height: u32,
+    in_width: u32,
+    out_height: u32,
+    out_width: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+}
+@group(0) @binding(2) var<uniform> ap_params: AvgPool2x2Params;
+
+@compute @workgroup_size(256)
+fn avg_pool2d_2x2s2(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let total = ap_params.planes * ap_params.out_height * ap_params.out_width;
+    if (idx >= total) { return; }
+    let ow = idx % ap_params.out_width;
+    let t = idx / ap_params.out_width;
+    let oh = t % ap_params.out_height;
+    let plane = t / ap_params.out_height;
+    let row0 = (plane * ap_params.in_height + (oh << 1u)) * ap_params.in_width + (ow << 1u);
+    let row1 = row0 + ap_params.in_width;
+    ap_output[idx] = (ap_input[row0] + ap_input[row0 + 1u] + ap_input[row1] + ap_input[row1 + 1u]) * 0.25;
+}
+";
 }
 #endif

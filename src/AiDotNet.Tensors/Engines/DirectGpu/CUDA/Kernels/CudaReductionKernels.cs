@@ -105,19 +105,19 @@ extern ""C"" __global__ __launch_bounds__(256) void reduce_mean(
     float sum = 0.0f;
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     int stride = blockDim.x * gridDim.x;
-    if ((((unsigned long long)input) & 15ULL) == 0ULL) {
-        int size4 = size >> 2;
+    if ((((size_t)input & 15) == 0) && size >= 4) {
+        int n4 = size >> 2;
         const float4* __restrict__ in4 = (const float4*)input;
-        for (int i = tid; i < size4; i += stride) {
-            float4 v = in4[i];
+        for (int i = tid; i < n4; i += stride) {
+            float4 v = __ldg(&in4[i]);
             sum += (v.x + v.y) + (v.z + v.w);
         }
-        int tailStart = size4 << 2;
+        int tailStart = n4 << 2;
         for (int i = tailStart + tid; i < size; i += stride)
-            sum += input[i];
+            sum += __ldg(&input[i]);
     } else {
         for (int i = tid; i < size; i += stride)
-            sum += input[i];
+            sum += __ldg(&input[i]);
     }
     sum = block_reduce_sum(sum);
     // NON-DETERMINISTIC (issue #382): inter-block atomicAdd ordering is scheduler-
@@ -256,6 +256,109 @@ extern ""C"" __global__ __launch_bounds__(256) void reduce_logsumexp(
     sum = block_reduce_sum(sum);
     if (threadIdx.x == 0) atomicAdd(output, sum);
     // Caller computes: maxVal + log(output). NON-DETERMINISTIC (issue #382).
+}
+
+// Vectorized multi-block full LogSumExp: float4 grid-stride sum of exp(x - maxVal) with capped grid + atomicAdd,
+// followed by logsumexp_finalize (1 thread) to compute maxVal + logf(sum) with zero host sync.
+extern ""C"" __global__ __launch_bounds__(256) void reduce_logsumexp_vec4(
+    const float* __restrict__ input, float* __restrict__ output,
+    float maxVal, int size)
+{
+    float sum = 0.0f;
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int stride = blockDim.x * gridDim.x;
+    if ((((size_t)input & 15) == 0) && size >= 4) {
+        int n4 = size >> 2;
+        const float4* in4 = (const float4*)input;
+        for (int i = tid; i < n4; i += stride) {
+            float4 v = __ldg(&in4[i]);
+            sum += (expf(v.x - maxVal) + expf(v.y - maxVal))
+                 + (expf(v.z - maxVal) + expf(v.w - maxVal));
+        }
+        int tailStart = n4 << 2;
+        for (int i = tailStart + tid; i < size; i += stride)
+            sum += expf(__ldg(&input[i]) - maxVal);
+    } else {
+        for (int i = tid; i < size; i += stride)
+            sum += expf(__ldg(&input[i]) - maxVal);
+    }
+    sum = block_reduce_sum(sum);
+    if (threadIdx.x == 0) atomicAdd(output, sum);
+}
+
+extern ""C"" __global__ __launch_bounds__(1) void logsumexp_finalize(
+    float* __restrict__ output, float maxVal)
+{
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        output[0] = maxVal + logf(output[0]);
+    }
+}
+
+// Deterministic 2-stage float4 full reductions (bit-reproducible: fixed partition, no inter-block atomics).
+// Stage 1: gridDim.x blocks (<= 256) each reduce their fixed strided slice into partial[blockIdx.x].
+extern ""C"" __global__ __launch_bounds__(256) void reduce_mean_stage1(
+    const float* __restrict__ input, float* __restrict__ partial, int size)
+{
+    float sum = 0.0f;
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int stride = blockDim.x * gridDim.x;
+    if ((((size_t)input & 15) == 0) && size >= 4) {
+        int n4 = size >> 2;
+        const float4* in4 = (const float4*)input;
+        for (int i = tid; i < n4; i += stride) {
+            float4 v = __ldg(&in4[i]);
+            sum += (v.x + v.y) + (v.z + v.w);
+        }
+        int tailStart = n4 << 2;
+        for (int i = tailStart + tid; i < size; i += stride)
+            sum += __ldg(&input[i]);
+    } else {
+        for (int i = tid; i < size; i += stride)
+            sum += __ldg(&input[i]);
+    }
+    sum = block_reduce_sum(sum);
+    if (threadIdx.x == 0) partial[blockIdx.x] = sum;
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void reduce_mean_stage2(
+    const float* __restrict__ partial, float* __restrict__ output, int numPartials, int totalSize)
+{
+    float sum = (threadIdx.x < numPartials) ? partial[threadIdx.x] : 0.0f;
+    sum = block_reduce_sum(sum);
+    if (threadIdx.x == 0) output[0] = sum / (float)totalSize;
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void reduce_logsumexp_stage1(
+    const float* __restrict__ input, float* __restrict__ partial, float maxVal, int size)
+{
+    float sum = 0.0f;
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int stride = blockDim.x * gridDim.x;
+    if ((((size_t)input & 15) == 0) && size >= 4) {
+        int n4 = size >> 2;
+        const float4* in4 = (const float4*)input;
+        for (int i = tid; i < n4; i += stride) {
+            float4 v = __ldg(&in4[i]);
+            sum += (expf(v.x - maxVal) + expf(v.y - maxVal))
+                 + (expf(v.z - maxVal) + expf(v.w - maxVal));
+        }
+        int tailStart = n4 << 2;
+        for (int i = tailStart + tid; i < size; i += stride)
+            sum += expf(__ldg(&input[i]) - maxVal);
+    } else {
+        for (int i = tid; i < size; i += stride)
+            sum += expf(__ldg(&input[i]) - maxVal);
+    }
+    sum = block_reduce_sum(sum);
+    if (threadIdx.x == 0) partial[blockIdx.x] = sum;
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void reduce_logsumexp_stage2(
+    const float* __restrict__ partial, float* __restrict__ output, int numPartials, float maxVal)
+{
+    float sum = (threadIdx.x < numPartials) ? partial[threadIdx.x] : 0.0f;
+    sum = block_reduce_sum(sum);
+    if (threadIdx.x == 0) output[0] = maxVal + logf(sum);
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void reduce_logsumexp_deterministic(
@@ -483,6 +586,65 @@ extern ""C"" __global__ __launch_bounds__(256) void logsumexp_axis(
     output[idx] = max_val + logf(sum_exp);
 }
 
+// Block-per-row single-pass online LogSumExp with float4 vectorized loads and warp+block reductions.
+extern ""C"" __global__ __launch_bounds__(256) void logsumexp_axis_rows(
+    const float* __restrict__ input, float* __restrict__ output,
+    int outerSize, int reduceSize)
+{
+    int row = blockIdx.x;
+    if (row >= outerSize) return;
+
+    const float* rowPtr = input + (size_t)row * (unsigned int)reduceSize;
+    float m = -INFINITY;
+    float s = 0.0f;
+
+    if ((((size_t)rowPtr & 15) == 0) && reduceSize >= 4) {
+        int n4 = reduceSize >> 2;
+        const float4* row4 = (const float4*)rowPtr;
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+            float4 v = __ldg(&row4[i]);
+            float localMax = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
+            float newM = fmaxf(m, localMax);
+            if (newM > -INFINITY) {
+                s = (m > -INFINITY ? s * expf(m - newM) : 0.0f)
+                  + (expf(v.x - newM) + expf(v.y - newM))
+                  + (expf(v.z - newM) + expf(v.w - newM));
+                m = newM;
+            }
+        }
+        int tailStart = n4 << 2;
+        for (int i = tailStart + threadIdx.x; i < reduceSize; i += blockDim.x) {
+            float x = __ldg(&rowPtr[i]);
+            float newM = fmaxf(m, x);
+            if (newM > -INFINITY) {
+                s = (m > -INFINITY ? s * expf(m - newM) : 0.0f) + expf(x - newM);
+                m = newM;
+            }
+        }
+    } else {
+        for (int i = threadIdx.x; i < reduceSize; i += blockDim.x) {
+            float x = __ldg(&rowPtr[i]);
+            float newM = fmaxf(m, x);
+            if (newM > -INFINITY) {
+                s = (m > -INFINITY ? s * expf(m - newM) : 0.0f) + expf(x - newM);
+                m = newM;
+            }
+        }
+    }
+
+    __shared__ float sharedMax;
+    float blockMax = block_reduce_max(m);
+    if (threadIdx.x == 0) sharedMax = blockMax;
+    __syncthreads();
+    blockMax = sharedMax;
+
+    float scaledS = (m > -INFINITY && blockMax > -INFINITY) ? (s * expf(m - blockMax)) : 0.0f;
+    float totalS = block_reduce_sum(scaledS);
+    if (threadIdx.x == 0) {
+        output[row] = (blockMax > -INFINITY) ? (blockMax + logf(totalS)) : -INFINITY;
+    }
+}
+
 // ============================================================================
 // Cumulative sum (inclusive prefix sum along last axis)
 // ============================================================================
@@ -657,6 +819,12 @@ extern ""C"" __global__ __launch_bounds__(256) void reduce_log_variance_backward
             "reduce_min_magnitude",
             "reduce_logsumexp",
             "reduce_logsumexp_deterministic",
+            "reduce_logsumexp_vec4",
+            "logsumexp_finalize",
+            "reduce_mean_stage1",
+            "reduce_mean_stage2",
+            "reduce_logsumexp_stage1",
+            "reduce_logsumexp_stage2",
             "mean_axis",
             "variance_axis",
             "std_axis",
@@ -665,6 +833,7 @@ extern ""C"" __global__ __launch_bounds__(256) void reduce_log_variance_backward
             "product_axis",
             "norm_axis",
             "logsumexp_axis",
+            "logsumexp_axis_rows",
             "cumsum_axis",
             "scalar_minus_tensor",
             "normalize_l2",

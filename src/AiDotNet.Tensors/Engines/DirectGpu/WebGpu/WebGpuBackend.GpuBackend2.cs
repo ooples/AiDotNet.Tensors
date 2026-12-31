@@ -407,6 +407,32 @@ public sealed partial class WebGpuBackend
         int kernelH, int kernelW,
         int strideH, int strideW, int padH, int padW)
     {
+        if (kernelH == 2 && kernelW == 2 && strideH == 2 && strideW == 2 && padH == 0 && padW == 0
+            && inHeight >= outHeight * 2 && inWidth >= outWidth * 2)
+        {
+            int planes = batch * channels;
+            int total = checked(planes * outHeight * outWidth);
+            var uniforms2 = new float[]
+            {
+                BitConverter.Int32BitsToSingle(planes),
+                BitConverter.Int32BitsToSingle(inHeight),
+                BitConverter.Int32BitsToSingle(inWidth),
+                BitConverter.Int32BitsToSingle(outHeight),
+                BitConverter.Int32BitsToSingle(outWidth),
+                0, 0, 0
+            };
+            if (indices is not null)
+            {
+                Dispatch3BufferAsync("ExactMaxPool2DIndices2x2s2", WebGpuExactPoolKernels.MaxPool2DWithIndices_2x2s2, "max_pool2d_with_indices_2x2s2",
+                    input, output, indices, uniforms2, total).GetAwaiter().GetResult();
+            }
+            else
+            {
+                Dispatch2BufferAsync("ExactMaxPool2D2x2s2", WebGpuExactPoolKernels.MaxPool2D_2x2s2, "max_pool2d_2x2s2",
+                    input, output, uniforms2, total).GetAwaiter().GetResult();
+            }
+            return;
+        }
         var uniforms = MakePoolUniforms(batch, channels, inHeight, inWidth, outHeight, outWidth,
             kernelH, kernelW, strideH, strideW, padH, padW);
         var (wgX, wgY, wgZ) = CalcWorkgroups8x8(outWidth, outHeight, batch * channels);
@@ -454,6 +480,24 @@ public sealed partial class WebGpuBackend
         int strideH, int strideW, int padH, int padW,
         bool countIncludePad)
     {
+        if (kernelH == 2 && kernelW == 2 && strideH == 2 && strideW == 2 && padH == 0 && padW == 0
+            && inHeight >= outHeight * 2 && inWidth >= outWidth * 2)
+        {
+            int planes = batch * channels;
+            int total = checked(planes * outHeight * outWidth);
+            var uniforms2 = new float[]
+            {
+                BitConverter.Int32BitsToSingle(planes),
+                BitConverter.Int32BitsToSingle(inHeight),
+                BitConverter.Int32BitsToSingle(inWidth),
+                BitConverter.Int32BitsToSingle(outHeight),
+                BitConverter.Int32BitsToSingle(outWidth),
+                0, 0, 0
+            };
+            Dispatch2BufferAsync("AvgPool2D2x2s2", WebGpuExactPoolKernels.AvgPool2D_2x2s2, "avg_pool2d_2x2s2",
+                input, output, uniforms2, total).GetAwaiter().GetResult();
+            return;
+        }
         // Use AvgPoolCountPadSource which respects countIncludePad:
         // When true, divides by kernelH*kernelW; when false, divides by valid (non-padded) count.
         var uniforms = MakeAvgPoolUniforms(batch, channels, inHeight, inWidth, outHeight, outWidth,
@@ -483,12 +527,13 @@ public sealed partial class WebGpuBackend
 
     public void GlobalAvgPool2D(IGpuBuffer input, IGpuBuffer output, int batch, int channels, int height, int width)
     {
-        // Mean across spatial dimensions for each (batch, channel) pair
-        // Use StatisticsSource "mean_axis" with outer_size=batch*channels, reduce_size=spatial
+        // 256-thread workgroup shared-memory parallel reduction: one workgroup per (batch, channel) plane.
+        int planes = batch * channels;
+        if (planes <= 0) return;
         int spatial = height * width;
-        var uniforms = MakeUniformInts2(batch * channels, spatial);
-        Dispatch2BufferAsync("Statistics", WebGpuKernels.StatisticsSource, "mean_axis",
-            input, output, uniforms, batch * channels).GetAwaiter().GetResult();
+        var uniforms = MakeUniformInts2(planes, spatial);
+        Dispatch2BufferAsync("GlobalAvgPool2D", WebGpuExactPoolKernels.GlobalAvgPool2D, "global_avg_pool2d",
+            input, output, uniforms, checked(planes * 256)).GetAwaiter().GetResult();
     }
 
     public void GlobalMaxPool2D(IGpuBuffer input, IGpuBuffer output, int batch, int channels, int height, int width)
@@ -565,6 +610,11 @@ public sealed partial class WebGpuBackend
     public void AdaptiveAvgPool2D(IGpuBuffer input, IGpuBuffer output,
         int batch, int channels, int inHeight, int inWidth, int outHeight, int outWidth)
     {
+        if (outHeight == 1 && outWidth == 1)
+        {
+            GlobalAvgPool2D(input, output, batch, channels, inHeight, inWidth);
+            return;
+        }
         // Use dedicated adaptive pool kernel with per-position bin boundaries:
         // startH = floor(oh * inH / outH), endH = ceil((oh+1) * inH / outH)
         // This handles non-divisible sizes correctly (matching PyTorch behavior).

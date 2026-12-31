@@ -334,6 +334,30 @@ extern ""C"" __global__ __launch_bounds__(256) void where_select(
     output[idx] = xf_selectf(condition[idx], a[idx], b[idx]);
 }
 
+extern ""C"" __global__ __launch_bounds__(256) void where_select_vec4(
+    const float* __restrict__ condition, const float* __restrict__ a,
+    const float* __restrict__ b, float* __restrict__ output, int size)
+{
+    int idx4 = blockIdx.x * blockDim.x + threadIdx.x;
+    int vec4Count = size >> 2;
+    if (idx4 < vec4Count) {
+        float4 cv = __ldg(reinterpret_cast<const float4*>(condition) + idx4);
+        float4 av = __ldg(reinterpret_cast<const float4*>(a) + idx4);
+        float4 bv = __ldg(reinterpret_cast<const float4*>(b) + idx4);
+        float4 res;
+        res.x = xf_selectf(cv.x, av.x, bv.x);
+        res.y = xf_selectf(cv.y, av.y, bv.y);
+        res.z = xf_selectf(cv.z, av.z, bv.z);
+        res.w = xf_selectf(cv.w, av.w, bv.w);
+        reinterpret_cast<float4*>(output)[idx4] = res;
+    } else {
+        int t = (vec4Count << 2) + (idx4 - vec4Count);
+        if (t < size) {
+            output[t] = xf_selectf(condition[t], a[t], b[t]);
+        }
+    }
+}
+
 extern ""C"" __global__ __launch_bounds__(256) void not_equals_kernel(
     const float* __restrict__ a, const float* __restrict__ b,
     float* __restrict__ output, int size)
@@ -398,6 +422,7 @@ extern ""C"" __global__ __launch_bounds__(256) void not_equal_scalar(
             "equals_kernel",
             "not_equals_kernel",
             "where_select",
+            "where_select_vec4",
             "not_equal_scalar"
         ];
     }

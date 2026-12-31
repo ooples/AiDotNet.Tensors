@@ -33,6 +33,24 @@ extern ""C"" __global__ __launch_bounds__(256) void concat_axis(
         output[idx] = b[outer * bInnerSize + (inner - aInnerSize)];
 }
 
+extern ""C"" __global__ __launch_bounds__(256) void concat_axis_vec4(
+    const float4* __restrict__ a, const float4* __restrict__ b,
+    float4* __restrict__ output,
+    int outerSize, int aInner4, int bInner4)
+{
+    int inner4 = blockIdx.x * blockDim.x + threadIdx.x;
+    int totalInner4 = aInner4 + bInner4;
+    if (inner4 >= totalInner4) return;
+    int outer = blockIdx.y;
+    if (outer >= outerSize) return;
+
+    size_t outIdx = (size_t)outer * totalInner4 + inner4;
+    if (inner4 < aInner4)
+        output[outIdx] = __ldg(&a[(size_t)outer * aInner4 + inner4]);
+    else
+        output[outIdx] = __ldg(&b[(size_t)outer * bInner4 + (inner4 - aInner4)]);
+}
+
 // ============================================================================
 // Slice along last axis: output = input[..., start:start+sliceSize]
 // ============================================================================
@@ -142,6 +160,24 @@ extern ""C"" __global__ __launch_bounds__(256) void pad_2d(
         output[idx] = input[((b * channels + c) * inH + srcH) * inW + srcW];
     else
         output[idx] = padValue;
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void pad_2d_fast(
+    const float* __restrict__ input, float* __restrict__ output,
+    int inH, int inW, int outH, int outW, int padTop, int padLeft, float padValue)
+{
+    int w = blockIdx.x * blockDim.x + threadIdx.x;
+    int h = blockIdx.y * blockDim.y + threadIdx.y;
+    if (w >= outW || h >= outH) return;
+    int bc = blockIdx.z;
+
+    int srcH = h - padTop;
+    int srcW = w - padLeft;
+    size_t outIdx = ((size_t)bc * outH + h) * outW + w;
+    if ((unsigned int)srcH < (unsigned int)inH && (unsigned int)srcW < (unsigned int)inW)
+        output[outIdx] = __ldg(&input[((size_t)bc * inH + srcH) * inW + srcW]);
+    else
+        output[outIdx] = padValue;
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void pad_2d_backward(
@@ -430,9 +466,23 @@ extern ""C"" __global__ __launch_bounds__(256) void masked_fill_kernel(
     const float* __restrict__ input, const float* __restrict__ mask,
     float* __restrict__ output, float fillValue, int size)
 {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= size) return;
-    output[idx] = (mask[idx] != 0.0f) ? fillValue : input[idx];
+    int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (base >= size) return;
+    if (base + 3 < size && ((((size_t)input | (size_t)mask | (size_t)output) & 15u) == 0u)) {
+        float4 in4 = *reinterpret_cast<const float4*>(input + base);
+        float4 m4 = *reinterpret_cast<const float4*>(mask + base);
+        float4 o4;
+        o4.x = (m4.x != 0.0f) ? fillValue : in4.x;
+        o4.y = (m4.y != 0.0f) ? fillValue : in4.y;
+        o4.z = (m4.z != 0.0f) ? fillValue : in4.z;
+        o4.w = (m4.w != 0.0f) ? fillValue : in4.w;
+        *reinterpret_cast<float4*>(output + base) = o4;
+    } else {
+        for (int k = 0; k < 4 && base + k < size; ++k) {
+            int idx = base + k;
+            output[idx] = (mask[idx] != 0.0f) ? fillValue : input[idx];
+        }
+    }
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void where_kernel(
@@ -470,12 +520,14 @@ extern ""C"" __global__ __launch_bounds__(256) void index_select(
         return
         [
             "concat_axis",
+            "concat_axis_vec4",
             "slice_last_axis",
             "set_slice_last_axis",
             "slice_axis",
             "set_slice_axis",
             "stack_2",
             "pad_2d",
+            "pad_2d_fast",
             "pad_2d_backward",
             "tile_last_axis",
             "tile_axis",

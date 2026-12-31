@@ -211,6 +211,61 @@ extern ""C"" __global__ __launch_bounds__(256) void swiglu_backward(
     grad_input[outer * fullDim + halfDim + d] = grad * value * swish_deriv;
 }
 
+extern ""C"" __global__ __launch_bounds__(256) void swiglu_forward_vec4(
+    const float* __restrict__ input, float* __restrict__ output,
+    int outerSize, int halfDim4)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total4 = outerSize * halfDim4;
+    if (idx >= total4) return;
+
+    int outer = idx / halfDim4;
+    int d4 = idx - outer * halfDim4;
+    int rowBase4 = outer * (halfDim4 << 1);
+
+    const float4* in4 = reinterpret_cast<const float4*>(input);
+    float4 val = in4[rowBase4 + d4];
+    float4 gate = in4[rowBase4 + halfDim4 + d4];
+
+    float4 r;
+    r.x = val.x * (gate.x / (1.0f + __expf(-gate.x)));
+    r.y = val.y * (gate.y / (1.0f + __expf(-gate.y)));
+    r.z = val.z * (gate.z / (1.0f + __expf(-gate.z)));
+    r.w = val.w * (gate.w / (1.0f + __expf(-gate.w)));
+
+    reinterpret_cast<float4*>(output)[idx] = r;
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void swiglu_backward_vec4(
+    const float* __restrict__ grad_output,
+    const float* __restrict__ input,
+    float* __restrict__ grad_input,
+    int outerSize, int halfDim4)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total4 = outerSize * halfDim4;
+    if (idx >= total4) return;
+
+    int outer = idx / halfDim4;
+    int d4 = idx - outer * halfDim4;
+    int rowBase4 = outer * (halfDim4 << 1);
+
+    const float4* in4 = reinterpret_cast<const float4*>(input);
+    float4 val = in4[rowBase4 + d4];
+    float4 gate = in4[rowBase4 + halfDim4 + d4];
+    float4 grad = reinterpret_cast<const float4*>(grad_output)[idx];
+
+    float4 dval, dgate;
+    { float s = 1.0f / (1.0f + __expf(-gate.x)); float sw = gate.x * s; dval.x = grad.x * sw; dgate.x = grad.x * val.x * (s + sw * (1.0f - s)); }
+    { float s = 1.0f / (1.0f + __expf(-gate.y)); float sw = gate.y * s; dval.y = grad.y * sw; dgate.y = grad.y * val.y * (s + sw * (1.0f - s)); }
+    { float s = 1.0f / (1.0f + __expf(-gate.z)); float sw = gate.z * s; dval.z = grad.z * sw; dgate.z = grad.z * val.z * (s + sw * (1.0f - s)); }
+    { float s = 1.0f / (1.0f + __expf(-gate.w)); float sw = gate.w * s; dval.w = grad.w * sw; dgate.w = grad.w * val.w * (s + sw * (1.0f - s)); }
+
+    float4* gradIn4 = reinterpret_cast<float4*>(grad_input);
+    gradIn4[rowBase4 + d4] = dval;
+    gradIn4[rowBase4 + halfDim4 + d4] = dgate;
+}
+
 // ============================================================================
 // Activation derivatives (for custom backward passes)
 // ============================================================================
@@ -255,6 +310,8 @@ extern ""C"" __global__ __launch_bounds__(256) void tanh_derivative(
             "reglu_backward",
             "swiglu_forward",
             "swiglu_backward",
+            "swiglu_forward_vec4",
+            "swiglu_backward_vec4",
             "relu_derivative",
             "sigmoid_derivative",
             "tanh_derivative"
