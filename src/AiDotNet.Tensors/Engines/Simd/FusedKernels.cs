@@ -168,6 +168,42 @@ internal static class FusedKernels
 
     /// <summary>GELU: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))) — single pass AVX2</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
+    internal static unsafe void GeGluUnsafe(
+        [AiDotNet.Tensors.Helpers.ReadOnlyOperand] float* a,
+        [AiDotNet.Tensors.Helpers.ReadOnlyOperand] float* b,
+        float* output,
+        int length)
+    {
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (Avx2.IsSupported && Fma.IsSupported && length >= 8)
+        {
+            var half = Vector256.Create(0.5f);
+            var one = Vector256.Create(1f);
+            var sqrt2OverPi = Vector256.Create(0.7978845608028654f);
+            var coeff = Vector256.Create(0.044715f);
+            int simdLen = length & ~7;
+            for (; i < simdLen; i += 8)
+            {
+                var va = Avx.LoadVector256(a + i);
+                var vb = Avx.LoadVector256(b + i);
+                var bCubed = Avx.Multiply(Avx.Multiply(vb, vb), vb);
+                var inner = Avx.Multiply(sqrt2OverPi, Fma.MultiplyAdd(coeff, bCubed, vb));
+                var tanhVal = SimdKernels.FastTanh256(inner);
+                var geluB = Avx.Multiply(Avx.Multiply(half, vb), Avx.Add(one, tanhVal));
+                Avx.Store(output + i, Avx.Multiply(va, geluB));
+            }
+        }
+#endif
+        for (; i < length; i++)
+        {
+            float bv = b[i];
+            float inner = 0.7978845608028654f * (bv + 0.044715f * bv * bv * bv);
+            output[i] = a[i] * (0.5f * bv * (1f + MathF.Tanh(inner)));
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
     internal static unsafe void GeluUnsafe(float* input, float* output, int length)
     {
         int i = 0;
