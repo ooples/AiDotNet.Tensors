@@ -29879,7 +29879,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
                 {
                     using var bufP = GetOrAllocateBuffer(mseBackend, predictions);
                     using var bufT = GetOrAllocateBuffer(mseBackend, targets);
-                    using var scalar = AllocateOutputBuffer(mseBackend, 1);
+                    using var scalar = AllocateFullyWrittenOutputBuffer(mseBackend, 1);
                     fusedMse.MseLossScalar(bufP.Buffer, bufT.Buffer, scalar.Buffer, predictions.Length);
                     var result = DeferTensorResult<T>(mseBackend, scalar.Buffer, 1, new[] { 1 });
                     scalar.RelinquishOwnership();
@@ -29980,7 +29980,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             {
                 using var bufPFused = GetOrAllocateBuffer(backend, predictions);
                 using var bufTFused = GetOrAllocateBuffer(backend, targets);
-                using var scalar = AllocateOutputBuffer(backend, 1);
+                using var scalar = AllocateFullyWrittenOutputBuffer(backend, 1);
                 fusedHuber.HuberLossScalar(bufPFused.Buffer, bufTFused.Buffer, scalar.Buffer, predictions.Length, (float)delta);
                 var fusedResult = DeferTensorResult<T>(backend, scalar.Buffer, 1, new[] { 1 });
                 scalar.RelinquishOwnership();
@@ -30029,7 +30029,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             {
                 using var bufL = GetOrAllocateBuffer(backend, logits);
                 using var bufT = GetOrAllocateBuffer(backend, targets);
-                using var scalar = AllocateOutputBuffer(backend, 1);
+                using var scalar = AllocateFullyWrittenOutputBuffer(backend, 1);
                 fusedBce.BceWithLogitsLossScalar(bufL.Buffer, bufT.Buffer, scalar.Buffer, size);
                 var fusedResult = DeferTensorResult<T>(backend, scalar.Buffer, 1, new[] { 1 });
                 scalar.RelinquishOwnership();
@@ -30074,7 +30074,7 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             {
                 using var bufLFused = GetOrAllocateBuffer(backend, logits);
                 using var bufTFused = GetOrAllocateBuffer(backend, targets);
-                using var scalar = AllocateOutputBuffer(backend, 1);
+                using var scalar = AllocateFullyWrittenOutputBuffer(backend, 1);
                 fusedCe.CrossEntropyLossClampedScalar(bufLFused.Buffer, bufTFused.Buffer, scalar.Buffer, batchSize, numClasses);
                 var fusedResult = DeferTensorResult<T>(backend, scalar.Buffer, 1, new[] { 1 });
                 scalar.RelinquishOwnership();

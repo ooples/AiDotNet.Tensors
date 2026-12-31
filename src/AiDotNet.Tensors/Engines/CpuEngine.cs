@@ -44841,8 +44841,9 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 bool useNt = typeof(T) == typeof(float) && offset >= ConcatNonTemporalThresholdFloats;
                 int chunkMin = Math.Max(ConcatParallelMinChunkElements, offset / (Helpers.CpuParallelSettings.MaxDegreeOfParallelism * 2));
-                Helpers.CpuParallelSettings.ParallelForChunks(offset, chunkMin, (chunkStart, chunkEnd) =>
+                Helpers.CpuParallelSettings.ParallelForChunks(offset, chunkMin, (chunkStart, chunkCount) =>
                 {
+                    int chunkEnd = chunkStart + chunkCount;
                     int pos = chunkStart;
                     for (int i = 0; i < numInputs && pos < chunkEnd; i++)
                     {
@@ -52640,8 +52641,9 @@ public partial class CpuEngine : ITensorLevelEngine
                 var tableF = (float[])(object)tableData;
                 var resultF = (float[])(object)resultData;
                 long rowBytes = (long)embeddingDim * sizeof(float);
-                Helpers.CpuParallelSettings.ParallelForChunks(numIndices, minChunk, (start, end) =>
+                Helpers.CpuParallelSettings.ParallelForChunks(numIndices, minChunk, (start, count) =>
                 {
+                    int end = start + count;
                     unsafe
                     {
                         fixed (float* pTable = tableF)
@@ -52667,8 +52669,9 @@ public partial class CpuEngine : ITensorLevelEngine
             }
             else
             {
-                Helpers.CpuParallelSettings.ParallelForChunks(numIndices, minChunk, (start, end) =>
+                Helpers.CpuParallelSettings.ParallelForChunks(numIndices, minChunk, (start, count) =>
                 {
+                    int end = start + count;
                     for (int i = start; i < end; i++)
                     {
                         int idx = indicesData[i];
