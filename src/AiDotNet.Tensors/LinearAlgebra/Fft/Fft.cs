@@ -479,7 +479,20 @@ public static class Fft
                 bool handled = !inverse
                     ? FftBatchFloat.TryRealForward(inArr, inStride, rArr, outStride, batch, last, n, norm)
                     : FftBatchFloat.TryRealInverse(inArr, inStride, rArr, outStride, batch, last / 2, n, norm);
-                if (handled) return result;
+                if (handled)
+                {
+                    bool overflowed = false;
+                    int totalOut = batch * outStride;
+                    for (int i = 0; i < totalOut; i++)
+                    {
+                        if (float.IsInfinity(rArr[i]))
+                        {
+                            overflowed = true;
+                            break;
+                        }
+                    }
+                    if (!overflowed) return result;
+                }
             }
             RealTransform1DFloat(input, result, batch, last, n, numFreqs, inStride, outStride, inverse, norm);
             return result;

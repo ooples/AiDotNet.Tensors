@@ -44837,10 +44837,10 @@ public partial class CpuEngine : ITensorLevelEngine
                 dstOffsets[i] = offset;
                 offset += srcLengths[i];
             }
-            if (allBacking && offset >= 262_144 && Helpers.CpuParallelSettings.MaxDegreeOfParallelism > 1)
+            if (allBacking && offset >= ConcatParallelMinElements && Helpers.CpuParallelSettings.MaxDegreeOfParallelism > 1)
             {
-                bool useNt = typeof(T) == typeof(float) && offset >= 4_194_304;
-                int chunkMin = Math.Max(65_536, offset / (Helpers.CpuParallelSettings.MaxDegreeOfParallelism * 2));
+                bool useNt = typeof(T) == typeof(float) && offset >= ConcatNonTemporalThresholdFloats;
+                int chunkMin = Math.Max(ConcatParallelMinChunkElements, offset / (Helpers.CpuParallelSettings.MaxDegreeOfParallelism * 2));
                 Helpers.CpuParallelSettings.ParallelForChunks(offset, chunkMin, (chunkStart, chunkEnd) =>
                 {
                     int pos = chunkStart;
@@ -44941,7 +44941,7 @@ public partial class CpuEngine : ITensorLevelEngine
         long rowLength = 0;
         for (int i = 0; i < tensors.Length; i++) { blocks[i] = tensors[i]._shape[axis] * inner; rowLength += blocks[i]; }
         long total = rowLength * outer;
-        if (outer < 2 || total < 256L * 1024) return false;
+        if (outer < 2 || total < ConcatParallelMinElements) return false;
 
         var dest = destination.GetCpuBackingForContiguousWrite(out int destOffset);
         if (dest is null) return false;
@@ -44957,7 +44957,7 @@ public partial class CpuEngine : ITensorLevelEngine
         int chunks = Math.Max(1, Math.Min(CpuParallelSettings.MaxDegreeOfParallelism * 4, outer));
         int rowsPerChunk = (outer + chunks - 1) / chunks;
         chunks = (outer + rowsPerChunk - 1) / rowsPerChunk;
-        bool useNt = typeof(T) == typeof(float) && total >= 4_194_304;
+        bool useNt = typeof(T) == typeof(float) && total >= ConcatNonTemporalThresholdFloats;
         if (useNt)
         {
             CpuParallelSettings.ParallelForOrSerial(0, chunks, total, c =>
@@ -45023,6 +45023,12 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         return true;
     }
+
+    private const int ConcatParallelMinElements = 262_144;
+    private const int ConcatParallelMinChunkElements = 65_536;
+    private const int ConcatNonTemporalThresholdFloats = 4_194_304;
+    private const int EmbeddingParallelMinIndices = 64;
+    private const long EmbeddingParallelMinElements = 16_384;
 
     private static unsafe void CopyFloatBlock(float[] src, int srcOffset, float[] dst, int dstOffset, int count, bool useNonTemporal)
     {
@@ -52625,7 +52631,7 @@ public partial class CpuEngine : ITensorLevelEngine
         using var resultDataLease = embResult.LeaseArray();
         var resultData = resultDataLease.Array;
 
-        if (numIndices >= 64 && (long)numIndices * embeddingDim >= 16_384 && Helpers.CpuParallelSettings.MaxDegreeOfParallelism > 1)
+        if (numIndices >= EmbeddingParallelMinIndices && (long)numIndices * embeddingDim >= EmbeddingParallelMinElements && Helpers.CpuParallelSettings.MaxDegreeOfParallelism > 1)
         {
             int badPos = -1;
             int minChunk = Math.Max(16, numIndices / (Helpers.CpuParallelSettings.MaxDegreeOfParallelism * 2));

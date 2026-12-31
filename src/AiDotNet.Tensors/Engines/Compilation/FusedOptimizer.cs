@@ -191,6 +191,12 @@ internal static partial class FusedOptimizer
             SgdUpdateRangeF(param, grad, 0, length, lr);
             return;
         }
+        SgdUpdateSimdParallel(param, grad, length, lr, nChunks, chunk);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static unsafe void SgdUpdateSimdParallel(float* param, float* grad, int length, float lr, int nChunks, int chunk)
+    {
         nint pP = (nint)param, pG = (nint)grad;
         AiDotNet.Tensors.Helpers.PersistentParallelExecutor.Instance.Execute(nChunks, c =>
         {
@@ -244,6 +250,14 @@ internal static partial class FusedOptimizer
             SgdMomentumUpdateRangeF(param, grad, velocity, 0, length, lr, momentum, nesterov, weightDecay);
             return;
         }
+        SgdMomentumUpdateSimdParallel(param, grad, velocity, length, lr, momentum, nesterov, weightDecay, nChunks, chunk);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static unsafe void SgdMomentumUpdateSimdParallel(
+        float* param, float* grad, float* velocity, int length,
+        float lr, float momentum, bool nesterov, float weightDecay, int nChunks, int chunk)
+    {
         nint pP = (nint)param, pG = (nint)grad, pV = (nint)velocity;
         AiDotNet.Tensors.Helpers.PersistentParallelExecutor.Instance.Execute(nChunks, c =>
         {

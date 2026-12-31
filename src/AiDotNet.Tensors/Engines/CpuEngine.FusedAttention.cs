@@ -324,6 +324,7 @@ public partial class CpuEngine
         float[] qs = ws.Get(0, br * hd), kt = ws.Get(1, hd * seqK), sc = ws.Get(2, br * seqK);
         // Transpose K ONCE for the entire head.
         TransposeKeyBlock(k.Data, kBase, k.RowStride, kt, hd, seqK, seqK);
+        Span<float> rowSums = stackalloc float[brMax];
         for (int i0 = 0; i0 < seqQ; i0 += br)
         {
             int rows = Math.Min(br, seqQ - i0);
@@ -337,9 +338,9 @@ public partial class CpuEngine
                 float rowMax = RowMaxFloat(sc, srow, seqK);
                 ExpShifted(sc, srow, seqK, rowMax);
                 float sum = RowSumFloat(sc, srow, seqK);
+                rowSums[r] = sum;
                 if (sum > 0f)
                 {
-                    Scale(sc, srow, seqK, 1f / sum);
                     if (lse is not null) lse[lseRow + r] = rowMax + (float)Math.Log(sum);
                 }
                 else
@@ -349,6 +350,11 @@ public partial class CpuEngine
                 }
             }
             TileGemm(sc, 0, seqK, v.Data, vBase, v.RowStride, o, oBase + i0 * vd, vd, rows, vd, seqK, accumulate: false);
+            for (int r = 0; r < rows; r++)
+            {
+                if (rowSums[r] > 0f)
+                    Scale(o, oBase + (i0 + r) * vd, vd, 1f / rowSums[r]);
+            }
         }
     }
 

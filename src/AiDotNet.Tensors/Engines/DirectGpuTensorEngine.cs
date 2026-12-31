@@ -25501,18 +25501,20 @@ public partial class DirectGpuTensorEngine : CpuEngine, ITensorLevelEngine, IDis
             else
             {
                 int batchChannels = batch * outChannels;
-                var perBatchChannel = AllocateDeviceBufferUninitialized(backend, batchChannels);
-                var transposed = AllocateDeviceBufferUninitialized(backend, batchChannels);
+                IGpuBuffer? perBatchChannel = null;
+                IGpuBuffer? transposed = null;
                 try
                 {
+                    perBatchChannel = AllocateDeviceBufferUninitialized(backend, batchChannels);
+                    transposed = AllocateDeviceBufferUninitialized(backend, batchChannels);
                     backend.SumAxis(gradOutput.Buffer, perBatchChannel, batchChannels, spatialSize);
                     backend.Transpose(perBatchChannel, transposed, batch, outChannels);
                     backend.SumAxis(transposed, gradBiasBuffer, outChannels, batch);
                 }
                 finally
                 {
-                    DisposeBufferAfterQueuedUse(backend, transposed);
-                    DisposeBufferAfterQueuedUse(backend, perBatchChannel);
+                    if (transposed is not null) DisposeBufferAfterQueuedUse(backend, transposed);
+                    if (perBatchChannel is not null) DisposeBufferAfterQueuedUse(backend, perBatchChannel);
                 }
             }
 
