@@ -217,7 +217,10 @@ extern ""C"" __global__ __launch_bounds__(512) void log_softmax(
     if (lead > innerSize) lead = innerSize;
     if (tid < lead) {
         float v = __ldg(&in_row[tid]);
-        if (v > -INFINITY) {
+        if (isnan(v)) {
+            localMax = v;
+            localSum = v;
+        } else if (v > -INFINITY) {
             localMax = v;
             localSum = 1.0f;
         }
@@ -227,21 +230,30 @@ extern ""C"" __global__ __launch_bounds__(512) void log_softmax(
     const float4* in4 = reinterpret_cast<const float4*>(in_row + lead);
     for (int i = tid; i < vecCount; i += blockDim.x) {
         float4 v = __ldg(&in4[i]);
-        float m4 = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
-        if (m4 > -INFINITY) {
-            float newMax = fmaxf(localMax, m4);
-            if (newMax > localMax) {
-                localSum = (localMax > -INFINITY) ? (localSum * __expf(localMax - newMax)) : 0.0f;
-                localMax = newMax;
+        if (isnan(v.x) || isnan(v.y) || isnan(v.z) || isnan(v.w)) {
+            float nanVal = v.x + v.y + v.z + v.w;
+            localMax = nanVal;
+            localSum = nanVal;
+        } else {
+            float m4 = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
+            if (m4 > -INFINITY) {
+                float newMax = fmaxf(localMax, m4);
+                if (newMax > localMax) {
+                    localSum = (localMax > -INFINITY) ? (localSum * __expf(localMax - newMax)) : 0.0f;
+                    localMax = newMax;
+                }
+                localSum += __expf(v.x - localMax) + __expf(v.y - localMax) +
+                            __expf(v.z - localMax) + __expf(v.w - localMax);
             }
-            localSum += __expf(v.x - localMax) + __expf(v.y - localMax) +
-                        __expf(v.z - localMax) + __expf(v.w - localMax);
         }
     }
     int tailStart = lead + (vecCount << 2);
     for (int j = tailStart + tid; j < innerSize; j += blockDim.x) {
         float v = __ldg(&in_row[j]);
-        if (v > -INFINITY) {
+        if (isnan(v)) {
+            localMax = v;
+            localSum = v;
+        } else if (v > -INFINITY) {
             if (v > localMax) {
                 localSum = (localMax > -INFINITY) ? (localSum * __expf(localMax - v) + 1.0f) : 1.0f;
                 localMax = v;
@@ -256,7 +268,11 @@ extern ""C"" __global__ __launch_bounds__(512) void log_softmax(
     for (int offset = 16; offset > 0; offset >>= 1) {
         float oMax = __shfl_down_sync(0xffffffffu, localMax, offset);
         float oSum = __shfl_down_sync(0xffffffffu, localSum, offset);
-        if (oMax > -INFINITY) {
+        if (isnan(localMax) || isnan(oMax)) {
+            float nanVal = localMax + oMax;
+            localMax = nanVal;
+            localSum = nanVal;
+        } else if (oMax > -INFINITY) {
             if (localMax == -INFINITY) {
                 localMax = oMax;
                 localSum = oSum;
@@ -279,7 +295,11 @@ extern ""C"" __global__ __launch_bounds__(512) void log_softmax(
         for (int offset = 16; offset > 0; offset >>= 1) {
             float oMax = __shfl_down_sync(0xffffffffu, m, offset);
             float oSum = __shfl_down_sync(0xffffffffu, s, offset);
-            if (oMax > -INFINITY) {
+            if (isnan(m) || isnan(oMax)) {
+                float nanVal = m + oMax;
+                m = nanVal;
+                s = nanVal;
+            } else if (oMax > -INFINITY) {
                 if (m == -INFINITY) {
                     m = oMax;
                     s = oSum;

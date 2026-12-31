@@ -5488,6 +5488,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public unsafe void Softmax(IGpuBuffer A, IGpuBuffer B, int batchSize, int features)
     {
+        // The declared program first (#890 phase 4a); the kernels below serve any shape it declines.
+        if (TryDeclaredSoftmax(A, B, batchSize, features)) return;
         // Fast warp-per-row register-cached float4 softmax (4 rows per 128-thread block, zero sync)
         if (features > 0 && features <= 1024 && (features & 3) == 0 && Vec4Aligned(A, B) &&
             _kernelCache.TryGetValue("softmax_warp_vec4", out var warpKernel))
@@ -5507,8 +5509,6 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             LaunchSoftmaxReference(A, B, batchSize, features);
             return;
         }
-        // The declared program first (#890 phase 4a); the kernels below serve any shape it declines.
-        if (TryDeclaredSoftmax(A, B, batchSize, features)) return;
         // Fail-closed direct-PTX fast path (issue #840); returns false until GPU-promoted.
         if (TryDirectPtxSoftmax(A, B, batchSize, features)) return;
         LaunchSoftmaxKernel(A, B, batchSize, features);
@@ -10864,8 +10864,11 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     public unsafe void LayerNorm(IGpuBuffer input, IGpuBuffer output, IGpuBuffer gamma, IGpuBuffer beta,
         IGpuBuffer saveMean, IGpuBuffer saveInvVar, int batchSize, int normalizedSize, float epsilon)
     {
+        // The declared program first (#890 phase 4a); the hand-written kernels below serve any shape it declines.
+        if (TryDeclaredLayerNorm(input, output, gamma, beta, saveMean, saveInvVar, batchSize, normalizedSize, epsilon))
+            return;
         // Fast path: vectorized float4 warp-shuffle LayerNorm forward for rows <= 1024 (e.g. 768, 1024)
-        // where single-reduction float4 beats the multi-pass declared kernel.
+        // where single-reduction float4 beats the multi-pass hand-written kernel.
         if (batchSize > 0 && normalizedSize >= 64 && normalizedSize <= 1024 && (normalizedSize & 3) == 0 &&
             ((input.Handle.ToInt64() | output.Handle.ToInt64() | gamma.Handle.ToInt64() | beta.Handle.ToInt64()) & 15) == 0 &&
             _kernelCache.TryGetValue("layernorm_forward_vec4", out var vec4Kernel))
@@ -10892,10 +10895,6 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             LaunchKernel(vec4Kernel, (uint)batchSize, blockSize, args);
             return;
         }
-
-        // The declared program first (#890 phase 4a); the hand-written kernels below serve any shape it declines.
-        if (TryDeclaredLayerNorm(input, output, gamma, beta, saveMean, saveInvVar, batchSize, normalizedSize, epsilon))
-            return;
         if (normalizedSize == PtxRowNormalizationD64Kernel.Dimension &&
             TryDirectPtxLayerNormD64(
                 input, output, gamma, beta, saveMean, saveInvVar, batchSize, epsilon))
@@ -11407,6 +11406,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public unsafe void Embedding(IGpuBuffer indices, IGpuBuffer embeddingTable, IGpuBuffer output, int numIndices, int embeddingDim)
     {
+        if (TryDeclaredEmbedding(indices, embeddingTable, output, numIndices, embeddingDim)) return;
         if (numIndices > 0 && embeddingDim >= 16 && (embeddingDim & 3) == 0 &&
             (((ulong)embeddingTable.Handle | (ulong)output.Handle) & 15UL) == 0 &&
             _kernelCache.TryGetValue("embedding_forward_vec4", out var vec4Kernel))
@@ -11426,7 +11426,6 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             LaunchKernel(vec4Kernel, (uint)numIndices, block, argsV);
             return;
         }
-        if (TryDeclaredEmbedding(indices, embeddingTable, output, numIndices, embeddingDim)) return;
         if (!_kernelCache.TryGetValue("embedding_forward", out var kernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: embedding_forward");
 
@@ -12853,6 +12852,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public unsafe void SoftmaxBackward(IGpuBuffer gradOutput, IGpuBuffer output, IGpuBuffer gradInput, int batchSize, int features)
     {
+        // The declared program first (#890 phase 4a); the kernels below serve any shape it declines.
+        if (TryDeclaredSoftmaxBackward(gradOutput, output, gradInput, batchSize, features)) return;
         if (batchSize > 0 && features >= 256 && _kernelCache.TryGetValue("softmax_backward_vec4", out var vec4Kernel))
         {
             using var _ = PushContext();
@@ -12870,8 +12871,6 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             LaunchKernel(vec4Kernel, (uint)batchSize, 256u, args);
             return;
         }
-        // The declared program first (#890 phase 4a); the kernels below serve any shape it declines.
-        if (TryDeclaredSoftmaxBackward(gradOutput, output, gradInput, batchSize, features)) return;
         // Fail-closed direct-PTX fast path (issue #840): dX = S*(dY - sum(dY*S)); S=output, dY=gradOutput.
         if (TryDirectPtxSoftmaxBackward(output, gradOutput, gradInput, batchSize, features)) return;
         if (batchSize > 0 && features > 0 &&
@@ -13518,13 +13517,13 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     {
         if (batch <= 0 || channels <= 0 || outH <= 0 || outW <= 0)
             return;
-        if (_kernelCache.TryGetValue("bilinear_upsample2d_2d", out var fastKernel))
+        const int blockSize = 16;
+        int halfOutW = (outW + 1) >> 1;
+        uint gridX = (uint)((halfOutW + blockSize - 1) / blockSize);
+        uint gridY = (uint)((outH + blockSize - 1) / blockSize);
+        if (gridY <= MaxGridDimY && _kernelCache.TryGetValue("bilinear_upsample2d_2d", out var fastKernel))
         {
             using var _fastCtx = PushContext();
-            const int blockSize = 16;
-            int halfOutW = (outW + 1) >> 1;
-            uint gridX = (uint)((halfOutW + blockSize - 1) / blockSize);
-            uint gridY = (uint)((outH + blockSize - 1) / blockSize);
             uint gridZ = (uint)Math.Min((long)batch * channels, MaxGridDimY);
             IntPtr fiPtr = input.Handle, foPtr = output.Handle;
             void** fArgs = stackalloc void*[8];
@@ -15536,7 +15535,10 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             return;
         }
 
-        if (_kernelCache.TryGetValue("scatter_add_1d", out var scatter1dKernel))
+        // The vector kernel reads source as float4 and indices as int4, which require 16-byte alignment.
+        // CUDA views can start at any element offset, so check both pointers before using it.
+        if ((srcPtr.ToInt64() & 15L) == 0 && (idxPtr.ToInt64() & 15L) == 0
+            && _kernelCache.TryGetValue("scatter_add_1d", out var scatter1dKernel))
         {
             uint vecCount = (uint)((sourceSize + 3) / 4);
             uint grid = (vecCount + DefaultBlockSize - 1) / DefaultBlockSize;
@@ -22703,11 +22705,23 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         LaunchKernel(kernel, (uint)((size + DefaultBlockSize - 1) / DefaultBlockSize), DefaultBlockSize, args);
     }
 
-    private IGpuBuffer? _fullReduceScratch;
+    private volatile IGpuBuffer? _fullReduceScratch;
 
     private IGpuBuffer GetFullReduceScratch()
     {
-        return _fullReduceScratch ??= AllocateBuffer(256);
+        var scratch = _fullReduceScratch;
+        if (scratch is not null)
+        {
+            return scratch;
+        }
+        var allocated = AllocateBuffer(256);
+        var existing = Interlocked.CompareExchange(ref _fullReduceScratch, allocated, null);
+        if (existing is not null)
+        {
+            allocated.Dispose();
+            return existing;
+        }
+        return allocated;
     }
 
     // --- Reductions ---
@@ -22719,10 +22733,10 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             && _kernelCache.TryGetValue("reduce_mean_stage1", out var s1)
             && _kernelCache.TryGetValue("reduce_mean_stage2", out var s2))
         {
+            var scratch = GetFullReduceScratch();
             lock (GpuDispatchLock)
             {
                 using var _ = PushContext();
-                var scratch = GetFullReduceScratch();
                 IntPtr inPtr = input.Handle, scratchPtr = scratch.Handle, outPtr = output.Handle;
                 uint needed = (uint)((((long)size + 3L) / 4L + DefaultBlockSize - 1L) / DefaultBlockSize);
                 int numBlocks = (int)Math.Max(1u, Math.Min(needed, 256u));
@@ -22794,10 +22808,10 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             && _kernelCache.TryGetValue("reduce_logsumexp_stage1", out var s1)
             && _kernelCache.TryGetValue("reduce_logsumexp_stage2", out var s2))
         {
+            var scratch = GetFullReduceScratch();
             lock (GpuDispatchLock)
             {
                 using var _ = PushContext();
-                var scratch = GetFullReduceScratch();
                 IntPtr inPtr = input.Handle, scratchPtr = scratch.Handle, outPtr = output.Handle;
                 uint needed = (uint)((((long)size + 3L) / 4L + DefaultBlockSize - 1L) / DefaultBlockSize);
                 int numBlocks = (int)Math.Max(1u, Math.Min(needed, 256u));

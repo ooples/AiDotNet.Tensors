@@ -77,6 +77,7 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_block(
     float d = 0.0f;
     float shifted = 0.0f;
     float targetSum = 0.0f;
+    int hasMaskedTarget = 0;
 
     for (int c = tid; c < numClasses; c += blockDim.x) {
         float v = rowPred[c];
@@ -87,7 +88,9 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_block(
                 if (m != -INFINITY) {
                     float diff = m - v;
                     d *= __expf(diff);
-                    shifted += targetSum * diff;
+                    if (targetSum > 0.0f) {
+                        shifted += targetSum * diff;
+                    }
                 }
                 m = v;
                 d += 1.0f;
@@ -100,12 +103,12 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_block(
                 }
             }
         } else if (t > 0.0f) {
-            shifted = -INFINITY;
+            hasMaskedTarget = 1;
             targetSum += t;
         }
     }
 
-    // Warp-level reduction of (m, d, shifted, targetSum)
+    // Warp-level reduction of (m, d, shifted, targetSum, hasMaskedTarget)
     unsigned int mask = 0xffffffffu;
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -113,19 +116,21 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_block(
         float od = __shfl_down_sync(mask, d, offset);
         float os = __shfl_down_sync(mask, shifted, offset);
         float ots = __shfl_down_sync(mask, targetSum, offset);
+        int ohmt = __shfl_down_sync(mask, hasMaskedTarget, offset);
+        hasMaskedTarget |= ohmt;
         if (om != -INFINITY) {
             if (m == -INFINITY) {
                 m = om; d = od; shifted = os; targetSum = ots;
             } else if (om > m) {
                 float diff = m - om;
                 d = d * __expf(diff) + od;
-                shifted = shifted + targetSum * diff + os;
+                shifted = shifted + (targetSum > 0.0f ? targetSum * diff : 0.0f) + os;
                 targetSum += ots;
                 m = om;
             } else {
                 float diff = om - m;
                 d += od * __expf(diff);
-                shifted += os + ots * diff;
+                shifted += os + (ots > 0.0f ? ots * diff : 0.0f);
                 targetSum += ots;
             }
         }
@@ -135,6 +140,7 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_block(
     __shared__ float s_d[8];
     __shared__ float s_s[8];
     __shared__ float s_ts[8];
+    __shared__ int s_hmt[8];
 
     int lane = tid & 31;
     int warp = tid >> 5;
@@ -143,6 +149,7 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_block(
         s_d[warp] = d;
         s_s[warp] = shifted;
         s_ts[warp] = targetSum;
+        s_hmt[warp] = hasMaskedTarget;
     }
     __syncthreads();
 
@@ -151,6 +158,7 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_block(
         d = (lane < 8) ? s_d[lane] : 0.0f;
         shifted = (lane < 8) ? s_s[lane] : 0.0f;
         targetSum = (lane < 8) ? s_ts[lane] : 0.0f;
+        hasMaskedTarget = (lane < 8) ? s_hmt[lane] : 0;
 
         #pragma unroll
         for (int offset = 4; offset > 0; offset >>= 1) {
@@ -158,26 +166,28 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_block(
             float od = __shfl_down_sync(mask, d, offset);
             float os = __shfl_down_sync(mask, shifted, offset);
             float ots = __shfl_down_sync(mask, targetSum, offset);
+            int ohmt = __shfl_down_sync(mask, hasMaskedTarget, offset);
+            hasMaskedTarget |= ohmt;
             if (om != -INFINITY) {
                 if (m == -INFINITY) {
                     m = om; d = od; shifted = os; targetSum = ots;
                 } else if (om > m) {
                     float diff = m - om;
                     d = d * __expf(diff) + od;
-                    shifted = shifted + targetSum * diff + os;
+                    shifted = shifted + (targetSum > 0.0f ? targetSum * diff : 0.0f) + os;
                     targetSum += ots;
                     m = om;
                 } else {
                     float diff = om - m;
                     d += od * __expf(diff);
-                    shifted += os + ots * diff;
+                    shifted += os + (ots > 0.0f ? ots * diff : 0.0f);
                     targetSum += ots;
                 }
             }
         }
 
         if (lane == 0) {
-            loss[b] = logf(d) * targetSum - shifted;
+            loss[b] = hasMaskedTarget ? INFINITY : (logf(d) * targetSum - shifted);
         }
     }
 }

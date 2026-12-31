@@ -58,11 +58,11 @@ __device__ __forceinline__ float gelu_bwd_elem(float x)
 {
     const float sqrt2OverPi = 0.7978845608f;
     const float coeff = 0.044715f;
-    float x2 = x * x;
-    float inner = sqrt2OverPi * x * (1.0f + coeff * x2);
+    float inner = sqrt2OverPi * (x + coeff * x * x * x);
     float tanhVal = tanhf(inner);
     float sech2 = 1.0f - tanhVal * tanhVal;
-    float dinnerDx = sqrt2OverPi * (1.0f + 3.0f * coeff * x2);
+    if (sech2 == 0.0f) return 0.5f * (1.0f + tanhVal);
+    float dinnerDx = sqrt2OverPi * (1.0f + 3.0f * coeff * x * x);
     return 0.5f * (1.0f + tanhVal) + 0.5f * x * sech2 * dinnerDx;
 }
 
