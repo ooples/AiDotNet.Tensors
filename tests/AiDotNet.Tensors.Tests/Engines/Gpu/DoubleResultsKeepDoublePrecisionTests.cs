@@ -90,6 +90,7 @@ public sealed class DoubleResultsKeepDoublePrecisionTests
         ["MaxPool3DBackward"] = () => new object?[] { V(1, 2, 2, 2, 2), new int[1, 2, 2, 2, 2, 3], A(1, 2, 4, 4, 4), A(2, 2, 2), A(2, 2, 2) },
         ["MaxPool3DBackwardWithTensorIndices"] = () => new object?[] { V(1, 2, 2, 2, 2), I(64, 1, 2, 2, 2, 2), A(1, 2, 4, 4, 4), A(2, 2, 2), A(2, 2, 2) },
         ["AvgPool3DBackward"] = () => new object?[] { V(1, 2, 2, 2, 2), A(1, 2, 4, 4, 4), A(2, 2, 2), A(2, 2, 2), A(0, 0, 0) },
+        ["UpsampleBackward"] = () => new object?[] { V(1, 2, 4, 4), A(1, 2, 2, 2), 2, 2 },
         ["Upsample3DBackward"] = () => new object?[] { V(1, 2, 4, 4, 4), A(1, 2, 2, 2, 2), 2, 2, 2 },
         ["FlashAttentionBackward"] = () => new object?[] { V(1, 2, 5, 4), V(1, 2, 5, 4), V(1, 2, 6, 4), V(1, 2, 6, 4), V(1, 2, 5, 4), V(1, 2, 5), 0.5, false, null, null, null, null, 0.0, 0UL },
         ["GraphAttentionBackward"] = () => new object?[] { V(2, 4, 3), V(2, 4, 3), I(4, 6), I(4, 6), V(3), V(3), V(2, 6), 0.2, null, null, null },

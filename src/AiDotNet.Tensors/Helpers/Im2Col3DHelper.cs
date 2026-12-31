@@ -107,6 +107,44 @@ internal static class CpuIm2Col3DHelper
                 $"Im2Col3D destination is too short: expected at least {expectedColumns}, got {columns.Length}.",
                 nameof(columns));
 
+        if (rowCount > 0)
+        {
+            int maxBatch = (rowStart + rowCount - 1) / rowsPerBatch + 1;
+            long expectedInput = checked((long)maxBatch * channels * depth * height * width);
+            if (input.Length < expectedInput)
+                throw new ArgumentException(
+                    $"Im2Col3D source is too short: expected at least {expectedInput}, got {input.Length}.",
+                    nameof(input));
+        }
+
+        if (typeof(T) == typeof(float))
+        {
+            BuildColumnsRangeFloat(
+                (float[])(object)input, (float[])(object)columns, rowStart, rowCount,
+                channels, depth, height, width,
+                kernelDepth, kernelHeight, kernelWidth,
+                outputWidth, rowsPerDepth, rowsPerBatch, columnsPerRow,
+                strideDepth, strideHeight, strideWidth,
+                padDepth, padHeight, padWidth,
+                dilationDepth, dilationHeight, dilationWidth,
+                expectedColumns);
+            return;
+        }
+
+        if (typeof(T) == typeof(double))
+        {
+            BuildColumnsRangeDouble(
+                (double[])(object)input, (double[])(object)columns, rowStart, rowCount,
+                channels, depth, height, width,
+                kernelDepth, kernelHeight, kernelWidth,
+                outputWidth, rowsPerDepth, rowsPerBatch, columnsPerRow,
+                strideDepth, strideHeight, strideWidth,
+                padDepth, padHeight, padWidth,
+                dilationDepth, dilationHeight, dilationWidth,
+                expectedColumns);
+            return;
+        }
+
         Array.Clear(columns, 0, expectedColumns);
 
         // Each worker owns a complete destination row, so writes are disjoint. Global row decoding
@@ -170,6 +208,288 @@ internal static class CpuIm2Col3DHelper
                             int sourceWidth = sourceWidthOrigin + kw * dilationWidth;
                             if ((uint)sourceWidth < (uint)width)
                                 columns[destinationKernelRow + kw] = input[sourceRowBase + sourceWidth];
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    private static unsafe void BuildColumnsRangeFloat(
+        [ReadOnlyOperand] float[] input,
+        float[] columns,
+        int rowStart,
+        int rowCount,
+        int channels,
+        int depth,
+        int height,
+        int width,
+        int kernelDepth,
+        int kernelHeight,
+        int kernelWidth,
+        int outputWidth,
+        int rowsPerDepth,
+        int rowsPerBatch,
+        int columnsPerRow,
+        int strideDepth,
+        int strideHeight,
+        int strideWidth,
+        int padDepth,
+        int padHeight,
+        int padWidth,
+        int dilationDepth,
+        int dilationHeight,
+        int dilationWidth,
+        int expectedColumns)
+    {
+        if (rowCount == 0) return;
+
+        int inputPlane = height * width;
+        int inputSpatial = depth * inputPlane;
+        int batchInputStride = channels * inputSpatial;
+        int kernelPlane = kernelHeight * kernelWidth;
+        int kernelVolume = kernelDepth * kernelPlane;
+        int maxInteriorWidthOrigin = width - kernelWidth;
+        bool isKW3D1 = kernelWidth == 3 && dilationWidth == 1;
+        bool isD1 = dilationWidth == 1;
+
+        int numChunks = Math.Min(rowCount, Math.Max(1, Environment.ProcessorCount * 4));
+        int chunkSize = (rowCount + numChunks - 1) / numChunks;
+
+        CpuParallelSettings.ParallelForOrSerial(0, numChunks, expectedColumns, chunkIdx =>
+        {
+            int chunkStart = chunkIdx * chunkSize;
+            int chunkEnd = Math.Min(rowCount, chunkStart + chunkSize);
+            if (chunkStart >= chunkEnd) return;
+
+            fixed (float* pInput = input)
+            fixed (float* pCols = columns)
+            {
+                for (int localRow = chunkStart; localRow < chunkEnd; localRow++)
+                {
+                    int globalRow = rowStart + localRow;
+                    int b = globalRow / rowsPerBatch;
+                    int rowWithinBatch = globalRow - b * rowsPerBatch;
+                    int od = rowWithinBatch / rowsPerDepth;
+                    int rowWithinDepth = rowWithinBatch - od * rowsPerDepth;
+                    int oh = rowWithinDepth / outputWidth;
+                    int ow = rowWithinDepth - oh * outputWidth;
+
+                    int sourceDepthOrigin = od * strideDepth - padDepth;
+                    int sourceHeightOrigin = oh * strideHeight - padHeight;
+                    int sourceWidthOrigin = ow * strideWidth - padWidth;
+                    float* pBatchIn = pInput + b * batchInputStride;
+                    float* pRowOut = pCols + localRow * columnsPerRow;
+
+                    bool interiorW = isD1 && width >= kernelWidth && (uint)sourceWidthOrigin <= (uint)maxInteriorWidthOrigin;
+
+                    for (int channel = 0; channel < channels; channel++)
+                    {
+                        float* pChanIn = pBatchIn + channel * inputSpatial;
+                        float* pChanOut = pRowOut + channel * kernelVolume;
+
+                        for (int kd = 0; kd < kernelDepth; kd++)
+                        {
+                            int sourceDepth = sourceDepthOrigin + kd * dilationDepth;
+                            float* pDepthOut = pChanOut + kd * kernelPlane;
+                            if ((uint)sourceDepth >= (uint)depth)
+                            {
+                                for (int z = 0; z < kernelPlane; z++) pDepthOut[z] = 0f;
+                                continue;
+                            }
+
+                            float* pDepthIn = pChanIn + sourceDepth * inputPlane;
+
+                            for (int kh = 0; kh < kernelHeight; kh++)
+                            {
+                                int sourceHeight = sourceHeightOrigin + kh * dilationHeight;
+                                float* dst = pDepthOut + kh * kernelWidth;
+                                if ((uint)sourceHeight >= (uint)height)
+                                {
+                                    for (int z = 0; z < kernelWidth; z++) dst[z] = 0f;
+                                    continue;
+                                }
+
+                                float* pSrcRow = pDepthIn + sourceHeight * width;
+
+                                if (interiorW)
+                                {
+                                    float* src = pSrcRow + sourceWidthOrigin;
+                                    if (isKW3D1)
+                                    {
+                                        dst[0] = src[0];
+                                        dst[1] = src[1];
+                                        dst[2] = src[2];
+                                    }
+                                    else
+                                    {
+                                        for (int kw = 0; kw < kernelWidth; kw++)
+                                            dst[kw] = src[kw];
+                                    }
+                                }
+                                else if (isD1)
+                                {
+                                    int firstKW = sourceWidthOrigin < 0 ? -sourceWidthOrigin : 0;
+                                    if (firstKW > kernelWidth) firstKW = kernelWidth;
+                                    int endKW = width - sourceWidthOrigin;
+                                    if (endKW > kernelWidth) endKW = kernelWidth;
+                                    if (endKW < firstKW) endKW = firstKW;
+
+                                    for (int kw = 0; kw < firstKW; kw++) dst[kw] = 0f;
+                                    float* src = pSrcRow + sourceWidthOrigin;
+                                    for (int kw = firstKW; kw < endKW; kw++) dst[kw] = src[kw];
+                                    for (int kw = endKW; kw < kernelWidth; kw++) dst[kw] = 0f;
+                                }
+                                else
+                                {
+                                    for (int kw = 0; kw < kernelWidth; kw++)
+                                    {
+                                        int sourceWidth = sourceWidthOrigin + kw * dilationWidth;
+                                        dst[kw] = (uint)sourceWidth < (uint)width ? pSrcRow[sourceWidth] : 0f;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    private static unsafe void BuildColumnsRangeDouble(
+        [ReadOnlyOperand] double[] input,
+        double[] columns,
+        int rowStart,
+        int rowCount,
+        int channels,
+        int depth,
+        int height,
+        int width,
+        int kernelDepth,
+        int kernelHeight,
+        int kernelWidth,
+        int outputWidth,
+        int rowsPerDepth,
+        int rowsPerBatch,
+        int columnsPerRow,
+        int strideDepth,
+        int strideHeight,
+        int strideWidth,
+        int padDepth,
+        int padHeight,
+        int padWidth,
+        int dilationDepth,
+        int dilationHeight,
+        int dilationWidth,
+        int expectedColumns)
+    {
+        if (rowCount == 0) return;
+
+        int inputPlane = height * width;
+        int inputSpatial = depth * inputPlane;
+        int batchInputStride = channels * inputSpatial;
+        int kernelPlane = kernelHeight * kernelWidth;
+        int kernelVolume = kernelDepth * kernelPlane;
+        int maxInteriorWidthOrigin = width - kernelWidth;
+        bool isKW3D1 = kernelWidth == 3 && dilationWidth == 1;
+        bool isD1 = dilationWidth == 1;
+
+        int numChunks = Math.Min(rowCount, Math.Max(1, Environment.ProcessorCount * 4));
+        int chunkSize = (rowCount + numChunks - 1) / numChunks;
+
+        CpuParallelSettings.ParallelForOrSerial(0, numChunks, expectedColumns, chunkIdx =>
+        {
+            int chunkStart = chunkIdx * chunkSize;
+            int chunkEnd = Math.Min(rowCount, chunkStart + chunkSize);
+            if (chunkStart >= chunkEnd) return;
+
+            fixed (double* pInput = input)
+            fixed (double* pCols = columns)
+            {
+                for (int localRow = chunkStart; localRow < chunkEnd; localRow++)
+                {
+                    int globalRow = rowStart + localRow;
+                    int b = globalRow / rowsPerBatch;
+                    int rowWithinBatch = globalRow - b * rowsPerBatch;
+                    int od = rowWithinBatch / rowsPerDepth;
+                    int rowWithinDepth = rowWithinBatch - od * rowsPerDepth;
+                    int oh = rowWithinDepth / outputWidth;
+                    int ow = rowWithinDepth - oh * outputWidth;
+
+                    int sourceDepthOrigin = od * strideDepth - padDepth;
+                    int sourceHeightOrigin = oh * strideHeight - padHeight;
+                    int sourceWidthOrigin = ow * strideWidth - padWidth;
+                    double* pBatchIn = pInput + b * batchInputStride;
+                    double* pRowOut = pCols + localRow * columnsPerRow;
+
+                    bool interiorW = isD1 && width >= kernelWidth && (uint)sourceWidthOrigin <= (uint)maxInteriorWidthOrigin;
+
+                    for (int channel = 0; channel < channels; channel++)
+                    {
+                        double* pChanIn = pBatchIn + channel * inputSpatial;
+                        double* pChanOut = pRowOut + channel * kernelVolume;
+
+                        for (int kd = 0; kd < kernelDepth; kd++)
+                        {
+                            int sourceDepth = sourceDepthOrigin + kd * dilationDepth;
+                            double* pDepthOut = pChanOut + kd * kernelPlane;
+                            if ((uint)sourceDepth >= (uint)depth)
+                            {
+                                for (int z = 0; z < kernelPlane; z++) pDepthOut[z] = 0.0;
+                                continue;
+                            }
+
+                            double* pDepthIn = pChanIn + sourceDepth * inputPlane;
+
+                            for (int kh = 0; kh < kernelHeight; kh++)
+                            {
+                                int sourceHeight = sourceHeightOrigin + kh * dilationHeight;
+                                double* dst = pDepthOut + kh * kernelWidth;
+                                if ((uint)sourceHeight >= (uint)height)
+                                {
+                                    for (int z = 0; z < kernelWidth; z++) dst[z] = 0.0;
+                                    continue;
+                                }
+
+                                double* pSrcRow = pDepthIn + sourceHeight * width;
+
+                                if (interiorW)
+                                {
+                                    double* src = pSrcRow + sourceWidthOrigin;
+                                    if (isKW3D1)
+                                    {
+                                        dst[0] = src[0];
+                                        dst[1] = src[1];
+                                        dst[2] = src[2];
+                                    }
+                                    else
+                                    {
+                                        for (int kw = 0; kw < kernelWidth; kw++)
+                                            dst[kw] = src[kw];
+                                    }
+                                }
+                                else if (isD1)
+                                {
+                                    int firstKW = sourceWidthOrigin < 0 ? -sourceWidthOrigin : 0;
+                                    if (firstKW > kernelWidth) firstKW = kernelWidth;
+                                    int endKW = width - sourceWidthOrigin;
+                                    if (endKW > kernelWidth) endKW = kernelWidth;
+                                    if (endKW < firstKW) endKW = firstKW;
+
+                                    for (int kw = 0; kw < firstKW; kw++) dst[kw] = 0.0;
+                                    double* src = pSrcRow + sourceWidthOrigin;
+                                    for (int kw = firstKW; kw < endKW; kw++) dst[kw] = src[kw];
+                                    for (int kw = endKW; kw < kernelWidth; kw++) dst[kw] = 0.0;
+                                }
+                                else
+                                {
+                                    for (int kw = 0; kw < kernelWidth; kw++)
+                                    {
+                                        int sourceWidth = sourceWidthOrigin + kw * dilationWidth;
+                                        dst[kw] = (uint)sourceWidth < (uint)width ? pSrcRow[sourceWidth] : 0.0;
+                                    }
+                                }
+                            }
                         }
                     }
                 }

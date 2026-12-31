@@ -49,7 +49,7 @@ internal sealed partial class CompiledTrainingPlan<T>
             if (reader.CheckpointSegment >= 0 || reader.ReplaysHostState || reader.RecordedUnderNoGrad
                 || reader.DifferentiableInputIndices is not null || reader.Execute.Method.DeclaringType?.DeclaringType != typeof(CpuEngine)
                 || (reader.BackwardFn != BackwardFunctions<T>.MultiplyBackward &&
-                    !(reader.OpName == "TensorErf" && reader.BackwardFn?.Method.DeclaringType?.DeclaringType == typeof(CpuEngine))))
+                    !(reader.OpName == "TensorErf" && (reader.BackwardFn?.Method.DeclaringType?.DeclaringType == typeof(CpuEngine) || reader.BackwardFn == BackwardFunctions<T>.ErfBackward))))
                 continue;
             if (!candidates.TryGetValue(output.Length, out var group))
                 candidates.Add(output.Length, group = new List<(int Start, int End)>());
@@ -107,7 +107,7 @@ internal sealed partial class CompiledTrainingPlan<T>
             int index = entry.Key;
             var erf = steps[index];
             var output = erf.OutputBuffer;
-            if (erf.OpName != "TensorErf" || entry.Value.Count != 1 || !CpuEngine.IsErfBackward<T>(erf.BackwardFn, erf.SavedState)
+            if (erf.OpName != "TensorErf" || entry.Value.Count != 1 || !(CpuEngine.IsErfBackward<T>(erf.BackwardFn, erf.SavedState) || erf.BackwardFn == BackwardFunctions<T>.ErfBackward)
                 || !output.IsContiguous || output.IsView || output._storageOffset != 0 || unsafeTensors.Contains(output)
                 || storageUsers[output._storage] != 1 || fusedAway.Contains(index) || pooled.Contains(output)
                 || !readers.TryGetValue(output, out var uses) || uses.Count != 1 || uses[0] <= index)

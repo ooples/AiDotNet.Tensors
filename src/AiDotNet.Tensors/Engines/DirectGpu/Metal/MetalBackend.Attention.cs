@@ -104,8 +104,8 @@ public sealed partial class MetalBackend
         int outputCount = checked(batch * numHeads * seqQ * headDim);
         int statsCount = checked(batch * numHeads * seqQ);
         if (outputCount <= 0) return;
-        using var outputTemporary = AllocateBuffer(outputCount);
-        using var statsTemporary = AllocateBuffer(statsCount);
+        using var outputTemporary = AllocateBufferUninitialized(outputCount);
+        using var statsTemporary = AllocateBufferUninitialized(statsCount);
         using var unusedBias = attentionBias is null ? AllocateBuffer(1) : null;
         DispatchResidentMetal("flash_attention_forward_serial", 1,
             new[] { query, key, value, outputTemporary, statsTemporary, attentionBias ?? unusedBias! },

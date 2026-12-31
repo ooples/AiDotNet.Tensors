@@ -68,9 +68,9 @@ public partial class CpuEngine
                 FusedAttentionBackwardFloat, new object[] { lse, plan });
         }
 
-        var result = new Tensor<float>(new[] { batch, heads, seqQ, valueDim });
+        var result = TensorAllocator.RentUninitialized<float>(new[] { batch, heads, seqQ, valueDim });
         bool recording = DifferentiableOps.IsRecording<T>();
-        float[]? lseEager = (recording || seqQ != 1 || mask is not null) ? new float[batch * heads * seqQ] : null;
+        float[]? lseEager = recording ? new float[batch * heads * seqQ] : null;
         FusedAttentionForwardFloat(q, k, v, result, lseEager, plan);
         var resultT = (Tensor<T>)(object)result;
         if (recording && lseEager is not null)
@@ -253,13 +253,109 @@ public partial class CpuEngine
                 p.HeadDim, p.ValueDim, p.ScaleF, p.SoftcapF);
             return;
         }
-        var lseBuf = lse ?? new float[p.Batch * p.Heads * p.SeqQ];
-        int br = Math.Min(AttentionCoreQueryBlock, p.SeqQ), queryBlocks = (p.SeqQ + br - 1) / br;
-        int tasks = p.Batch * p.Heads * queryBlocks;
         long work = (long)p.Batch * p.Heads * p.SeqQ * p.SeqK * (p.HeadDim + p.ValueDim);
+        int totalHeads = p.Batch * p.Heads;
+        if (p.Mask is null && !p.Causal && p.SoftcapF == 0f && p.SeqK <= 256 && totalHeads >= 8)
+        {
+            CpuParallelSettings.ParallelForOrSerial(0, totalHeads, work,
+                bh => FusedAttentionForwardHeadSingleKeyBlock(q, k, v, oArr, oOff, lse, p, bh),
+                deterministicSafe: true);
+            return;
+        }
+        int br = Math.Min(AttentionCoreQueryBlock, p.SeqQ), queryBlocks = (p.SeqQ + br - 1) / br;
+        int tasks = totalHeads * queryBlocks;
         CpuParallelSettings.ParallelForOrSerial(0, tasks, work,
-            unit => FusedAttentionForwardBlock(q, k, v, oArr, oOff, lseBuf, p, unit / queryBlocks, (unit % queryBlocks) * br),
+            unit => FusedAttentionForwardBlock(q, k, v, oArr, oOff, lse, p, unit / queryBlocks, (unit % queryBlocks) * br),
             deterministicSafe: true);
+    }
+
+    private static float RowMaxFloat(float[] x, int off, int n)
+    {
+        float max = float.NegativeInfinity;
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (System.Runtime.Intrinsics.Vector256.IsHardwareAccelerated && n >= 8)
+        {
+            var vmax = System.Runtime.Intrinsics.Vector256.Create(float.NegativeInfinity);
+            for (; i + 8 <= n; i += 8)
+                vmax = System.Runtime.Intrinsics.Vector256.Max(vmax, System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref x[off + i]));
+            for (int lane = 0; lane < 8; lane++)
+            {
+                float v = System.Runtime.Intrinsics.Vector256.GetElement(vmax, lane);
+                if (v > max) max = v;
+            }
+        }
+#endif
+        for (; i < n; i++)
+        {
+            float v = x[off + i];
+            if (v > max) max = v;
+        }
+        return max;
+    }
+
+    private static float RowSumFloat(float[] x, int off, int n)
+    {
+        float sum = 0f;
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (System.Runtime.Intrinsics.Vector256.IsHardwareAccelerated && n >= 8)
+        {
+            var vsum = System.Runtime.Intrinsics.Vector256<float>.Zero;
+            for (; i + 8 <= n; i += 8)
+                vsum += System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref x[off + i]);
+            sum = System.Runtime.Intrinsics.Vector256.Sum(vsum);
+        }
+#endif
+        for (; i < n; i++) sum += x[off + i];
+        return sum;
+    }
+
+    private static void FusedAttentionForwardHeadSingleKeyBlock(
+        AttentionOperand q, AttentionOperand k, AttentionOperand v, float[] o, int oOff, float[]? lse,
+        FusedAttentionPlan p, int bh)
+    {
+        int b = bh / p.Heads, h = bh % p.Heads;
+        int hd = p.HeadDim, vd = p.ValueDim, seqQ = p.SeqQ, seqK = p.SeqK;
+        int qBase = q.Base(b, h), kBase = k.Base(b, h), vBase = v.Base(b, h), oBase = oOff + bh * seqQ * vd;
+        const int brMax = 48;
+        int br = Math.Min(brMax, seqQ);
+        var ws = AttentionScratch.ForThread();
+        float[] qs = ws.Get(0, br * hd), kt = ws.Get(1, hd * seqK), sc = ws.Get(2, br * seqK);
+        // Transpose K ONCE for the entire head.
+        TransposeKeyBlock(k.Data, kBase, k.RowStride, kt, hd, seqK, seqK);
+        Span<float> rowSums = stackalloc float[brMax];
+        for (int i0 = 0; i0 < seqQ; i0 += br)
+        {
+            int rows = Math.Min(br, seqQ - i0);
+            for (int r = 0; r < rows; r++)
+                ScaleCopy(q.Data, qBase + (i0 + r) * q.RowStride, qs, r * hd, hd, p.ScaleF);
+            TileGemm(qs, 0, hd, kt, 0, seqK, sc, 0, seqK, rows, seqK, hd, accumulate: false);
+            int lseRow = bh * seqQ + i0;
+            for (int r = 0; r < rows; r++)
+            {
+                int srow = r * seqK;
+                float rowMax = RowMaxFloat(sc, srow, seqK);
+                ExpShifted(sc, srow, seqK, rowMax);
+                float sum = RowSumFloat(sc, srow, seqK);
+                rowSums[r] = sum;
+                if (sum > 0f)
+                {
+                    if (lse is not null) lse[lseRow + r] = rowMax + (float)Math.Log(sum);
+                }
+                else
+                {
+                    Array.Clear(sc, srow, seqK);
+                    if (lse is not null) lse[lseRow + r] = float.NegativeInfinity;
+                }
+            }
+            TileGemm(sc, 0, seqK, v.Data, vBase, v.RowStride, o, oBase + i0 * vd, vd, rows, vd, seqK, accumulate: false);
+            for (int r = 0; r < rows; r++)
+            {
+                if (rowSums[r] > 0f)
+                    Scale(o, oBase + (i0 + r) * vd, vd, 1f / rowSums[r]);
+            }
+        }
     }
 
     // Applies the soft-cap and the mask to one score row in place: masked entries become -inf. Returns the row's max.
@@ -290,7 +386,7 @@ public partial class CpuEngine
     }
 
     private static void FusedAttentionForwardBlock(
-        AttentionOperand q, AttentionOperand k, AttentionOperand v, float[] o, int oOff, float[] lse,
+        AttentionOperand q, AttentionOperand k, AttentionOperand v, float[] o, int oOff, float[]? lse,
         FusedAttentionPlan p, int bh, int i0)
     {
         int b = bh / p.Heads, h = bh % p.Heads;
@@ -339,12 +435,12 @@ public partial class CpuEngine
             if (sum > 0f)
             {
                 ScaleCopy(acc, r * vd, o, orow, vd, 1f / sum);
-                lse[lseRow + r] = rowMax[r] + (float)Math.Log(sum);
+                if (lse is not null) lse[lseRow + r] = rowMax[r] + (float)Math.Log(sum);
             }
             else
             {
                 Array.Clear(o, orow, vd);
-                lse[lseRow + r] = float.NegativeInfinity;
+                if (lse is not null) lse[lseRow + r] = float.NegativeInfinity;
             }
         }
     }

@@ -71,14 +71,24 @@ __kernel void l1_loss(__global const float* predictions, __global const float* t
     loss[b] = sum_abs / (float)numFeatures;
 }
 __kernel void huber_loss(__global const float* predictions, __global const float* targets, __global float* loss, int batchSize, int numFeatures, float delta) {
-    int b = get_global_id(0); if (b >= batchSize) return;
+    int b = get_group_id(0);
+    int tid = get_local_id(0);
+    if (b >= batchSize) return;
+    __local float sdata[256];
+    int rowOffset = b * numFeatures;
     float sum = 0.0f;
-    for (int f = 0; f < numFeatures; f++) {
-        float diff = predictions[b * numFeatures + f] - targets[b * numFeatures + f];
+    for (int f = tid; f < numFeatures; f += 256) {
+        float diff = predictions[rowOffset + f] - targets[rowOffset + f];
         float ad = fabs(diff);
         sum += (ad <= delta) ? (0.5f * diff * diff) : (delta * (ad - 0.5f * delta));
     }
-    loss[b] = sum / (float)numFeatures;
+    sdata[tid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (tid == 0) loss[b] = sdata[0] / (float)numFeatures;
 }
 __kernel void bce_with_logits_loss(__global const float* logits, __global const float* targets, __global float* loss, int size) {
     int idx = get_global_id(0); if (idx >= size) return;

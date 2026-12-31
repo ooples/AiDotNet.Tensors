@@ -31,7 +31,7 @@ public sealed class MetalShaderCompilationTests
 
     private static IEnumerable<(string Name, Func<string> Source, bool Strict)> Catalog()
     {
-        yield return ("ElementWise", () => MetalKernels.ElementWiseKernels, false);
+        yield return ("ElementWise", () => MetalKernels.ElementWiseKernels + MetalKernels.ElementWisePerfKernels, false);
         yield return ("Activation", () => MetalKernels.ActivationKernels, false);
         yield return ("Trig", () => MetalKernels.TrigKernels, true);
         yield return ("Reduction", () => MetalKernels.ReductionKernels, false);

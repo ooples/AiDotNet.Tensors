@@ -867,7 +867,7 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
             CompileKernelModule(Kernels.HipGatedActivationKernels.GetSource(), "gated_activation", ref _gatedModule, Kernels.HipGatedActivationKernels.GetKernelNames());
             CompileKernelModule(Kernels.HipShapeKernels.GetSource(), "shape", ref _shapeModule, Kernels.HipShapeKernels.GetKernelNames());
             CompileKernelModule(Kernels.HipLossForwardKernels.GetSource(), "loss_forward", ref _lossModule, Kernels.HipLossForwardKernels.GetKernelNames());
-            CompileKernelModule(Kernels.HipSoftmaxVariantKernels.GetSource(), "softmax_variant", ref _softmaxVarModule, Kernels.HipSoftmaxVariantKernels.GetKernelNames());
+            CompileKernelModule(HipMathMacros + Kernels.HipSoftmaxVariantKernels.GetSource(), "softmax_variant", ref _softmaxVarModule, Kernels.HipSoftmaxVariantKernels.GetKernelNames(), useFastMath: false);
             CompileTunedRowKernels();
             CompileWinogradKernels();
             CompileBatchNormRegisterKernels();
@@ -3348,11 +3348,11 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
 
     public unsafe void HuberLoss(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer loss, int batchSize, int numFeatures, float delta)
     {
+        if (batchSize <= 0 || numFeatures <= 0) return;
         if (!_kernelCache.TryGetValue("huber_loss", out var krnl)) throw new GpuCapabilityUnavailableException("HIP kernel not found: huber_loss");
         IntPtr _p0 = predictions.Handle; IntPtr _p1 = targets.Handle; IntPtr _p2 = loss.Handle;
         void** args = stackalloc void*[6]; args[0] = &_p0; args[1] = &_p1; args[2] = &_p2; args[3] = &batchSize; args[4] = &numFeatures; args[5] = &delta;
-        uint grid = (uint)((batchSize + DefaultBlockSize - 1) / DefaultBlockSize);
-        LaunchKernel(krnl, grid, DefaultBlockSize, args); Synchronize();
+        LaunchKernel(krnl, (uint)batchSize, 256u, args); Synchronize();
     }
 
     public unsafe void BceWithLogitsLoss(IGpuBuffer logits, IGpuBuffer targets, IGpuBuffer loss, int size)
@@ -6809,12 +6809,12 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
             return;
         }
 
-        // Wider heads: four batched GEMMs, three transposes, a softmax backward and a scale.
-        using var gradScores = AllocateBuffer(weightsSize);
-        using var softmaxGrad = AllocateBuffer(weightsSize);
-        using var attentionTransposed = AllocateBuffer(weightsSize);
-        using var valueTransposed = AllocateBuffer(keySize);
-        using var gradScoresTransposed = AllocateBuffer(weightsSize);
+        // Wider heads: four batched GEMMs, three transposes, a softmax backward and a scale (all five scratch buffers are fully overwritten before read).
+        using var gradScores = AllocateBufferUninitialized(weightsSize);
+        using var softmaxGrad = AllocateBufferUninitialized(weightsSize);
+        using var attentionTransposed = AllocateBufferUninitialized(weightsSize);
+        using var valueTransposed = AllocateBufferUninitialized(keySize);
+        using var gradScoresTransposed = AllocateBufferUninitialized(weightsSize);
 
         BatchedTranspose(attentionWeights, attentionTransposed, batchHeads, seqQ, seqK);
         BatchedGemm(attentionTransposed, gradOutput, gradValue, seqK, headDim, seqQ, batchHeads);
@@ -7600,10 +7600,10 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
 
     public unsafe void CrossEntropyBackward(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer gradInput, int batchSize, int numClasses)
     {
+        if (batchSize <= 0 || numClasses <= 0) return;
         if (!_kernelCache.TryGetValue("cross_entropy_backward", out var krnl))
             throw new GpuCapabilityUnavailableException("HIP kernel not found: cross_entropy_backward");
 
-        int total = batchSize * numClasses;
             {
             IntPtr _p0 = predictions.Handle;
             IntPtr _p1 = targets.Handle;
@@ -7615,9 +7615,7 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
             args[3] = &batchSize;
             args[4] = &numClasses;
 
-
-            uint grid = (uint)((total + DefaultBlockSize - 1) / DefaultBlockSize);
-            LaunchKernel(krnl, grid, DefaultBlockSize, args);
+            LaunchKernel(krnl, (uint)batchSize, 256u, args);
             Synchronize();
             }
     }
@@ -12323,17 +12321,37 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
 
     #region Optimizer Operations
 
+    private static double ComputeHipBiasCorrection(float beta, int step)
+    {
+        if (beta <= 0f) return 1.0;
+        int safeStep = step < 1 ? 1 : step;
+        return 1.0 - Math.Pow((double)beta, safeStep);
+    }
+
     /// <inheritdoc/>
     public unsafe void SgdMomentumUpdate(IGpuBuffer param, IGpuBuffer gradient, IGpuBuffer velocity,
         float learningRate, float momentum, float weightDecay, int size)
     {
+        if (size <= 0) return;
+        IntPtr _p0 = ((HipGpuBuffer)param).Handle;
+        IntPtr _p1 = ((HipGpuBuffer)gradient).Handle;
+        IntPtr _p2 = ((HipGpuBuffer)velocity).Handle;
+        if (size >= 4 && ((_p0.ToInt64() | _p1.ToInt64() | _p2.ToInt64()) & 15) == 0 &&
+            _kernelCache.TryGetValue("sgd_momentum_update_vec4", out var krnlV))
+        {
+            void** args = stackalloc void*[7];
+            args[0] = &_p0; args[1] = &_p1; args[2] = &_p2;
+            args[3] = &learningRate; args[4] = &momentum; args[5] = &weightDecay; args[6] = &size;
+            int work = (size >> 2) + (size & 3);
+            uint grid = (uint)((work + DefaultBlockSize - 1) / DefaultBlockSize);
+            LaunchKernel(krnlV, grid, DefaultBlockSize, args);
+            Synchronize();
+            return;
+        }
         if (!_kernelCache.TryGetValue("sgd_momentum_update", out var krnl))
             throw new GpuCapabilityUnavailableException("HIP kernel not found: sgd_momentum_update");
 
             {
-            IntPtr _p0 = ((HipGpuBuffer)param).Handle;
-            IntPtr _p1 = ((HipGpuBuffer)gradient).Handle;
-            IntPtr _p2 = ((HipGpuBuffer)velocity).Handle;
             void** args = stackalloc void*[7];
             args[0] = &_p0;
             args[1] = &_p1;
@@ -12354,12 +12372,24 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
     public unsafe void SgdUpdate(IGpuBuffer param, IGpuBuffer gradient,
         float learningRate, float weightDecay, int size)
     {
+        if (size <= 0) return;
+        IntPtr _p0 = ((HipGpuBuffer)param).Handle;
+        IntPtr _p1 = ((HipGpuBuffer)gradient).Handle;
+        if (size >= 4 && ((_p0.ToInt64() | _p1.ToInt64()) & 15) == 0 &&
+            _kernelCache.TryGetValue("sgd_update_vec4", out var krnlV))
+        {
+            void** args = stackalloc void*[5];
+            args[0] = &_p0; args[1] = &_p1; args[2] = &learningRate; args[3] = &weightDecay; args[4] = &size;
+            int work = (size >> 2) + (size & 3);
+            uint grid = (uint)((work + DefaultBlockSize - 1) / DefaultBlockSize);
+            LaunchKernel(krnlV, grid, DefaultBlockSize, args);
+            Synchronize();
+            return;
+        }
         if (!_kernelCache.TryGetValue("sgd_update", out var krnl))
             throw new GpuCapabilityUnavailableException("HIP kernel not found: sgd_update");
 
             {
-            IntPtr _p0 = ((HipGpuBuffer)param).Handle;
-            IntPtr _p1 = ((HipGpuBuffer)gradient).Handle;
             void** args = stackalloc void*[5];
             args[0] = &_p0;
             args[1] = &_p1;
@@ -12378,14 +12408,35 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
     public unsafe void AdamUpdate(IGpuBuffer param, IGpuBuffer gradient, IGpuBuffer m, IGpuBuffer v,
         float learningRate, float beta1, float beta2, float epsilon, float weightDecay, int step, int size)
     {
+        if (size <= 0) return;
+        IntPtr _p0 = ((HipGpuBuffer)param).Handle;
+        IntPtr _p1 = ((HipGpuBuffer)gradient).Handle;
+        IntPtr _p2 = ((HipGpuBuffer)m).Handle;
+        IntPtr _p3 = ((HipGpuBuffer)v).Handle;
+        if (size >= 4 && ((_p0.ToInt64() | _p1.ToInt64() | _p2.ToInt64() | _p3.ToInt64()) & 15) == 0 &&
+            _kernelCache.TryGetValue("adam_update_vec4", out var krnlV))
+        {
+            double bc1 = ComputeHipBiasCorrection(beta1, step);
+            double bc2 = ComputeHipBiasCorrection(beta2, step);
+            float stepSize = (float)(learningRate / bc1);
+            float oneMinusBeta1 = 1.0f - beta1;
+            float oneMinusBeta2 = 1.0f - beta2;
+            float invBc2 = (float)(1.0 / bc2);
+            void** args = stackalloc void*[13];
+            args[0] = &_p0; args[1] = &_p1; args[2] = &_p2; args[3] = &_p3;
+            args[4] = &stepSize; args[5] = &beta1; args[6] = &oneMinusBeta1;
+            args[7] = &beta2; args[8] = &oneMinusBeta2; args[9] = &invBc2;
+            args[10] = &epsilon; args[11] = &weightDecay; args[12] = &size;
+            int work = (size >> 2) + (size & 3);
+            uint grid = (uint)((work + DefaultBlockSize - 1) / DefaultBlockSize);
+            LaunchKernel(krnlV, grid, DefaultBlockSize, args);
+            Synchronize();
+            return;
+        }
         if (!_kernelCache.TryGetValue("adam_update", out var krnl))
             throw new GpuCapabilityUnavailableException("HIP kernel not found: adam_update");
 
             {
-            IntPtr _p0 = ((HipGpuBuffer)param).Handle;
-            IntPtr _p1 = ((HipGpuBuffer)gradient).Handle;
-            IntPtr _p2 = ((HipGpuBuffer)m).Handle;
-            IntPtr _p3 = ((HipGpuBuffer)v).Handle;
             void** args = stackalloc void*[11];
             args[0] = &_p0;
             args[1] = &_p1;
@@ -12410,14 +12461,36 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
     public unsafe void AdamWUpdate(IGpuBuffer param, IGpuBuffer gradient, IGpuBuffer m, IGpuBuffer v,
         float learningRate, float beta1, float beta2, float epsilon, float weightDecay, int step, int size)
     {
+        if (size <= 0) return;
+        IntPtr _p0 = ((HipGpuBuffer)param).Handle;
+        IntPtr _p1 = ((HipGpuBuffer)gradient).Handle;
+        IntPtr _p2 = ((HipGpuBuffer)m).Handle;
+        IntPtr _p3 = ((HipGpuBuffer)v).Handle;
+        if (size >= 4 && ((_p0.ToInt64() | _p1.ToInt64() | _p2.ToInt64() | _p3.ToInt64()) & 15) == 0 &&
+            _kernelCache.TryGetValue("adamw_update_vec4", out var krnlV))
+        {
+            double bc1 = ComputeHipBiasCorrection(beta1, step);
+            double bc2 = ComputeHipBiasCorrection(beta2, step);
+            float stepSize = (float)(learningRate / bc1);
+            float decayFactor = weightDecay > 0.0f ? (1.0f - learningRate * weightDecay) : 1.0f;
+            float oneMinusBeta1 = 1.0f - beta1;
+            float oneMinusBeta2 = 1.0f - beta2;
+            float invBc2 = (float)(1.0 / bc2);
+            void** args = stackalloc void*[13];
+            args[0] = &_p0; args[1] = &_p1; args[2] = &_p2; args[3] = &_p3;
+            args[4] = &stepSize; args[5] = &decayFactor; args[6] = &beta1; args[7] = &oneMinusBeta1;
+            args[8] = &beta2; args[9] = &oneMinusBeta2; args[10] = &invBc2;
+            args[11] = &epsilon; args[12] = &size;
+            int work = (size >> 2) + (size & 3);
+            uint grid = (uint)((work + DefaultBlockSize - 1) / DefaultBlockSize);
+            LaunchKernel(krnlV, grid, DefaultBlockSize, args);
+            Synchronize();
+            return;
+        }
         if (!_kernelCache.TryGetValue("adamw_update", out var krnl))
             throw new GpuCapabilityUnavailableException("HIP kernel not found: adamw_update");
 
             {
-            IntPtr _p0 = ((HipGpuBuffer)param).Handle;
-            IntPtr _p1 = ((HipGpuBuffer)gradient).Handle;
-            IntPtr _p2 = ((HipGpuBuffer)m).Handle;
-            IntPtr _p3 = ((HipGpuBuffer)v).Handle;
             void** args = stackalloc void*[11];
             args[0] = &_p0;
             args[1] = &_p1;

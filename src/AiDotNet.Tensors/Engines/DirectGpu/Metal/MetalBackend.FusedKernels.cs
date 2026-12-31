@@ -822,15 +822,18 @@ public sealed partial class MetalBackend
     {
         ThrowIfDisposed();
         if (outer <= 0 || inner <= 0) return;
-        var pipeline = GetPipeline("ElementWise", _elementWiseLibrary, kernel);
-        var (groups, threads) = pipeline.Calculate2DDispatch(inner, outer);
+        bool useVec4 = (inner & 3) == 0;
+        string actualKernel = useVec4 ? kernel + "_vec4" : kernel;
+        int actualInner = useVec4 ? (inner >> 2) : inner;
+        var pipeline = GetPipeline("ElementWise", _elementWiseLibrary, actualKernel);
+        var (groups, threads) = pipeline.Calculate2DDispatch(actualInner, outer);
         using var encoder = _commandQueue.CreateScopedComputeEncoder();
         encoder.SetPipelineState(pipeline.Handle);
         encoder.SetBuffer(AsMetal(a), 0);
         encoder.SetBuffer(AsMetal(b), 1);
         encoder.SetBuffer(AsMetal(o), 2);
         encoder.SetBytes((uint)outer, 3);
-        encoder.SetBytes((uint)inner, 4);
+        encoder.SetBytes((uint)actualInner, 4);
         encoder.DispatchThreadgroups(groups, threads);
     }
 

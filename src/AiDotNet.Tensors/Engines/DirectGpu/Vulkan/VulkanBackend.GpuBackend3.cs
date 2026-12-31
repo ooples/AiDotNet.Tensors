@@ -529,7 +529,7 @@ public sealed unsafe partial class VulkanBackend
     public void CrossEntropyBackward(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer gradInput, int batchSize, int numClasses)
     {
         if (batchSize <= 0 || numClasses <= 0) return;
-        GlslNaryOp(DenseCrossEntropyBackwardSource, new[] { predictions, targets, gradInput }, checked(batchSize * numClasses),
+        GlslNaryOp(DenseCrossEntropyBackwardSource, new[] { predictions, targets, gradInput }, checked(batchSize * 256),
             new[] { (uint)batchSize, (uint)numClasses });
     }
 

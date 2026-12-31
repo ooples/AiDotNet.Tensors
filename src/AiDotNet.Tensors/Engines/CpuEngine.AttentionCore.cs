@@ -588,6 +588,10 @@ public partial class CpuEngine
             if (System.Runtime.Intrinsics.X86.Fma.IsSupported)
             {
                 int i = 0;
+                if (aStep == 1)
+                {
+                    for (; i + 6 <= M; i += 6) TileRows6AvxUnit(pa + (long)i * lda, lda, pb, ldb, pc + (long)i * ldc, ldc, N, K, accumulate);
+                }
                 for (; i + 4 <= M; i += 4) TileRows4Avx(pa + (long)i * lda, lda, aStep, pb, ldb, pc + (long)i * ldc, ldc, N, K, accumulate);
                 for (; i < M; i++) TileRows1Avx(pa + (long)i * lda, aStep, pb, ldb, pc + (long)i * ldc, N, K, accumulate);
                 return;
@@ -618,6 +622,96 @@ public partial class CpuEngine
     }
 
 #if NET5_0_OR_GREATER
+    private static unsafe void TileRows6AvxUnit([ReadOnlyOperand] float* a, int lda, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc, int N, int K, bool accumulate)
+    {
+        float* a1 = a + lda, a2 = a1 + lda, a3 = a2 + lda, a4 = a3 + lda, a5 = a4 + lda;
+        float* c1 = c + ldc, c2 = c1 + ldc, c3 = c2 + ldc, c4 = c3 + ldc, c5 = c4 + ldc;
+        int j = 0;
+        for (; j + 16 <= N; j += 16)
+        {
+            System.Runtime.Intrinsics.Vector256<float> x00, x01, x10, x11, x20, x21, x30, x31, x40, x41, x50, x51;
+            if (accumulate)
+            {
+                x00 = Avx.LoadVector256(c + j); x01 = Avx.LoadVector256(c + j + 8);
+                x10 = Avx.LoadVector256(c1 + j); x11 = Avx.LoadVector256(c1 + j + 8);
+                x20 = Avx.LoadVector256(c2 + j); x21 = Avx.LoadVector256(c2 + j + 8);
+                x30 = Avx.LoadVector256(c3 + j); x31 = Avx.LoadVector256(c3 + j + 8);
+                x40 = Avx.LoadVector256(c4 + j); x41 = Avx.LoadVector256(c4 + j + 8);
+                x50 = Avx.LoadVector256(c5 + j); x51 = Avx.LoadVector256(c5 + j + 8);
+            }
+            else
+            {
+                x00 = x01 = x10 = x11 = x20 = x21 = x30 = x31 = x40 = x41 = x50 = x51 = System.Runtime.Intrinsics.Vector256<float>.Zero;
+            }
+            float* bp = b + j;
+            for (int p = 0; p < K; p++, bp += ldb)
+            {
+                var b0 = Avx.LoadVector256(bp);
+                var b1 = Avx.LoadVector256(bp + 8);
+                var s = System.Runtime.Intrinsics.Vector256.Create(a[p]);
+                x00 = Fma.MultiplyAdd(s, b0, x00); x01 = Fma.MultiplyAdd(s, b1, x01);
+                s = System.Runtime.Intrinsics.Vector256.Create(a1[p]);
+                x10 = Fma.MultiplyAdd(s, b0, x10); x11 = Fma.MultiplyAdd(s, b1, x11);
+                s = System.Runtime.Intrinsics.Vector256.Create(a2[p]);
+                x20 = Fma.MultiplyAdd(s, b0, x20); x21 = Fma.MultiplyAdd(s, b1, x21);
+                s = System.Runtime.Intrinsics.Vector256.Create(a3[p]);
+                x30 = Fma.MultiplyAdd(s, b0, x30); x31 = Fma.MultiplyAdd(s, b1, x31);
+                s = System.Runtime.Intrinsics.Vector256.Create(a4[p]);
+                x40 = Fma.MultiplyAdd(s, b0, x40); x41 = Fma.MultiplyAdd(s, b1, x41);
+                s = System.Runtime.Intrinsics.Vector256.Create(a5[p]);
+                x50 = Fma.MultiplyAdd(s, b0, x50); x51 = Fma.MultiplyAdd(s, b1, x51);
+            }
+            Avx.Store(c + j, x00); Avx.Store(c + j + 8, x01);
+            Avx.Store(c1 + j, x10); Avx.Store(c1 + j + 8, x11);
+            Avx.Store(c2 + j, x20); Avx.Store(c2 + j + 8, x21);
+            Avx.Store(c3 + j, x30); Avx.Store(c3 + j + 8, x31);
+            Avx.Store(c4 + j, x40); Avx.Store(c4 + j + 8, x41);
+            Avx.Store(c5 + j, x50); Avx.Store(c5 + j + 8, x51);
+        }
+        for (; j + 8 <= N; j += 8)
+        {
+            System.Runtime.Intrinsics.Vector256<float> x0, x1, x2, x3, x4, x5;
+            if (accumulate)
+            {
+                x0 = Avx.LoadVector256(c + j); x1 = Avx.LoadVector256(c1 + j);
+                x2 = Avx.LoadVector256(c2 + j); x3 = Avx.LoadVector256(c3 + j);
+                x4 = Avx.LoadVector256(c4 + j); x5 = Avx.LoadVector256(c5 + j);
+            }
+            else
+            {
+                x0 = x1 = x2 = x3 = x4 = x5 = System.Runtime.Intrinsics.Vector256<float>.Zero;
+            }
+            float* bp = b + j;
+            for (int p = 0; p < K; p++, bp += ldb)
+            {
+                var b0 = Avx.LoadVector256(bp);
+                x0 = Fma.MultiplyAdd(System.Runtime.Intrinsics.Vector256.Create(a[p]), b0, x0);
+                x1 = Fma.MultiplyAdd(System.Runtime.Intrinsics.Vector256.Create(a1[p]), b0, x1);
+                x2 = Fma.MultiplyAdd(System.Runtime.Intrinsics.Vector256.Create(a2[p]), b0, x2);
+                x3 = Fma.MultiplyAdd(System.Runtime.Intrinsics.Vector256.Create(a3[p]), b0, x3);
+                x4 = Fma.MultiplyAdd(System.Runtime.Intrinsics.Vector256.Create(a4[p]), b0, x4);
+                x5 = Fma.MultiplyAdd(System.Runtime.Intrinsics.Vector256.Create(a5[p]), b0, x5);
+            }
+            Avx.Store(c + j, x0); Avx.Store(c1 + j, x1);
+            Avx.Store(c2 + j, x2); Avx.Store(c3 + j, x3);
+            Avx.Store(c4 + j, x4); Avx.Store(c5 + j, x5);
+        }
+        for (; j < N; j++)
+        {
+            float s0 = accumulate ? c[j] : 0f, s1 = accumulate ? c1[j] : 0f;
+            float s2 = accumulate ? c2[j] : 0f, s3 = accumulate ? c3[j] : 0f;
+            float s4 = accumulate ? c4[j] : 0f, s5 = accumulate ? c5[j] : 0f;
+            float* bp = b + j;
+            for (int p = 0; p < K; p++, bp += ldb)
+            {
+                float bv = *bp;
+                s0 += a[p] * bv; s1 += a1[p] * bv; s2 += a2[p] * bv;
+                s3 += a3[p] * bv; s4 += a4[p] * bv; s5 += a5[p] * bv;
+            }
+            c[j] = s0; c1[j] = s1; c2[j] = s2; c3[j] = s3; c4[j] = s4; c5[j] = s5;
+        }
+    }
+
     private static unsafe void TileRows4Avx([ReadOnlyOperand] float* a, int lda, int aStep, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc, int N, int K, bool accumulate)
     {
         float* a1 = a + lda, a2 = a1 + lda, a3 = a2 + lda;

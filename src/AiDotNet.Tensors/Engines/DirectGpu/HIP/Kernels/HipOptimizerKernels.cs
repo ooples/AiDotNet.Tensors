@@ -192,6 +192,149 @@ extern ""C"" __global__ __launch_bounds__(256) void adamw_update_guarded(
     adamw_body(param, gradient, m, v, learningRate, beta1, beta2, epsilon, weightDecay, step, idx);
 }
 
+// 128-bit float4 vectorized optimizer kernels with host-precomputed double-precision bias corrections
+extern ""C"" __global__ __launch_bounds__(256) void sgd_momentum_update_vec4(
+    float* param, const float* gradient, float* velocity,
+    float learningRate, float momentum, float weightDecay, int size)
+{
+    int vecIdx = blockIdx.x * blockDim.x + threadIdx.x;
+    int vecCount = size >> 2;
+    if (vecIdx < vecCount) {
+        float4 p = reinterpret_cast<float4*>(param)[vecIdx];
+        float4 g = reinterpret_cast<const float4*>(gradient)[vecIdx];
+        float4 v = reinterpret_cast<float4*>(velocity)[vecIdx];
+        if (weightDecay > 0.0f) {
+            g.x += weightDecay * p.x; g.y += weightDecay * p.y;
+            g.z += weightDecay * p.z; g.w += weightDecay * p.w;
+        }
+        v.x = momentum * v.x + g.x; v.y = momentum * v.y + g.y;
+        v.z = momentum * v.z + g.z; v.w = momentum * v.w + g.w;
+        p.x -= learningRate * v.x; p.y -= learningRate * v.y;
+        p.z -= learningRate * v.z; p.w -= learningRate * v.w;
+        reinterpret_cast<float4*>(velocity)[vecIdx] = v;
+        reinterpret_cast<float4*>(param)[vecIdx] = p;
+        return;
+    }
+    int tailIdx = (vecCount << 2) + (vecIdx - vecCount);
+    if (tailIdx < size) {
+        float p = param[tailIdx];
+        float g = gradient[tailIdx];
+        if (weightDecay > 0.0f) g += weightDecay * p;
+        float v = momentum * velocity[tailIdx] + g;
+        velocity[tailIdx] = v;
+        param[tailIdx] = p - learningRate * v;
+    }
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void sgd_update_vec4(
+    float* param, const float* gradient,
+    float learningRate, float weightDecay, int size)
+{
+    int vecIdx = blockIdx.x * blockDim.x + threadIdx.x;
+    int vecCount = size >> 2;
+    if (vecIdx < vecCount) {
+        float4 p = reinterpret_cast<float4*>(param)[vecIdx];
+        float4 g = reinterpret_cast<const float4*>(gradient)[vecIdx];
+        if (weightDecay > 0.0f) {
+            g.x += weightDecay * p.x; g.y += weightDecay * p.y;
+            g.z += weightDecay * p.z; g.w += weightDecay * p.w;
+        }
+        p.x -= learningRate * g.x; p.y -= learningRate * g.y;
+        p.z -= learningRate * g.z; p.w -= learningRate * g.w;
+        reinterpret_cast<float4*>(param)[vecIdx] = p;
+        return;
+    }
+    int tailIdx = (vecCount << 2) + (vecIdx - vecCount);
+    if (tailIdx < size) {
+        float p = param[tailIdx];
+        float g = gradient[tailIdx];
+        if (weightDecay > 0.0f) g += weightDecay * p;
+        param[tailIdx] = p - learningRate * g;
+    }
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void adam_update_vec4(
+    float* param, const float* gradient, float* m, float* v,
+    float stepSize, float beta1, float oneMinusBeta1,
+    float beta2, float oneMinusBeta2, float invBc2,
+    float epsilon, float weightDecay, int size)
+{
+    int vecIdx = blockIdx.x * blockDim.x + threadIdx.x;
+    int vecCount = size >> 2;
+    if (vecIdx < vecCount) {
+        float4 p = reinterpret_cast<float4*>(param)[vecIdx];
+        float4 g = reinterpret_cast<const float4*>(gradient)[vecIdx];
+        float4 mv = reinterpret_cast<float4*>(m)[vecIdx];
+        float4 vv = reinterpret_cast<float4*>(v)[vecIdx];
+        if (weightDecay > 0.0f) {
+            g.x += weightDecay * p.x; g.y += weightDecay * p.y;
+            g.z += weightDecay * p.z; g.w += weightDecay * p.w;
+        }
+        mv.x = beta1 * mv.x + oneMinusBeta1 * g.x; mv.y = beta1 * mv.y + oneMinusBeta1 * g.y;
+        mv.z = beta1 * mv.z + oneMinusBeta1 * g.z; mv.w = beta1 * mv.w + oneMinusBeta1 * g.w;
+        vv.x = beta2 * vv.x + oneMinusBeta2 * g.x * g.x; vv.y = beta2 * vv.y + oneMinusBeta2 * g.y * g.y;
+        vv.z = beta2 * vv.z + oneMinusBeta2 * g.z * g.z; vv.w = beta2 * vv.w + oneMinusBeta2 * g.w * g.w;
+        p.x -= stepSize * mv.x / (sqrtf(vv.x * invBc2) + epsilon);
+        p.y -= stepSize * mv.y / (sqrtf(vv.y * invBc2) + epsilon);
+        p.z -= stepSize * mv.z / (sqrtf(vv.z * invBc2) + epsilon);
+        p.w -= stepSize * mv.w / (sqrtf(vv.w * invBc2) + epsilon);
+        reinterpret_cast<float4*>(m)[vecIdx] = mv;
+        reinterpret_cast<float4*>(v)[vecIdx] = vv;
+        reinterpret_cast<float4*>(param)[vecIdx] = p;
+        return;
+    }
+    int tailIdx = (vecCount << 2) + (vecIdx - vecCount);
+    if (tailIdx < size) {
+        float p = param[tailIdx];
+        float g = gradient[tailIdx];
+        if (weightDecay > 0.0f) g += weightDecay * p;
+        float mv = beta1 * m[tailIdx] + oneMinusBeta1 * g;
+        float vv = beta2 * v[tailIdx] + oneMinusBeta2 * g * g;
+        m[tailIdx] = mv;
+        v[tailIdx] = vv;
+        param[tailIdx] = p - stepSize * mv / (sqrtf(vv * invBc2) + epsilon);
+    }
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void adamw_update_vec4(
+    float* param, const float* gradient, float* m, float* v,
+    float stepSize, float decayFactor, float beta1, float oneMinusBeta1,
+    float beta2, float oneMinusBeta2, float invBc2,
+    float epsilon, int size)
+{
+    int vecIdx = blockIdx.x * blockDim.x + threadIdx.x;
+    int vecCount = size >> 2;
+    if (vecIdx < vecCount) {
+        float4 p = reinterpret_cast<float4*>(param)[vecIdx];
+        float4 g = reinterpret_cast<const float4*>(gradient)[vecIdx];
+        float4 mv = reinterpret_cast<float4*>(m)[vecIdx];
+        float4 vv = reinterpret_cast<float4*>(v)[vecIdx];
+        p.x *= decayFactor; p.y *= decayFactor; p.z *= decayFactor; p.w *= decayFactor;
+        mv.x = beta1 * mv.x + oneMinusBeta1 * g.x; mv.y = beta1 * mv.y + oneMinusBeta1 * g.y;
+        mv.z = beta1 * mv.z + oneMinusBeta1 * g.z; mv.w = beta1 * mv.w + oneMinusBeta1 * g.w;
+        vv.x = beta2 * vv.x + oneMinusBeta2 * g.x * g.x; vv.y = beta2 * vv.y + oneMinusBeta2 * g.y * g.y;
+        vv.z = beta2 * vv.z + oneMinusBeta2 * g.z * g.z; vv.w = beta2 * vv.w + oneMinusBeta2 * g.w * g.w;
+        p.x -= stepSize * mv.x / (sqrtf(vv.x * invBc2) + epsilon);
+        p.y -= stepSize * mv.y / (sqrtf(vv.y * invBc2) + epsilon);
+        p.z -= stepSize * mv.z / (sqrtf(vv.z * invBc2) + epsilon);
+        p.w -= stepSize * mv.w / (sqrtf(vv.w * invBc2) + epsilon);
+        reinterpret_cast<float4*>(m)[vecIdx] = mv;
+        reinterpret_cast<float4*>(v)[vecIdx] = vv;
+        reinterpret_cast<float4*>(param)[vecIdx] = p;
+        return;
+    }
+    int tailIdx = (vecCount << 2) + (vecIdx - vecCount);
+    if (tailIdx < size) {
+        float p = param[tailIdx] * decayFactor;
+        float g = gradient[tailIdx];
+        float mv = beta1 * m[tailIdx] + oneMinusBeta1 * g;
+        float vv = beta2 * v[tailIdx] + oneMinusBeta2 * g * g;
+        m[tailIdx] = mv;
+        v[tailIdx] = vv;
+        param[tailIdx] = p - stepSize * mv / (sqrtf(vv * invBc2) + epsilon);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Adam optimizer update with bfloat16 moment storage
 // ---------------------------------------------------------------------------
@@ -875,6 +1018,10 @@ extern ""C"" __global__ __launch_bounds__(256) void sparse_proximal_l1_update(
             "sgd_update",
             "adam_update",
             "adamw_update",
+            "sgd_momentum_update_vec4",
+            "sgd_update_vec4",
+            "adam_update_vec4",
+            "adamw_update_vec4",
             "sgd_update_guarded",
             "adam_update_guarded",
             "adamw_update_guarded",

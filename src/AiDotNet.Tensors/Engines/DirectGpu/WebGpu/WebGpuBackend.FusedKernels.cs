@@ -403,8 +403,15 @@ public sealed partial class WebGpuBackend
     private void DispatchBroadcastResident(
         string kernelName, IGpuBuffer left, IGpuBuffer right, IGpuBuffer output, int outerSize, int innerSize)
     {
+        if (outerSize <= 0 || innerSize <= 0) return;
+        if ((innerSize & 3) == 0)
+        {
+            int innerSize4 = innerSize >> 2;
+            Dispatch3BufferAsync("BroadcastExtVec4", WebGpuKernels.BroadcastExtVec4Source, kernelName + "_vec4", left, right, output,
+                MakeUniformInts2(outerSize, innerSize4), checked(outerSize * innerSize4)).GetAwaiter().GetResult();
+            return;
+        }
         int total = outerSize * innerSize;
-        if (total <= 0) return;
         Dispatch3BufferAsync("BroadcastExt", WebGpuKernels.BroadcastExtSource, kernelName, left, right, output,
             MakeUniformInts2(outerSize, innerSize), total).GetAwaiter().GetResult();
     }

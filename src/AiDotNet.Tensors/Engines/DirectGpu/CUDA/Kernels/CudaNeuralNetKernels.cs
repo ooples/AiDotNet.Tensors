@@ -189,31 +189,57 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_backward(
     const float* __restrict__ predictions, const float* __restrict__ targets, float* __restrict__ gradInput,
     int batchSize, int numClasses)
 {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = batchSize * numClasses;
-    if (idx >= total) return;
+    int b = blockIdx.x;
+    if (b >= batchSize) return;
 
-    // CONTRACT: `predictions` are LOGITS. CpuEngine.CrossEntropyBackward softmaxes them per row and
-    // returns (softmax - target) / batchSize; the OpenCL kernel does the same. This kernel instead treated
-    // them as probabilities and returned (-target / pred) / batchSize — a different derivative entirely,
-    // which forward parity measured as maxAbs 4.526E+01 @[18]: CPU 0.008488914 vs GPU -8.555251.
-    //
-    // Third instance this branch of a #775 fix landing on OpenCL/Metal and never reaching CUDA (after the
-    // SELU >= boundary and nll_loss reading float targets as int*). The registry case is even annotated
-    // FIXED (#775) while the test kept failing.
-    int b = idx / numClasses;
+    // CONTRACT: `predictions` are LOGITS. One block per batch row computes row max and sumExp once
+    // via warp-shuffle + shared memory reduction in O(numClasses), then writes (softmax - target) / batchSize.
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warpId = tid >> 5;
     int rowOffset = b * numClasses;
+    __shared__ float warpBuf[8];
+    __shared__ float sMax;
+    __shared__ float sInvSumExp;
 
-    float maxVal = -INFINITY;
-    for (int i = 0; i < numClasses; i++)
-        maxVal = fmaxf(maxVal, predictions[rowOffset + i]);
+    float localMax = -INFINITY;
+    for (int i = tid; i < numClasses; i += blockDim.x)
+        localMax = fmaxf(localMax, predictions[rowOffset + i]);
+    for (int offset = 16; offset > 0; offset >>= 1)
+        localMax = fmaxf(localMax, __shfl_down_sync(0xffffffff, localMax, offset));
+    if (lane == 0) warpBuf[warpId] = localMax;
+    __syncthreads();
+    if (warpId == 0) {
+        float v = (lane < 8) ? warpBuf[lane] : -INFINITY;
+        for (int offset = 4; offset > 0; offset >>= 1)
+            v = fmaxf(v, __shfl_down_sync(0xffffffff, v, offset));
+        if (lane == 0) sMax = v;
+    }
+    __syncthreads();
+    float maxVal = sMax;
 
-    float sumExp = 0.0f;
-    for (int i = 0; i < numClasses; i++)
-        sumExp += expf(predictions[rowOffset + i] - maxVal);
+    float localSum = 0.0f;
+    for (int i = tid; i < numClasses; i += blockDim.x)
+        localSum += expf(predictions[rowOffset + i] - maxVal);
+    for (int offset = 16; offset > 0; offset >>= 1)
+        localSum += __shfl_down_sync(0xffffffff, localSum, offset);
+    if (lane == 0) warpBuf[warpId] = localSum;
+    __syncthreads();
+    if (warpId == 0) {
+        float v = (lane < 8) ? warpBuf[lane] : 0.0f;
+        for (int offset = 4; offset > 0; offset >>= 1)
+            v += __shfl_down_sync(0xffffffff, v, offset);
+        if (lane == 0) sInvSumExp = 1.0f / v;
+    }
+    __syncthreads();
 
-    float softmax = expf(predictions[idx] - maxVal) / sumExp;
-    gradInput[idx] = (softmax - targets[idx]) / (float)batchSize;
+    float invSumExp = sInvSumExp;
+    float invBatch = 1.0f / (float)batchSize;
+    for (int i = tid; i < numClasses; i += blockDim.x) {
+        int idx = rowOffset + i;
+        float softmax = expf(predictions[idx] - maxVal) * invSumExp;
+        gradInput[idx] = (softmax - targets[idx]) * invBatch;
+    }
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void bce_loss(
@@ -1981,6 +2007,23 @@ extern ""C"" __global__ __launch_bounds__(256) void permute_general(
     output[outIdx] = input[inputIdx];
 }
 
+// Specialized 4D permute with scalar stride arguments (no global memory stride lookups)
+extern ""C"" __global__ __launch_bounds__(256) void permute_4d(
+    const float* __restrict__ input, float* __restrict__ output,
+    int outD1, int outD2, int outD3,
+    int inS0, int inS1, int inS2, int inS3,
+    int totalSize)
+{
+    int outIdx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (outIdx >= totalSize) return;
+    int t = outIdx;
+    int c3 = t % outD3; t /= outD3;
+    int c2 = t % outD2; t /= outD2;
+    int c1 = t % outD1;
+    int c0 = t / outD1;
+    output[outIdx] = input[c0 * inS0 + c1 * inS1 + c2 * inS2 + c3 * inS3];
+}
+
 // ===========================================================================
 // LSTM KERNELS
 // ===========================================================================
@@ -3110,6 +3153,7 @@ extern ""C"" __global__ __launch_bounds__(256) void adaptive_avgpool_backward(
                 "transpose_2d",
                 "batched_transpose",
                 "permute_general",
+                "permute_4d",
                 "rect_slice_nd",
                 // LSTM kernels
                 "lstm_cell_forward",

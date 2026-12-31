@@ -571,7 +571,7 @@ internal static class Im2ColHelper
     /// slice of a shared <c>[colH, batch*colW]</c> GEMM result in place.
     /// </summary>
     [MethodImpl(Hot)]
-    public static void Col2ImAccumulateStrided(
+    public static unsafe void Col2ImAccumulateStrided(
         ReadOnlySpan<float> colData, int colRowStride, int colColOffset,
         Span<float> imageData,
         int channels, int height, int width,
@@ -581,29 +581,103 @@ internal static class Im2ColHelper
         int dilationH, int dilationW,
         int outputH, int outputW)
     {
-        int row = 0;
-        for (int c = 0; c < channels; c++)
+        if (channels <= 0 || outputH <= 0 || outputW <= 0 || height <= 0 || width <= 0 || kernelH <= 0 || kernelW <= 0)
+            return;
+
+        long requiredImage = (long)channels * height * width;
+        if (imageData.Length < requiredImage)
+            throw new ArgumentException($"imageData length {imageData.Length} is less than required {requiredImage}.", nameof(imageData));
+        long rows = (long)channels * kernelH * kernelW;
+        long maxColEnd = (rows - 1) * colRowStride + colColOffset + (long)outputH * outputW;
+        if (colRowStride < 0 || colColOffset < 0 || colData.Length < maxColEnd)
+            throw new ArgumentException($"colData length {colData.Length} is insufficient for strided col2im.", nameof(colData));
+
+        int planeSize = height * width;
+        fixed (float* pCol = colData)
+        fixed (float* pImg = imageData)
         {
-            for (int kh = 0; kh < kernelH; kh++)
+            int row = 0;
+            if (strideW == 1)
             {
-                for (int kw = 0; kw < kernelW; kw++)
+                for (int c = 0; c < channels; c++)
                 {
-                    int rowBase = row * colRowStride + colColOffset;
-                    int col = 0;
-                    for (int oh = 0; oh < outputH; oh++)
+                    float* pImgC = pImg + (long)c * planeSize;
+                    for (int kh = 0; kh < kernelH; kh++)
                     {
-                        int ih = oh * strideH + kh * dilationH - padH;
-                        for (int ow = 0; ow < outputW; ow++)
+                        int khDil = kh * dilationH - padH;
+                        for (int kw = 0; kw < kernelW; kw++, row++)
                         {
-                            int iw = ow * strideW + kw * dilationW - padW;
-                            if (ih >= 0 && ih < height && iw >= 0 && iw < width)
+                            int kwDil = kw * dilationW - padW;
+                            int owStart = kwDil < 0 ? -kwDil : 0;
+                            int owEnd = width - kwDil;
+                            if (owEnd > outputW) owEnd = outputW;
+                            int validW = owEnd - owStart;
+                            if (validW <= 0) continue;
+
+                            float* pColRow = pCol + (long)row * colRowStride + colColOffset + owStart;
+                            int iwStart = owStart + kwDil;
+
+                            for (int oh = 0; oh < outputH; oh++)
                             {
-                                imageData[c * height * width + ih * width + iw] += colData[rowBase + col];
+                                int ih = oh * strideH + khDil;
+                                if ((uint)ih >= (uint)height) continue;
+
+                                float* dst = pImgC + (long)ih * width + iwStart;
+                                float* src = pColRow + (long)oh * outputW;
+                                int i = 0;
+#if NET5_0_OR_GREATER
+                                if (Avx.IsSupported)
+                                {
+                                    for (; i + 16 <= validW; i += 16)
+                                    {
+                                        Avx.Store(dst + i, Avx.Add(Avx.LoadVector256(dst + i), Avx.LoadVector256(src + i)));
+                                        Avx.Store(dst + i + 8, Avx.Add(Avx.LoadVector256(dst + i + 8), Avx.LoadVector256(src + i + 8)));
+                                    }
+                                    for (; i + 8 <= validW; i += 8)
+                                    {
+                                        Avx.Store(dst + i, Avx.Add(Avx.LoadVector256(dst + i), Avx.LoadVector256(src + i)));
+                                    }
+                                }
+#endif
+                                for (; i < validW; i++)
+                                    dst[i] += src[i];
                             }
-                            col++;
                         }
                     }
-                    row++;
+                }
+            }
+            else
+            {
+                for (int c = 0; c < channels; c++)
+                {
+                    float* pImgC = pImg + (long)c * planeSize;
+                    for (int kh = 0; kh < kernelH; kh++)
+                    {
+                        int khDil = kh * dilationH - padH;
+                        for (int kw = 0; kw < kernelW; kw++, row++)
+                        {
+                            int kwDil = kw * dilationW - padW;
+                            int owStart = kwDil < 0 ? (-kwDil + strideW - 1) / strideW : 0;
+                            int owEnd = kwDil >= width ? 0 : (width - 1 - kwDil) / strideW + 1;
+                            if (owEnd > outputW) owEnd = outputW;
+                            if (owStart >= owEnd) continue;
+
+                            float* pColRow = pCol + (long)row * colRowStride + colColOffset;
+                            int iwStart = owStart * strideW + kwDil;
+
+                            for (int oh = 0; oh < outputH; oh++)
+                            {
+                                int ih = oh * strideH + khDil;
+                                if ((uint)ih >= (uint)height) continue;
+
+                                float* dstRow = pImgC + (long)ih * width;
+                                float* srcRow = pColRow + (long)oh * outputW;
+                                int iw = iwStart;
+                                for (int ow = owStart; ow < owEnd; ow++, iw += strideW)
+                                    dstRow[iw] += srcRow[ow];
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1844,29 +1918,75 @@ internal static class Im2ColHelper
     // their outputs are sW apart, so the inner loop has no division, modulo or bounds test. col is [kmkn, colStride];
     // this image's columns start at colSample.
     [MethodImpl(Hot)]
-    private static void GatherConvTransposePlane(float[] col, int colStride, int colSample, int oc,
+    private static unsafe void GatherConvTransposePlane(float[] col, int colStride, int colSample, int oc,
         float[] output, int outBase, int inputHeight, int inputWidth, int kernelH, int kernelW,
         int strideH, int strideW, int padH, int padW, int outputHeight, int outputWidth, bool accumulate = false)
     {
+        if (outBase < 0 || (long)outBase + (long)outputHeight * outputWidth > output.Length)
+            throw new ArgumentOutOfRangeException(nameof(output), "Output buffer is too small for GatherConvTransposePlane.");
+        if (colSample < 0 || colStride < 0 || (long)colSample + (long)inputHeight * inputWidth > colStride)
+            throw new ArgumentOutOfRangeException(nameof(colSample), "Column slice exceeds colStride.");
+        if (oc < 0 || (long)(oc + 1) * kernelH * kernelW * colStride > col.Length)
+            throw new ArgumentOutOfRangeException(nameof(col), "Column buffer is too small for GatherConvTransposePlane.");
         if (!accumulate) Array.Clear(output, outBase, outputHeight * outputWidth);
-        for (int oh = 0; oh < outputHeight; oh++)
+        fixed (float* pCol = col)
+        fixed (float* pOut = output)
         {
-            int rowBase = outBase + oh * outputWidth;
-            for (int kh = (oh + padH) % strideH; kh < kernelH; kh += strideH)
+            for (int oh = 0; oh < outputHeight; oh++)
             {
-                int ih = (oh + padH - kh) / strideH;
-                if ((uint)ih >= (uint)inputHeight) continue;
-                for (int kw = 0; kw < kernelW; kw++)
+                float* outRow = pOut + outBase + oh * outputWidth;
+                for (int kh = (oh + padH) % strideH; kh < kernelH; kh += strideH)
                 {
-                    int lead = padW - kw;
-                    int iwStart = lead <= 0 ? 0 : (lead + strideW - 1) / strideW;
-                    int tail = outputWidth - 1 + padW - kw;
-                    if (tail < 0) continue;
-                    int iwEnd = Math.Min(inputWidth - 1, tail / strideW);
-                    int colRow = ((oc * kernelH + kh) * kernelW + kw) * colStride + colSample + ih * inputWidth;
-                    int o = rowBase + iwStart * strideW - padW + kw;
-                    for (int iw = iwStart; iw <= iwEnd; iw++, o += strideW)
-                        output[o] += col[colRow + iw];
+                    int ih = (oh + padH - kh) / strideH;
+                    if ((uint)ih >= (uint)inputHeight) continue;
+                    int ocKhBase = (oc * kernelH + kh) * kernelW;
+                    int sampleRowOff = colSample + ih * inputWidth;
+                    for (int kw = 0; kw < kernelW; kw++)
+                    {
+                        int lead = padW - kw;
+                        int iwStart = lead <= 0 ? 0 : (lead + strideW - 1) / strideW;
+                        int tail = outputWidth - 1 + padW - kw;
+                        if (tail < 0) continue;
+                        int iwEnd = Math.Min(inputWidth - 1, tail / strideW);
+                        int count = iwEnd - iwStart + 1;
+                        if (count <= 0) continue;
+                        float* src = pCol + (ocKhBase + kw) * colStride + sampleRowOff + iwStart;
+                        float* dst = outRow + iwStart * strideW - padW + kw;
+                        if (strideW == 1)
+                        {
+                            int i = 0;
+#if NET5_0_OR_GREATER
+                            if (System.Runtime.Intrinsics.X86.Avx.IsSupported)
+                            {
+                                for (; i + 8 <= count; i += 8)
+                                {
+                                    var v = System.Runtime.Intrinsics.X86.Avx.Add(
+                                        System.Runtime.Intrinsics.X86.Avx.LoadVector256(dst + i),
+                                        System.Runtime.Intrinsics.X86.Avx.LoadVector256(src + i));
+                                    System.Runtime.Intrinsics.X86.Avx.Store(dst + i, v);
+                                }
+                            }
+#endif
+                            for (; i < count; i++) dst[i] += src[i];
+                        }
+                        else if (strideW == 2)
+                        {
+                            int i = 0;
+                            for (; i + 4 <= count; i += 4)
+                            {
+                                dst[0] += src[i];
+                                dst[2] += src[i + 1];
+                                dst[4] += src[i + 2];
+                                dst[6] += src[i + 3];
+                                dst += 8;
+                            }
+                            for (; i < count; i++, dst += 2) *dst += src[i];
+                        }
+                        else
+                        {
+                            for (int i = 0; i < count; i++, dst += strideW) *dst += src[i];
+                        }
+                    }
                 }
             }
         }

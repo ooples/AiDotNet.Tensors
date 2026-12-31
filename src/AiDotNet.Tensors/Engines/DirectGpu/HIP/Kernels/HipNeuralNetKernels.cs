@@ -192,23 +192,45 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_backward(
     const float* predictions, const float* targets, float* gradInput,
     int batchSize, int numClasses)
 {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = batchSize * numClasses;
-    if (idx >= total) return;
+    int b = blockIdx.x;
+    int tid = threadIdx.x;
+    if (b >= batchSize) return;
 
     // CONTRACT (as CUDA, OpenCL and CpuEngine.CrossEntropyBackward): `predictions` are LOGITS and `targets` is dense
-    // [batch, classes]; the gradient is (softmax - target) / batchSize. This was (-target / pred) / batchSize, the
-    // probability-input derivative CUDA had already corrected (#775).
-    int b = idx / numClasses;
+    // [batch, classes]; the gradient is (softmax - target) / batchSize.
+    // 1 block (256 threads) per batch row: O(batchSize * numClasses) instead of O(batchSize * numClasses^2).
     int rowOffset = b * numClasses;
-    float maxVal = -INFINITY;
-    for (int i = 0; i < numClasses; i++)
-        maxVal = fmaxf(maxVal, predictions[rowOffset + i]);
-    float sumExp = 0.0f;
-    for (int i = 0; i < numClasses; i++)
-        sumExp += expf(predictions[rowOffset + i] - maxVal);
-    float softmax = expf(predictions[idx] - maxVal) / sumExp;
-    gradInput[idx] = (softmax - targets[idx]) / (float)batchSize;
+    __shared__ float sbuf[256];
+
+    float localMax = -INFINITY;
+    for (int i = tid; i < numClasses; i += 256)
+        localMax = fmaxf(localMax, predictions[rowOffset + i]);
+    sbuf[tid] = localMax;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sbuf[tid] = fmaxf(sbuf[tid], sbuf[tid + s]);
+        __syncthreads();
+    }
+    float maxVal = sbuf[0];
+    __syncthreads();
+
+    float localSum = 0.0f;
+    for (int i = tid; i < numClasses; i += 256)
+        localSum += expf(predictions[rowOffset + i] - maxVal);
+    sbuf[tid] = localSum;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sbuf[tid] += sbuf[tid + s];
+        __syncthreads();
+    }
+    float invSum = 1.0f / sbuf[0];
+    float invBatch = 1.0f / (float)batchSize;
+
+    for (int i = tid; i < numClasses; i += 256) {
+        int idx = rowOffset + i;
+        float softmax = expf(predictions[idx] - maxVal) * invSum;
+        gradInput[idx] = (softmax - targets[idx]) * invBatch;
+    }
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void bce_loss(
@@ -370,15 +392,108 @@ extern ""C"" __global__ __launch_bounds__(256) void triplet_loss_backward(
 extern ""C"" __global__ __launch_bounds__(256) void huber_loss(
     const float* predictions, const float* targets, float* loss, int batchSize, int numFeatures, float delta)
 {
-    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.x;
+    int tid = threadIdx.x;
     if (b >= batchSize) return;
+    __shared__ float sdata[256];
+    int rowOffset = b * numFeatures;
     float sum = 0.0f;
-    for (int f = 0; f < numFeatures; f++) {
-        float diff = predictions[b * numFeatures + f] - targets[b * numFeatures + f];
+    for (int f = tid; f < numFeatures; f += 256) {
+        float diff = predictions[rowOffset + f] - targets[rowOffset + f];
         float absDiff = fabsf(diff);
         sum += (absDiff <= delta) ? (0.5f * diff * diff) : (delta * (absDiff - 0.5f * delta));
     }
-    loss[b] = sum / (float)numFeatures;
+    sdata[tid] = sum;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) loss[b] = sdata[0] / (float)numFeatures;
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void variance_axis_rows(
+    const float* input, float* output, int outerSize, int reduceSize)
+{
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    if (row >= outerSize) return;
+    int baseIdx = row * reduceSize;
+    float mean = 0.0f, m2 = 0.0f, count = 0.0f;
+    for (int j = tid; j < reduceSize; j += 256) {
+        float x = input[baseIdx + j];
+        count += 1.0f;
+        float delta = x - mean;
+        mean += delta / count;
+        m2 += delta * (x - mean);
+    }
+    __shared__ float s_mean[256];
+    __shared__ float s_m2[256];
+    __shared__ float s_cnt[256];
+    s_mean[tid] = mean; s_m2[tid] = m2; s_cnt[tid] = count;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            float cA = s_cnt[tid], cB = s_cnt[tid + s];
+            if (cB > 0.0f) {
+                if (cA == 0.0f) {
+                    s_mean[tid] = s_mean[tid + s];
+                    s_m2[tid] = s_m2[tid + s];
+                    s_cnt[tid] = cB;
+                } else {
+                    float cAB = cA + cB;
+                    float delta = s_mean[tid + s] - s_mean[tid];
+                    s_mean[tid] += delta * (cB / cAB);
+                    s_m2[tid] += s_m2[tid + s] + delta * delta * (cA * cB / cAB);
+                    s_cnt[tid] = cAB;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) output[row] = s_m2[0] / (float)reduceSize;
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void std_axis_rows(
+    const float* input, float* output, int outerSize, int reduceSize)
+{
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    if (row >= outerSize) return;
+    int baseIdx = row * reduceSize;
+    float mean = 0.0f, m2 = 0.0f, count = 0.0f;
+    for (int j = tid; j < reduceSize; j += 256) {
+        float x = input[baseIdx + j];
+        count += 1.0f;
+        float delta = x - mean;
+        mean += delta / count;
+        m2 += delta * (x - mean);
+    }
+    __shared__ float s_mean[256];
+    __shared__ float s_m2[256];
+    __shared__ float s_cnt[256];
+    s_mean[tid] = mean; s_m2[tid] = m2; s_cnt[tid] = count;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            float cA = s_cnt[tid], cB = s_cnt[tid + s];
+            if (cB > 0.0f) {
+                if (cA == 0.0f) {
+                    s_mean[tid] = s_mean[tid + s];
+                    s_m2[tid] = s_m2[tid + s];
+                    s_cnt[tid] = cB;
+                } else {
+                    float cAB = cA + cB;
+                    float delta = s_mean[tid + s] - s_mean[tid];
+                    s_mean[tid] += delta * (cB / cAB);
+                    s_m2[tid] += s_m2[tid + s] + delta * delta * (cA * cB / cAB);
+                    s_cnt[tid] = cAB;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) output[row] = sqrtf(s_m2[0] / (float)reduceSize);
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void huber_loss_elementwise(const float* predicted, const float* actual, float* output, float delta, int size) {
@@ -2663,6 +2778,7 @@ extern ""C"" __global__ __launch_bounds__(256) void batched_gemm(
             "triplet_loss", "triplet_loss_backward",
             // Additional loss functions
             "huber_loss_elementwise", "huber_loss", "huber_gradient", "focal_loss", "focal_gradient",
+            "variance_axis_rows", "std_axis_rows",
             "mae_loss", "mae_gradient", "log_cosh_loss", "log_cosh_gradient",
             "quantile_loss", "quantile_gradient", "hinge_loss", "hinge_gradient",
             "squared_hinge_loss", "squared_hinge_gradient", "poisson_loss", "poisson_gradient",

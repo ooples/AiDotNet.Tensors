@@ -435,6 +435,30 @@ public static partial class CuDnnNative
         private int _reserved0, _reserved1, _reserved2;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct CudnnConvolutionBwdDataAlgoPerf
+    {
+        public CudnnConvolutionBwdDataAlgo Algo;
+        public CudnnStatus Status;
+        public float Time;
+        public UIntPtr Memory;
+        public int Determinism;
+        public CudnnMathType MathType;
+        private int _reserved0, _reserved1, _reserved2;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct CudnnConvolutionBwdFilterAlgoPerf
+    {
+        public CudnnConvolutionBwdFilterAlgo Algo;
+        public CudnnStatus Status;
+        public float Time;
+        public UIntPtr Memory;
+        public int Determinism;
+        public CudnnMathType MathType;
+        private int _reserved0, _reserved1, _reserved2;
+    }
+
     /// <summary>Gets workspace size for convolution forward.</summary>
     [DllImport(CudnnLibrary, EntryPoint = "cudnnGetConvolutionForwardWorkspaceSize")]
     public static extern CudnnStatus cudnnGetConvolutionForwardWorkspaceSize(
@@ -2053,6 +2077,292 @@ public sealed partial class CuDnnConvolution : IDisposable
         => Conv2DForwardGpu(inputDevPtr, filterDevPtr, outputDevPtr, n, c, h, w, k, filterH, filterW, outputHeight,
             outputWidth, padH, padW, strideH, strideW, dilationH, dilationW, dataType, algorithm, mathType, outputNhwc: false);
 
+    private readonly struct ConvPlanKey : IEquatable<ConvPlanKey>
+    {
+        public readonly int Pass; // 0 = fwd, 1 = bwdData, 2 = bwdFilter
+        public readonly int N, C, H, W, K, FilterH, FilterW, OutH, OutW;
+        public readonly int PadH, PadW, StrideH, StrideW, DilH, DilW;
+        public readonly int Flags; // dataType | (outputNhwc << 16) | (deterministic << 17)
+        public readonly int Algorithm;
+        public readonly int MathType;
+
+        public ConvPlanKey(int pass, int n, int c, int h, int w, int k, int fh, int fw, int oh, int ow,
+            int ph, int pw, int sh, int sw, int dh, int dw, int flags, int algorithm, int mathType)
+        {
+            Pass = pass; N = n; C = c; H = h; W = w; K = k; FilterH = fh; FilterW = fw; OutH = oh; OutW = ow;
+            PadH = ph; PadW = pw; StrideH = sh; StrideW = sw; DilH = dh; DilW = dw;
+            Flags = flags; Algorithm = algorithm; MathType = mathType;
+        }
+
+        public bool Equals(ConvPlanKey o) =>
+            Pass == o.Pass && N == o.N && C == o.C && H == o.H && W == o.W && K == o.K &&
+            FilterH == o.FilterH && FilterW == o.FilterW && OutH == o.OutH && OutW == o.OutW &&
+            PadH == o.PadH && PadW == o.PadW && StrideH == o.StrideH && StrideW == o.StrideW &&
+            DilH == o.DilH && DilW == o.DilW && Flags == o.Flags && Algorithm == o.Algorithm && MathType == o.MathType;
+
+        public override bool Equals(object? obj) => obj is ConvPlanKey other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                int h = Pass;
+                h = (h * 397) ^ N; h = (h * 397) ^ C; h = (h * 397) ^ H; h = (h * 397) ^ W;
+                h = (h * 397) ^ K; h = (h * 397) ^ FilterH; h = (h * 397) ^ FilterW;
+                h = (h * 397) ^ OutH; h = (h * 397) ^ OutW;
+                h = (h * 397) ^ PadH; h = (h * 397) ^ PadW;
+                h = (h * 397) ^ StrideH; h = (h * 397) ^ StrideW;
+                h = (h * 397) ^ DilH; h = (h * 397) ^ DilW;
+                h = (h * 397) ^ Flags; h = (h * 397) ^ Algorithm; h = (h * 397) ^ MathType;
+                return h;
+            }
+        }
+    }
+
+    private sealed class CachedConvPlan : IDisposable
+    {
+        public readonly CuDnnTensorDescriptor TensorDesc1;
+        public readonly CuDnnFilterDescriptor FilterDesc;
+        public readonly CuDnnConvolutionDescriptor ConvDesc;
+        public readonly CuDnnTensorDescriptor TensorDesc2;
+        public int Algo;
+        public ulong WorkspaceSize;
+
+        public CachedConvPlan(CuDnnTensorDescriptor t1, CuDnnFilterDescriptor f, CuDnnConvolutionDescriptor c,
+            CuDnnTensorDescriptor t2, int algo, ulong workspaceSize)
+        {
+            TensorDesc1 = t1; FilterDesc = f; ConvDesc = c; TensorDesc2 = t2;
+            Algo = algo; WorkspaceSize = workspaceSize;
+        }
+
+        public void Dispose()
+        {
+            TensorDesc2.Dispose();
+            ConvDesc.Dispose();
+            FilterDesc.Dispose();
+            TensorDesc1.Dispose();
+        }
+    }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<ConvPlanKey, CachedConvPlan> _convPlanCache = new();
+    private const int MaxCachedConvPlans = 2048;
+
+    private bool IsContextStreamCapturing()
+    {
+        if (CuDnnNative.cudnnGetStream(_context.Handle, out IntPtr stream) != CuDnnNative.CudnnStatus.Success)
+            return true;
+        return DirectGpu.CUDA.CudaNativeBindings.cuStreamIsCapturing(stream, out int capturing) != CudaResult.Success
+            || capturing != 0;
+    }
+
+    private CuDnnNative.CudnnConvolutionFwdAlgo FindOrHeuristicForwardAlgorithm(
+        IntPtr xDesc, IntPtr xPtr, IntPtr wDesc, IntPtr wPtr, IntPtr convDesc, IntPtr yDesc, IntPtr yPtr,
+        CuDnnNative.CudnnMathType mathType,
+        (int, int, int, int, int, int, int, int, int, int, int, int, int, int, int, int) key)
+    {
+        if (!HeuristicForwardEnabled) return CuDnnNative.CudnnConvolutionFwdAlgo.ImplicitPrecompGemm;
+        if (_heuristicForward.TryGetValue(key, out var cached)) return cached;
+        if (IsContextStreamCapturing() || DirectGpu.GpuDeterminism.IsActive)
+            return HeuristicForwardAlgorithm(xDesc, wDesc, convDesc, yDesc, mathType, key);
+
+        var chosen = CuDnnNative.CudnnConvolutionFwdAlgo.ImplicitPrecompGemm;
+        const int requested = (int)CuDnnNative.CudnnConvolutionFwdAlgo.Count * 2;
+        int size = Marshal.SizeOf<CuDnnNative.CudnnConvolutionFwdAlgoPerf>();
+        IntPtr results = Marshal.AllocHGlobal(size * requested);
+        bool foundByBenchmark = false;
+        try
+        {
+            // Benchmark on the actual device buffers (like PyTorch cudnn.benchmark=True) when not capturing.
+            lock (_context.StreamBindingLock)
+            lock (_workspaceLock)
+            {
+                const ulong FindWorkspaceBytes = 32UL << 20;
+                ulong wsSize = _workspaceSize;
+                if (wsSize < FindWorkspaceBytes)
+                {
+                    try { EnsureWorkspaceUnlocked(FindWorkspaceBytes); wsSize = _workspaceSize; }
+                    catch { wsSize = _workspaceSize; }
+                }
+                var status = CuDnnNative.cudnnFindConvolutionForwardAlgorithmEx(
+                    _context.Handle, xDesc, xPtr, wDesc, wPtr, convDesc, yDesc, yPtr,
+                    requested, out int returned, results, _workspace, wsSize);
+                if (status == CuDnnNative.CudnnStatus.Success)
+                {
+                    for (int i = 0; i < Math.Min(returned, requested); i++)
+                    {
+                        var perf = Marshal.PtrToStructure<CuDnnNative.CudnnConvolutionFwdAlgoPerf>(results + i * size);
+                        if (perf.Status != CuDnnNative.CudnnStatus.Success) continue;
+                        if (!KeepsNonFiniteLocal(0, (int)perf.Algo)) continue;
+                        if ((ulong)perf.Memory > HeuristicMaxWorkspace) continue;
+                        bool tensorOp = perf.MathType == CuDnnNative.CudnnMathType.TensorOp
+                            || perf.MathType == CuDnnNative.CudnnMathType.TensorOpAllowConversion;
+                        if (tensorOp && mathType != CuDnnNative.CudnnMathType.TensorOp
+                            && mathType != CuDnnNative.CudnnMathType.TensorOpAllowConversion) continue;
+                        chosen = perf.Algo;
+                        foundByBenchmark = true;
+                        break;
+                    }
+                }
+            }
+        }
+        catch (EntryPointNotFoundException)
+        {
+            // Fall through to v7 heuristic below.
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(results);
+        }
+
+        if (!foundByBenchmark)
+            return HeuristicForwardAlgorithm(xDesc, wDesc, convDesc, yDesc, mathType, key);
+
+        lock (_heuristicForward)
+        {
+            const int MaxHeuristicForwardEntries = 4096;
+            if (_heuristicForward.Count >= MaxHeuristicForwardEntries) _heuristicForward.Clear();
+            _heuristicForward[key] = chosen;
+        }
+        return chosen;
+    }
+
+    private CuDnnNative.CudnnConvolutionBwdDataAlgo FindOrHeuristicBackwardDataAlgorithm(
+        IntPtr wDesc, IntPtr wPtr, IntPtr dyDesc, IntPtr dyPtr, IntPtr convDesc, IntPtr dxDesc, IntPtr dxPtr,
+        CuDnnNative.CudnnMathType mathType, bool deterministic, bool allowFind = true)
+    {
+        var chosen = CuDnnNative.CudnnConvolutionBwdDataAlgo.Algo1;
+        const int requested = (int)CuDnnNative.CudnnConvolutionBwdDataAlgo.Count * 2;
+        int size = Marshal.SizeOf<CuDnnNative.CudnnConvolutionBwdDataAlgoPerf>();
+        IntPtr results = Marshal.AllocHGlobal(size * requested);
+        try
+        {
+            lock (_context.StreamBindingLock)
+            lock (_workspaceLock)
+            {
+                const ulong FindWorkspaceBytes = 32UL << 20;
+                ulong wsSize = _workspaceSize;
+                CuDnnNative.CudnnStatus status;
+                int returned;
+                if (allowFind && !IsContextStreamCapturing())
+                {
+                    if (wsSize < FindWorkspaceBytes)
+                    {
+                        try { EnsureWorkspaceUnlocked(FindWorkspaceBytes); wsSize = _workspaceSize; }
+                        catch { wsSize = _workspaceSize; }
+                    }
+                    status = CuDnnNative.cudnnFindConvolutionBackwardDataAlgorithmEx(
+                        _context.Handle, wDesc, wPtr, dyDesc, dyPtr, convDesc, dxDesc, dxPtr,
+                        requested, out returned, results, _workspace, wsSize);
+                }
+                else
+                {
+                    status = CuDnnNative.CudnnStatus.NotSupported;
+                    returned = 0;
+                }
+                if (status != CuDnnNative.CudnnStatus.Success)
+                {
+                    status = CuDnnNative.cudnnGetConvolutionBackwardDataAlgorithm_v7(
+                        _context.Handle, wDesc, dyDesc, convDesc, dxDesc, requested, out returned, results);
+                }
+                if (status == CuDnnNative.CudnnStatus.Success)
+                {
+                    for (int i = 0; i < Math.Min(returned, requested); i++)
+                    {
+                        var perf = Marshal.PtrToStructure<CuDnnNative.CudnnConvolutionBwdDataAlgoPerf>(results + i * size);
+                        if (perf.Status != CuDnnNative.CudnnStatus.Success) continue;
+                        if (!KeepsNonFiniteLocal(1, (int)perf.Algo)) continue;
+                        if (deterministic && perf.Algo == CuDnnNative.CudnnConvolutionBwdDataAlgo.Algo0) continue;
+                        if ((ulong)perf.Memory > HeuristicMaxWorkspace) continue;
+                        bool tensorOp = perf.MathType == CuDnnNative.CudnnMathType.TensorOp
+                            || perf.MathType == CuDnnNative.CudnnMathType.TensorOpAllowConversion;
+                        if (tensorOp && mathType != CuDnnNative.CudnnMathType.TensorOp
+                            && mathType != CuDnnNative.CudnnMathType.TensorOpAllowConversion) continue;
+                        chosen = perf.Algo;
+                        break;
+                    }
+                }
+            }
+        }
+        catch (EntryPointNotFoundException)
+        {
+            // Keep default Algo1.
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(results);
+        }
+        return chosen;
+    }
+
+    private CuDnnNative.CudnnConvolutionBwdFilterAlgo FindOrHeuristicBackwardFilterAlgorithm(
+        IntPtr xDesc, IntPtr xPtr, IntPtr dyDesc, IntPtr dyPtr, IntPtr convDesc, IntPtr dwDesc, IntPtr dwPtr,
+        CuDnnNative.CudnnMathType mathType, bool deterministic, bool allowFind = true)
+    {
+        var chosen = CuDnnNative.CudnnConvolutionBwdFilterAlgo.Algo1;
+        const int requested = (int)CuDnnNative.CudnnConvolutionBwdFilterAlgo.Count * 2;
+        int size = Marshal.SizeOf<CuDnnNative.CudnnConvolutionBwdFilterAlgoPerf>();
+        IntPtr results = Marshal.AllocHGlobal(size * requested);
+        try
+        {
+            lock (_context.StreamBindingLock)
+            lock (_workspaceLock)
+            {
+                const ulong FindWorkspaceBytes = 32UL << 20;
+                ulong wsSize = _workspaceSize;
+                CuDnnNative.CudnnStatus status;
+                int returned;
+                if (allowFind && !IsContextStreamCapturing())
+                {
+                    if (wsSize < FindWorkspaceBytes)
+                    {
+                        try { EnsureWorkspaceUnlocked(FindWorkspaceBytes); wsSize = _workspaceSize; }
+                        catch { wsSize = _workspaceSize; }
+                    }
+                    status = CuDnnNative.cudnnFindConvolutionBackwardFilterAlgorithmEx(
+                        _context.Handle, xDesc, xPtr, dyDesc, dyPtr, convDesc, dwDesc, dwPtr,
+                        requested, out returned, results, _workspace, wsSize);
+                }
+                else
+                {
+                    status = CuDnnNative.CudnnStatus.NotSupported;
+                    returned = 0;
+                }
+                if (status != CuDnnNative.CudnnStatus.Success)
+                {
+                    status = CuDnnNative.cudnnGetConvolutionBackwardFilterAlgorithm_v7(
+                        _context.Handle, xDesc, dyDesc, convDesc, dwDesc, requested, out returned, results);
+                }
+                if (status == CuDnnNative.CudnnStatus.Success)
+                {
+                    for (int i = 0; i < Math.Min(returned, requested); i++)
+                    {
+                        var perf = Marshal.PtrToStructure<CuDnnNative.CudnnConvolutionBwdFilterAlgoPerf>(results + i * size);
+                        if (perf.Status != CuDnnNative.CudnnStatus.Success) continue;
+                        if (!KeepsNonFiniteLocal(2, (int)perf.Algo)) continue;
+                        if (deterministic && (perf.Algo == CuDnnNative.CudnnConvolutionBwdFilterAlgo.Algo0
+                            || perf.Algo == CuDnnNative.CudnnConvolutionBwdFilterAlgo.Algo3)) continue;
+                        if ((ulong)perf.Memory > HeuristicMaxWorkspace) continue;
+                        bool tensorOp = perf.MathType == CuDnnNative.CudnnMathType.TensorOp
+                            || perf.MathType == CuDnnNative.CudnnMathType.TensorOpAllowConversion;
+                        if (tensorOp && mathType != CuDnnNative.CudnnMathType.TensorOp
+                            && mathType != CuDnnNative.CudnnMathType.TensorOpAllowConversion) continue;
+                        chosen = perf.Algo;
+                        break;
+                    }
+                }
+            }
+        }
+        catch (EntryPointNotFoundException)
+        {
+            // Keep default Algo1.
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(results);
+        }
+        return chosen;
+    }
+
     /// <summary>As the public overload; with <paramref name="outputNhwc"/> the result is written channels-last.</summary>
     internal void Conv2DForwardGpu(
         IntPtr inputDevPtr, IntPtr filterDevPtr, IntPtr outputDevPtr,
@@ -2068,107 +2378,132 @@ public sealed partial class CuDnnConvolution : IDisposable
     {
         if (_disposed) throw new ObjectDisposedException(nameof(CuDnnConvolution));
 
-        using var inputDesc = new CuDnnTensorDescriptor();
-        using var filterDesc = new CuDnnFilterDescriptor();
-        using var convDesc = new CuDnnConvolutionDescriptor();
-        using var outputDesc = new CuDnnTensorDescriptor();
+        int flags = (int)dataType | (outputNhwc ? 1 << 16 : 0) | (DirectGpu.GpuDeterminism.IsActive ? 1 << 17 : 0);
+        var planKey = new ConvPlanKey(0, n, c, h, w, k, filterH, filterW, outputHeight, outputWidth,
+            padH, padW, strideH, strideW, dilationH, dilationW, flags, algorithm, (int)mathType);
 
-        inputDesc.Set4D(dataType, n, c, h, w);
-        filterDesc.Set4D(dataType, k, c, filterH, filterW);
-        // Compute type stays fp32 for half / bfloat16 — cuDNN's recommended
-        // accuracy-preserving mixed-precision setting. For fp32 data, compute
-        // is also fp32 (TF32 on Ampere+ is governed orthogonally by cuBLAS's
-        // math mode — see CudaDispatchPolicy.AllowTF32).
-        SetConvolution(convDesc, padH, padW, strideH, strideW, dilationH, dilationW, mathType);
-
-        // Verify output shape agrees with cuDNN's internal shape calc.
-        // Mismatch would mean the caller pre-allocated the wrong-size
-        // buffer and the kernel would corrupt adjacent memory.
-        int cudnnOutN, cudnnOutC, cudnnOutH, cudnnOutW;
-        var status = CuDnnNative.cudnnGetConvolution2dForwardOutputDim(
-            convDesc.Handle, inputDesc.Handle, filterDesc.Handle,
-            out cudnnOutN, out cudnnOutC, out cudnnOutH, out cudnnOutW);
-        CuDnnContext.CheckStatus(status, "GetConvolution2dForwardOutputDim");
-        if (cudnnOutH != outputHeight || cudnnOutW != outputWidth)
-            throw new InvalidOperationException(
-                $"cuDNN output shape {cudnnOutN}x{cudnnOutC}x{cudnnOutH}x{cudnnOutW} " +
-                $"disagrees with caller's expected {n}x{k}x{outputHeight}x{outputWidth}.");
-
-        // outputNhwc: the result is written channels-last ([n, oh, ow, k]), which cuDNN's tensor-core kernels produce
-        // natively: no layout pass after them (the caller's epilogue changes the layout instead).
-        if (outputNhwc)
-            outputDesc.Set4D(CuDnnNative.CudnnTensorFormat.NHWC, dataType, cudnnOutN, cudnnOutC, cudnnOutH, cudnnOutW);
-        else
-            outputDesc.Set4D(dataType, cudnnOutN, cudnnOutC, cudnnOutH, cudnnOutW);
-
-        // Algorithm selection: an explicit algorithm as asked; otherwise cuDNN's own heuristic choice for the shape and
-        // math type (what PyTorch runs with cudnn.benchmark off), cached per shape. This is the convolution slots'
-        // reference and the route served once the online tuning budget is spent, so a fixed implicit-precomp GEMM there
-        // cost 1.7-3.2x against the heuristic's pick on shapes the budget never reached (RTX 3080, #1649).
-        // If the workspace query fails on this size, fall back to Gemm.
-        var algo = algorithm >= 0
-            ? (CuDnnNative.CudnnConvolutionFwdAlgo)algorithm
-            : HeuristicForwardAlgorithm(inputDesc.Handle, filterDesc.Handle, convDesc.Handle, outputDesc.Handle, mathType,
-                (n, c, h, w, k, filterH, filterW, padH, padW, strideH, strideW, dilationH, dilationW, 1,
-                    (int)dataType | (outputNhwc ? 1 << 16 : 0), (int)mathType));
-        ulong workspaceSize;
-        status = CuDnnNative.cudnnGetConvolutionForwardWorkspaceSize(
-            _context.Handle, inputDesc.Handle, filterDesc.Handle,
-            convDesc.Handle, outputDesc.Handle, algo, out workspaceSize);
-        if (status != CuDnnNative.CudnnStatus.Success && algorithm >= 0)
-            throw new NotSupportedException("cuDNN forward algorithm " + algo + " does not support this convolution: " + status);
-        if (status != CuDnnNative.CudnnStatus.Success)
+        CachedConvPlan? plan;
+        bool ownedLocally = false;
+        if (!_convPlanCache.TryGetValue(planKey, out plan))
         {
-            algo = CuDnnNative.CudnnConvolutionFwdAlgo.Gemm;
-            status = CuDnnNative.cudnnGetConvolutionForwardWorkspaceSize(
-                _context.Handle, inputDesc.Handle, filterDesc.Handle,
-                convDesc.Handle, outputDesc.Handle, algo, out workspaceSize);
-            CuDnnContext.CheckStatus(status, "GetConvolutionForwardWorkspaceSize");
-        }
-
-        // Serialize workspace acquisition and the forward launch so a
-        // concurrent call can't reallocate _workspace while this call is
-        // still using the pointer inside cuDNN. Future follow-up: per-call
-        // workspace pool if contention on the shared buffer becomes a real
-        // hot-path bottleneck.
-        lock (_context.StreamBindingLock)
-        lock (_workspaceLock)
-        {
-            IntPtr workspace = IntPtr.Zero;
-            if (workspaceSize > 0)
+            var inputDesc = new CuDnnTensorDescriptor();
+            var filterDesc = new CuDnnFilterDescriptor();
+            var convDesc = new CuDnnConvolutionDescriptor();
+            var outputDesc = new CuDnnTensorDescriptor();
+            try
             {
-                try
+                inputDesc.Set4D(dataType, n, c, h, w);
+                filterDesc.Set4D(dataType, k, c, filterH, filterW);
+                SetConvolution(convDesc, padH, padW, strideH, strideW, dilationH, dilationW, mathType);
+
+                int cudnnOutN, cudnnOutC, cudnnOutH, cudnnOutW;
+                var status = CuDnnNative.cudnnGetConvolution2dForwardOutputDim(
+                    convDesc.Handle, inputDesc.Handle, filterDesc.Handle,
+                    out cudnnOutN, out cudnnOutC, out cudnnOutH, out cudnnOutW);
+                CuDnnContext.CheckStatus(status, "GetConvolution2dForwardOutputDim");
+                if (cudnnOutH != outputHeight || cudnnOutW != outputWidth)
+                    throw new InvalidOperationException(
+                        $"cuDNN output shape {cudnnOutN}x{cudnnOutC}x{cudnnOutH}x{cudnnOutW} " +
+                        $"disagrees with caller's expected {n}x{k}x{outputHeight}x{outputWidth}.");
+
+                if (outputNhwc)
+                    outputDesc.Set4D(CuDnnNative.CudnnTensorFormat.NHWC, dataType, cudnnOutN, cudnnOutC, cudnnOutH, cudnnOutW);
+                else
+                    outputDesc.Set4D(dataType, cudnnOutN, cudnnOutC, cudnnOutH, cudnnOutW);
+
+                var algo = algorithm >= 0
+                    ? (CuDnnNative.CudnnConvolutionFwdAlgo)algorithm
+                    : FindOrHeuristicForwardAlgorithm(inputDesc.Handle, inputDevPtr, filterDesc.Handle, filterDevPtr,
+                        convDesc.Handle, outputDesc.Handle, outputDevPtr, mathType,
+                        (n, c, h, w, k, filterH, filterW, padH, padW, strideH, strideW, dilationH, dilationW, 1,
+                            flags, (int)mathType));
+                ulong workspaceSize;
+                status = CuDnnNative.cudnnGetConvolutionForwardWorkspaceSize(
+                    _context.Handle, inputDesc.Handle, filterDesc.Handle,
+                    convDesc.Handle, outputDesc.Handle, algo, out workspaceSize);
+                if (status != CuDnnNative.CudnnStatus.Success && algorithm >= 0)
+                    throw new NotSupportedException("cuDNN forward algorithm " + algo + " does not support this convolution: " + status);
+                if (status != CuDnnNative.CudnnStatus.Success)
                 {
-                    EnsureWorkspaceUnlocked(workspaceSize);
-                }
-                catch (InvalidOperationException) when (algorithm < 0 && algo != CuDnnNative.CudnnConvolutionFwdAlgo.ImplicitPrecompGemm)
-                {
-                    // Retry the prior default when the heuristic's larger workspace cannot be allocated.
-                    // Explicit algorithm requests retain their allocation failure behavior.
-                    algo = CuDnnNative.CudnnConvolutionFwdAlgo.ImplicitPrecompGemm;
+                    algo = CuDnnNative.CudnnConvolutionFwdAlgo.Gemm;
                     status = CuDnnNative.cudnnGetConvolutionForwardWorkspaceSize(
                         _context.Handle, inputDesc.Handle, filterDesc.Handle,
                         convDesc.Handle, outputDesc.Handle, algo, out workspaceSize);
                     CuDnnContext.CheckStatus(status, "GetConvolutionForwardWorkspaceSize");
-                    EnsureWorkspaceUnlocked(workspaceSize, exactSize: true);
                 }
-                workspace = workspaceSize > 0 ? _workspace : IntPtr.Zero;
-            }
 
-            float alpha = 1.0f;
-            float beta = 0.0f;
-            status = CuDnnNative.cudnnConvolutionForward(
-                _context.Handle,
-                ref alpha,
-                inputDesc.Handle, inputDevPtr,
-                filterDesc.Handle, filterDevPtr,
-                convDesc.Handle,
-                algo,
-                workspace, workspaceSize,
-                ref beta,
-                outputDesc.Handle, outputDevPtr);
-            CuDnnContext.CheckStatus(status, "ConvolutionForward");
-            DirectGpu.GpuLaunchProbe.OnLaunch();   // a cuDNN dispatch is GPU work: count it, as the residency probe expects
+                plan = new CachedConvPlan(inputDesc, filterDesc, convDesc, outputDesc, (int)algo, workspaceSize);
+                if (_convPlanCache.Count < MaxCachedConvPlans && _convPlanCache.TryAdd(planKey, plan))
+                {
+                    ownedLocally = false;
+                }
+                else if (_convPlanCache.TryGetValue(planKey, out var existing))
+                {
+                    plan.Dispose();
+                    plan = existing;
+                }
+                else
+                {
+                    ownedLocally = true;
+                }
+            }
+            catch
+            {
+                outputDesc.Dispose();
+                convDesc.Dispose();
+                filterDesc.Dispose();
+                inputDesc.Dispose();
+                throw;
+            }
+        }
+
+        try
+        {
+            lock (_context.StreamBindingLock)
+            lock (_workspaceLock)
+            {
+                var algo = (CuDnnNative.CudnnConvolutionFwdAlgo)plan.Algo;
+                ulong workspaceSize = plan.WorkspaceSize;
+                IntPtr workspace = IntPtr.Zero;
+                if (workspaceSize > 0)
+                {
+                    try
+                    {
+                        EnsureWorkspaceUnlocked(workspaceSize);
+                    }
+                    catch (InvalidOperationException) when (algorithm < 0 && algo != CuDnnNative.CudnnConvolutionFwdAlgo.ImplicitPrecompGemm)
+                    {
+                        algo = CuDnnNative.CudnnConvolutionFwdAlgo.ImplicitPrecompGemm;
+                        var wsStatus = CuDnnNative.cudnnGetConvolutionForwardWorkspaceSize(
+                            _context.Handle, plan.TensorDesc1.Handle, plan.FilterDesc.Handle,
+                            plan.ConvDesc.Handle, plan.TensorDesc2.Handle, algo, out workspaceSize);
+                        CuDnnContext.CheckStatus(wsStatus, "GetConvolutionForwardWorkspaceSize");
+                        EnsureWorkspaceUnlocked(workspaceSize, exactSize: true);
+                        plan.Algo = (int)algo;
+                        plan.WorkspaceSize = workspaceSize;
+                    }
+                    workspace = workspaceSize > 0 ? _workspace : IntPtr.Zero;
+                }
+
+                float alpha = 1.0f;
+                float beta = 0.0f;
+                var status = CuDnnNative.cudnnConvolutionForward(
+                    _context.Handle,
+                    ref alpha,
+                    plan.TensorDesc1.Handle, inputDevPtr,
+                    plan.FilterDesc.Handle, filterDevPtr,
+                    plan.ConvDesc.Handle,
+                    algo,
+                    workspace, workspaceSize,
+                    ref beta,
+                    plan.TensorDesc2.Handle, outputDevPtr);
+                CuDnnContext.CheckStatus(status, "ConvolutionForward");
+                DirectGpu.GpuLaunchProbe.OnLaunch();
+            }
+        }
+        finally
+        {
+            if (ownedLocally) plan.Dispose();
         }
     }
 
@@ -2196,61 +2531,105 @@ public sealed partial class CuDnnConvolution : IDisposable
     {
         if (_disposed) throw new ObjectDisposedException(nameof(CuDnnConvolution));
 
-        using var filterDesc = new CuDnnFilterDescriptor();
-        using var gradOutputDesc = new CuDnnTensorDescriptor();
-        using var convDesc = new CuDnnConvolutionDescriptor();
-        using var gradInputDesc = new CuDnnTensorDescriptor();
+        bool deterministic = DirectGpu.GpuDeterminism.IsActive;
+        int flags = (int)dataType | (deterministic ? 1 << 17 : 0);
+        var planKey = new ConvPlanKey(1, n, c, h, w, k, filterH, filterW, outputHeight, outputWidth,
+            padH, padW, strideH, strideW, dilationH, dilationW, flags, algorithm, (int)mathType);
 
-        filterDesc.Set4D(dataType, k, c, filterH, filterW);
-        gradOutputDesc.Set4D(dataType, n, k, outputHeight, outputWidth);
-        gradInputDesc.Set4D(dataType, n, c, h, w);
-        SetConvolution(convDesc, padH, padW, strideH, strideW, dilationH, dilationW, mathType);
-
-        // Algo0 is the safe default — supported for every shape across cuDNN
-        // versions. Algo1 (precomp-GEMM) is faster but its workspace query
-        // can return NotSupported for irregular shapes; fall back on failure.
-        var algo = algorithm >= 0
-            ? (CuDnnNative.CudnnConvolutionBwdDataAlgo)algorithm
-            : CuDnnNative.CudnnConvolutionBwdDataAlgo.Algo1;
-        ulong workspaceSize;
-        var status = CuDnnNative.cudnnGetConvolutionBackwardDataWorkspaceSize(
-            _context.Handle, filterDesc.Handle, gradOutputDesc.Handle,
-            convDesc.Handle, gradInputDesc.Handle, algo, out workspaceSize);
-        if (status != CuDnnNative.CudnnStatus.Success && algorithm >= 0)
-            throw new NotSupportedException("cuDNN backward-data algorithm " + algo + " does not support this convolution: " + status);
-        if (status != CuDnnNative.CudnnStatus.Success)
+        CachedConvPlan? plan;
+        bool ownedLocally = false;
+        if (!_convPlanCache.TryGetValue(planKey, out plan))
         {
-            algo = CuDnnNative.CudnnConvolutionBwdDataAlgo.Algo0;
-            status = CuDnnNative.cudnnGetConvolutionBackwardDataWorkspaceSize(
-                _context.Handle, filterDesc.Handle, gradOutputDesc.Handle,
-                convDesc.Handle, gradInputDesc.Handle, algo, out workspaceSize);
-            CuDnnContext.CheckStatus(status, "GetConvolutionBackwardDataWorkspaceSize");
+            var gradOutputDesc = new CuDnnTensorDescriptor();
+            var filterDesc = new CuDnnFilterDescriptor();
+            var convDesc = new CuDnnConvolutionDescriptor();
+            var gradInputDesc = new CuDnnTensorDescriptor();
+            try
+            {
+                filterDesc.Set4D(dataType, k, c, filterH, filterW);
+                gradOutputDesc.Set4D(dataType, n, k, outputHeight, outputWidth);
+                gradInputDesc.Set4D(dataType, n, c, h, w);
+                SetConvolution(convDesc, padH, padW, strideH, strideW, dilationH, dilationW, mathType);
+
+                var algo = algorithm >= 0
+                    ? (CuDnnNative.CudnnConvolutionBwdDataAlgo)algorithm
+                    : FindOrHeuristicBackwardDataAlgorithm(filterDesc.Handle, filterDevPtr,
+                        gradOutputDesc.Handle, gradOutputDevPtr, convDesc.Handle,
+                        gradInputDesc.Handle, gradInputDevPtr, mathType, deterministic,
+                        allowFind: _convPlanCache.Count < MaxCachedConvPlans);
+                ulong workspaceSize;
+                var status = CuDnnNative.cudnnGetConvolutionBackwardDataWorkspaceSize(
+                    _context.Handle, filterDesc.Handle, gradOutputDesc.Handle,
+                    convDesc.Handle, gradInputDesc.Handle, algo, out workspaceSize);
+                if (status != CuDnnNative.CudnnStatus.Success && algorithm >= 0)
+                    throw new NotSupportedException("cuDNN backward-data algorithm " + algo + " does not support this convolution: " + status);
+                if (status != CuDnnNative.CudnnStatus.Success)
+                {
+                    algo = CuDnnNative.CudnnConvolutionBwdDataAlgo.Algo0;
+                    status = CuDnnNative.cudnnGetConvolutionBackwardDataWorkspaceSize(
+                        _context.Handle, filterDesc.Handle, gradOutputDesc.Handle,
+                        convDesc.Handle, gradInputDesc.Handle, algo, out workspaceSize);
+                    CuDnnContext.CheckStatus(status, "GetConvolutionBackwardDataWorkspaceSize");
+                }
+
+                plan = new CachedConvPlan(gradOutputDesc, filterDesc, convDesc, gradInputDesc, (int)algo, workspaceSize);
+                if (_convPlanCache.Count < MaxCachedConvPlans && _convPlanCache.TryAdd(planKey, plan))
+                {
+                    ownedLocally = false;
+                }
+                else if (_convPlanCache.TryGetValue(planKey, out var existing))
+                {
+                    plan.Dispose();
+                    plan = existing;
+                }
+                else
+                {
+                    ownedLocally = true;
+                }
+            }
+            catch
+            {
+                gradInputDesc.Dispose();
+                convDesc.Dispose();
+                filterDesc.Dispose();
+                gradOutputDesc.Dispose();
+                throw;
+            }
         }
 
-        lock (_context.StreamBindingLock)
-        lock (_workspaceLock)
+        try
         {
-            IntPtr workspace = IntPtr.Zero;
-            if (workspaceSize > 0)
+            var algo = (CuDnnNative.CudnnConvolutionBwdDataAlgo)plan.Algo;
+            ulong workspaceSize = plan.WorkspaceSize;
+            lock (_context.StreamBindingLock)
+            lock (_workspaceLock)
             {
-                EnsureWorkspaceUnlocked(workspaceSize);
-                workspace = _workspace;
-            }
+                IntPtr workspace = IntPtr.Zero;
+                if (workspaceSize > 0)
+                {
+                    EnsureWorkspaceUnlocked(workspaceSize);
+                    workspace = _workspace;
+                }
 
-            float alpha = 1.0f;
-            float beta = 0.0f;
-            status = CuDnnNative.cudnnConvolutionBackwardData(
-                _context.Handle,
-                ref alpha,
-                filterDesc.Handle, filterDevPtr,
-                gradOutputDesc.Handle, gradOutputDevPtr,
-                convDesc.Handle,
-                algo,
-                workspace, workspaceSize,
-                ref beta,
-                gradInputDesc.Handle, gradInputDevPtr);
-            CuDnnContext.CheckStatus(status, "ConvolutionBackwardData");
-            DirectGpu.GpuLaunchProbe.OnLaunch();   // a cuDNN dispatch is GPU work: count it, as the residency probe expects
+                float alpha = 1.0f;
+                float beta = 0.0f;
+                var status = CuDnnNative.cudnnConvolutionBackwardData(
+                    _context.Handle,
+                    ref alpha,
+                    plan.FilterDesc.Handle, filterDevPtr,
+                    plan.TensorDesc1.Handle, gradOutputDevPtr,
+                    plan.ConvDesc.Handle,
+                    algo,
+                    workspace, workspaceSize,
+                    ref beta,
+                    plan.TensorDesc2.Handle, gradInputDevPtr);
+                CuDnnContext.CheckStatus(status, "ConvolutionBackwardData");
+                DirectGpu.GpuLaunchProbe.OnLaunch();
+            }
+        }
+        finally
+        {
+            if (ownedLocally) plan.Dispose();
         }
     }
 
@@ -2277,58 +2656,105 @@ public sealed partial class CuDnnConvolution : IDisposable
     {
         if (_disposed) throw new ObjectDisposedException(nameof(CuDnnConvolution));
 
-        using var inputDesc = new CuDnnTensorDescriptor();
-        using var gradOutputDesc = new CuDnnTensorDescriptor();
-        using var convDesc = new CuDnnConvolutionDescriptor();
-        using var gradFilterDesc = new CuDnnFilterDescriptor();
+        bool deterministic = DirectGpu.GpuDeterminism.IsActive;
+        int flags = (int)dataType | (deterministic ? 1 << 17 : 0);
+        var planKey = new ConvPlanKey(2, n, c, h, w, k, filterH, filterW, outputHeight, outputWidth,
+            padH, padW, strideH, strideW, dilationH, dilationW, flags, algorithm, (int)mathType);
 
-        inputDesc.Set4D(dataType, n, c, h, w);
-        gradOutputDesc.Set4D(dataType, n, k, outputHeight, outputWidth);
-        gradFilterDesc.Set4D(dataType, k, c, filterH, filterW);
-        SetConvolution(convDesc, padH, padW, strideH, strideW, dilationH, dilationW, mathType);
-
-        var algo = algorithm >= 0
-            ? (CuDnnNative.CudnnConvolutionBwdFilterAlgo)algorithm
-            : CuDnnNative.CudnnConvolutionBwdFilterAlgo.Algo1;
-        ulong workspaceSize;
-        var status = CuDnnNative.cudnnGetConvolutionBackwardFilterWorkspaceSize(
-            _context.Handle, inputDesc.Handle, gradOutputDesc.Handle,
-            convDesc.Handle, gradFilterDesc.Handle, algo, out workspaceSize);
-        if (status != CuDnnNative.CudnnStatus.Success && algorithm >= 0)
-            throw new NotSupportedException("cuDNN backward-filter algorithm " + algo + " does not support this convolution: " + status);
-        if (status != CuDnnNative.CudnnStatus.Success)
+        CachedConvPlan? plan;
+        bool ownedLocally = false;
+        if (!_convPlanCache.TryGetValue(planKey, out plan))
         {
-            algo = CuDnnNative.CudnnConvolutionBwdFilterAlgo.Algo0;
-            status = CuDnnNative.cudnnGetConvolutionBackwardFilterWorkspaceSize(
-                _context.Handle, inputDesc.Handle, gradOutputDesc.Handle,
-                convDesc.Handle, gradFilterDesc.Handle, algo, out workspaceSize);
-            CuDnnContext.CheckStatus(status, "GetConvolutionBackwardFilterWorkspaceSize");
+            var inputDesc = new CuDnnTensorDescriptor();
+            var gradFilterDesc = new CuDnnFilterDescriptor();
+            var convDesc = new CuDnnConvolutionDescriptor();
+            var gradOutputDesc = new CuDnnTensorDescriptor();
+            try
+            {
+                inputDesc.Set4D(dataType, n, c, h, w);
+                gradOutputDesc.Set4D(dataType, n, k, outputHeight, outputWidth);
+                gradFilterDesc.Set4D(dataType, k, c, filterH, filterW);
+                SetConvolution(convDesc, padH, padW, strideH, strideW, dilationH, dilationW, mathType);
+
+                var algo = algorithm >= 0
+                    ? (CuDnnNative.CudnnConvolutionBwdFilterAlgo)algorithm
+                    : FindOrHeuristicBackwardFilterAlgorithm(inputDesc.Handle, inputDevPtr,
+                        gradOutputDesc.Handle, gradOutputDevPtr, convDesc.Handle,
+                        gradFilterDesc.Handle, gradFilterDevPtr, mathType, deterministic,
+                        allowFind: _convPlanCache.Count < MaxCachedConvPlans);
+                ulong workspaceSize;
+                var status = CuDnnNative.cudnnGetConvolutionBackwardFilterWorkspaceSize(
+                    _context.Handle, inputDesc.Handle, gradOutputDesc.Handle,
+                    convDesc.Handle, gradFilterDesc.Handle, algo, out workspaceSize);
+                if (status != CuDnnNative.CudnnStatus.Success && algorithm >= 0)
+                    throw new NotSupportedException("cuDNN backward-filter algorithm " + algo + " does not support this convolution: " + status);
+                if (status != CuDnnNative.CudnnStatus.Success)
+                {
+                    algo = CuDnnNative.CudnnConvolutionBwdFilterAlgo.Algo0;
+                    status = CuDnnNative.cudnnGetConvolutionBackwardFilterWorkspaceSize(
+                        _context.Handle, inputDesc.Handle, gradOutputDesc.Handle,
+                        convDesc.Handle, gradFilterDesc.Handle, algo, out workspaceSize);
+                    CuDnnContext.CheckStatus(status, "GetConvolutionBackwardFilterWorkspaceSize");
+                }
+
+                plan = new CachedConvPlan(inputDesc, gradFilterDesc, convDesc, gradOutputDesc, (int)algo, workspaceSize);
+                if (_convPlanCache.Count < MaxCachedConvPlans && _convPlanCache.TryAdd(planKey, plan))
+                {
+                    ownedLocally = false;
+                }
+                else if (_convPlanCache.TryGetValue(planKey, out var existing))
+                {
+                    plan.Dispose();
+                    plan = existing;
+                }
+                else
+                {
+                    ownedLocally = true;
+                }
+            }
+            catch
+            {
+                gradOutputDesc.Dispose();
+                convDesc.Dispose();
+                gradFilterDesc.Dispose();
+                inputDesc.Dispose();
+                throw;
+            }
         }
 
-        lock (_context.StreamBindingLock)
-        lock (_workspaceLock)
+        try
         {
-            IntPtr workspace = IntPtr.Zero;
-            if (workspaceSize > 0)
+            var algo = (CuDnnNative.CudnnConvolutionBwdFilterAlgo)plan.Algo;
+            ulong workspaceSize = plan.WorkspaceSize;
+            lock (_context.StreamBindingLock)
+            lock (_workspaceLock)
             {
-                EnsureWorkspaceUnlocked(workspaceSize);
-                workspace = _workspace;
-            }
+                IntPtr workspace = IntPtr.Zero;
+                if (workspaceSize > 0)
+                {
+                    EnsureWorkspaceUnlocked(workspaceSize);
+                    workspace = _workspace;
+                }
 
-            float alpha = 1.0f;
-            float beta = 0.0f;
-            status = CuDnnNative.cudnnConvolutionBackwardFilter(
-                _context.Handle,
-                ref alpha,
-                inputDesc.Handle, inputDevPtr,
-                gradOutputDesc.Handle, gradOutputDevPtr,
-                convDesc.Handle,
-                algo,
-                workspace, workspaceSize,
-                ref beta,
-                gradFilterDesc.Handle, gradFilterDevPtr);
-            CuDnnContext.CheckStatus(status, "ConvolutionBackwardFilter");
-            DirectGpu.GpuLaunchProbe.OnLaunch();   // a cuDNN dispatch is GPU work: count it, as the residency probe expects
+                float alpha = 1.0f;
+                float beta = 0.0f;
+                var status = CuDnnNative.cudnnConvolutionBackwardFilter(
+                    _context.Handle,
+                    ref alpha,
+                    plan.TensorDesc1.Handle, inputDevPtr,
+                    plan.TensorDesc2.Handle, gradOutputDevPtr,
+                    plan.ConvDesc.Handle,
+                    algo,
+                    workspace, workspaceSize,
+                    ref beta,
+                    plan.FilterDesc.Handle, gradFilterDevPtr);
+                CuDnnContext.CheckStatus(status, "ConvolutionBackwardFilter");
+                DirectGpu.GpuLaunchProbe.OnLaunch();
+            }
+        }
+        finally
+        {
+            if (ownedLocally) plan.Dispose();
         }
     }
 
@@ -2455,6 +2881,11 @@ public sealed partial class CuDnnConvolution : IDisposable
     {
         if (_disposed) return;
 
+        foreach (var kv in _convPlanCache)
+        {
+            try { kv.Value.Dispose(); } catch { }
+        }
+        _convPlanCache.Clear();
         DisposeChannelsLastPlans();
         if (_workspace != IntPtr.Zero)
         {

@@ -20,7 +20,7 @@ namespace AiDotNet.Tensors.Engines.Simd
     /// Provides hardware-accelerated implementations using AVX/SSE and ARM NEON.
     /// Falls back to scalar operations when intrinsics are unavailable.
     /// </summary>
-    public static class SimdKernels
+    public static partial class SimdKernels
     {
         [MethodImpl(HotInline)]
         public static void VectorAdd(ReadOnlySpan<float> a, ReadOnlySpan<float> b, Span<float> result)
@@ -2020,7 +2020,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// <see cref="MaxUnsafe(float*,int)"/> contract on float64.
         /// </summary>
         [MethodImpl(HotInline)]
-        public static unsafe double MaxUnsafe(double* data, int length)
+        public static unsafe double MaxUnsafe([ReadOnlyOperand] double* data, int length)
         {
             int i = 0;
             double max = double.NegativeInfinity;
@@ -7474,7 +7474,7 @@ namespace AiDotNet.Tensors.Engines.Simd
                 if (input[i] > maxVal) maxVal = input[i];
             }
 
-            // Fused Step 2+3: subtract max, store shifted values, and accumulate sum(exp) in ONE pass
+            // Step 2: accumulate sum(exp(input[i] - maxVal)) without writing to output
             float sumExp = 0f;
             i = 0;
 #if NET5_0_OR_GREATER
@@ -7492,10 +7492,6 @@ namespace AiDotNet.Tensors.Engines.Simd
                     var s1 = Avx.Subtract(Avx.LoadVector256(input + i + 8), vmaxBcast);
                     var s2 = Avx.Subtract(Avx.LoadVector256(input + i + 16), vmaxBcast);
                     var s3 = Avx.Subtract(Avx.LoadVector256(input + i + 24), vmaxBcast);
-                    Avx.Store(output + i, s0);
-                    Avx.Store(output + i + 8, s1);
-                    Avx.Store(output + i + 16, s2);
-                    Avx.Store(output + i + 24, s3);
                     vsum0 = Avx.Add(vsum0, FastExp256(s0));
                     vsum1 = Avx.Add(vsum1, FastExp256(s1));
                     vsum2 = Avx.Add(vsum2, FastExp256(s2));
@@ -7508,7 +7504,6 @@ namespace AiDotNet.Tensors.Engines.Simd
             for (; i < length; i++)
             {
                 float shifted = input[i] - maxVal;
-                output[i] = shifted;
 #if NET5_0_OR_GREATER
                 sumExp += MathF.Exp(shifted);
 #else
@@ -7516,31 +7511,31 @@ namespace AiDotNet.Tensors.Engines.Simd
 #endif
             }
 
-            // Step 4: output[i] = shifted[i] - log(sumExp)
-            float logSumExp = 0f;
+            // Step 3: single write pass output[i] = (input[i] - maxVal) - log(sumExp)
 #if NET5_0_OR_GREATER
-            logSumExp = MathF.Log(sumExp);
+            float logSum = MathF.Log(sumExp);
 #else
-            logSumExp = (float)Math.Log(sumExp);
+            float logSum = (float)Math.Log(sumExp);
 #endif
             i = 0;
 #if NET5_0_OR_GREATER
             if (Avx.IsSupported && length >= 32)
             {
-                var vLogSum = Vector256.Create(logSumExp);
+                var vMax = Vector256.Create(maxVal);
+                var vLog = Vector256.Create(logSum);
                 int simdLen = length & ~31;
                 for (; i < simdLen; i += 32)
                 {
-                    Avx.Store(output + i, Avx.Subtract(Avx.LoadVector256(output + i), vLogSum));
-                    Avx.Store(output + i + 8, Avx.Subtract(Avx.LoadVector256(output + i + 8), vLogSum));
-                    Avx.Store(output + i + 16, Avx.Subtract(Avx.LoadVector256(output + i + 16), vLogSum));
-                    Avx.Store(output + i + 24, Avx.Subtract(Avx.LoadVector256(output + i + 24), vLogSum));
+                    Avx.Store(output + i, Avx.Subtract(Avx.Subtract(Avx.LoadVector256(input + i), vMax), vLog));
+                    Avx.Store(output + i + 8, Avx.Subtract(Avx.Subtract(Avx.LoadVector256(input + i + 8), vMax), vLog));
+                    Avx.Store(output + i + 16, Avx.Subtract(Avx.Subtract(Avx.LoadVector256(input + i + 16), vMax), vLog));
+                    Avx.Store(output + i + 24, Avx.Subtract(Avx.Subtract(Avx.LoadVector256(input + i + 24), vMax), vLog));
                 }
             }
 #endif
             for (; i < length; i++)
             {
-                output[i] -= logSumExp;
+                output[i] = (input[i] - maxVal) - logSum;
             }
         }
 

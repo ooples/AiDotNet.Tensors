@@ -2932,7 +2932,6 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         }
         buffer ??= TryRentIdleLoan(size);
         if (buffer is null)
-        if (buffer is null)
         {
             int allocCapacity = ResolvePooledAllocationCapacity(size, sizeof(float));
             buffer = new CudaGpuBuffer(_cudaContext, AllocDeviceMemoryAsync((ulong)allocCapacity * sizeof(float)), size,
@@ -6503,7 +6502,28 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public float Sum(IGpuBuffer A, int size)
     {
-        return ReduceGpuScalar("reduce_sum", A, size, 0.0f);
+        if (!IsAvailable)
+            throw new GpuCapabilityUnavailableException("CUDA backend is not available.");
+        if (size <= 0)
+            return 0.0f;
+
+        // Route through SumAxis(outerSize=1, reduceSize=size), which uses multi-SM
+        // sum_axis_rows_split for large tensors and stream-ordered scratch buffers
+        // instead of allocating 3 full partial buffers + 3 passes.
+        using var scalarResult = AllocateStreamOrderedScratchBufferUninitialized(1);
+        SumAxis(A, scalarResult, 1, size);
+        unsafe
+        {
+            float value = 0.0f;
+            using var _ = PushContext();
+            var syncErr = CudaNativeBindings.cuStreamSynchronize(_stream);
+            if (syncErr != CudaResult.Success)
+                throw new InvalidOperationException($"cuStreamSynchronize failed: {syncErr}");
+            var copyErr = CudaNativeBindings.cuMemcpyDtoH((IntPtr)(&value), scalarResult.Handle, sizeof(float));
+            if (copyErr != CudaResult.Success)
+                throw new InvalidOperationException($"cuMemcpyDtoH failed: {copyErr}");
+            return value;
+        }
     }
 
     /// <summary>
@@ -11379,7 +11399,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (attentionWeights is null && mask is null && softcap == 0f && kvHeads == numHeads &&
             headDim <= FlashAttentionMaxHeadDim && (!isCausal || seqQ == seqK) && !IsStreamCapturing())
         {
-            using var softmaxStats = AllocateBuffer(checked(batch * numHeads * seqQ));
+            using var softmaxStats = AllocateStreamOrderedScratchBufferUninitialized(checked(batch * numHeads * seqQ));
             LaunchFlashAttentionV2Kernel(query, key, value, output, softmaxStats, batch, numHeads, seqQ, seqK, headDim,
                 scale, isCausal, null, 0, default);
             return;
@@ -11531,12 +11551,12 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         int batchHeads = checked(batch * numHeads);
         int qkSize = checked(seqQ * seqK);
 
-        // Allocate temporary buffers
-        using var gradScores = AllocateBuffer(batchHeads * qkSize);
-        using var tempScores = AllocateBuffer(batchHeads * qkSize);
-        using var attnTransposed = AllocateBuffer(batchHeads * qkSize);
-        using var valueTransposed = AllocateBuffer(checked(batchHeads * seqK * headDim));
-        using var gradScoresTransposed = AllocateBuffer(batchHeads * qkSize);
+        // Allocate temporary scratch buffers (all five fully overwritten before read)
+        using var gradScores = AllocateStreamOrderedScratchBufferUninitialized(batchHeads * qkSize);
+        using var tempScores = AllocateStreamOrderedScratchBufferUninitialized(batchHeads * qkSize);
+        using var attnTransposed = AllocateStreamOrderedScratchBufferUninitialized(batchHeads * qkSize);
+        using var valueTransposed = AllocateStreamOrderedScratchBufferUninitialized(checked(batchHeads * seqK * headDim));
+        using var gradScoresTransposed = AllocateStreamOrderedScratchBufferUninitialized(batchHeads * qkSize);
 
         // Transpose attention weights: [batch*heads, seqQ, seqK]
         BatchedTranspose(attentionWeights, attnTransposed, batchHeads, seqQ, seqK);
@@ -12140,6 +12160,45 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                 BatchedTranspose(input, output, batch, rows, cols);
                 return;
             }
+        }
+
+        // Fast 4D permute with scalar stride args (no global memory stride loads or metadata cache allocs)
+        if (shape.Length == 4 && permutation.Length == 4
+            && (uint)permutation[0] < 4u && (uint)permutation[1] < 4u
+            && (uint)permutation[2] < 4u && (uint)permutation[3] < 4u
+            && _kernelCache.TryGetValue("permute_4d", out var kernel4d))
+        {
+            using var ctx4d = PushContext();
+            int s3 = 1;
+            int s2 = shape[3];
+            int s1 = s2 * shape[2];
+            int s0 = s1 * shape[1];
+            int totalSize4d = s0 * shape[0];
+            int* inStr = stackalloc int[4];
+            inStr[0] = s0; inStr[1] = s1; inStr[2] = s2; inStr[3] = s3;
+            int inS0 = inStr[permutation[0]];
+            int inS1 = inStr[permutation[1]];
+            int inS2 = inStr[permutation[2]];
+            int inS3 = inStr[permutation[3]];
+            int outD1 = shape[permutation[1]];
+            int outD2 = shape[permutation[2]];
+            int outD3 = shape[permutation[3]];
+            uint grid4d = (uint)((totalSize4d + DefaultBlockSize - 1) / DefaultBlockSize);
+            IntPtr inPtr = input.Handle;
+            IntPtr outPtr = output.Handle;
+            void** args4d = stackalloc void*[10];
+            args4d[0] = &inPtr;
+            args4d[1] = &outPtr;
+            args4d[2] = &outD1;
+            args4d[3] = &outD2;
+            args4d[4] = &outD3;
+            args4d[5] = &inS0;
+            args4d[6] = &inS1;
+            args4d[7] = &inS2;
+            args4d[8] = &inS3;
+            args4d[9] = &totalSize4d;
+            LaunchKernel(kernel4d, grid4d, DefaultBlockSize, args4d);
+            return;
         }
 
         // General permute using dedicated kernel
@@ -13166,7 +13225,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (!_kernelCache.TryGetValue("huber_loss", out var kernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: huber_loss");
         using var _ = PushContext();
-        uint grid = (uint)((batchSize + DefaultBlockSize - 1) / DefaultBlockSize);
+        uint grid = (uint)batchSize;
         IntPtr pPtr = predictions.Handle; IntPtr tPtr = targets.Handle; IntPtr lPtr = loss.Handle; int bs = batchSize; int nf = numFeatures;
         void** args = stackalloc void*[6]; args[0] = &pPtr; args[1] = &tPtr; args[2] = &lPtr; args[3] = &bs; args[4] = &nf; args[5] = &delta;
         LaunchKernel(kernel, grid, DefaultBlockSize, args);
@@ -13798,26 +13857,30 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (numClasses <= 0)
             throw new ArgumentOutOfRangeException(nameof(numClasses), numClasses, "numClasses must be positive.");
 
-        if (!_kernelCache.TryGetValue("cross_entropy_loss", out var kernel))
-            throw new GpuCapabilityUnavailableException("CUDA kernel not found: cross_entropy_loss");
+        if (!_kernelCache.TryGetValue("cross_entropy_loss_row_reduce", out var kernel))
+            throw new GpuCapabilityUnavailableException("CUDA kernel not found: cross_entropy_loss_row_reduce");
 
-        using var _ = PushContext();
-        using var temp = AllocateBuffer(batchSize);
-        uint grid = (uint)((batchSize + DefaultBlockSize - 1) / DefaultBlockSize);
-        IntPtr predsPtr = predictions.Handle;
-        IntPtr targetsPtr = targets.Handle;
-        IntPtr outputPtr = temp.Handle;
-        void** args = stackalloc void*[5];
-        args[0] = &predsPtr;
-        args[1] = &targetsPtr;
-        args[2] = &outputPtr;
-        args[3] = &batchSize;
-        args[4] = &numClasses;
-        LaunchKernel(kernel, grid, DefaultBlockSize, args);
+        lock (_scalarLossLock)
+        {
+            using var _ = PushContext();
+            var temp = GetScalarLossPartials(batchSize);
+            var scalar = GetScalarLossOut();
+            IntPtr predsPtr = predictions.Handle;
+            IntPtr targetsPtr = targets.Handle;
+            IntPtr outputPtr = temp.Handle;
+            void** args = stackalloc void*[5];
+            args[0] = &predsPtr;
+            args[1] = &targetsPtr;
+            args[2] = &outputPtr;
+            args[3] = &batchSize;
+            args[4] = &numClasses;
+            LaunchKernel(kernel, (uint)batchSize, DefaultBlockSize, args);
 
-        // Use GPU-only reduction to avoid downloading all partials to host
-        // This iteratively reduces on GPU until a single scalar remains
-        return SumGpuReduction(temp, batchSize) / batchSize;
+            LaunchScalarMeanFromPartials(temp, scalar, batchSize, 1.0f / batchSize);
+            float result = 0f;
+            CuBlasNative.CheckCudaResult(CudaNativeBindings.cuMemcpyDtoH((IntPtr)(&result), scalar.Handle, sizeof(float)));
+            return result;
+        }
     }
 
     public unsafe void CrossEntropyBackward(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer gradInput, int batchSize, int numClasses)
@@ -13832,18 +13895,16 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: cross_entropy_backward");
 
         using var _ = PushContext();
-        uint grid = (uint)((batchSize * numClasses + DefaultBlockSize - 1) / DefaultBlockSize);
         IntPtr predsPtr = predictions.Handle;
         IntPtr targetsPtr = targets.Handle;
         IntPtr gradPtr = gradInput.Handle;
-        int totalSize = batchSize * numClasses;
         void** args = stackalloc void*[5];
         args[0] = &predsPtr;
         args[1] = &targetsPtr;
         args[2] = &gradPtr;
         args[3] = &batchSize;
         args[4] = &numClasses;
-        LaunchKernel(kernel, grid, DefaultBlockSize, args);
+        LaunchKernel(kernel, (uint)batchSize, DefaultBlockSize, args);
     }
 
     public unsafe float BinaryCrossEntropyLoss(IGpuBuffer predictions, IGpuBuffer targets, int size)
@@ -13886,22 +13947,16 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public unsafe float MseLoss(IGpuBuffer predictions, IGpuBuffer targets, int size)
     {
-        if (!_kernelCache.TryGetValue("mse_loss_elementwise", out var kernel))
-            throw new GpuCapabilityUnavailableException("CUDA kernel not found: mse_loss");
-
-        using var _ = PushContext();
-        using var temp = AllocateBuffer(size);
-        uint grid = (uint)((size + DefaultBlockSize - 1) / DefaultBlockSize);
-        IntPtr predsPtr = predictions.Handle;
-        IntPtr targetsPtr = targets.Handle;
-        IntPtr outputPtr = temp.Handle;
-        void** args = stackalloc void*[4];
-        args[0] = &predsPtr;
-        args[1] = &targetsPtr;
-        args[2] = &outputPtr;
-        args[3] = &size;
-        LaunchKernel(kernel, grid, DefaultBlockSize, args);
-        return Sum(temp, size) / size;
+        if (size <= 0) return 0f;
+        lock (_scalarLossLock)
+        {
+            using var _ = PushContext();
+            var scalar = GetScalarLossOut();
+            MseLossScalar(predictions, targets, scalar, size);
+            float result = 0f;
+            CuBlasNative.CheckCudaResult(CudaNativeBindings.cuMemcpyDtoH((IntPtr)(&result), scalar.Handle, sizeof(float)));
+            return result;
+        }
     }
 
     public unsafe void MseBackward(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer gradInput, int size)
@@ -14034,23 +14089,17 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     {
         if (predictions is null) throw new ArgumentNullException(nameof(predictions));
         if (targets is null) throw new ArgumentNullException(nameof(targets));
-        if (!_kernelCache.TryGetValue("huber_loss_elementwise", out var kernel))
-            throw new GpuCapabilityUnavailableException("CUDA kernel not found: huber_loss");
+        if (size <= 0) return 0f;
 
-        using var _ = PushContext();
-        using var outputBuffer = AllocateBuffer(size);
-        uint grid = (uint)((size + DefaultBlockSize - 1) / DefaultBlockSize);
-        IntPtr predPtr = predictions.Handle;
-        IntPtr targetPtr = targets.Handle;
-        IntPtr outPtr = outputBuffer.Handle;
-        void** args = stackalloc void*[5];
-        args[0] = &predPtr;
-        args[1] = &targetPtr;
-        args[2] = &outPtr;
-        args[3] = &delta;
-        args[4] = &size;
-        LaunchKernel(kernel, grid, DefaultBlockSize, args);
-        return Sum(outputBuffer, size) / size;
+        lock (_scalarLossLock)
+        {
+            using var _ = PushContext();
+            var scalar = GetScalarLossOut();
+            HuberLossScalar(predictions, targets, scalar, size, delta);
+            float result = 0f;
+            CuBlasNative.CheckCudaResult(CudaNativeBindings.cuMemcpyDtoH((IntPtr)(&result), scalar.Handle, sizeof(float)));
+            return result;
+        }
     }
 
     public unsafe void HuberBackward(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer gradInput, int size, float delta)
@@ -15914,6 +15963,30 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             return;
 #endif
 
+        if (!s_noVec4 && size >= 4
+            && (((long)param.Handle & 15L) == 0L)
+            && (((long)gradient.Handle & 15L) == 0L)
+            && (((long)velocity.Handle & 15L) == 0L)
+            && _kernelCache.TryGetValue("sgd_momentum_update_vec4", out var vec4Kernel))
+        {
+            using var vCtx = PushContext();
+            int size4 = size >> 2;
+            uint vecGrid = (uint)((size4 + DefaultBlockSize - 1) / DefaultBlockSize);
+            IntPtr vParamPtr = param.Handle;
+            IntPtr vGradPtr = gradient.Handle;
+            IntPtr vVelPtr = velocity.Handle;
+            void** vArgs = stackalloc void*[7];
+            vArgs[0] = &vParamPtr;
+            vArgs[1] = &vGradPtr;
+            vArgs[2] = &vVelPtr;
+            vArgs[3] = &learningRate;
+            vArgs[4] = &momentum;
+            vArgs[5] = &weightDecay;
+            vArgs[6] = &size;
+            LaunchKernel(vec4Kernel, vecGrid, DefaultBlockSize, vArgs);
+            return;
+        }
+
         if (!_kernelCache.TryGetValue("sgd_momentum_update", out var kernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: sgd_momentum_update");
 
@@ -15947,6 +16020,44 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             throw new ArgumentOutOfRangeException(nameof(step), "Step must be at least 1.");
         if (epsilon <= 0)
             throw new ArgumentOutOfRangeException(nameof(epsilon), "Epsilon must be positive.");
+
+        if (!s_noVec4 && size >= 4
+            && (((long)param.Handle & 15L) == 0L)
+            && (((long)gradient.Handle & 15L) == 0L)
+            && (((long)m.Handle & 15L) == 0L)
+            && (((long)v.Handle & 15L) == 0L)
+            && _kernelCache.TryGetValue("adam_update_vec4", out var vec4Kernel))
+        {
+            using var vCtx = PushContext();
+            double bc1 = beta1 <= 0.0f ? 1.0 : (1.0 - Math.Pow(beta1, step));
+            double bc2 = beta2 <= 0.0f ? 1.0 : (1.0 - Math.Pow(beta2, step));
+            float stepSize = (float)(learningRate / bc1);
+            float oneMinusBeta1 = 1.0f - beta1;
+            float oneMinusBeta2 = 1.0f - beta2;
+            float invBc2 = (float)(1.0 / bc2);
+            int size4 = size >> 2;
+            uint vecGrid = (uint)((size4 + DefaultBlockSize - 1) / DefaultBlockSize);
+            IntPtr vParamPtr = param.Handle;
+            IntPtr vGradPtr = gradient.Handle;
+            IntPtr vMPtr = m.Handle;
+            IntPtr vVPtr = v.Handle;
+            void** vArgs = stackalloc void*[13];
+            vArgs[0] = &vParamPtr;
+            vArgs[1] = &vGradPtr;
+            vArgs[2] = &vMPtr;
+            vArgs[3] = &vVPtr;
+            vArgs[4] = &stepSize;
+            vArgs[5] = &beta1;
+            vArgs[6] = &oneMinusBeta1;
+            vArgs[7] = &beta2;
+            vArgs[8] = &oneMinusBeta2;
+            vArgs[9] = &invBc2;
+            vArgs[10] = &epsilon;
+            vArgs[11] = &weightDecay;
+            vArgs[12] = &size;
+            LaunchKernel(vec4Kernel, vecGrid, DefaultBlockSize, vArgs);
+            return;
+        }
 
         if (!_kernelCache.TryGetValue("adam_update", out var kernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: adam_update");
@@ -15986,6 +16097,45 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             throw new ArgumentOutOfRangeException(nameof(step), "Step must be at least 1.");
         if (epsilon <= 0)
             throw new ArgumentOutOfRangeException(nameof(epsilon), "Epsilon must be positive.");
+
+        if (!s_noVec4 && size >= 4
+            && (((long)param.Handle & 15L) == 0L)
+            && (((long)gradient.Handle & 15L) == 0L)
+            && (((long)m.Handle & 15L) == 0L)
+            && (((long)v.Handle & 15L) == 0L)
+            && _kernelCache.TryGetValue("adamw_update_vec4", out var vec4Kernel))
+        {
+            using var vCtx = PushContext();
+            double bc1 = beta1 <= 0.0f ? 1.0 : (1.0 - Math.Pow(beta1, step));
+            double bc2 = beta2 <= 0.0f ? 1.0 : (1.0 - Math.Pow(beta2, step));
+            float stepSize = (float)(learningRate / bc1);
+            float oneMinusBeta1 = 1.0f - beta1;
+            float oneMinusBeta2 = 1.0f - beta2;
+            float invBc2 = (float)(1.0 / bc2);
+            float decayFactor = weightDecay > 0.0f ? (1.0f - learningRate * weightDecay) : 1.0f;
+            int size4 = size >> 2;
+            uint vecGrid = (uint)((size4 + DefaultBlockSize - 1) / DefaultBlockSize);
+            IntPtr vParamPtr = param.Handle;
+            IntPtr vGradPtr = gradient.Handle;
+            IntPtr vMPtr = m.Handle;
+            IntPtr vVPtr = v.Handle;
+            void** vArgs = stackalloc void*[13];
+            vArgs[0] = &vParamPtr;
+            vArgs[1] = &vGradPtr;
+            vArgs[2] = &vMPtr;
+            vArgs[3] = &vVPtr;
+            vArgs[4] = &stepSize;
+            vArgs[5] = &beta1;
+            vArgs[6] = &oneMinusBeta1;
+            vArgs[7] = &beta2;
+            vArgs[8] = &oneMinusBeta2;
+            vArgs[9] = &invBc2;
+            vArgs[10] = &epsilon;
+            vArgs[11] = &decayFactor;
+            vArgs[12] = &size;
+            LaunchKernel(vec4Kernel, vecGrid, DefaultBlockSize, vArgs);
+            return;
+        }
 
         if (!_kernelCache.TryGetValue("adamw_update", out var kernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: adamw_update");
@@ -16998,6 +17148,26 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (gradient is null) throw new ArgumentNullException(nameof(gradient));
         if (size <= 0)
             throw new ArgumentOutOfRangeException(nameof(size), "Size must be positive.");
+
+        if (!s_noVec4 && size >= 4
+            && (((long)param.Handle & 15L) == 0L)
+            && (((long)gradient.Handle & 15L) == 0L)
+            && _kernelCache.TryGetValue("sgd_update_vec4", out var vec4Kernel))
+        {
+            using var vCtx = PushContext();
+            int size4 = size >> 2;
+            uint vecGrid = (uint)((size4 + DefaultBlockSize - 1) / DefaultBlockSize);
+            IntPtr vParamPtr = param.Handle;
+            IntPtr vGradPtr = gradient.Handle;
+            void** vArgs = stackalloc void*[5];
+            vArgs[0] = &vParamPtr;
+            vArgs[1] = &vGradPtr;
+            vArgs[2] = &learningRate;
+            vArgs[3] = &weightDecay;
+            vArgs[4] = &size;
+            LaunchKernel(vec4Kernel, vecGrid, DefaultBlockSize, vArgs);
+            return;
+        }
 
         if (!_kernelCache.TryGetValue("sgd_update", out var kernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: sgd_update");
@@ -21568,6 +21738,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         // The convolution scratch slots hold device buffers for the process's life once a shape has used them; they
         // have to go back before the pool they came from does.
         DisposeConvScratch();
+        DisposeScalarLossScratch();
         _pinnedPool.Dispose();
         _stepArena?.Dispose();
         _stepArena = null;
@@ -22085,7 +22256,18 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         IntPtr inPtr = input.Handle, outPtr = output.Handle;
         void** args = stackalloc void*[3];
         args[0] = &inPtr; args[1] = &outPtr; args[2] = &size;
-        uint grid = deterministic ? 1u : (uint)((size + DefaultBlockSize - 1) / DefaultBlockSize);
+        uint grid;
+        if (deterministic)
+        {
+            grid = 1u;
+        }
+        else
+        {
+            int vecElems = (size + 3) >> 2;
+            uint needed = (uint)Math.Max(1, (vecElems + DefaultBlockSize - 1) / DefaultBlockSize);
+            uint maxBlocks = (uint)Math.Max(1, ComputeUnits * 4);
+            grid = Math.Min(needed, maxBlocks);
+        }
         LaunchKernel(kernel, grid, DefaultBlockSize, args);
     }
     public void ReduceMaxMagnitude(IGpuBuffer input, IGpuBuffer output, int size) => BatchFullReduce(input, output, size, BatchExecutionCudaKernels.FullMaxMagnitude, 0f);
@@ -22093,8 +22275,33 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public void ReduceLogSumExp(IGpuBuffer input, IGpuBuffer output, float maxVal, int size) => BatchFullReduce(input, output, size, BatchExecutionCudaKernels.FullLogSumExp, maxVal);
 
-    public void VarianceAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize) => LaunchFusedAxis("variance_axis", input, output, outerSize, reduceSize);
-    public void StdAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize) => LaunchFusedAxis("std_axis", input, output, outerSize, reduceSize);
+    public unsafe void VarianceAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize)
+    {
+        if (reduceSize >= SumAxisRowsMinReduce && _kernelCache.TryGetValue("variance_axis_rows", out var rowsKernel))
+        {
+            using var _ = PushContext();
+            IntPtr inPtr = input.Handle, outPtr = output.Handle;
+            void** args = stackalloc void*[4];
+            args[0] = &inPtr; args[1] = &outPtr; args[2] = &outerSize; args[3] = &reduceSize;
+            LaunchKernel(rowsKernel, (uint)outerSize, DefaultBlockSize, args);
+            return;
+        }
+        LaunchFusedAxis("variance_axis", input, output, outerSize, reduceSize);
+    }
+
+    public unsafe void StdAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize)
+    {
+        if (reduceSize >= SumAxisRowsMinReduce && _kernelCache.TryGetValue("std_axis_rows", out var rowsKernel))
+        {
+            using var _ = PushContext();
+            IntPtr inPtr = input.Handle, outPtr = output.Handle;
+            void** args = stackalloc void*[4];
+            args[0] = &inPtr; args[1] = &outPtr; args[2] = &outerSize; args[3] = &reduceSize;
+            LaunchKernel(rowsKernel, (uint)outerSize, DefaultBlockSize, args);
+            return;
+        }
+        LaunchFusedAxis("std_axis", input, output, outerSize, reduceSize);
+    }
     public void ProductAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize) => LaunchFusedAxis("product_axis", input, output, outerSize, reduceSize);
     public void NormAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize)
     {
@@ -22195,17 +22402,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     }
 
     // --- Broadcast / Scalar ---
-    public unsafe void BroadcastAddLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int outerSize, int innerSize)
-    {
-        if (!_kernelCache.TryGetValue("broadcast_add_last", out var kernel))
-            throw new GpuCapabilityUnavailableException("CUDA kernel not found: broadcast_add_last");
-        using var _ = PushContext();
-        IntPtr aPtr = a.Handle, bPtr = b.Handle, outPtr = output.Handle;
-        void** args = stackalloc void*[5];
-        args[0] = &aPtr; args[1] = &bPtr; args[2] = &outPtr; args[3] = &outerSize; args[4] = &innerSize;
-        uint total = (uint)(outerSize * innerSize);
-        LaunchKernel(kernel, (total + DefaultBlockSize - 1) / DefaultBlockSize, DefaultBlockSize, args);
-    }
+    public void BroadcastAddLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int outerSize, int innerSize) { BroadcastOpLast("broadcast_add_last", a, b, output, outerSize, innerSize); }
     public void BroadcastSubLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int outerSize, int innerSize) { BroadcastOpLast("broadcast_sub_last", a, b, output, outerSize, innerSize); }
     public void BroadcastMulLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int outerSize, int innerSize) { BroadcastOpLast("broadcast_mul_last", a, b, output, outerSize, innerSize); }
     public void BroadcastDivLast(IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int outerSize, int innerSize) { BroadcastOpLast("broadcast_div_last", a, b, output, outerSize, innerSize); }
@@ -22214,10 +22411,26 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     private unsafe void BroadcastOpLast(string kernelName, IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int outerSize, int innerSize)
     {
+        if (outerSize <= 0 || innerSize <= 0) return;
+        IntPtr aPtr = a.Handle, bPtr = b.Handle, outPtr = output.Handle;
+        bool isFirst = kernelName.EndsWith("_first", StringComparison.Ordinal);
+        bool aligned = isFirst
+            ? ((bPtr.ToInt64() | outPtr.ToInt64()) & 15) == 0
+            : ((aPtr.ToInt64() | bPtr.ToInt64() | outPtr.ToInt64()) & 15) == 0;
+        if (!s_noVec4 && (innerSize & 3) == 0 && aligned &&
+            _kernelCache.TryGetValue(kernelName + "_vec4", out var vec4Kernel))
+        {
+            using var _v = PushContext();
+            int innerSize4 = innerSize >> 2;
+            void** vargs = stackalloc void*[5];
+            vargs[0] = &aPtr; vargs[1] = &bPtr; vargs[2] = &outPtr; vargs[3] = &outerSize; vargs[4] = &innerSize4;
+            uint total4 = (uint)((long)outerSize * innerSize4);
+            LaunchKernel(vec4Kernel, (total4 + DefaultBlockSize - 1) / DefaultBlockSize, DefaultBlockSize, vargs);
+            return;
+        }
         if (!_kernelCache.TryGetValue(kernelName, out var kernel))
             throw new GpuCapabilityUnavailableException($"CUDA kernel not found: {kernelName}");
         using var _ = PushContext();
-        IntPtr aPtr = a.Handle, bPtr = b.Handle, outPtr = output.Handle;
         void** args = stackalloc void*[5];
         args[0] = &aPtr; args[1] = &bPtr; args[2] = &outPtr; args[3] = &outerSize; args[4] = &innerSize;
         uint total = (uint)(outerSize * innerSize);
@@ -22664,10 +22877,20 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     }
 
     // --- Softmax Variants + Distance ---
-    public void LogSoftmax(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)
+    public unsafe void LogSoftmax(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)
     {
+        if (outerSize <= 0 || innerSize <= 0) return;
         // Fail-closed direct-PTX fast path (issue #840); returns false until GPU-promoted.
         if (TryDirectPtxLogSoftmax(input, output, outerSize, innerSize)) return;
+        if (innerSize >= 32 && _kernelCache.TryGetValue("log_softmax_block", out var blockKernel))
+        {
+            using var _ = PushContext();
+            IntPtr inPtr = input.Handle, outPtr = output.Handle;
+            void** args = stackalloc void*[4];
+            args[0] = &inPtr; args[1] = &outPtr; args[2] = &outerSize; args[3] = &innerSize;
+            LaunchKernel(blockKernel, (uint)outerSize, DefaultBlockSize, args);
+            return;
+        }
         LaunchFusedAxis("log_softmax", input, output, outerSize, innerSize);
     }
 

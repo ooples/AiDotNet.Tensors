@@ -463,7 +463,7 @@ public static class Fft
 
         int batch = 1;
         for (int i = 0; i < rank - 1; i++) batch *= input._shape[i];
-        using var inDLease = input.LeaseReadMemory();
+        using var inDLease = input.LeaseReadRealized();
         var inD = ReadOnlyKernelArray.Of(inDLease.Memory);
         using var rDLease = result.LeaseArray();
         var rD = rDLease.Array;
@@ -472,6 +472,28 @@ public static class Fft
 
         if (typeof(T) == typeof(float))
         {
+            if (FftBatchFloat.IsPowerOfTwo(n) && n >= 2)
+            {
+                var inArr = (float[])(object)inD;
+                var rArr = (float[])(object)rD;
+                bool handled = !inverse
+                    ? FftBatchFloat.TryRealForward(inArr, inStride, rArr, outStride, batch, last, n, norm)
+                    : FftBatchFloat.TryRealInverse(inArr, inStride, rArr, outStride, batch, last / 2, n, norm);
+                if (handled)
+                {
+                    bool overflowed = false;
+                    int totalOut = batch * outStride;
+                    for (int i = 0; i < totalOut; i++)
+                    {
+                        if (float.IsInfinity(rArr[i]))
+                        {
+                            overflowed = true;
+                            break;
+                        }
+                    }
+                    if (!overflowed) return result;
+                }
+            }
             RealTransform1DFloat(input, result, batch, last, n, numFreqs, inStride, outStride, inverse, norm);
             return result;
         }

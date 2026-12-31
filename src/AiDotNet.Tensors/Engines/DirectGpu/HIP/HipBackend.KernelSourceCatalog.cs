@@ -112,7 +112,7 @@ public sealed partial class HipBackend
         Add("gated_activation", HipGatedActivationKernels.GetSource(), HipGatedActivationKernels.GetKernelNames());
         Add("shape", HipShapeKernels.GetSource(), HipShapeKernels.GetKernelNames());
         Add("loss_forward", HipLossForwardKernels.GetSource(), HipLossForwardKernels.GetKernelNames());
-        Add("softmax_variant", HipSoftmaxVariantKernels.GetSource(), HipSoftmaxVariantKernels.GetKernelNames());
+        Add("softmax_variant", HipMathMacros + HipSoftmaxVariantKernels.GetSource(), HipSoftmaxVariantKernels.GetKernelNames(), fastMath: false);
         Add("tuned_rows", HipTunedRowKernels.GetSource(), HipTunedRowKernels.GetKernelNames());
         Add("winograd", WinogradF23KernelTemplate.GetModuleSource(WinogradKernelDialect.Hip, WinogradKernelGroup.Base),
             WinogradF23KernelTemplate.GetKernelNames(WinogradKernelGroup.Base), fastMath: false);

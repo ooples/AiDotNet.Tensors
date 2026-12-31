@@ -91,6 +91,86 @@ extern ""C"" __global__ __launch_bounds__(256) void broadcast_multiply_first_axi
 }
 
 // ============================================================================
+// Vectorized float4 broadcast ops (innerSize % 4 == 0, 16-byte aligned)
+// ============================================================================
+
+extern ""C"" __global__ __launch_bounds__(256) void broadcast_add_last_vec4(
+    const float4* __restrict__ a, const float4* __restrict__ b,
+    float4* __restrict__ output, int outerSize, int innerSize4)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = outerSize * innerSize4;
+    if (idx >= total) return;
+    float4 va = a[idx];
+    float4 vb = b[idx % innerSize4];
+    output[idx] = make_float4(va.x + vb.x, va.y + vb.y, va.z + vb.z, va.w + vb.w);
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void broadcast_sub_last_vec4(
+    const float4* __restrict__ a, const float4* __restrict__ b,
+    float4* __restrict__ output, int outerSize, int innerSize4)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = outerSize * innerSize4;
+    if (idx >= total) return;
+    float4 va = a[idx];
+    float4 vb = b[idx % innerSize4];
+    output[idx] = make_float4(va.x - vb.x, va.y - vb.y, va.z - vb.z, va.w - vb.w);
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void broadcast_mul_last_vec4(
+    const float4* a, const float4* __restrict__ b,
+    float4* output, int outerSize, int innerSize4)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = outerSize * innerSize4;
+    if (idx >= total) return;
+    float4 va = a[idx];
+    float4 vb = b[idx % innerSize4];
+    output[idx] = make_float4(va.x * vb.x, va.y * vb.y, va.z * vb.z, va.w * vb.w);
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void broadcast_div_last_vec4(
+    const float4* __restrict__ a, const float4* __restrict__ b,
+    float4* __restrict__ output, int outerSize, int innerSize4)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = outerSize * innerSize4;
+    if (idx >= total) return;
+    float4 va = a[idx];
+    float4 vb = b[idx % innerSize4];
+    output[idx] = make_float4(
+        va.x / (vb.x + 1e-12f),
+        va.y / (vb.y + 1e-12f),
+        va.z / (vb.z + 1e-12f),
+        va.w / (vb.w + 1e-12f));
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void broadcast_add_first_vec4(
+    const float* __restrict__ a, const float4* __restrict__ b,
+    float4* __restrict__ output, int outerSize, int innerSize4)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = outerSize * innerSize4;
+    if (idx >= total) return;
+    float va = a[idx / innerSize4];
+    float4 vb = b[idx];
+    output[idx] = make_float4(va + vb.x, va + vb.y, va + vb.z, va + vb.w);
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void broadcast_mul_first_vec4(
+    const float* __restrict__ a, const float4* __restrict__ b,
+    float4* __restrict__ output, int outerSize, int innerSize4)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = outerSize * innerSize4;
+    if (idx >= total) return;
+    float va = a[idx / innerSize4];
+    float4 vb = b[idx];
+    output[idx] = make_float4(va * vb.x, va * vb.y, va * vb.z, va * vb.w);
+}
+
+// ============================================================================
 // Scalar operations
 // ============================================================================
 
@@ -297,6 +377,12 @@ extern ""C"" __global__ __launch_bounds__(256) void not_equal_scalar(
             "broadcast_add_first",
             "broadcast_mul_first",
             "broadcast_multiply_first_axis",
+            "broadcast_add_last_vec4",
+            "broadcast_sub_last_vec4",
+            "broadcast_mul_last_vec4",
+            "broadcast_div_last_vec4",
+            "broadcast_add_first_vec4",
+            "broadcast_mul_first_vec4",
             "add_scalar",
             "sub_scalar",
             "div_scalar",

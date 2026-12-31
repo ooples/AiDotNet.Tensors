@@ -282,6 +282,109 @@ __kernel void std_axis(
     output[idx] = sqrt(var_sum / (float)reduceSize);
 }
 
+// Single-pass coalesced workgroup-per-row parallel Welford variance/std reductions
+__kernel void variance_axis_rows(
+    __global const float* input, __global float* output,
+    int outerSize, int reduceSize)
+{
+    int row = get_group_id(0);
+    int tid = get_local_id(0);
+    if (row >= outerSize) return;
+    int base_idx = row * reduceSize;
+
+    float mean = 0.0f;
+    float m2 = 0.0f;
+    float count = 0.0f;
+    for (int j = tid; j < reduceSize; j += 256) {
+        float x = input[base_idx + j];
+        count += 1.0f;
+        float delta = x - mean;
+        mean += delta / count;
+        m2 += delta * (x - mean);
+    }
+
+    __local float s_mean[256];
+    __local float s_m2[256];
+    __local float s_cnt[256];
+    s_mean[tid] = mean;
+    s_m2[tid] = m2;
+    s_cnt[tid] = count;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            float cA = s_cnt[tid];
+            float cB = s_cnt[tid + s];
+            if (cB > 0.0f) {
+                if (cA == 0.0f) {
+                    s_mean[tid] = s_mean[tid + s];
+                    s_m2[tid] = s_m2[tid + s];
+                    s_cnt[tid] = cB;
+                } else {
+                    float cAB = cA + cB;
+                    float delta = s_mean[tid + s] - s_mean[tid];
+                    s_mean[tid] = s_mean[tid] + delta * (cB / cAB);
+                    s_m2[tid] = s_m2[tid] + s_m2[tid + s] + delta * delta * (cA * cB / cAB);
+                    s_cnt[tid] = cAB;
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (tid == 0) output[row] = s_m2[0] / (float)reduceSize;
+}
+
+__kernel void std_axis_rows(
+    __global const float* input, __global float* output,
+    int outerSize, int reduceSize)
+{
+    int row = get_group_id(0);
+    int tid = get_local_id(0);
+    if (row >= outerSize) return;
+    int base_idx = row * reduceSize;
+
+    float mean = 0.0f;
+    float m2 = 0.0f;
+    float count = 0.0f;
+    for (int j = tid; j < reduceSize; j += 256) {
+        float x = input[base_idx + j];
+        count += 1.0f;
+        float delta = x - mean;
+        mean += delta / count;
+        m2 += delta * (x - mean);
+    }
+
+    __local float s_mean[256];
+    __local float s_m2[256];
+    __local float s_cnt[256];
+    s_mean[tid] = mean;
+    s_m2[tid] = m2;
+    s_cnt[tid] = count;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            float cA = s_cnt[tid];
+            float cB = s_cnt[tid + s];
+            if (cB > 0.0f) {
+                if (cA == 0.0f) {
+                    s_mean[tid] = s_mean[tid + s];
+                    s_m2[tid] = s_m2[tid + s];
+                    s_cnt[tid] = cB;
+                } else {
+                    float cAB = cA + cB;
+                    float delta = s_mean[tid + s] - s_mean[tid];
+                    s_mean[tid] = s_mean[tid] + delta * (cB / cAB);
+                    s_m2[tid] = s_m2[tid] + s_m2[tid + s] + delta * delta * (cA * cB / cAB);
+                    s_cnt[tid] = cAB;
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (tid == 0) output[row] = sqrt(s_m2[0] / (float)reduceSize);
+}
+
 __kernel void product_axis(
     __global const float* input, __global float* output,
     int outerSize, int reduceSize)
@@ -393,7 +496,7 @@ __kernel void reduce_sum_of_squares(
             return new string[]
             {
                 "reduce_sum", "reduce_max", "reduce_min",
-                "sum_axis", "sum_axis_rows", "reduce_mean", "sum_axis_rows_split", "max_axis", "variance_axis", "std_axis",
+                "sum_axis", "sum_axis_rows", "reduce_mean", "sum_axis_rows_split", "max_axis", "variance_axis", "std_axis", "variance_axis_rows", "std_axis_rows",
                 "product_axis", "norm_axis", "logsumexp_axis",
                 "cumsum_axis", "scalar_minus_tensor", "normalize_l2",
                 "reduce_sum_backward", "reduce_mean_backward",

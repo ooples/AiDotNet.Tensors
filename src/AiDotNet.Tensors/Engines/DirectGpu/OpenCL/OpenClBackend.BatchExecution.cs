@@ -111,10 +111,48 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         public void ReduceMinMagnitude(IGpuBuffer input, IGpuBuffer output, int size) => FullReduce(input, output, size, 4, 0f);
         public void ReduceLogSumExp(IGpuBuffer input, IGpuBuffer output, float maxVal, int size) => FullReduce(input, output, size, 5, maxVal);
 
+        private const int RowReductionBlockThreshold = 64;
+        private const int LogSoftmaxBlockThreshold = 32;
+        private const int RowBlockLocalSize = 256;
+
         public void VarianceAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize)
-            => LaunchBatch("variance_axis", outerSize, input, output, outerSize, reduceSize);
+        {
+            if (outerSize <= 0 || reduceSize <= 0) return;
+            if (reduceSize >= RowReductionBlockThreshold
+                && _maxWorkGroupSize >= RowBlockLocalSize
+                && outerSize <= int.MaxValue / RowBlockLocalSize
+                && _kernelCache.TryGetValue("variance_axis_rows", out var kr)
+                && (kr.MaxWorkGroupSize == 0 || kr.MaxWorkGroupSize >= RowBlockLocalSize))
+            {
+                uint arg = 0;
+                kr.SetArg(arg++, ((DirectOpenClGpuBuffer)input).Buffer.Handle);
+                kr.SetArg(arg++, ((DirectOpenClGpuBuffer)output).Buffer.Handle);
+                kr.SetArg(arg++, outerSize);
+                kr.SetArg(arg++, reduceSize);
+                kr.Execute1D(outerSize * RowBlockLocalSize, RowBlockLocalSize);
+                return;
+            }
+            LaunchBatch("variance_axis", outerSize, input, output, outerSize, reduceSize);
+        }
         public void StdAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize)
-            => LaunchBatch("std_axis", outerSize, input, output, outerSize, reduceSize);
+        {
+            if (outerSize <= 0 || reduceSize <= 0) return;
+            if (reduceSize >= RowReductionBlockThreshold
+                && _maxWorkGroupSize >= RowBlockLocalSize
+                && outerSize <= int.MaxValue / RowBlockLocalSize
+                && _kernelCache.TryGetValue("std_axis_rows", out var kr)
+                && (kr.MaxWorkGroupSize == 0 || kr.MaxWorkGroupSize >= RowBlockLocalSize))
+            {
+                uint arg = 0;
+                kr.SetArg(arg++, ((DirectOpenClGpuBuffer)input).Buffer.Handle);
+                kr.SetArg(arg++, ((DirectOpenClGpuBuffer)output).Buffer.Handle);
+                kr.SetArg(arg++, outerSize);
+                kr.SetArg(arg++, reduceSize);
+                kr.Execute1D(outerSize * RowBlockLocalSize, RowBlockLocalSize);
+                return;
+            }
+            LaunchBatch("std_axis", outerSize, input, output, outerSize, reduceSize);
+        }
         public void ProductAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize)
             => LaunchBatch("product_axis", outerSize, input, output, outerSize, reduceSize);
         public void NormAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize)
@@ -216,7 +254,24 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             => LaunchBatch("gaussian_noise", size, output, size, mean, stdDev, seed);
 
         public void LogSoftmax(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)
-            => LaunchBatch("log_softmax", outerSize, input, output, outerSize, innerSize);
+        {
+            if (outerSize <= 0 || innerSize <= 0) return;
+            if (innerSize >= LogSoftmaxBlockThreshold
+                && _context != null
+                && _maxWorkGroupSize >= RowBlockLocalSize
+                && outerSize <= int.MaxValue / RowBlockLocalSize
+                && _kernelCache.TryGetValue("log_softmax_block", out var blockKernel)
+                && (blockKernel.MaxWorkGroupSize == 0 || blockKernel.MaxWorkGroupSize >= RowBlockLocalSize))
+            {
+                blockKernel.SetArg(0, ((DirectOpenClGpuBuffer)input).Buffer.Handle);
+                blockKernel.SetArg(1, ((DirectOpenClGpuBuffer)output).Buffer.Handle);
+                blockKernel.SetArg(2, outerSize);
+                blockKernel.SetArg(3, innerSize);
+                blockKernel.Execute1D(outerSize * RowBlockLocalSize, RowBlockLocalSize);
+                return;
+            }
+            LaunchBatch("log_softmax", outerSize, input, output, outerSize, innerSize);
+        }
         public void GumbelSoftmax(IGpuBuffer logits, IGpuBuffer output, int outerSize, int innerSize, float temperature, ulong seed)
             => LaunchBatch("gumbel_softmax", outerSize, logits, output, outerSize, innerSize, temperature, seed);
         public void Sparsemax(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)

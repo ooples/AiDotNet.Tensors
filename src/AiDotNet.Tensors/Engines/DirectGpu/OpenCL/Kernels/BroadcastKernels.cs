@@ -20,9 +20,10 @@ __kernel void broadcast_mul_last(__global const float* a, __global const float* 
     int idx = get_global_id(0); if (idx >= outerSize * innerSize) return;
     output[idx] = a[idx] * b[idx % innerSize];
 }
+#define BROADCAST_DIV_EPS 1e-12f
 __kernel void broadcast_div_last(__global const float* a, __global const float* b, __global float* output, int outerSize, int innerSize) {
     int idx = get_global_id(0); if (idx >= outerSize * innerSize) return;
-    output[idx] = a[idx] / (b[idx % innerSize] + 1e-12f);
+    output[idx] = a[idx] / (b[idx % innerSize] + BROADCAST_DIV_EPS);
 }
 __kernel void broadcast_add_first(__global const float* a, __global const float* b, __global float* output, int outerSize, int innerSize) {
     int idx = get_global_id(0); if (idx >= outerSize * innerSize) return;
@@ -35,6 +36,22 @@ __kernel void broadcast_mul_first(__global const float* a, __global const float*
 __kernel void broadcast_multiply_first_axis(__global const float* a, __global const float* b, __global float* output, int outerSize, int innerSize) {
     int idx = get_global_id(0); if (idx >= outerSize * innerSize) return;
     output[idx] = a[idx] * b[idx / innerSize];
+}
+__kernel void broadcast_add_last_vec4(__global const float* a, __global const float* b, __global float* output, int outerSize, int innerSize4) {
+    int idx = get_global_id(0); if (idx >= outerSize * innerSize4) return;
+    vstore4(vload4(idx, a) + vload4(idx % innerSize4, b), idx, output);
+}
+__kernel void broadcast_sub_last_vec4(__global const float* a, __global const float* b, __global float* output, int outerSize, int innerSize4) {
+    int idx = get_global_id(0); if (idx >= outerSize * innerSize4) return;
+    vstore4(vload4(idx, a) - vload4(idx % innerSize4, b), idx, output);
+}
+__kernel void broadcast_mul_last_vec4(__global const float* a, __global const float* b, __global float* output, int outerSize, int innerSize4) {
+    int idx = get_global_id(0); if (idx >= outerSize * innerSize4) return;
+    vstore4(vload4(idx, a) * vload4(idx % innerSize4, b), idx, output);
+}
+__kernel void broadcast_div_last_vec4(__global const float* a, __global const float* b, __global float* output, int outerSize, int innerSize4) {
+    int idx = get_global_id(0); if (idx >= outerSize * innerSize4) return;
+    vstore4(vload4(idx, a) / (vload4(idx % innerSize4, b) + (float4)(BROADCAST_DIV_EPS)), idx, output);
 }
 __kernel void add_scalar(__global const float* input, __global float* output, float scalar, int size) {
     int idx = get_global_id(0); if (idx >= size) return;
@@ -144,6 +161,7 @@ __kernel void classify_float(__global const float* a, __global float* output, in
         return new[]
         {
             "broadcast_add_last", "broadcast_sub_last", "broadcast_mul_last", "broadcast_div_last",
+            "broadcast_add_last_vec4", "broadcast_sub_last_vec4", "broadcast_mul_last_vec4", "broadcast_div_last_vec4",
             "broadcast_add_first", "broadcast_mul_first", "broadcast_multiply_first_axis",
             "add_scalar", "sub_scalar", "div_scalar", "pow_scalar",
             "frac_kernel", "clip_kernel", "rsqrt_kernel",

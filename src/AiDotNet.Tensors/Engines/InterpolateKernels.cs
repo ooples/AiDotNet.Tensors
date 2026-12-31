@@ -2,6 +2,11 @@
 
 using System;
 using System.Buffers;
+using System.Runtime.CompilerServices;
+#if NET5_0_OR_GREATER
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+#endif
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Interfaces;
 using AiDotNet.Tensors.LinearAlgebra;
@@ -95,7 +100,13 @@ internal static class InterpolateKernels
         try
         {
             int planes = source._shape[0] * source._shape[1];
-            if (src is float[] fs && dst is float[] fd) Forward(fs, srcBase, fd, dstBase, planes, tables, default(FloatConverter));
+            if (src is float[] fs && dst is float[] fd)
+            {
+                if (tables.Spatial == 2)
+                    ForwardFloat2D(fs, srcBase, fd, dstBase, planes, source._shape[2], source._shape[3], tables);
+                else
+                    Forward(fs, srcBase, fd, dstBase, planes, tables, default(FloatConverter));
+            }
             else if (src is double[] ds && dst is double[] dd) Forward(ds, srcBase, dd, dstBase, planes, tables, default(DoubleConverter));
             else Forward(src, srcBase, dst, dstBase, planes, tables, new GenericConverter<T>(MathHelper.GetNumericOperations<T>()));
             return true;
@@ -110,7 +121,8 @@ internal static class InterpolateKernels
     public static Tensor<T>? TryBackward<T>(Tensor<T> gradOutput, Tensor<T> input, InterpolateMode mode, bool alignCorners)
     {
         var gradient = gradOutput.IsContiguous ? gradOutput : gradOutput.Contiguous();
-        var gradInput = new Tensor<T>(input._shape);
+        var gradInput = AutoTensorCache.RentOrAllocate<T>(input._shape);
+        if (input.Length == 0) return gradInput;
         var gout = gradient.GetCpuBackingForStridedRead(out int goutBase);
         var gin = gradInput.GetCpuBackingForContiguousWrite(out int ginBase);
         if (gout is null || gin is null) return null;
@@ -119,9 +131,26 @@ internal static class InterpolateKernels
         try
         {
             int planes = input._shape[0] * input._shape[1];
-            if (gout is float[] fo && gin is float[] fi) Backward(fo, goutBase, fi, ginBase, planes, tables, default(FloatConverter));
-            else if (gout is double[] dout && gin is double[] din) Backward(dout, goutBase, din, ginBase, planes, tables, default(DoubleConverter));
-            else Backward(gout, goutBase, gin, ginBase, planes, tables, new GenericConverter<T>(MathHelper.GetNumericOperations<T>()));
+            if (gout is float[] fo && gin is float[] fi)
+            {
+                if (tables.Spatial == 2)
+                    BackwardFloat2D(fo, goutBase, fi, ginBase, planes, input._shape[2], input._shape[3], tables);
+                else
+                {
+                    Array.Clear(fi, ginBase, planes * tables.SrcPlane);
+                    Backward(fo, goutBase, fi, ginBase, planes, tables, default(FloatConverter));
+                }
+            }
+            else if (gout is double[] dout && gin is double[] din)
+            {
+                Array.Clear(din, ginBase, planes * tables.SrcPlane);
+                Backward(dout, goutBase, din, ginBase, planes, tables, default(DoubleConverter));
+            }
+            else
+            {
+                Array.Clear(gin, ginBase, planes * tables.SrcPlane);
+                Backward(gout, goutBase, gin, ginBase, planes, tables, new GenericConverter<T>(MathHelper.GetNumericOperations<T>()));
+            }
             return gradInput;
         }
         finally
@@ -370,6 +399,183 @@ internal static class InterpolateKernels
                 }
             }
         }, deterministicSafe: true);
+    }
+
+    private static unsafe void ForwardFloat2D(
+        float[] src, int srcBase, float[] dst, int dstBase,
+        int planes, int inH, int inW, Tables t)
+    {
+        int outH = t.DstDims[0], outW = t.DstDims[1];
+        bool nearest = t.Frac.Length == 0;
+        if (nearest)
+        {
+            if (outH == inH * 2 && outW == inW * 2)
+            {
+                CpuEngine.UpsampleFloat2x2(src, srcBase, dst, dstBase, planes, inH, inW);
+                return;
+            }
+            int[] yLo = t.Lo[0], xLo = t.Lo[1];
+            int srcPlane = t.SrcPlane, dstPlane = t.DstPlane;
+            CpuParallelSettings.ParallelForOrSerial(0, planes, (long)planes * dstPlane, [MethodImpl(Compatibility.MethodImplHelper.Hot)] (plane) =>
+            {
+                fixed (float* pSrcBase = src)
+                fixed (float* pDstBase = dst)
+                fixed (int* pYLo = yLo)
+                fixed (int* pXLo = xLo)
+                {
+                    float* pSrc = pSrcBase + srcBase + plane * srcPlane;
+                    float* pDst = pDstBase + dstBase + plane * dstPlane;
+                    for (int y = 0; y < outH; y++)
+                    {
+                        float* rowIn = pSrc + pYLo[y];
+                        float* rowOut = pDst + y * outW;
+                        for (int x = 0; x < outW; x++)
+                            rowOut[x] = rowIn[pXLo[x]];
+                    }
+                }
+            }, deterministicSafe: true);
+            return;
+        }
+
+        // Bilinear 2D float: bit-identical double accumulation with unsafe pointers and precomputed xW0.
+        int[] yLoB = t.Lo[0], yHiB = t.Hi[0], xLoB = t.Lo[1], xHiB = t.Hi[1];
+        double[] yFD = t.Frac[0], xFD = t.Frac[1];
+        double[] xW0 = ArrayPool<double>.Shared.Rent(outW);
+        try
+        {
+            for (int x = 0; x < outW; x++)
+                xW0[x] = 1.0 - xFD[x];
+
+            int srcPlane = t.SrcPlane, dstPlane = t.DstPlane;
+            CpuParallelSettings.ParallelForOrSerial(0, planes, (long)planes * dstPlane * 4L, [MethodImpl(Compatibility.MethodImplHelper.Hot)] (plane) =>
+            {
+                fixed (float* pSrcBase = src)
+                fixed (float* pDstBase = dst)
+                fixed (int* pYLo = yLoB)
+                fixed (int* pYHi = yHiB)
+                fixed (int* pXLo = xLoB)
+                fixed (int* pXHi = xHiB)
+                fixed (double* pXF = xFD)
+                fixed (double* pXW0 = xW0)
+                {
+                    float* pSrc = pSrcBase + srcBase + plane * srcPlane;
+                    float* pDst = pDstBase + dstBase + plane * dstPlane;
+                    for (int y = 0; y < outH; y++)
+                    {
+                        float* r0 = pSrc + pYLo[y];
+                        float* r1 = pSrc + pYHi[y];
+                        double fy = yFD[y];
+                        double wy0 = 1.0 - fy;
+                        float* rowOut = pDst + y * outW;
+                        for (int x = 0; x < outW; x++)
+                        {
+                            int xl = pXLo[x], xh = pXHi[x];
+                            double fx = pXF[x], wx0 = pXW0[x];
+                            double acc =
+                                (wy0 * wx0) * r0[xl] +
+                                (fy * wx0) * r1[xl] +
+                                (wy0 * fx) * r0[xh] +
+                                (fy * fx) * r1[xh];
+                            rowOut[x] = (float)acc;
+                        }
+                    }
+                }
+            }, deterministicSafe: true);
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(xW0);
+        }
+    }
+
+    private static unsafe void BackwardFloat2D(
+        float[] gout, int goutBase, float[] gin, int ginBase,
+        int planes, int inH, int inW, Tables t)
+    {
+        int outH = t.DstDims[0], outW = t.DstDims[1];
+        bool nearest = t.Frac.Length == 0;
+        if (nearest)
+        {
+            int[] yLo = t.Lo[0], xLo = t.Lo[1];
+            int srcPlane = t.SrcPlane, dstPlane = t.DstPlane;
+            CpuParallelSettings.ParallelForOrSerial(0, planes, (long)planes * dstPlane, [MethodImpl(Compatibility.MethodImplHelper.Hot)] (plane) =>
+            {
+                fixed (float* pOutBase = gout)
+                fixed (float* pInBase = gin)
+                fixed (int* pYLo = yLo)
+                fixed (int* pXLo = xLo)
+                {
+                    float* pOut = pOutBase + goutBase + plane * dstPlane;
+                    float* pIn = pInBase + ginBase + plane * srcPlane;
+                    new Span<float>(pIn, srcPlane).Clear();
+                    for (int y = 0; y < outH; y++)
+                    {
+                        float* rowIn = pIn + pYLo[y];
+                        float* rowOut = pOut + y * outW;
+                        for (int x = 0; x < outW; x++)
+                        {
+                            float g = rowOut[x];
+                            if (g != 0f)
+                                rowIn[pXLo[x]] += g;
+                        }
+                    }
+                }
+            }, deterministicSafe: true);
+            return;
+        }
+
+        // Bilinear 2D float backward: per-plane clear + bit-identical double weight accumulation with unsafe pointers.
+        int[] yLoB = t.Lo[0], yHiB = t.Hi[0], xLoB = t.Lo[1], xHiB = t.Hi[1];
+        double[] yFD = t.Frac[0], xFD = t.Frac[1];
+        double[] xW0 = ArrayPool<double>.Shared.Rent(outW);
+        try
+        {
+            for (int x = 0; x < outW; x++)
+                xW0[x] = 1.0 - xFD[x];
+
+            int srcPlane = t.SrcPlane, dstPlane = t.DstPlane;
+            CpuParallelSettings.ParallelForOrSerial(0, planes, (long)planes * dstPlane * 4L, [MethodImpl(Compatibility.MethodImplHelper.Hot)] (plane) =>
+            {
+                fixed (float* pOutBase = gout)
+                fixed (float* pInBase = gin)
+                fixed (int* pYLo = yLoB)
+                fixed (int* pYHi = yHiB)
+                fixed (int* pXLo = xLoB)
+                fixed (int* pXHi = xHiB)
+                fixed (double* pXF = xFD)
+                fixed (double* pXW0 = xW0)
+                {
+                    float* pOut = pOutBase + goutBase + plane * dstPlane;
+                    float* pIn = pInBase + ginBase + plane * srcPlane;
+                    new Span<float>(pIn, srcPlane).Clear();
+
+                    for (int y = 0; y < outH; y++)
+                    {
+                        float* r0 = pIn + pYLo[y];
+                        float* r1 = pIn + pYHi[y];
+                        double fy = yFD[y];
+                        double wy0 = 1.0 - fy;
+                        float* rowOut = pOut + y * outW;
+                        for (int x = 0; x < outW; x++)
+                        {
+                            float g = rowOut[x];
+                            if (g == 0f) continue;
+                            double gd = g;
+                            int xl = pXLo[x], xh = pXHi[x];
+                            double fx = pXF[x], wx0 = pXW0[x];
+                            r0[xl] += (float)(wy0 * wx0 * gd);
+                            r1[xl] += (float)(fy * wx0 * gd);
+                            r0[xh] += (float)(wy0 * fx * gd);
+                            r1[xh] += (float)(fy * fx * gd);
+                        }
+                    }
+                }
+            }, deterministicSafe: true);
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(xW0);
+        }
     }
 
     /// <summary>Steps a row-major multi-index by one.</summary>

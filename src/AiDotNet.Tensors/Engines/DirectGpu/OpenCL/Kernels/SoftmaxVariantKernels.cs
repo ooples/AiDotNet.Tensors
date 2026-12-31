@@ -10,13 +10,94 @@ public static class SoftmaxVariantKernels
         return @"
 __kernel void log_softmax(__global const float* input, __global float* output, int outerSize, int innerSize) {
     int row = get_global_id(0); if (row >= outerSize) return;
-    int base_idx = row * innerSize;
+    long base_idx = (long)row * innerSize;
     float max_val = -INFINITY;
     for (int j = 0; j < innerSize; j++) max_val = fmax(max_val, input[base_idx + j]);
     float sum_exp = 0.0f;
     for (int j = 0; j < innerSize; j++) sum_exp += exp(input[base_idx + j] - max_val);
     float log_sum = log(sum_exp);
     for (int j = 0; j < innerSize; j++) output[base_idx + j] = input[base_idx + j] - max_val - log_sum;
+}
+inline void online_softmax_update(float* m, float* s, float x) {
+    if (isnan(x) || isnan(*m) || isnan(*s)) {
+        *m = NAN;
+        *s = NAN;
+        return;
+    }
+    if (x > *m) {
+        *s = (*m == -INFINITY) ? 1.0f : (*s * exp(*m - x) + 1.0f);
+        *m = x;
+    } else if (x != -INFINITY) {
+        *s += exp(x - *m);
+    }
+}
+inline void online_softmax_combine(float* m, float* s, float m2, float s2) {
+    if (isnan(*m) || isnan(*s) || isnan(m2) || isnan(s2)) {
+        *m = NAN;
+        *s = NAN;
+        return;
+    }
+    if (m2 == -INFINITY) return;
+    if (*m == -INFINITY) { *m = m2; *s = s2; return; }
+    if (m2 > *m) {
+        *s = *s * exp(*m - m2) + s2;
+        *m = m2;
+    } else {
+        *s = *s + s2 * exp(m2 - *m);
+    }
+}
+__kernel void log_softmax_block(__global const float* input, __global float* output, int outerSize, int innerSize) {
+    int row = get_group_id(0);
+    if (row >= outerSize) return;
+    int tid = get_local_id(0);
+    int bdim = get_local_size(0);
+    __global const float* in_row = input + (long)row * innerSize;
+    __global float* out_row = output + (long)row * innerSize;
+    float m = -INFINITY;
+    float s = 0.0f;
+    if ((innerSize & 3) == 0) {
+        int n4 = innerSize >> 2;
+        for (int i = tid; i < n4; i += bdim) {
+            float4 v = vload4(i, in_row);
+            online_softmax_update(&m, &s, v.x);
+            online_softmax_update(&m, &s, v.y);
+            online_softmax_update(&m, &s, v.z);
+            online_softmax_update(&m, &s, v.w);
+        }
+    } else {
+        for (int i = tid; i < innerSize; i += bdim) {
+            online_softmax_update(&m, &s, in_row[i]);
+        }
+    }
+    __local float sm_m[256];
+    __local float sm_s[256];
+    sm_m[tid] = m;
+    sm_s[tid] = s;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int stride = bdim >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            float am = sm_m[tid];
+            float as_ = sm_s[tid];
+            online_softmax_combine(&am, &as_, sm_m[tid + stride], sm_s[tid + stride]);
+            sm_m[tid] = am;
+            sm_s[tid] = as_;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float max_val = sm_m[0];
+    float log_sum = log(sm_s[0]);
+    if ((innerSize & 3) == 0) {
+        int n4 = innerSize >> 2;
+        float4 vmax = (float4)(max_val, max_val, max_val, max_val);
+        float4 vlog = (float4)(log_sum, log_sum, log_sum, log_sum);
+        for (int i = tid; i < n4; i += bdim) {
+            vstore4((vload4(i, in_row) - vmax) - vlog, i, out_row);
+        }
+    } else {
+        for (int i = tid; i < innerSize; i += bdim) {
+            out_row[i] = (in_row[i] - max_val) - log_sum;
+        }
+    }
 }
 __kernel void gumbel_softmax(__global const float* logits, __global float* output, int outerSize, int innerSize, float temperature, ulong seed) {
     int row = get_global_id(0); if (row >= outerSize) return;
@@ -102,7 +183,7 @@ __kernel void pairwise_distance_squared(__global const float* a, __global const 
     {
         return new[]
         {
-            "log_softmax", "gumbel_softmax", "taylor_softmax", "spherical_softmax",
+            "log_softmax", "log_softmax_block", "gumbel_softmax", "taylor_softmax", "spherical_softmax",
             "batch_dot_product", "outer_product", "batch_outer_product",
             "cosine_similarity", "pairwise_distance", "pairwise_distance_squared"
         };

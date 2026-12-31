@@ -99,10 +99,33 @@ public sealed partial class HipBackend : IGpuBatchExecution
     public void ReduceMinMagnitude(IGpuBuffer input, IGpuBuffer output, int size) => FullReduce(input, output, size, K.FullMinMagnitude, 0f);
     public void ReduceLogSumExp(IGpuBuffer input, IGpuBuffer output, float maxVal, int size) => FullReduce(input, output, size, K.FullLogSumExp, maxVal);
 
-    public void VarianceAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize)
-        => LaunchBatch("bx_row_reduce", outerSize, input, output, outerSize, reduceSize, K.RowVariance);
-    public void StdAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize)
-        => LaunchBatch("bx_row_reduce", outerSize, input, output, outerSize, reduceSize, K.RowStd);
+    private const int RowReductionBlockThreshold = 64;
+    private const int LogSoftmaxBlockThreshold = 32;
+
+    public unsafe void VarianceAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize)
+    {
+        if (outerSize <= 0 || reduceSize <= 0) return;
+        if (reduceSize >= RowReductionBlockThreshold && _kernelCache.TryGetValue("variance_axis_rows", out var krnl))
+        {
+            IntPtr _p0 = input.Handle; IntPtr _p1 = output.Handle;
+            void** args = stackalloc void*[4]; args[0] = &_p0; args[1] = &_p1; args[2] = &outerSize; args[3] = &reduceSize;
+            LaunchKernel(krnl, (uint)outerSize, DefaultBlockSize, args);
+            return;
+        }
+        LaunchBatch("bx_row_reduce", outerSize, input, output, outerSize, reduceSize, K.RowVariance);
+    }
+    public unsafe void StdAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize)
+    {
+        if (outerSize <= 0 || reduceSize <= 0) return;
+        if (reduceSize >= RowReductionBlockThreshold && _kernelCache.TryGetValue("std_axis_rows", out var krnl))
+        {
+            IntPtr _p0 = input.Handle; IntPtr _p1 = output.Handle;
+            void** args = stackalloc void*[4]; args[0] = &_p0; args[1] = &_p1; args[2] = &outerSize; args[3] = &reduceSize;
+            LaunchKernel(krnl, (uint)outerSize, DefaultBlockSize, args);
+            return;
+        }
+        LaunchBatch("bx_row_reduce", outerSize, input, output, outerSize, reduceSize, K.RowStd);
+    }
     public void ProductAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize)
         => LaunchBatch("bx_row_reduce", outerSize, input, output, outerSize, reduceSize, K.RowProduct);
     public void NormAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize)
@@ -115,8 +138,20 @@ public sealed partial class HipBackend : IGpuBatchExecution
         => LaunchBatch("bx_row_map", outerSize, input, output, outerSize, innerSize, K.MapCumSum);
     public void NormalizeL2(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)
         => LaunchBatch("bx_row_map", outerSize, input, output, outerSize, innerSize, K.MapNormalizeL2);
-    public void LogSoftmax(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)
-        => LaunchBatch("bx_row_map", outerSize, input, output, outerSize, innerSize, K.MapLogSoftmax);
+    public unsafe void LogSoftmax(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)
+    {
+        if (outerSize <= 0 || innerSize <= 0) return;
+        if (innerSize >= LogSoftmaxBlockThreshold)
+        {
+            IntPtr kernel = RequireResidentKernel("log_softmax_block");
+            IntPtr inPtr = input.Handle, outPtr = output.Handle;
+            void** args = stackalloc void*[4];
+            args[0] = &inPtr; args[1] = &outPtr; args[2] = &outerSize; args[3] = &innerSize;
+            LaunchKernel(kernel, (uint)outerSize, DefaultBlockSize, args);
+            return;
+        }
+        LaunchBatch("bx_row_map", outerSize, input, output, outerSize, innerSize, K.MapLogSoftmax);
+    }
     public void TaylorSoftmax(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)
         => LaunchBatch("bx_row_map", outerSize, input, output, outerSize, innerSize, K.MapTaylorSoftmax);
     public void SphericalSoftmax(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)

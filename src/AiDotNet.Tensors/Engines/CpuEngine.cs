@@ -3244,44 +3244,69 @@ public partial class CpuEngine : ITensorLevelEngine
                 // the work could be small enough to skip dispatch.
                 long batchTotalWork = (long)batchSize * m * n * k;
                 int maxDeg = Helpers.CpuParallelSettings.MaxDegreeOfParallelism;
+                int splitDeg = Math.Min(maxDeg, Helpers.CpuParallelSettings.PhysicalCoreCount);
 
-                // #653 Phase 2: when there are fewer batch slices than cores AND each slice's
-                // GEMM is large, parallelizing over the batch alone caps utilization at
-                // batchSize. High-res attention is exactly this (e.g. 8 heads, each a
-                // [1024,64]x[64,1024] score GEMM) — heads-only fan-out left a 16-32 core box
-                // ~half idle (#642). Flatten the work into a (batch × M-row-block) grid so it
-                // fans out to ~maxDeg. Each output row is still computed by a single thread via
-                // SgemmSequential, so the result is bit-identical to the batch-only path
-                // (disjoint output rows → deterministicSafe).
-                if (batchSize < maxDeg && m >= 2 && batchTotalWork >= Helpers.PersistentParallelExecutor.DefaultSerialGrainSize)
+                // #653 Phase 2 + PERF-49: cap parallelism at physical cores (avoids SMT L1d/FMA
+                // contention on Zen 2/3) and dispatch directly through PersistentParallelExecutor
+                // when above grain size. Each output slice/row-block is computed by a single thread
+                // via SgemmSequential, so results are bit-identical to serial.
+                bool useParallel = splitDeg > 1
+                    && !Helpers.CpuParallelSettings.IsInParallelRegion
+                    && batchTotalWork >= Helpers.PersistentParallelExecutor.DefaultSerialGrainSize;
+
+                if (useParallel && batchSize < splitDeg && m >= 2)
                 {
-                    // Split by PHYSICAL cores: on a 16-core/32-thread 3950X, cutting each head into
-                    // ceil(32/12) = 3 row blocks ran the [12,256,64]x[12,64,256] attention product in
-                    // 0.19-0.20 ms, against 0.10-0.11 ms for ceil(16/12) = 2 (#653, 3 alternating rounds).
-                    int splitDeg = Math.Min(maxDeg, Helpers.CpuParallelSettings.PhysicalCoreCount);
                     int blocksPerSlice = Math.Min(m, Math.Max(1, (splitDeg + batchSize - 1) / batchSize));
                     int totalItems = batchSize * blocksPerSlice;
-                    Helpers.CpuParallelSettings.ParallelForOrSerial(0, totalItems, batchTotalWork, item =>
+                    int chunks = Math.Min(splitDeg, totalItems);
+                    int itemsPerChunk = (totalItems + chunks - 1) / chunks;
+                    Helpers.PersistentParallelExecutor.Instance.Execute(chunks, c =>
                     {
-                        int batch = item / blocksPerSlice;
-                        int blk = item % blocksPerSlice;
-                        int r0 = (int)((long)blk * m / blocksPerSlice);
-                        int r1 = (int)((long)(blk + 1) * m / blocksPerSlice);
-                        if (r1 <= r0) return;
-                        int rows = r1 - r0;
-                        int aOffset = batch * matrixSizeA + r0 * k;
-                        int bOffset = batch * matrixSizeB;
-                        int resultOffset = batch * matrixSizeResult + r0 * n;
-                        Simd.SimdGemm.SgemmSequential(
-                            aF.AsSpan(aOffset, rows * k),
-                            bF.AsSpan(bOffset, matrixSizeB),
-                            rF.AsSpan(resultOffset, rows * n),
-                            rows, k, n);
-                    }, deterministicSafe: true);
+                        int startItem = c * itemsPerChunk;
+                        int endItem = Math.Min(startItem + itemsPerChunk, totalItems);
+                        for (int item = startItem; item < endItem; item++)
+                        {
+                            int batch = item / blocksPerSlice;
+                            int blk = item % blocksPerSlice;
+                            int r0 = (int)((long)blk * m / blocksPerSlice);
+                            int r1 = (int)((long)(blk + 1) * m / blocksPerSlice);
+                            if (r1 <= r0) continue;
+                            int rows = r1 - r0;
+                            int aOffset = batch * matrixSizeA + r0 * k;
+                            int bOffset = batch * matrixSizeB;
+                            int resultOffset = batch * matrixSizeResult + r0 * n;
+                            Simd.SimdGemm.SgemmSequential(
+                                aF.AsSpan(aOffset, rows * k),
+                                bF.AsSpan(bOffset, matrixSizeB),
+                                rF.AsSpan(resultOffset, rows * n),
+                                rows, k, n);
+                        }
+                    });
+                }
+                else if (useParallel)
+                {
+                    int chunks = Math.Min(splitDeg, batchSize);
+                    int batchesPerChunk = (batchSize + chunks - 1) / chunks;
+                    Helpers.PersistentParallelExecutor.Instance.Execute(chunks, c =>
+                    {
+                        int startB = c * batchesPerChunk;
+                        int endB = Math.Min(startB + batchesPerChunk, batchSize);
+                        for (int batch = startB; batch < endB; batch++)
+                        {
+                            int aOffset = batch * matrixSizeA;
+                            int bOffset = batch * matrixSizeB;
+                            int resultOffset = batch * matrixSizeResult;
+                            Simd.SimdGemm.SgemmSequential(
+                                aF.AsSpan(aOffset, matrixSizeA),
+                                bF.AsSpan(bOffset, matrixSizeB),
+                                rF.AsSpan(resultOffset, matrixSizeResult),
+                                m, k, n);
+                        }
+                    });
                 }
                 else
                 {
-                    Helpers.CpuParallelSettings.ParallelForOrSerial(0, batchSize, batchTotalWork, batch =>
+                    for (int batch = 0; batch < batchSize; batch++)
                     {
                         int aOffset = batch * matrixSizeA;
                         int bOffset = batch * matrixSizeB;
@@ -3291,7 +3316,7 @@ public partial class CpuEngine : ITensorLevelEngine
                             bF.AsSpan(bOffset, matrixSizeB),
                             rF.AsSpan(resultOffset, matrixSizeResult),
                             m, k, n);
-                    }, deterministicSafe: true);   // disjoint per-batch output regions (same guarantee as the Phase 2 path)
+                    }
                 }
             }
             goto batchDone;
@@ -3329,6 +3354,83 @@ public partial class CpuEngine : ITensorLevelEngine
         DifferentiableOps.RecordBinary("BatchMatMul", result, aOrig, bOrig,
             BackwardFunctions<T>.BatchMatMulBackward);
         if (AutoTracer.ShouldRecord) { var ca = a; var cb = b; AutoTracer.RecordOp("BatchMatMul", result, eng => eng.BatchMatMul(ca, cb)); }
+        return result;
+    }
+
+    /// <summary>
+    /// Fused transposed batched SGEMM for ND float tensors (rank &gt;= 3).
+    /// Computes op(A) @ op(B) per batch slice without materializing transposed copies.
+    /// </summary>
+    internal Tensor<float> BatchMatMulFloatTransposed(Tensor<float> a, Tensor<float> b, bool transA, bool transB)
+    {
+        if (!a.IsContiguous) a = a.Contiguous();
+        if (!b.IsContiguous) b = b.Contiguous();
+
+        int rank = a.Rank;
+        int aRows = a._shape[rank - 2], aCols = a._shape[rank - 1];
+        int bRows = b._shape[rank - 2], bCols = b._shape[rank - 1];
+        int m = transA ? aCols : aRows;
+        int k = transA ? aRows : aCols;
+        int n = transB ? bRows : bCols;
+        int lda = aCols;
+        int ldb = bCols;
+
+        int batchSize = 1;
+        var outputShape = new int[rank];
+        for (int i = 0; i < rank - 2; i++)
+        {
+            outputShape[i] = a._shape[i];
+            batchSize *= a._shape[i];
+        }
+        outputShape[rank - 2] = m;
+        outputShape[rank - 1] = n;
+
+        var result = AutoTensorCache.RentOrAllocate<float>(outputShape);
+        var aF = ReadOnlyKernelArray.Of(a.ReadRealized());
+        var bF = ReadOnlyKernelArray.Of(b.ReadRealized());
+        using var rLease = result.LeaseArray();
+        var rF = rLease.Array;
+
+        int matrixSizeA = aRows * aCols;
+        int matrixSizeB = bRows * bCols;
+        int matrixSizeResult = m * n;
+        long totalWork = (long)batchSize * m * n * k;
+
+        if (batchSize == 1)
+        {
+            Simd.SimdGemm.Sgemm(aF.AsSpan(0, matrixSizeA), lda, transA, bF.AsSpan(0, matrixSizeB), ldb, transB, rF.AsSpan(0, matrixSizeResult), m, k, n);
+        }
+        else if (totalWork >= Helpers.PersistentParallelExecutor.DefaultSerialGrainSize)
+        {
+            int maxDeg = Helpers.CpuParallelSettings.MaxDegreeOfParallelism;
+            int chunks = Math.Min(maxDeg, batchSize);
+            int perChunk = (batchSize + chunks - 1) / chunks;
+            int totalBatches = batchSize;
+            Helpers.PersistentParallelExecutor.Instance.Execute(chunks, [MethodImpl(Hot)] (c) =>
+            {
+                int start = c * perChunk;
+                int end = Math.Min(start + perChunk, totalBatches);
+                for (int batch = start; batch < end; batch++)
+                {
+                    Simd.SimdGemm.SgemmSequential(
+                        aF.AsSpan(batch * matrixSizeA, matrixSizeA), lda, transA,
+                        bF.AsSpan(batch * matrixSizeB, matrixSizeB), ldb, transB,
+                        rF.AsSpan(batch * matrixSizeResult, matrixSizeResult),
+                        m, k, n);
+                }
+            });
+        }
+        else
+        {
+            for (int batch = 0; batch < batchSize; batch++)
+            {
+                Simd.SimdGemm.SgemmSequential(
+                    aF.AsSpan(batch * matrixSizeA, matrixSizeA), lda, transA,
+                    bF.AsSpan(batch * matrixSizeB, matrixSizeB), ldb, transB,
+                    rF.AsSpan(batch * matrixSizeResult, matrixSizeResult),
+                    m, k, n);
+            }
+        }
         return result;
     }
 
@@ -5219,7 +5321,8 @@ public partial class CpuEngine : ITensorLevelEngine
             var dstMem = AsFloatMemory(destination.DataUnmarked);
             using var pinSrc = srcMem.Pin();
             using var pinDst = dstMem.Pin();
-            ParallelComputeBound((float*)pinSrc.Pointer, (float*)pinDst.Pointer, length, Simd.SimdKernels.TanhUnsafe);
+            ParallelComputeBound((float*)pinSrc.Pointer, (float*)pinDst.Pointer, length,
+                length >= Simd.SimdKernels.NonTemporalThresholdFloats ? Simd.SimdKernels.TanhNonTemporalUnsafe : Simd.SimdKernels.TanhUnsafe);
         }
         else if (typeof(T) == typeof(double))
         {
@@ -9091,6 +9194,17 @@ public partial class CpuEngine : ITensorLevelEngine
         long work = (long)rows * cols;
         int chunks = WorkChunks(units, work), perChunk = (units + chunks - 1) / chunks;
         if (chunks <= 1) MaxRowSegments(src, partials, cols, segs, 0, units);
+        else if (CpuParallelSettings.MaxDegreeOfParallelism > 1)
+        {
+            int workers = Math.Min(chunks, CpuParallelSettings.MaxDegreeOfParallelism);
+            int perWorker = (units + workers - 1) / workers;
+            Helpers.PersistentParallelExecutor.Instance.Execute(workers, worker =>
+            {
+                int u0 = worker * perWorker;
+                int u1 = Math.Min(units, u0 + perWorker);
+                if (u0 < u1) MaxRowSegments(src, partials, cols, segs, u0, u1);
+            });
+        }
         else
             CpuParallelSettings.ParallelForOrSerial(0, chunks, work,
                 chunk => MaxRowSegments(src, partials, cols, segs, chunk * perChunk, Math.Min(units, (chunk + 1) * perChunk)), deterministicSafe: true);
@@ -9209,6 +9323,17 @@ public partial class CpuEngine : ITensorLevelEngine
         long work = (long)rows * cols;
         int chunks = WorkChunks(units, work), perChunk = (units + chunks - 1) / chunks;
         if (chunks <= 1) MaxRowSegments(src, partials, cols, segs, 0, units);
+        else if (CpuParallelSettings.MaxDegreeOfParallelism > 1)
+        {
+            int workers = Math.Min(chunks, CpuParallelSettings.MaxDegreeOfParallelism);
+            int perWorker = (units + workers - 1) / workers;
+            Helpers.PersistentParallelExecutor.Instance.Execute(workers, worker =>
+            {
+                int u0 = worker * perWorker;
+                int u1 = Math.Min(units, u0 + perWorker);
+                if (u0 < u1) MaxRowSegments(src, partials, cols, segs, u0, u1);
+            });
+        }
         else
             CpuParallelSettings.ParallelForOrSerial(0, chunks, work,
                 chunk => MaxRowSegments(src, partials, cols, segs, chunk * perChunk, Math.Min(units, (chunk + 1) * perChunk)), deterministicSafe: true);
@@ -9708,13 +9833,35 @@ public partial class CpuEngine : ITensorLevelEngine
         int chunkSize = ((length + numChunks - 1) / numChunks + 31) & ~31; // aligned to 32 floats for AVX
         float[] partials = new float[numChunks];
         IntPtr pData = (IntPtr)data;
-        CpuParallelSettings.ParallelForOrSerial(0, numChunks, length, chunk =>
+        int maxDop = CpuParallelSettings.MaxDegreeOfParallelism;
+        if (maxDop > 1)
         {
-            int start = chunk * chunkSize;
-            int count = Math.Min(chunkSize, length - start);
-            if (count > 0)
-                partials[chunk] = SimdKernels.SumUnsafe((float*)pData + start, count);
-        }, deterministicSafe: true);
+            int workers = Math.Min(numChunks, maxDop);
+            int chunksPerWorker = (numChunks + workers - 1) / workers;
+            Helpers.PersistentParallelExecutor.Instance.Execute(workers, worker =>
+            {
+                int c0 = worker * chunksPerWorker;
+                int c1 = Math.Min(numChunks, c0 + chunksPerWorker);
+                float* basePtr = (float*)pData;
+                for (int c = c0; c < c1; c++)
+                {
+                    int start = c * chunkSize;
+                    int count = Math.Min(chunkSize, length - start);
+                    if (count > 0)
+                        partials[c] = SimdKernels.SumUnsafeCore(basePtr + start, count);
+                }
+            });
+        }
+        else
+        {
+            for (int c = 0; c < numChunks; c++)
+            {
+                int start = c * chunkSize;
+                int count = Math.Min(chunkSize, length - start);
+                if (count > 0)
+                    partials[c] = SimdKernels.SumUnsafeCore(data + start, count);
+            }
+        }
         float result = 0f;
         for (int c = 0; c < numChunks; c++)
             result += partials[c];
@@ -10853,6 +11000,46 @@ public partial class CpuEngine : ITensorLevelEngine
 
         { var ac = AutoTracer.TryGetCompiledPlan<T>("Conv1D", input._shape); if (ac is not null) return ac.Execute(); }
 
+        // Direct float Conv1D fast path: avoids 3 Reshape allocations, NoGradScope, and 4D Conv2D
+        // dispatch overhead when input & kernel are contiguous NCHW float tensors.
+        if (typeof(T) == typeof(float) && input.IsContiguous && kernel.IsContiguous
+            && input.Layout == LinearAlgebra.TensorLayout.Nchw
+            && input._shape[1] == kernel._shape[1]
+            && stride > 0 && dilation > 0 && padding >= 0
+            && input._shape[1] >= 16 && kernel._shape[2] > 1
+            && !t_forceFullIm2Col && !t_forceImplicitGemmForTest && !t_forceRowBlockForTest)
+        {
+            int batch = input._shape[0];
+            int inChannels = input._shape[1];
+            int width = input._shape[2];
+            int outChannels = kernel._shape[0];
+            int kernelWidth = kernel._shape[2];
+            int effectiveK = dilation * (kernelWidth - 1) + 1;
+            int outL = (width + 2 * padding - effectiveK) / stride + 1;
+            if (outL > 0)
+            {
+                var inputF = (Tensor<float>)(object)input;
+                var kernelF = (Tensor<float>)(object)kernel;
+                var srcArr = inputF.GetCpuBackingForStridedRead(out int srcOff);
+                var kArr = kernelF.GetCpuBackingForStridedRead(out int kOff);
+                if (srcArr is not null && kArr is not null)
+                {
+                    var resultDirect = TensorAllocator.Rent<T>(new[] { batch, outChannels, outL });
+                    var resultDirectF = (Tensor<float>)(object)resultDirect;
+                    var dstArr = resultDirectF.GetCpuBackingForContiguousWrite(out int dstOff);
+                    if (dstArr is not null && TryConv1DChannelBlocks(
+                        srcArr, srcOff, kArr, kOff, dstArr, dstOff,
+                        batch, inChannels, width, outChannels, kernelWidth, stride, padding, dilation, outL))
+                    {
+                        DifferentiableOps.RecordBinary("Conv1D", resultDirect, input, kernel, BackwardFunctions<T>.Conv1DBackward,
+                            new object[] { stride, padding, dilation });
+                        if (AutoTracer.ShouldRecord) AutoTracer.RecordOp("Conv1D", resultDirect, eng => eng.Conv1D(input, kernel, stride, padding, dilation));
+                        return resultDirect;
+                    }
+                }
+            }
+        }
+
         // The reshape / Conv2D / reshape below run unrecorded: Conv1D records itself, and recording the pieces too left
         // the result with two producers, which a create-graph (tape-walk) backward ran both of, doubling the gradient.
         Tensor<T> result;
@@ -11044,7 +11231,13 @@ public partial class CpuEngine : ITensorLevelEngine
             }
         }
 
-        var result = TensorAllocator.Rent<T>(new[] { batch, outChannels, outputHeight, outputWidth });
+        bool skipZeroFill = typeof(T) == typeof(float)
+            && !t_forceFullIm2Col && !t_forceImplicitGemmForTest && !t_forceRowBlockForTest
+            && input.Layout == LinearAlgebra.TensorLayout.Nchw
+            && IsConv1x1PerImageGemmShape(batch, kernelHeight, kernelWidth, stride, stride, padding, padding, dilation, dilation);
+        var result = skipZeroFill
+            ? TensorAllocator.RentUninitialized<T>(new[] { batch, outChannels, outputHeight, outputWidth })
+            : TensorAllocator.Rent<T>(new[] { batch, outChannels, outputHeight, outputWidth });
 
         // Every float/NCHW entry point must select the same numeric kernel for a given
         // platform and geometry. Overload choice and gradient recording are deliberately
@@ -12924,7 +13117,8 @@ public partial class CpuEngine : ITensorLevelEngine
             using var pinDst = dstMem.Pin();
             float* pSrc = (float*)pinSrc.Pointer;
             float* pDst = (float*)pinDst.Pointer;
-            ParallelComputeBound(pSrc, pDst, tensor.Length, SimdKernels.TanhUnsafe);
+            ParallelComputeBound(pSrc, pDst, tensor.Length,
+                tensor.Length >= SimdKernels.NonTemporalThresholdFloats ? SimdKernels.TanhNonTemporalUnsafe : SimdKernels.TanhUnsafe);
         }
         else if (typeof(T) == typeof(double))
         {
@@ -13336,12 +13530,16 @@ public partial class CpuEngine : ITensorLevelEngine
                     float* pDstP = pDstFix + dOff;
                     int chunkSize = (length + reluChunks - 1) / reluChunks;
                     chunkSize = (chunkSize + 31) & ~31;
+                    bool useNt = length >= SimdKernels.NonTemporalThresholdFloats;
                     CpuParallelSettings.ParallelForOrSerial(0, reluChunks, length, chunk =>
                     {
                         int start = chunk * chunkSize;
                         int count = Math.Min(chunkSize, length - start);
                         if (count > 0)
-                            SimdKernels.ReLUUnsafe(pSrcP + start, pDstP + start, count);
+                        {
+                            if (useNt) SimdKernels.ReLUNonTemporalUnsafe(pSrcP + start, pDstP + start, count);
+                            else SimdKernels.ReLUUnsafe(pSrcP + start, pDstP + start, count);
+                        }
                     });
                 }
             }
@@ -13666,7 +13864,8 @@ public partial class CpuEngine : ITensorLevelEngine
             // two (tanh = 2·sigmoid(2x) − 1). Numerically equivalent within
             // float32 ULP; measured 1.36× kernel speedup on ViT-Base
             // [197, 768] because the single divide dominates cycle cost.
-            ParallelComputeBound(pSrc, pDst, tensor.Length, SimdKernels.FusedGELUUnsafe);
+            ParallelComputeBound(pSrc, pDst, tensor.Length,
+                tensor.Length >= SimdKernels.NonTemporalThresholdFloats ? SimdKernels.FusedGELUNonTemporalUnsafe : SimdKernels.FusedGELUUnsafe);
         }
         else if (typeof(T) == typeof(double))
         {
@@ -15657,7 +15856,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 Engines.BlasManaged.BlasManaged.Gemm<float>(
                     aArrF.Slice(0, m * n), n, false, bArrF.Slice(0, n * p), p, false,
                     rArrF.AsSpan(0, m * p), p, m, p, n,
-                    new Engines.BlasManaged.BlasOptions<float> { PackingMode = Engines.BlasManaged.PackingMode.DisableAutotune });
+                    new Engines.BlasManaged.BlasOptions<float> { PackingMode = Engines.BlasManaged.PackingMode.DisableAutotune, BetaZero = true });
             }
             else
             {
@@ -20041,8 +20240,15 @@ public partial class CpuEngine : ITensorLevelEngine
         if (typeof(T) == typeof(float))
         {
             var fGradIn = (float[])(object)gradInputData;
+            var fGradOut = (float[])(object)gradOutputData;
+            if (poolH == 2 && poolW == 2 && strideH == 2 && strideW == 2 && padH == 0 && padW == 0)
+            {
+                AvgPool2DBackwardFloat2x2Stride2NoPad(fGradOut, 0, fGradIn, 0, batch * channels, height, width,
+                    outputHeight, outputWidth, accumulate: false);
+                return result;
+            }
             Array.Clear(fGradIn, 0, fGradIn.Length);
-            AvgPool2DBackwardFloat((float[])(object)gradOutputData, 0, fGradIn, 0, batch * channels, height, width,
+            AvgPool2DBackwardFloat(fGradOut, 0, fGradIn, 0, batch * channels, height, width,
                 outputHeight, outputWidth, poolH, poolW, strideH, strideW, padH, padW, countIncludePad);
             return result;
         }
@@ -21094,11 +21300,10 @@ public partial class CpuEngine : ITensorLevelEngine
 
         int outputHeight = (height - 1) * strideH - 2 * padH + kernelHeight + outPadH;
         int outputWidth = (width - 1) * strideW - 2 * padW + kernelWidth + outPadW;
-        // An inference arena already owns the output lifetime. Compute into its buffer instead of
-        // allocating an activation-sized GC array and then copying it through TensorAllocator.Rent.
-        // Keep traced/taped/custom-engine calls on their established recording and dispatch path.
-        if (TensorArena.Current is not null && Autodiff.NoGradScope<T>.IsSuppressed
-            && !GraphMode.IsActive
+        // For float/double, compute directly into a TensorAllocator.RentUninitialized buffer
+        // (matching DepthwiseConv2D) so arena/pool-backed calls avoid allocating a fresh LOH
+        // array and faulting OS pages on every forward pass.
+        if (!GraphMode.IsActive
             && this.Unwrap().GetType() == typeof(CpuEngine) && ReferenceEquals(this, this.Unwrap())
             && (typeof(T) == typeof(float) || typeof(T) == typeof(double)))
         {
@@ -23937,17 +24142,9 @@ public partial class CpuEngine : ITensorLevelEngine
 
                 // GEMM emits [tileRows, OC] in NDHWC row order. Scatter the tile directly into
                 // Conv3D's NCDHW result so no full-size flat output temporary is needed.
-                int currentRowStart = rowStart;
-                CpuParallelSettings.ParallelForOrSerial(0, tileRows,
-                    (long)tileRows * outChannels, [MethodImpl(Hot)] (localRow) =>
-                {
-                    int globalRow = currentRowStart + localRow;
-                    int b = globalRow / spatial;
-                    int position = globalRow - b * spatial;
-                    int flatBase = localRow * outChannels;
-                    for (int oc = 0; oc < outChannels; oc++)
-                        outputData[(b * outChannels + oc) * spatial + position] = flatOutput[flatBase + oc];
-                });
+                // Loop over outChannels in the outer loop so writes to outputData are contiguous.
+                ScatterConv3DFlatOutputToNcdhw(
+                    flatOutput, outputData, rowStart, tileRows, batch, outChannels, spatial);
             }
 
             return true;
@@ -24442,6 +24639,7 @@ public partial class CpuEngine : ITensorLevelEngine
         int spatial = checked(outputDepth * outputHeight * outputWidth);
         T[]? flatGradOutput = null;
         T[]? gradColumns = null;
+        Tensor<T>? allocatedResult = null;
         try
         {
             flatGradOutput = System.Buffers.ArrayPool<T>.Shared.Rent((int)gradOutputElementsLong);
@@ -24467,7 +24665,9 @@ public partial class CpuEngine : ITensorLevelEngine
                     (double[])(object)gradColumns, 0, columnsPerRow);
             }
 
-            var gradInputData = new T[checked(batch * inChannels * depth * height * width)];
+            allocatedResult = TensorAllocator.Rent<T>(inputShape);
+            using var gradInputLease = allocatedResult.LeaseArray();
+            var gradInputData = gradInputLease.Array;
             ScatterConv3DColumnsToInput(
                 gradColumns, gradInputData,
                 batch, inChannels, depth, height, width,
@@ -24476,8 +24676,14 @@ public partial class CpuEngine : ITensorLevelEngine
                 strideDepth, strideHeight, strideWidth,
                 padDepth, padHeight, padWidth,
                 dilationDepth, dilationHeight, dilationWidth);
-            result = TensorAllocator.Rent<T>(inputShape, gradInputData);
+            result = allocatedResult;
             return true;
+        }
+        catch
+        {
+            allocatedResult?.Dispose();
+            result = null!;
+            throw;
         }
         finally
         {
@@ -24533,21 +24739,17 @@ public partial class CpuEngine : ITensorLevelEngine
         long remainingElements = maxElements - gradOutputElementsLong;
         if (rowsLong > remainingElements / columnsPerRowLong) return false;
         long columnElementsLong = rowsLong * columnsPerRowLong;
-        remainingElements -= columnElementsLong;
-        if (columnsPerRowLong > remainingElements / outChannels) return false;
-        long transposedKernelElementsLong = columnsPerRowLong * outChannels;
 
         int rows = (int)rowsLong;
         int columnsPerRow = (int)columnsPerRowLong;
         int spatial = checked(outputDepth * outputHeight * outputWidth);
         T[]? columns = null;
         T[]? flatGradOutput = null;
-        T[]? transposedGradKernel = null;
+        Tensor<T>? allocatedResult = null;
         try
         {
             columns = System.Buffers.ArrayPool<T>.Shared.Rent((int)columnElementsLong);
             flatGradOutput = System.Buffers.ArrayPool<T>.Shared.Rent((int)gradOutputElementsLong);
-            transposedGradKernel = System.Buffers.ArrayPool<T>.Shared.Rent((int)transposedKernelElementsLong);
             var inputData = ReadOnlyKernelArray.Of(input.ReadRealized());
             var gradOutputData = ReadOnlyKernelArray.Of(gradOutput.ReadRealized());
             Helpers.CpuIm2Col3DHelper.BuildColumns(
@@ -24560,34 +24762,37 @@ public partial class CpuEngine : ITensorLevelEngine
                 dilationDepth, dilationHeight, dilationWidth);
             PackConv3DOutputRows(gradOutputData, flatGradOutput, batch, outChannels, spatial);
 
+            // Compute gradKernel [outChannels, columnsPerRow] = flatGradOutput^T [outChannels, rows] * columns [rows, columnsPerRow]
+            // directly into the rented result tensor, eliminating both the temporary transposed buffer and the transpose pass.
+            allocatedResult = TensorAllocator.Rent<T>(kernelShape);
+            using var gradKernelLease = allocatedResult.LeaseArray();
+            var gradKernelData = gradKernelLease.Array;
+
             if (typeof(T) == typeof(float))
             {
                 Helpers.BlasProvider.GemmEx(
-                    columnsPerRow, outChannels, rows,
-                    (float[])(object)columns, 0, columnsPerRow, true,
-                    (float[])(object)flatGradOutput, 0, outChannels, false,
-                    (float[])(object)transposedGradKernel, 0, outChannels);
+                    outChannels, columnsPerRow, rows,
+                    (float[])(object)flatGradOutput, 0, outChannels, true,
+                    (float[])(object)columns, 0, columnsPerRow, false,
+                    (float[])(object)gradKernelData, 0, columnsPerRow);
             }
             else
             {
                 Helpers.BlasProvider.GemmEx(
-                    columnsPerRow, outChannels, rows,
-                    (double[])(object)columns, 0, columnsPerRow, true,
-                    (double[])(object)flatGradOutput, 0, outChannels, false,
-                    (double[])(object)transposedGradKernel, 0, outChannels);
+                    outChannels, columnsPerRow, rows,
+                    (double[])(object)flatGradOutput, 0, outChannels, true,
+                    (double[])(object)columns, 0, columnsPerRow, false,
+                    (double[])(object)gradKernelData, 0, columnsPerRow);
             }
 
-            var gradKernelData = new T[checked(outChannels * columnsPerRow)];
-            CpuParallelSettings.ParallelForOrSerial(0, outChannels,
-                (long)outChannels * columnsPerRow, [MethodImpl(Hot)] (oc) =>
-            {
-                int destinationBase = oc * columnsPerRow;
-                for (int column = 0; column < columnsPerRow; column++)
-                    gradKernelData[destinationBase + column] =
-                        transposedGradKernel[column * outChannels + oc];
-            }, deterministicSafe: true);
-            result = TensorAllocator.Rent<T>(kernelShape, gradKernelData);
+            result = allocatedResult;
             return true;
+        }
+        catch
+        {
+            allocatedResult?.Dispose();
+            result = null!;
+            throw;
         }
         finally
         {
@@ -24595,8 +24800,6 @@ public partial class CpuEngine : ITensorLevelEngine
                 System.Buffers.ArrayPool<T>.Shared.Return(columns);
             if (flatGradOutput is not null)
                 System.Buffers.ArrayPool<T>.Shared.Return(flatGradOutput);
-            if (transposedGradKernel is not null)
-                System.Buffers.ArrayPool<T>.Shared.Return(transposedGradKernel);
         }
     }
 
@@ -24624,7 +24827,77 @@ public partial class CpuEngine : ITensorLevelEngine
     }
 
     [MethodImpl(Hot)]
-    private static void PackConv3DOutputRows<T>(
+    private static unsafe void ScatterConv3DFlatOutputToNcdhw<T>(
+        T[] flatOutput,
+        T[] outputData,
+        int rowStart,
+        int tileRows,
+        int batch,
+        int outChannels,
+        int spatial)
+    {
+        if (typeof(T) == typeof(float))
+        {
+            var srcArr = (float[])(object)flatOutput;
+            var dstArr = (float[])(object)outputData;
+            if (rowStart == 0 && tileRows == batch * spatial)
+            {
+                CpuParallelSettings.ParallelForOrSerial(0, batch * outChannels,
+                    (long)tileRows * outChannels, [MethodImpl(Hot)] (idx) =>
+                {
+                    int b = idx / outChannels;
+                    int oc = idx - b * outChannels;
+                    fixed (float* pSrc = srcArr)
+                    fixed (float* pDst = dstArr)
+                    {
+                        float* dst = pDst + idx * spatial;
+                        float* src = pSrc + (b * spatial) * outChannels + oc;
+                        for (int pos = 0; pos < spatial; pos++)
+                            dst[pos] = src[pos * outChannels];
+                    }
+                }, deterministicSafe: true);
+                return;
+            }
+        }
+        else if (typeof(T) == typeof(double))
+        {
+            var srcArr = (double[])(object)flatOutput;
+            var dstArr = (double[])(object)outputData;
+            if (rowStart == 0 && tileRows == batch * spatial)
+            {
+                CpuParallelSettings.ParallelForOrSerial(0, batch * outChannels,
+                    (long)tileRows * outChannels, [MethodImpl(Hot)] (idx) =>
+                {
+                    int b = idx / outChannels;
+                    int oc = idx - b * outChannels;
+                    fixed (double* pSrc = srcArr)
+                    fixed (double* pDst = dstArr)
+                    {
+                        double* dst = pDst + idx * spatial;
+                        double* src = pSrc + (b * spatial) * outChannels + oc;
+                        for (int pos = 0; pos < spatial; pos++)
+                            dst[pos] = src[pos * outChannels];
+                    }
+                }, deterministicSafe: true);
+                return;
+            }
+        }
+
+        int currentRowStart = rowStart;
+        CpuParallelSettings.ParallelForOrSerial(0, tileRows,
+            (long)tileRows * outChannels, [MethodImpl(Hot)] (localRow) =>
+        {
+            int globalRow = currentRowStart + localRow;
+            int b = globalRow / spatial;
+            int position = globalRow - b * spatial;
+            int flatBase = localRow * outChannels;
+            for (int oc = 0; oc < outChannels; oc++)
+                outputData[(b * outChannels + oc) * spatial + position] = flatOutput[flatBase + oc];
+        });
+    }
+
+    [MethodImpl(Hot)]
+    private static unsafe void PackConv3DOutputRows<T>(
         [ReadOnlyOperand] T[] source,
         T[] destination,
         int batch,
@@ -24632,6 +24905,62 @@ public partial class CpuEngine : ITensorLevelEngine
         int spatial)
     {
         int rows = checked(batch * spatial);
+        if (typeof(T) == typeof(float))
+        {
+            var srcArr = (float[])(object)source;
+            var dstArr = (float[])(object)destination;
+            int numChunks = Math.Min(rows, Math.Max(1, Environment.ProcessorCount * 4));
+            int chunkSize = (rows + numChunks - 1) / numChunks;
+            CpuParallelSettings.ParallelForOrSerial(0, numChunks, (long)rows * channels, [MethodImpl(Hot)] (chunkIdx) =>
+            {
+                int start = chunkIdx * chunkSize;
+                int end = Math.Min(rows, start + chunkSize);
+                if (start >= end) return;
+                fixed (float* pSrc = srcArr)
+                fixed (float* pDst = dstArr)
+                {
+                    for (int row = start; row < end; row++)
+                    {
+                        int b = row / spatial;
+                        int position = row - b * spatial;
+                        float* dst = pDst + row * channels;
+                        float* src = pSrc + b * channels * spatial + position;
+                        for (int c = 0; c < channels; c++)
+                            dst[c] = src[c * spatial];
+                    }
+                }
+            }, deterministicSafe: true);
+            return;
+        }
+
+        if (typeof(T) == typeof(double))
+        {
+            var srcArr = (double[])(object)source;
+            var dstArr = (double[])(object)destination;
+            int numChunks = Math.Min(rows, Math.Max(1, Environment.ProcessorCount * 4));
+            int chunkSize = (rows + numChunks - 1) / numChunks;
+            CpuParallelSettings.ParallelForOrSerial(0, numChunks, (long)rows * channels, [MethodImpl(Hot)] (chunkIdx) =>
+            {
+                int start = chunkIdx * chunkSize;
+                int end = Math.Min(rows, start + chunkSize);
+                if (start >= end) return;
+                fixed (double* pSrc = srcArr)
+                fixed (double* pDst = dstArr)
+                {
+                    for (int row = start; row < end; row++)
+                    {
+                        int b = row / spatial;
+                        int position = row - b * spatial;
+                        double* dst = pDst + row * channels;
+                        double* src = pSrc + b * channels * spatial + position;
+                        for (int c = 0; c < channels; c++)
+                            dst[c] = src[c * spatial];
+                    }
+                }
+            }, deterministicSafe: true);
+            return;
+        }
+
         CpuParallelSettings.ParallelForOrSerial(0, rows, (long)rows * channels, [MethodImpl(Hot)] (row) =>
         {
             int b = row / spatial;
@@ -24643,7 +24972,7 @@ public partial class CpuEngine : ITensorLevelEngine
     }
 
     [MethodImpl(Hot)]
-    private static void ScatterConv3DColumnsToInput<T>(
+    private static unsafe void ScatterConv3DColumnsToInput<T>(
         T[] columns,
         T[] gradInput,
         int batch,
@@ -24674,6 +25003,8 @@ public partial class CpuEngine : ITensorLevelEngine
         int outputSpatial = checked(outputDepth * outputPlane);
         int inputPlane = checked(height * width);
         int inputSpatial = checked(depth * inputPlane);
+        bool isKW3D1 = kernelWidth == 3 && dilationWidth == 1 && width >= kernelWidth;
+        int maxInteriorW = width - kernelWidth;
 
         if (typeof(T) == typeof(float))
         {
@@ -24686,27 +25017,57 @@ public partial class CpuEngine : ITensorLevelEngine
                 int channel = index - b * channels;
                 int destinationChannelBase = (b * channels + channel) * inputSpatial;
                 int columnChannelOffset = channel * kernelVolume;
-                for (int od = 0; od < outputDepth; od++)
-                for (int oh = 0; oh < outputHeight; oh++)
-                for (int ow = 0; ow < outputWidth; ow++)
+                fixed (float* pSrc = source)
+                fixed (float* pDst = destination)
                 {
-                    int row = b * outputSpatial + od * outputPlane + oh * outputWidth + ow;
-                    int columnBase = row * columnsPerRow + columnChannelOffset;
-                    for (int kd = 0; kd < kernelDepth; kd++)
+                    float* pDstChan = pDst + destinationChannelBase;
+                    for (int z = 0; z < inputSpatial; z++) pDstChan[z] = 0f;
+
+                    for (int od = 0; od < outputDepth; od++)
                     {
-                        int id = od * strideDepth + kd * dilationDepth - padDepth;
-                        if ((uint)id >= (uint)depth) continue;
-                        for (int kh = 0; kh < kernelHeight; kh++)
+                        int idOrigin = od * strideDepth - padDepth;
+                        for (int oh = 0; oh < outputHeight; oh++)
                         {
-                            int ih = oh * strideHeight + kh * dilationHeight - padHeight;
-                            if ((uint)ih >= (uint)height) continue;
-                            int inputRowBase = destinationChannelBase + id * inputPlane + ih * width;
-                            int kernelRowBase = columnBase + kd * kernelPlane + kh * kernelWidth;
-                            for (int kw = 0; kw < kernelWidth; kw++)
+                            int ihOrigin = oh * strideHeight - padHeight;
+                            int rowBase = b * outputSpatial + od * outputPlane + oh * outputWidth;
+                            for (int ow = 0; ow < outputWidth; ow++)
                             {
-                                int iw = ow * strideWidth + kw * dilationWidth - padWidth;
-                                if ((uint)iw < (uint)width)
-                                    destination[inputRowBase + iw] += source[kernelRowBase + kw];
+                                int iwOrigin = ow * strideWidth - padWidth;
+                                float* pColBase = pSrc + (rowBase + ow) * columnsPerRow + columnChannelOffset;
+                                bool interiorW = isKW3D1 && (uint)iwOrigin <= (uint)maxInteriorW;
+
+                                for (int kd = 0; kd < kernelDepth; kd++)
+                                {
+                                    int id = idOrigin + kd * dilationDepth;
+                                    if ((uint)id >= (uint)depth) continue;
+                                    float* pDstDepth = pDstChan + id * inputPlane;
+                                    float* pColDepth = pColBase + kd * kernelPlane;
+
+                                    for (int kh = 0; kh < kernelHeight; kh++)
+                                    {
+                                        int ih = ihOrigin + kh * dilationHeight;
+                                        if ((uint)ih >= (uint)height) continue;
+                                        float* pDstRow = pDstDepth + ih * width;
+                                        float* pColRow = pColDepth + kh * kernelWidth;
+
+                                        if (interiorW)
+                                        {
+                                            float* dstW = pDstRow + iwOrigin;
+                                            dstW[0] += pColRow[0];
+                                            dstW[1] += pColRow[1];
+                                            dstW[2] += pColRow[2];
+                                        }
+                                        else
+                                        {
+                                            for (int kw = 0; kw < kernelWidth; kw++)
+                                            {
+                                                int iw = iwOrigin + kw * dilationWidth;
+                                                if ((uint)iw < (uint)width)
+                                                    pDstRow[iw] += pColRow[kw];
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -24724,27 +25085,57 @@ public partial class CpuEngine : ITensorLevelEngine
             int channel = index - b * channels;
             int destinationChannelBase = (b * channels + channel) * inputSpatial;
             int columnChannelOffset = channel * kernelVolume;
-            for (int od = 0; od < outputDepth; od++)
-            for (int oh = 0; oh < outputHeight; oh++)
-            for (int ow = 0; ow < outputWidth; ow++)
+            fixed (double* pSrc = sourceDouble)
+            fixed (double* pDst = destinationDouble)
             {
-                int row = b * outputSpatial + od * outputPlane + oh * outputWidth + ow;
-                int columnBase = row * columnsPerRow + columnChannelOffset;
-                for (int kd = 0; kd < kernelDepth; kd++)
+                double* pDstChan = pDst + destinationChannelBase;
+                for (int z = 0; z < inputSpatial; z++) pDstChan[z] = 0.0;
+
+                for (int od = 0; od < outputDepth; od++)
                 {
-                    int id = od * strideDepth + kd * dilationDepth - padDepth;
-                    if ((uint)id >= (uint)depth) continue;
-                    for (int kh = 0; kh < kernelHeight; kh++)
+                    int idOrigin = od * strideDepth - padDepth;
+                    for (int oh = 0; oh < outputHeight; oh++)
                     {
-                        int ih = oh * strideHeight + kh * dilationHeight - padHeight;
-                        if ((uint)ih >= (uint)height) continue;
-                        int inputRowBase = destinationChannelBase + id * inputPlane + ih * width;
-                        int kernelRowBase = columnBase + kd * kernelPlane + kh * kernelWidth;
-                        for (int kw = 0; kw < kernelWidth; kw++)
+                        int ihOrigin = oh * strideHeight - padHeight;
+                        int rowBase = b * outputSpatial + od * outputPlane + oh * outputWidth;
+                        for (int ow = 0; ow < outputWidth; ow++)
                         {
-                            int iw = ow * strideWidth + kw * dilationWidth - padWidth;
-                            if ((uint)iw < (uint)width)
-                                destinationDouble[inputRowBase + iw] += sourceDouble[kernelRowBase + kw];
+                            int iwOrigin = ow * strideWidth - padWidth;
+                            double* pColBase = pSrc + (rowBase + ow) * columnsPerRow + columnChannelOffset;
+                            bool interiorW = isKW3D1 && (uint)iwOrigin <= (uint)maxInteriorW;
+
+                            for (int kd = 0; kd < kernelDepth; kd++)
+                            {
+                                int id = idOrigin + kd * dilationDepth;
+                                if ((uint)id >= (uint)depth) continue;
+                                double* pDstDepth = pDstChan + id * inputPlane;
+                                double* pColDepth = pColBase + kd * kernelPlane;
+
+                                for (int kh = 0; kh < kernelHeight; kh++)
+                                {
+                                    int ih = ihOrigin + kh * dilationHeight;
+                                    if ((uint)ih >= (uint)height) continue;
+                                    double* pDstRow = pDstDepth + ih * width;
+                                    double* pColRow = pColDepth + kh * kernelWidth;
+
+                                    if (interiorW)
+                                    {
+                                        double* dstW = pDstRow + iwOrigin;
+                                        dstW[0] += pColRow[0];
+                                        dstW[1] += pColRow[1];
+                                        dstW[2] += pColRow[2];
+                                    }
+                                    else
+                                    {
+                                        for (int kw = 0; kw < kernelWidth; kw++)
+                                        {
+                                            int iw = iwOrigin + kw * dilationWidth;
+                                            if ((uint)iw < (uint)width)
+                                                pDstRow[iw] += pColRow[kw];
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -26306,24 +26697,69 @@ public partial class CpuEngine : ITensorLevelEngine
                     int startChannel = g * channelsPerGroup;
                     int batchOffset = b * channels * spatialSize;
 
-                    // Mean computation — use SIMD SumUnsafe per channel
-                    float sum = 0f;
-                    for (int c = 0; c < channelsPerGroup; c++)
+                    // Fused single-pass shifted mean + variance over contiguous group [channelsPerGroup * spatialSize]
+                    float* groupPtr = inputData + batchOffset + startChannel * spatialSize;
+                    float shift = groupPtr[0];
+                    float sumShifted = 0f;
+                    float sumSqShifted = 0f;
+                    int gi = 0;
+#if NET5_0_OR_GREATER
+                    if (System.Runtime.Intrinsics.X86.Avx.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported && groupSize >= 32)
                     {
-                        int chanOff = batchOffset + (startChannel + c) * spatialSize;
-                        sum += SimdKernels.SumUnsafe(inputData + chanOff, spatialSize);
+                        var vShift = System.Runtime.Intrinsics.Vector256.Create(shift);
+                        var vs0 = System.Runtime.Intrinsics.Vector256<float>.Zero;
+                        var vs1 = vs0; var vs2 = vs0; var vs3 = vs0;
+                        var vq0 = vs0; var vq1 = vs0; var vq2 = vs0; var vq3 = vs0;
+                        int simdLen = groupSize & ~31;
+                        for (; gi < simdLen; gi += 32)
+                        {
+                            var d0 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(groupPtr + gi), vShift);
+                            var d1 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(groupPtr + gi + 8), vShift);
+                            var d2 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(groupPtr + gi + 16), vShift);
+                            var d3 = System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(groupPtr + gi + 24), vShift);
+                            vs0 = System.Runtime.Intrinsics.X86.Avx.Add(vs0, d0);
+                            vs1 = System.Runtime.Intrinsics.X86.Avx.Add(vs1, d1);
+                            vs2 = System.Runtime.Intrinsics.X86.Avx.Add(vs2, d2);
+                            vs3 = System.Runtime.Intrinsics.X86.Avx.Add(vs3, d3);
+                            vq0 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d0, d0, vq0);
+                            vq1 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d1, d1, vq1);
+                            vq2 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d2, d2, vq2);
+                            vq3 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(d3, d3, vq3);
+                        }
+                        sumShifted = SimdKernels.HorizontalSum(System.Runtime.Intrinsics.X86.Avx.Add(
+                            System.Runtime.Intrinsics.X86.Avx.Add(vs0, vs1),
+                            System.Runtime.Intrinsics.X86.Avx.Add(vs2, vs3)));
+                        sumSqShifted = SimdKernels.HorizontalSum(System.Runtime.Intrinsics.X86.Avx.Add(
+                            System.Runtime.Intrinsics.X86.Avx.Add(vq0, vq1),
+                            System.Runtime.Intrinsics.X86.Avx.Add(vq2, vq3)));
                     }
-                    float groupMean = sum / groupSize;
+#endif
+                    for (; gi < groupSize; gi++)
+                    {
+                        float d = groupPtr[gi] - shift;
+                        sumShifted += d;
+                        sumSqShifted += d * d;
+                    }
+                    float invGroupSize = 1f / groupSize;
+                    float offsetMean = sumShifted * invGroupSize;
+                    float groupMean = shift + offsetMean;
+                    float groupVar;
+                    if (float.IsInfinity(sumSqShifted) || float.IsNaN(sumSqShifted))
+                    {
+                        double dSumSq = 0.0;
+                        double dMean = groupMean;
+                        for (int i = 0; i < groupSize; i++)
+                        {
+                            double d = groupPtr[i] - dMean;
+                            dSumSq += d * d;
+                        }
+                        groupVar = (float)(dSumSq / groupSize);
+                    }
+                    else
+                    {
+                        groupVar = Math.Max(0f, sumSqShifted * invGroupSize - offsetMean * offsetMean);
+                    }
                     meanLocal[idx] = groupMean;
-
-                    // Fused variance computation per channel — SIMD accelerated
-                    float sumSq = 0f;
-                    for (int c = 0; c < channelsPerGroup; c++)
-                    {
-                        int chanOff = batchOffset + (startChannel + c) * spatialSize;
-                        sumSq += SimdKernels.SumSquaredDiffUnsafe(inputData + chanOff, groupMean, spatialSize);
-                    }
-                    float groupVar = sumSq / groupSize;
                     varLocal[idx] = groupVar;
 
                     // Normalize and apply scale/shift — fused per channel
@@ -26479,17 +26915,36 @@ public partial class CpuEngine : ITensorLevelEngine
 
 #if NET5_0_OR_GREATER
         // Float SIMD fast path for last-axis softmax backward (innerSize == 1)
-        if (typeof(T) == typeof(float) && innerSize == 1
-            && ReadOnlyKernelArray.Of(gradOutput.ReadFlattened()) is float[] gOutF0
-            && ReadOnlyKernelArray.Of(output.ReadFlattened()) is float[] outF0)
+        if (typeof(T) == typeof(float) && innerSize == 1)
         {
-            var gOutF = gOutF0.Length == total ? gOutF0 : (float[])(object)gradOutput.ToArray();
-            var outF = outF0.Length == total ? outF0 : (float[])(object)output.ToArray();
-            var gInTensor = TensorAllocator.RentUninitialized<float>(output._shape);
-            using var gInLease = gInTensor.LeaseArray();
-            var gInF = gInLease.Array;
-            SoftmaxBackwardFloat(gOutF, outF, gInF, outerSize, axisSize);
-            return (Tensor<T>)(object)gInTensor;
+            if (gradOutput.IsContiguous && output.IsContiguous
+                && gradOutput.ReadOnlyDataUnmarked.Length >= total
+                && output.ReadOnlyDataUnmarked.Length >= total)
+            {
+                var gInTensor = AutoTensorCache.RentOrAllocate<float>(output._shape);
+                using var goKeep = new KeepAliveScope(gradOutput);
+                using var pinGO = gradOutput.ReadOnlyDataUnmarked.Pin();
+                using var oKeep = new KeepAliveScope(output);
+                using var pinO = output.ReadOnlyDataUnmarked.Pin();
+                using var giKeep = new KeepAliveScope(gInTensor);
+                using var pinGI = gInTensor.DataUnmarked.Pin();
+                unsafe
+                {
+                    SoftmaxBackwardFloatPtr((float*)pinGO.Pointer, (float*)pinO.Pointer, (float*)pinGI.Pointer, outerSize, axisSize);
+                }
+                return (Tensor<T>)(object)gInTensor;
+            }
+            if (ReadOnlyKernelArray.Of(gradOutput.ReadFlattened()) is float[] gOutF0
+                && ReadOnlyKernelArray.Of(output.ReadFlattened()) is float[] outF0)
+            {
+                var gOutF = gOutF0.Length == total ? gOutF0 : (float[])(object)gradOutput.ToArray();
+                var outF = outF0.Length == total ? outF0 : (float[])(object)output.ToArray();
+                var gInTensor = AutoTensorCache.RentOrAllocate<float>(output._shape);
+                using var gInLease = gInTensor.LeaseArray();
+                var gInF = gInLease.Array;
+                SoftmaxBackwardFloat(gOutF, outF, gInF, outerSize, axisSize);
+                return (Tensor<T>)(object)gInTensor;
+            }
         }
 #endif
         // Double primitive fast path for last-axis softmax backward.
@@ -26561,22 +27016,116 @@ public partial class CpuEngine : ITensorLevelEngine
     /// Per row: dotProduct = sum(gradOut * output), gradIn = output * (gradOut - dotProduct).
     /// </summary>
     [MethodImpl(Hot)]
-    private static unsafe void SoftmaxBackwardFloat([ReadOnlyOperand] float[] gradOut, [ReadOnlyOperand] float[] output, float[] gradIn,
+    private static unsafe void SoftmaxBackwardFloatPtr([ReadOnlyOperand] float* pGO, [ReadOnlyOperand] float* pO, float* pGI,
         int outerSize, int axisSize)
     {
-        bool useParallel = outerSize >= 4 && outerSize * axisSize >= 32768;
+        int maxThreads = CpuParallelSettings.MaxDegreeOfParallelism;
+        bool useParallel = outerSize >= 4 && (long)outerSize * axisSize >= 32768;
 
         if (useParallel)
         {
-            CpuParallelSettings.ParallelForOrSerial(0, outerSize, (long)outerSize * axisSize, row =>
+            int numChunks = Math.Min(maxThreads, outerSize);
+            int rowsPerChunk = (outerSize + numChunks - 1) / numChunks;
+            float* pGOCap = pGO;
+            float* pOCap = pO;
+            float* pGICap = pGI;
+            int axisSz = axisSize;
+            int outerSz = outerSize;
+
+            PersistentParallelExecutor.Instance.Execute(numChunks, [MethodImpl(Hot)] (chunk) =>
             {
-                SoftmaxBackwardFloatRow(gradOut, output, gradIn, row, axisSize);
+                int startRow = chunk * rowsPerChunk;
+                int endRow = Math.Min(startRow + rowsPerChunk, outerSz);
+                for (int row = startRow; row < endRow; row++)
+                {
+                    int off = row * axisSz;
+                    SoftmaxBackwardFloatRowPtr(pGOCap + off, pOCap + off, pGICap + off, axisSz);
+                }
             });
         }
         else
         {
             for (int row = 0; row < outerSize; row++)
-                SoftmaxBackwardFloatRow(gradOut, output, gradIn, row, axisSize);
+            {
+                int off = row * axisSize;
+                SoftmaxBackwardFloatRowPtr(pGO + off, pO + off, pGI + off, axisSize);
+            }
+        }
+    }
+
+    [MethodImpl(Hot)]
+    private static unsafe void SoftmaxBackwardFloatRowPtr([ReadOnlyOperand] float* go, [ReadOnlyOperand] float* o, float* gi, int axisSize)
+    {
+        // Step 1: dot product = sum(gradOut[i] * output[i])
+        float dot = 0f;
+        int i = 0;
+        if (System.Runtime.Intrinsics.X86.Fma.IsSupported && axisSize >= 32)
+        {
+            var vdot0 = System.Runtime.Intrinsics.Vector256<float>.Zero;
+            var vdot1 = System.Runtime.Intrinsics.Vector256<float>.Zero;
+            var vdot2 = System.Runtime.Intrinsics.Vector256<float>.Zero;
+            var vdot3 = System.Runtime.Intrinsics.Vector256<float>.Zero;
+            int simdLen = axisSize & ~31;
+            for (; i < simdLen; i += 32)
+            {
+                vdot0 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(
+                    System.Runtime.Intrinsics.X86.Avx.LoadVector256(go + i),
+                    System.Runtime.Intrinsics.X86.Avx.LoadVector256(o + i), vdot0);
+                vdot1 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(
+                    System.Runtime.Intrinsics.X86.Avx.LoadVector256(go + i + 8),
+                    System.Runtime.Intrinsics.X86.Avx.LoadVector256(o + i + 8), vdot1);
+                vdot2 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(
+                    System.Runtime.Intrinsics.X86.Avx.LoadVector256(go + i + 16),
+                    System.Runtime.Intrinsics.X86.Avx.LoadVector256(o + i + 16), vdot2);
+                vdot3 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(
+                    System.Runtime.Intrinsics.X86.Avx.LoadVector256(go + i + 24),
+                    System.Runtime.Intrinsics.X86.Avx.LoadVector256(o + i + 24), vdot3);
+            }
+            vdot0 = System.Runtime.Intrinsics.X86.Avx.Add(
+                System.Runtime.Intrinsics.X86.Avx.Add(vdot0, vdot1),
+                System.Runtime.Intrinsics.X86.Avx.Add(vdot2, vdot3));
+            dot = SimdKernels.HorizontalSum(vdot0);
+        }
+        for (; i < axisSize; i++)
+            dot += go[i] * o[i];
+
+        // Step 2: gradIn[i] = output[i] * (gradOut[i] - dot)
+        i = 0;
+        if (System.Runtime.Intrinsics.X86.Avx.IsSupported && axisSize >= 32)
+        {
+            var vdot = System.Runtime.Intrinsics.Vector256.Create(dot);
+            int simdLen = axisSize & ~31;
+            for (; i < simdLen; i += 32)
+            {
+                var go0 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(go + i);
+                var go1 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(go + i + 8);
+                var go2 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(go + i + 16);
+                var go3 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(go + i + 24);
+                var o0 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(o + i);
+                var o1 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(o + i + 8);
+                var o2 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(o + i + 16);
+                var o3 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(o + i + 24);
+                System.Runtime.Intrinsics.X86.Avx.Store(gi + i,
+                    System.Runtime.Intrinsics.X86.Avx.Multiply(o0, System.Runtime.Intrinsics.X86.Avx.Subtract(go0, vdot)));
+                System.Runtime.Intrinsics.X86.Avx.Store(gi + i + 8,
+                    System.Runtime.Intrinsics.X86.Avx.Multiply(o1, System.Runtime.Intrinsics.X86.Avx.Subtract(go1, vdot)));
+                System.Runtime.Intrinsics.X86.Avx.Store(gi + i + 16,
+                    System.Runtime.Intrinsics.X86.Avx.Multiply(o2, System.Runtime.Intrinsics.X86.Avx.Subtract(go2, vdot)));
+                System.Runtime.Intrinsics.X86.Avx.Store(gi + i + 24,
+                    System.Runtime.Intrinsics.X86.Avx.Multiply(o3, System.Runtime.Intrinsics.X86.Avx.Subtract(go3, vdot)));
+            }
+        }
+        for (; i < axisSize; i++)
+            gi[i] = o[i] * (go[i] - dot);
+    }
+
+    [MethodImpl(Hot)]
+    private static unsafe void SoftmaxBackwardFloat([ReadOnlyOperand] float[] gradOut, [ReadOnlyOperand] float[] output, float[] gradIn,
+        int outerSize, int axisSize)
+    {
+        fixed (float* pGO = gradOut, pO = output, pGI = gradIn)
+        {
+            SoftmaxBackwardFloatPtr(pGO, pO, pGI, outerSize, axisSize);
         }
     }
 
@@ -30445,7 +30994,7 @@ public partial class CpuEngine : ITensorLevelEngine
     // prefetcher) into its own partial, and the partials are then summed per column in block order. The blocking does
     // not depend on the thread count, so the result is bit-identical at any degree of parallelism; at or below one
     // block it is the plain serial loop.
-    private const int NormRowBlock = 128;
+    private const int NormRowBlock = 64;
 
     /// <summary>Floats <see cref="LayerNormBackwardFloatFused"/> needs as its <c>partial</c> scratch.</summary>
     internal static int LayerNormBackwardFloatScratchLength(int rows, int fs)
@@ -30469,22 +31018,76 @@ public partial class CpuEngine : ITensorLevelEngine
     {
         int blocks = (rows + NormRowBlock - 1) / NormRowBlock;
         bool needGammaBeta = dGamma is not null || dBeta is not null;
-        CpuParallelSettings.ParallelForOrSerial(0, blocks, 3L * rows * fs, blk =>
+        long totalWork = 3L * rows * fs;
+        if (blocks > 1 && totalWork >= Helpers.PersistentParallelExecutor.DefaultSerialGrainSize)
         {
-            int r0 = blk * NormRowBlock, r1 = Math.Min(rows, r0 + NormRowBlock);
-            if (needGammaBeta)
+            int chunks = Math.Min(CpuParallelSettings.MaxDegreeOfParallelism, blocks);
+            int blksPerChunk = (blocks + chunks - 1) / chunks;
+            Helpers.PersistentParallelExecutor.Instance.Execute(chunks, [MethodImpl(Hot)] (c) =>
             {
-                int gOff = blk * fs, bOff = (blocks + blk) * fs;
-                Array.Clear(partial, gOff, fs);
-                Array.Clear(partial, bOff, fs);
-                LayerNormBackwardFloatAccumGammaBetaRows(gradOut, dyOff, input, xOff, mean, variance,
-                    partial, gOff, partial, bOff, r0, r1, fs, eps);
+                int bStart = c * blksPerChunk;
+                int bEnd = Math.Min(bStart + blksPerChunk, blocks);
+                for (int blk = bStart; blk < bEnd; blk++)
+                {
+                    int r0 = blk * NormRowBlock, r1 = Math.Min(rows, r0 + NormRowBlock);
+                    if (needGammaBeta && dX is not null)
+                    {
+                        int gOff = blk * fs, bOff = (blocks + blk) * fs;
+                        Array.Clear(partial, gOff, fs);
+                        Array.Clear(partial, bOff, fs);
+                        for (int b = r0; b < r1; b++)
+                            LayerNormBackwardFloatFusedRow(gradOut, dyOff + b * fs, input, xOff + b * fs, gamma, gammaOff,
+                                mean[b], variance[b], dX, dXOff + b * fs, partial, gOff, partial, bOff, fs, eps, accumulateX);
+                    }
+                    else
+                    {
+                        if (needGammaBeta)
+                        {
+                            int gOff = blk * fs, bOff = (blocks + blk) * fs;
+                            Array.Clear(partial, gOff, fs);
+                            Array.Clear(partial, bOff, fs);
+                            LayerNormBackwardFloatAccumGammaBetaRows(gradOut, dyOff, input, xOff, mean, variance,
+                                partial, gOff, partial, bOff, r0, r1, fs, eps);
+                        }
+                        if (dX is not null)
+                            for (int b = r0; b < r1; b++)
+                                LayerNormBackwardFloatInputRow(gradOut, dyOff + b * fs, input, xOff + b * fs, gamma, gammaOff,
+                                    mean[b], variance[b], dX, dXOff + b * fs, fs, eps, accumulateX);
+                    }
+                }
+            });
+        }
+        else
+        {
+            for (int blk = 0; blk < blocks; blk++)
+            {
+                int r0 = blk * NormRowBlock, r1 = Math.Min(rows, r0 + NormRowBlock);
+                if (needGammaBeta && dX is not null)
+                {
+                    int gOff = blk * fs, bOff = (blocks + blk) * fs;
+                    Array.Clear(partial, gOff, fs);
+                    Array.Clear(partial, bOff, fs);
+                    for (int b = r0; b < r1; b++)
+                        LayerNormBackwardFloatFusedRow(gradOut, dyOff + b * fs, input, xOff + b * fs, gamma, gammaOff,
+                            mean[b], variance[b], dX, dXOff + b * fs, partial, gOff, partial, bOff, fs, eps, accumulateX);
+                }
+                else
+                {
+                    if (needGammaBeta)
+                    {
+                        int gOff = blk * fs, bOff = (blocks + blk) * fs;
+                        Array.Clear(partial, gOff, fs);
+                        Array.Clear(partial, bOff, fs);
+                        LayerNormBackwardFloatAccumGammaBetaRows(gradOut, dyOff, input, xOff, mean, variance,
+                            partial, gOff, partial, bOff, r0, r1, fs, eps);
+                    }
+                    if (dX is not null)
+                        for (int b = r0; b < r1; b++)
+                            LayerNormBackwardFloatInputRow(gradOut, dyOff + b * fs, input, xOff + b * fs, gamma, gammaOff,
+                                mean[b], variance[b], dX, dXOff + b * fs, fs, eps, accumulateX);
+                }
             }
-            if (dX is not null)
-                for (int b = r0; b < r1; b++)
-                    LayerNormBackwardFloatInputRow(gradOut, dyOff + b * fs, input, xOff + b * fs, gamma, gammaOff,
-                        mean[b], variance[b], dX, dXOff + b * fs, fs, eps, accumulateX);
-        }, deterministicSafe: true);
+        }
         if (!needGammaBeta) return;
         int sumGamma = 2 * blocks * fs, sumBeta = sumGamma + fs;
         AccumulateAxisRows(partial, 0, fs, blocks, partial, sumGamma, fs);
@@ -30502,6 +31105,113 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         var acc = new Span<float>(dst, dstOffset, length);
         Simd.SimdKernels.VectorAdd(acc, new ReadOnlySpan<float>(src, srcOffset, length), acc);
+    }
+
+    /// <summary>Fused single-row LayerNorm backward: accumulates dGamma/dBeta partials and computes dX in two passes over the row (instead of three).</summary>
+    [MethodImpl(Hot)]
+    private static void LayerNormBackwardFloatFusedRow(
+        [ReadOnlyOperand] float[] gradOut, int yo, [ReadOnlyOperand] float[] input, int xo, [ReadOnlyOperand] float[] gamma, int go, float m, float var,
+        float[] dX, int dxo, float[] dGamma, int dgo, float[] dBeta, int dbo, int fs, float eps, bool accumulate)
+    {
+        float featureSizeF = fs;
+        float invStd = 1f / MathF.Sqrt(var + eps);
+
+        float sumGrad = 0f;
+        float sumGradX = 0f;
+        int f = 0;
+#if NET5_0_OR_GREATER
+        if (Vector256.IsHardwareAccelerated && fs >= 8)
+        {
+            var vM = Vector256.Create(m);
+            var vInvStd = Vector256.Create(invStd);
+            var accGrad = Vector256<float>.Zero;
+            var accGradX = Vector256<float>.Zero;
+            if (Fma.IsSupported)
+            {
+                for (; f + 8 <= fs; f += 8)
+                {
+                    var dy = Vector256.LoadUnsafe(ref gradOut[yo + f]);
+                    var diff = Vector256.LoadUnsafe(ref input[xo + f]) - vM;
+                    var xhat = diff * vInvStd;
+                    Fma.MultiplyAdd(dy, xhat, Vector256.LoadUnsafe(ref dGamma[dgo + f])).StoreUnsafe(ref dGamma[dgo + f]);
+                    (Vector256.LoadUnsafe(ref dBeta[dbo + f]) + dy).StoreUnsafe(ref dBeta[dbo + f]);
+                    var scaledGrad = Vector256.LoadUnsafe(ref gamma[go + f]) * dy;
+                    accGrad += scaledGrad;
+                    accGradX = Fma.MultiplyAdd(scaledGrad, diff, accGradX);
+                }
+            }
+            else
+            {
+                for (; f + 8 <= fs; f += 8)
+                {
+                    var dy = Vector256.LoadUnsafe(ref gradOut[yo + f]);
+                    var diff = Vector256.LoadUnsafe(ref input[xo + f]) - vM;
+                    var xhat = diff * vInvStd;
+                    (Vector256.LoadUnsafe(ref dGamma[dgo + f]) + dy * xhat).StoreUnsafe(ref dGamma[dgo + f]);
+                    (Vector256.LoadUnsafe(ref dBeta[dbo + f]) + dy).StoreUnsafe(ref dBeta[dbo + f]);
+                    var scaledGrad = Vector256.LoadUnsafe(ref gamma[go + f]) * dy;
+                    accGrad += scaledGrad;
+                    accGradX += scaledGrad * diff;
+                }
+            }
+            sumGrad = Vector256.Sum(accGrad);
+            sumGradX = Vector256.Sum(accGradX);
+        }
+#endif
+        for (; f < fs; f++)
+        {
+            float dy = gradOut[yo + f];
+            float diff = input[xo + f] - m;
+            dGamma[dgo + f] += dy * (diff * invStd);
+            dBeta[dbo + f] += dy;
+            float scaledGrad = gamma[go + f] * dy;
+            sumGrad += scaledGrad;
+            sumGradX += scaledGrad * diff;
+        }
+
+        float scale = invStd * (1f / featureSizeF);
+        float c2 = invStd * invStd * sumGradX;
+        int fw = 0;
+#if NET5_0_OR_GREATER
+        if (Vector256.IsHardwareAccelerated && fs >= 8)
+        {
+            var vM = Vector256.Create(m);
+            var vFeat = Vector256.Create(featureSizeF);
+            var vSumGrad = Vector256.Create(sumGrad);
+            var vC2 = Vector256.Create(c2);
+            var vScale = Vector256.Create(scale);
+            if (Fma.IsSupported)
+            {
+                for (; fw + 8 <= fs; fw += 8)
+                {
+                    var diff = Vector256.LoadUnsafe(ref input[xo + fw]) - vM;
+                    var gradNorm = Vector256.LoadUnsafe(ref gamma[go + fw]) * Vector256.LoadUnsafe(ref gradOut[yo + fw]);
+                    var inner = Fma.MultiplySubtract(vFeat, gradNorm, vSumGrad);
+                    var res = vScale * Fma.MultiplyAddNegated(diff, vC2, inner);
+                    if (accumulate) res += Vector256.LoadUnsafe(ref dX[dxo + fw]);
+                    res.StoreUnsafe(ref dX[dxo + fw]);
+                }
+            }
+            else
+            {
+                for (; fw + 8 <= fs; fw += 8)
+                {
+                    var diff = Vector256.LoadUnsafe(ref input[xo + fw]) - vM;
+                    var gradNorm = Vector256.LoadUnsafe(ref gamma[go + fw]) * Vector256.LoadUnsafe(ref gradOut[yo + fw]);
+                    var res = vScale * (vFeat * gradNorm - vSumGrad - diff * vC2);
+                    if (accumulate) res += Vector256.LoadUnsafe(ref dX[dxo + fw]);
+                    res.StoreUnsafe(ref dX[dxo + fw]);
+                }
+            }
+        }
+#endif
+        for (; fw < fs; fw++)
+        {
+            float diff = input[xo + fw] - m;
+            float gradNorm = gamma[go + fw] * gradOut[yo + fw];
+            float v = scale * (featureSizeF * gradNorm - sumGrad - diff * c2);
+            dX[dxo + fw] = accumulate ? dX[dxo + fw] + v : v;
+        }
     }
 
     /// <summary>dX for one row: invStd/fs * (fs * g*dy - sum(g*dy) - xhat * invStd * sum(g*dy*(x - mean))).</summary>
@@ -30710,6 +31420,90 @@ public partial class CpuEngine : ITensorLevelEngine
             double scaledGrad = gamma[f] * gradOut[off + f];
             double normalized = input[off + f] * invRms;
             gradInput[off + f] = invRms * (scaledGrad - normalized * meanCorrection);
+        }
+    }
+
+    private static void RmsNormBackwardFusedFloat(float[] gradOut, [ReadOnlyOperand] float[] input, [ReadOnlyOperand] float[] gamma, float[] rms,
+        float[] gradGamma, float[] gradInput, int rows, int fs, float invFs)
+    {
+        int blocks = (rows + NormRowBlock - 1) / NormRowBlock;
+        if (blocks <= 1)
+        {
+            Array.Clear(gradGamma, 0, fs);
+            RmsNormBackwardFusedFloatRows(gradOut, input, gamma, rms, gradGamma, 0, gradInput, 0, rows, fs, invFs);
+            return;
+        }
+        var partial = System.Buffers.ArrayPool<float>.Shared.Rent(blocks * fs);
+        try
+        {
+            CpuParallelSettings.ParallelForOrSerial(0, blocks, (long)rows * fs, blk =>
+            {
+                Array.Clear(partial, blk * fs, fs);
+                RmsNormBackwardFusedFloatRows(gradOut, input, gamma, rms, partial, blk * fs, gradInput,
+                    blk * NormRowBlock, Math.Min(rows, (blk + 1) * NormRowBlock), fs, invFs);
+            }, deterministicSafe: true);
+            AccumulateAxisRows(partial, 0, fs, blocks, gradGamma, 0, fs);
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<float>.Shared.Return(partial);
+        }
+    }
+
+    [MethodImpl(Hot)]
+    private static void RmsNormBackwardFusedFloatRows(float[] gradOut, [ReadOnlyOperand] float[] input, [ReadOnlyOperand] float[] gamma, float[] rms,
+        float[] gAcc, int gOff, float[] gradInput, int r0, int r1, int fs, float invFs)
+    {
+        for (int b = r0; b < r1; b++)
+        {
+            int off = b * fs;
+            float invRms = 1f / rms[b];
+            float sumCorrection = 0f;
+            int f = 0;
+#if NET5_0_OR_GREATER
+            if (Vector256.IsHardwareAccelerated && fs >= Vector256<float>.Count)
+            {
+                var vInv = Vector256.Create(invRms);
+                var accCorr = Vector256<float>.Zero;
+                for (; f + Vector256<float>.Count <= fs; f += Vector256<float>.Count)
+                {
+                    var go = Vector256.LoadUnsafe(ref gradOut[off + f]);
+                    var normalized = Vector256.LoadUnsafe(ref input[off + f]) * vInv;
+                    var goNorm = go * normalized;
+                    (Vector256.LoadUnsafe(ref gAcc[gOff + f]) + goNorm).StoreUnsafe(ref gAcc[gOff + f]);
+                    accCorr += Vector256.LoadUnsafe(ref gamma[f]) * goNorm;
+                }
+                sumCorrection = Vector256.Sum(accCorr);
+            }
+#endif
+            for (; f < fs; f++)
+            {
+                float goNorm = gradOut[off + f] * (input[off + f] * invRms);
+                gAcc[gOff + f] += goNorm;
+                sumCorrection += gamma[f] * goNorm;
+            }
+
+            float meanCorrection = sumCorrection * invFs;
+            float invRmsMean = invRms * meanCorrection;
+            f = 0;
+#if NET5_0_OR_GREATER
+            if (Vector256.IsHardwareAccelerated && fs >= Vector256<float>.Count)
+            {
+                var vInv = Vector256.Create(invRms);
+                var vInvMean = Vector256.Create(invRmsMean);
+                for (; f + Vector256<float>.Count <= fs; f += Vector256<float>.Count)
+                {
+                    var scaledGrad = Vector256.LoadUnsafe(ref gamma[f]) * Vector256.LoadUnsafe(ref gradOut[off + f]);
+                    var x = Vector256.LoadUnsafe(ref input[off + f]);
+                    (vInv * (scaledGrad - x * vInvMean)).StoreUnsafe(ref gradInput[off + f]);
+                }
+            }
+#endif
+            for (; f < fs; f++)
+            {
+                float scaledGrad = gamma[f] * gradOut[off + f];
+                gradInput[off + f] = invRms * (scaledGrad - input[off + f] * invRmsMean);
+            }
         }
     }
 
@@ -31298,13 +32092,14 @@ public partial class CpuEngine : ITensorLevelEngine
     {
         int cpg = channels / numGroups;
         int items = batch * channels;
-        // Per (b, c): [gamma contribution | beta contribution | sum(gamma*go) | sum(gamma*go*xhat)].
-        var stats = System.Buffers.ArrayPool<float>.Shared.Rent(4 * items);
+        int totalGroups = batch * numGroups;
+        // Per (b, c): [gamma contribution | beta contribution].
+        var stats = System.Buffers.ArrayPool<float>.Shared.Rent(2 * items);
         try
         {
-            CpuParallelSettings.ParallelForOrSerial(0, items, (long)items * spatial,
-                bc => GroupNormBackwardFloatChannelStats(gradOut, input, gamma, mean, variance, stats, items,
-                    bc, channels, spatial, numGroups, cpg, eps), deterministicSafe: true);
+            CpuParallelSettings.ParallelForOrSerial(0, totalGroups, (long)items * spatial,
+                bg => GroupNormBackwardFloatGroup(gradOut, input, gamma, mean, variance, gradInput, stats, items,
+                    bg, channels, spatial, numGroups, cpg, eps), deterministicSafe: true);
             for (int c = 0; c < channels; c++)
             {
                 float gAcc = 0f, bAcc = 0f;
@@ -31316,9 +32111,6 @@ public partial class CpuEngine : ITensorLevelEngine
                 gradGamma[c] = gAcc;
                 gradBeta[c] = bAcc;
             }
-            CpuParallelSettings.ParallelForOrSerial(0, items, (long)items * spatial,
-                bc => GroupNormBackwardFloatChannelInput(gradOut, input, gamma, mean, variance, gradInput, stats, items,
-                    bc, channels, spatial, numGroups, cpg, eps), deterministicSafe: true);
         }
         finally
         {
@@ -31327,102 +32119,88 @@ public partial class CpuEngine : ITensorLevelEngine
     }
 
     [MethodImpl(Hot)]
-    private static void GroupNormBackwardFloatChannelStats(float[] gradOut, [ReadOnlyOperand] float[] input, [ReadOnlyOperand] float[] gamma, float[] mean,
-        float[] variance, float[] stats, int items, int bc, int channels, int spatial, int numGroups, int cpg, float eps)
+    private static void GroupNormBackwardFloatGroup(float[] gradOut, [ReadOnlyOperand] float[] input, [ReadOnlyOperand] float[] gamma, float[] mean,
+        float[] variance, float[] gradInput, float[] stats, int items, int bg, int channels, int spatial, int numGroups, int cpg, float eps)
     {
-        int b = bc / channels, c = bc % channels, g = c / cpg;
-        float groupMean = mean[b * numGroups + g];
-        float invStd = 1f / MathF.Sqrt(variance[b * numGroups + g] + eps);
-        float gammaC = gamma[c];
-        int off = bc * spatial;
-        float gammaAcc = 0f, betaAcc = 0f, sumGrad = 0f, sumGradNorm = 0f;
-        int s = 0;
-#if NET5_0_OR_GREATER
-        if (Vector256.IsHardwareAccelerated && spatial >= 8)
-        {
-            var vMean = Vector256.Create(groupMean);
-            var vInvStd = Vector256.Create(invStd);
-            var vGamma = Vector256.Create(gammaC);
-            var accG = Vector256<float>.Zero;
-            var accB = Vector256<float>.Zero;
-            var accGrad = Vector256<float>.Zero;
-            var accGradNorm = Vector256<float>.Zero;
-            for (; s + 8 <= spatial; s += 8)
-            {
-                var go = Vector256.LoadUnsafe(ref gradOut[off + s]);
-                var norm = (Vector256.LoadUnsafe(ref input[off + s]) - vMean) * vInvStd;
-                var scaledGrad = vGamma * go;
-                accG += go * norm;
-                accB += go;
-                accGrad += scaledGrad;
-                accGradNorm += scaledGrad * norm;
-            }
-            gammaAcc = Vector256.Sum(accG);
-            betaAcc = Vector256.Sum(accB);
-            sumGrad = Vector256.Sum(accGrad);
-            sumGradNorm = Vector256.Sum(accGradNorm);
-        }
-#endif
-        for (; s < spatial; s++)
-        {
-            float go = gradOut[off + s];
-            float normalized = (input[off + s] - groupMean) * invStd;
-            float scaledGrad = gammaC * go;
-            gammaAcc += go * normalized;
-            betaAcc += go;
-            sumGrad += scaledGrad;
-            sumGradNorm += scaledGrad * normalized;
-        }
-        stats[bc] = gammaAcc;
-        stats[items + bc] = betaAcc;
-        stats[2 * items + bc] = sumGrad;
-        stats[3 * items + bc] = sumGradNorm;
-    }
+        int b = bg / numGroups;
+        int g = bg - b * numGroups;
+        float groupMean = mean[bg];
+        float invStd = 1f / MathF.Sqrt(variance[bg] + eps);
+        int startChannel = g * cpg;
+        int batchBase = b * channels;
 
-    [MethodImpl(Hot)]
-    private static void GroupNormBackwardFloatChannelInput(float[] gradOut, [ReadOnlyOperand] float[] input, [ReadOnlyOperand] float[] gamma, float[] mean,
-        float[] variance, float[] gradInput, float[] stats, int items, int bc, int channels, int spatial, int numGroups,
-        int cpg, float eps)
-    {
-        int b = bc / channels, c = bc % channels, g = c / cpg;
-        float groupMean = mean[b * numGroups + g];
-        float invStd = 1f / MathF.Sqrt(variance[b * numGroups + g] + eps);
         float sumGrad = 0f, sumGradNorm = 0f;
-        int first = b * channels + g * cpg;
+
+        // Pass 1: accumulate per-channel gradGamma/gradBeta and group-level sumGrad/sumGradNorm
         for (int k = 0; k < cpg; k++)
         {
-            sumGrad += stats[2 * items + first + k];
-            sumGradNorm += stats[3 * items + first + k];
-        }
-        float groupSizeF = (float)cpg * spatial;
-        float scale = invStd * (1f / groupSizeF);
-        float gammaC = gamma[c];
-        int off = bc * spatial;
-        int s = 0;
+            int c = startChannel + k;
+            int bc = batchBase + c;
+            float gammaC = gamma[c];
+            int off = bc * spatial;
+            float gammaAcc = 0f, betaAcc = 0f;
+            int s = 0;
 #if NET5_0_OR_GREATER
-        if (Vector256.IsHardwareAccelerated && spatial >= 8)
-        {
-            var vMean = Vector256.Create(groupMean);
-            var vInvStd = Vector256.Create(invStd);
-            var vGamma = Vector256.Create(gammaC);
-            var vGroupSize = Vector256.Create(groupSizeF);
-            var vSumGrad = Vector256.Create(sumGrad);
-            var vSumGradNorm = Vector256.Create(sumGradNorm);
-            var vScale = Vector256.Create(scale);
-            for (; s + 8 <= spatial; s += 8)
+            if (Vector256.IsHardwareAccelerated && spatial >= 8)
             {
-                var norm = (Vector256.LoadUnsafe(ref input[off + s]) - vMean) * vInvStd;
-                var gradNorm = vGamma * Vector256.LoadUnsafe(ref gradOut[off + s]);
-                var res = vScale * (vGroupSize * gradNorm - vSumGrad - norm * vSumGradNorm);
-                res.StoreUnsafe(ref gradInput[off + s]);
+                var vMean = Vector256.Create(groupMean);
+                var vInvStd = Vector256.Create(invStd);
+                var accG = Vector256<float>.Zero;
+                var accB = Vector256<float>.Zero;
+                for (; s + 8 <= spatial; s += 8)
+                {
+                    var go = Vector256.LoadUnsafe(ref gradOut[off + s]);
+                    var norm = (Vector256.LoadUnsafe(ref input[off + s]) - vMean) * vInvStd;
+                    accG += go * norm;
+                    accB += go;
+                }
+                gammaAcc = Vector256.Sum(accG);
+                betaAcc = Vector256.Sum(accB);
             }
-        }
 #endif
-        for (; s < spatial; s++)
+            for (; s < spatial; s++)
+            {
+                float go = gradOut[off + s];
+                float normalized = (input[off + s] - groupMean) * invStd;
+                gammaAcc += go * normalized;
+                betaAcc += go;
+            }
+            stats[bc] = gammaAcc;
+            stats[items + bc] = betaAcc;
+            sumGrad += gammaC * betaAcc;
+            sumGradNorm += gammaC * gammaAcc;
+        }
+
+        // Pass 2: immediately compute gradInput while input/gradOut are hot in L2 cache
+        float invGroupSize = 1f / ((float)cpg * spatial);
+        float scale = invStd * invGroupSize;
+        float cTerm = -scale * sumGradNorm * invStd;
+        float bTerm = -scale * sumGrad - cTerm * groupMean;
+
+        for (int k = 0; k < cpg; k++)
         {
-            float normalized = (input[off + s] - groupMean) * invStd;
-            float gradNorm = gammaC * gradOut[off + s];
-            gradInput[off + s] = scale * (groupSizeF * gradNorm - sumGrad - normalized * sumGradNorm);
+            int c = startChannel + k;
+            int off = (batchBase + c) * spatial;
+            float aTerm = invStd * gamma[c];
+            int s = 0;
+#if NET5_0_OR_GREATER
+            if (Vector256.IsHardwareAccelerated && spatial >= 8)
+            {
+                var vA = Vector256.Create(aTerm);
+                var vC = Vector256.Create(cTerm);
+                var vB = Vector256.Create(bTerm);
+                for (; s + 8 <= spatial; s += 8)
+                {
+                    var x = Vector256.LoadUnsafe(ref input[off + s]);
+                    var go = Vector256.LoadUnsafe(ref gradOut[off + s]);
+                    (vA * go + vC * x + vB).StoreUnsafe(ref gradInput[off + s]);
+                }
+            }
+#endif
+            for (; s < spatial; s++)
+            {
+                gradInput[off + s] = aTerm * gradOut[off + s] + cTerm * input[off + s] + bTerm;
+            }
         }
     }
 
@@ -31547,9 +32325,12 @@ public partial class CpuEngine : ITensorLevelEngine
         using var varDataLease = variance.LeaseArray();
         var varData = varDataLease.Array;
 
-        var gradGammaData = new T[channels];
-        var gradBetaData = new T[channels];
-        var gradInputData = new T[input.Length];
+        var gradGammaData = RentLiveWritableOutput<T>([channels], out var gradGammaTensor, avoidArena: true);
+        var gradBetaData = RentLiveWritableOutput<T>([channels], out var gradBetaTensor, avoidArena: true);
+        var gradInputData = RentLiveWritableOutput<T>(input._shape, out var gradInputTensor);
+        using var keepGradGamma = new KeepAliveScope(gradGammaTensor);
+        using var keepGradBeta = new KeepAliveScope(gradBetaTensor);
+        using var keepGradInput = new KeepAliveScope(gradInputTensor);
 
         // ────────────────────────────────────────────────────────────────────
         // Primitive fast paths: direct float/double arithmetic, no
@@ -31679,9 +32460,9 @@ public partial class CpuEngine : ITensorLevelEngine
             });
         }
 
-        gradGamma = TensorAllocator.Rent<T>([channels], gradGammaData);
-        gradBeta = TensorAllocator.Rent<T>([channels], gradBetaData);
-        return TensorAllocator.Rent<T>(input._shape, gradInputData);
+        gradGamma = gradGammaTensor;
+        gradBeta = gradBetaTensor;
+        return gradInputTensor;
     }
 
 
@@ -32215,10 +32996,10 @@ public partial class CpuEngine : ITensorLevelEngine
         var gammaData = ReadOnlyKernelArray.Of(gamma.ReadRealized());
         using var rmsDataLease = rms.LeaseArray();
         var rmsData = rmsDataLease.Array;
-        var gradGammaData = new T[featureSize];
-        var gradInputTensor = TensorAllocator.RentUninitialized<T>(input._shape);
-        using var gradInputLease = gradInputTensor.LeaseArray();
-        var gradInputData = gradInputLease.Array;
+        var gradGammaData = RentLiveWritableOutput<T>(gamma._shape, out var gradGammaTensor, avoidArena: true);
+        var gradInputData = RentLiveWritableOutput<T>(input._shape, out var gradInputTensor);
+        using var keepGradGamma = new KeepAliveScope(gradGammaTensor);
+        using var keepGradInput = new KeepAliveScope(gradInputTensor);
 
         // ────────────────────────────────────────────────────────────────────
         // Primitive fast paths — method stays generic <T>; float and double
@@ -32236,11 +33017,8 @@ public partial class CpuEngine : ITensorLevelEngine
             int fs = featureSize;
             float invFeatureSizeF = 1f / fs;
 
-            // gradGamma over feature-column ranges, each accumulated over the rows in order (bit-identical).
-            RmsNormBackwardAccumGamma(fGradOut, fInput, fRms, fGradGamma, batchSize, fs);
-
-            CpuParallelSettings.ParallelForOrSerial(0, batchSize, (long)batchSize * fs,
-                b => RmsNormBackwardInputRow(fGradOut, fInput, fGamma, fRms, fGradInput, b, fs, invFeatureSizeF));
+            // Single fused parallel pass over row blocks: computes gradGamma and gradInput while rows are hot in L1.
+            RmsNormBackwardFusedFloat(fGradOut, fInput, fGamma, fRms, fGradGamma, fGradInput, batchSize, fs, invFeatureSizeF);
         }
         else if (typeof(T) == typeof(double))
         {
@@ -32253,6 +33031,7 @@ public partial class CpuEngine : ITensorLevelEngine
             int fs = featureSize;
             double invFeatureSizeD = 1.0 / fs;
 
+            Array.Clear(dGradGamma, 0, fs);
             RmsNormBackwardAccumGamma(dGradOut, dInput, dRms, dGradGamma, batchSize, fs);
 
             CpuParallelSettings.ParallelForOrSerial(0, batchSize, (long)batchSize * fs,
@@ -32292,7 +33071,7 @@ public partial class CpuEngine : ITensorLevelEngine
             });
         }
 
-        gradGamma = TensorAllocator.Rent<T>(gamma._shape, gradGammaData);
+        gradGamma = gradGammaTensor;
         return gradInputTensor;
     }
 
@@ -32855,6 +33634,15 @@ public partial class CpuEngine : ITensorLevelEngine
         int qBlocks = (seqQ + SdpaRowBlock - 1) / SdpaRowBlock;
         int ktLen = bhCount * d_k * seqK;
         var ktAll = System.Buffers.ArrayPool<float>.Shared.Rent(Math.Max(1, ktLen));
+        bool[]? maskData = mask is null ? null : ReadOnlyKernelArray.Of(mask.ReadFlattened());
+        int mskB = mask is null ? 1 : mask._shape[0];
+        int mskH = mask is null ? 1 : mask._shape[1];
+        int mskQ = mask is null ? 1 : mask._shape[2];
+        int mskK = mask is null ? 1 : mask._shape[3];
+        int mskStrideK = mskK == 1 ? 0 : 1;
+        int mskStrideQ = mskQ == 1 ? 0 : mskK;
+        int mskStrideH = mskH == 1 ? 0 : mskQ * mskK;
+        int mskStrideB = mskB == 1 ? 0 : mskH * mskQ * mskK;
         try
         {
         // K^T per head, once: [d_k, seqK] so each block's scores GEMM reads K^T row-major.
@@ -32874,16 +33662,7 @@ public partial class CpuEngine : ITensorLevelEngine
             int b = bh / heads;
             int h = bh % heads;
 
-            // Mask broadcasting (IEngine contract: the attention mask is broadcastable to
-            // [batch, heads, seq_q, seq_k]). A size-1 axis maps EVERY index to 0, so a shared
-            // mask such as [1, 1, seq, seq] or [batch, 1, seq, seq] is read correctly instead
-            // of indexing past its bounds.
-            int mskB = mask is null ? 1 : mask.Shape[0];
-            int mskH = mask is null ? 1 : mask.Shape[1];
-            int mskQ = mask is null ? 1 : mask.Shape[2];
-            int mskK = mask is null ? 1 : mask.Shape[3];
-            int mskb = BroadcastMaskIndex(b, mskB);
-            int mskh = BroadcastMaskIndex(h, mskH);
+            int maskBhOff = b * mskStrideB + h * mskStrideH;
 
             int qOff = bh * seqQ * d_k + i0 * d_k;
             int sOff = bh * seqQ * seqK + i0 * seqK;
@@ -32900,37 +33679,151 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 int i = i0 + r;
                 int rowOff = sOff + r * seqK;
-                // First pass: scale in-place, mask, and find row max.
                 float maxVal = negInfF;
-                for (int j = 0; j < seqK; j++)
+
+                if (useSoftcap)
                 {
-                    float v = scoresData[rowOff + j] * scaleF;
-                    // Attention-logit soft-cap (Gemma-2): applied to the scaled logit before masking/softmax.
-                    if (useSoftcap) v = capF * MathF.Tanh(v * invCapF);
-                    if (mask != null && !mask[mskb, mskh, BroadcastMaskIndex(i, mskQ), BroadcastMaskIndex(j, mskK)]) v = negInfF;
-                    if (v > maxVal) maxVal = v;
-                    scoresData[rowOff + j] = v;
+                    int maskRowOff = maskBhOff + i * mskStrideQ;
+                    for (int j = 0; j < seqK; j++)
+                    {
+                        float v = capF * MathF.Tanh(scoresData[rowOff + j] * scaleF * invCapF);
+                        if (maskData != null && !maskData[maskRowOff + j * mskStrideK]) v = negInfF;
+                        if (v > maxVal) maxVal = v;
+                        scoresData[rowOff + j] = v;
+                    }
                 }
+                else if (maskData != null)
+                {
+                    int maskRowOff = maskBhOff + i * mskStrideQ;
+                    if (mskStrideK == 1)
+                    {
+                        for (int j = 0; j < seqK; j++)
+                        {
+                            float v = maskData[maskRowOff + j] ? scoresData[rowOff + j] * scaleF : negInfF;
+                            if (v > maxVal) maxVal = v;
+                            scoresData[rowOff + j] = v;
+                        }
+                    }
+                    else
+                    {
+                        bool keepRow = maskData[maskRowOff];
+                        if (!keepRow)
+                        {
+                            scoresData.AsSpan(rowOff, seqK).Fill(negInfF);
+                            maxVal = negInfF;
+                        }
+                        else
+                        {
+                            for (int j = 0; j < seqK; j++)
+                            {
+                                float v = scoresData[rowOff + j] * scaleF;
+                                if (v > maxVal) maxVal = v;
+                                scoresData[rowOff + j] = v;
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    int j = 0;
+#if NET5_0_OR_GREATER
+                    if (System.Runtime.Intrinsics.X86.Avx.IsSupported && seqK >= 8)
+                    {
+                        var vScale = System.Runtime.Intrinsics.Vector256.Create(scaleF);
+                        var vMax = System.Runtime.Intrinsics.Vector256.Create(negInfF);
+                        int bulkEnd = seqK - (seqK & 7);
+                        unsafe
+                        {
+                            fixed (float* pS = &scoresData[rowOff])
+                            {
+                                for (; j < bulkEnd; j += 8)
+                                {
+                                    var v = System.Runtime.Intrinsics.X86.Avx.Multiply(
+                                        System.Runtime.Intrinsics.X86.Avx.LoadVector256(pS + j), vScale);
+                                    System.Runtime.Intrinsics.X86.Avx.Store(pS + j, v);
+                                    vMax = System.Runtime.Intrinsics.X86.Avx.Max(vMax, v);
+                                }
+                            }
+                        }
+                        maxVal = Engines.Simd.SimdKernels.HorizontalMax(vMax);
+                    }
+#endif
+                    for (; j < seqK; j++)
+                    {
+                        float v = scoresData[rowOff + j] * scaleF;
+                        if (v > maxVal) maxVal = v;
+                        scoresData[rowOff + j] = v;
+                    }
+                }
+
                 // A fully masked row has maxVal = -Infinity: exp(v - max) would be NaN. No attention anywhere -> an
                 // all-zero softmax row (no value flows).
                 if (float.IsNegativeInfinity(maxVal))
                 {
-                    for (int j = 0; j < seqK; j++)
-                        weightsData[rowOff + j] = 0f;
+                    weightsData.AsSpan(rowOff, seqK).Clear();
                     continue;
                 }
 
                 float sumExp = 0f;
-                for (int j = 0; j < seqK; j++)
+                int je = 0;
+#if NET5_0_OR_GREATER
+                if (System.Runtime.Intrinsics.X86.Avx2.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported && seqK >= 8)
                 {
-                    float ex = MathF.Exp(scoresData[rowOff + j] - maxVal);
-                    weightsData[rowOff + j] = ex;
+                    var vMax = System.Runtime.Intrinsics.Vector256.Create(maxVal);
+                    var vNegInf = System.Runtime.Intrinsics.Vector256.Create(negInfF);
+                    var vAcc = System.Runtime.Intrinsics.Vector256<float>.Zero;
+                    int bulkEnd = seqK - (seqK & 7);
+                    unsafe
+                    {
+                        fixed (float* pS = &scoresData[rowOff])
+                        fixed (float* pW = &weightsData[rowOff])
+                        {
+                            for (; je < bulkEnd; je += 8)
+                            {
+                                var s = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pS + je);
+                                var ex = Engines.Simd.SimdKernels.FastExp256(
+                                    System.Runtime.Intrinsics.X86.Avx.Subtract(s, vMax));
+                                ex = System.Runtime.Intrinsics.X86.Avx.AndNot(
+                                    System.Runtime.Intrinsics.X86.Avx.CompareEqual(s, vNegInf), ex);
+                                System.Runtime.Intrinsics.X86.Avx.Store(pW + je, ex);
+                                vAcc = System.Runtime.Intrinsics.X86.Avx.Add(vAcc, ex);
+                            }
+                        }
+                    }
+                    sumExp = Engines.Simd.SimdKernels.HorizontalSum(vAcc);
+                }
+#endif
+                for (; je < seqK; je++)
+                {
+                    float ex = MathF.Exp(scoresData[rowOff + je] - maxVal);
+                    weightsData[rowOff + je] = ex;
                     sumExp += ex;
                 }
+
                 // Third pass: normalize. Use 1/sumExp to turn N divides into N muls.
                 float inv = sumExp != 0f ? 1f / sumExp : 0f;
-                for (int j = 0; j < seqK; j++)
-                    weightsData[rowOff + j] *= inv;
+                int jn = 0;
+#if NET5_0_OR_GREATER
+                if (System.Runtime.Intrinsics.X86.Avx.IsSupported && seqK >= 8)
+                {
+                    var vInv = System.Runtime.Intrinsics.Vector256.Create(inv);
+                    int bulkEnd = seqK - (seqK & 7);
+                    unsafe
+                    {
+                        fixed (float* pW = &weightsData[rowOff])
+                        {
+                            for (; jn < bulkEnd; jn += 8)
+                            {
+                                var w = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pW + jn);
+                                System.Runtime.Intrinsics.X86.Avx.Store(pW + jn,
+                                    System.Runtime.Intrinsics.X86.Avx.Multiply(w, vInv));
+                            }
+                        }
+                    }
+                }
+#endif
+                for (; jn < seqK; jn++)
+                    weightsData[rowOff + jn] *= inv;
             }
 
             // ──── Step 3: the block's output rows = weights[i0 .. i0+rows) @ V.
@@ -33128,14 +34021,61 @@ public partial class CpuEngine : ITensorLevelEngine
                     continue;
                 }
                 float sumExp = 0f;
-                for (int j = 0; j < seqK; j++)
+                int je = 0;
+#if NET5_0_OR_GREATER
+                if (System.Runtime.Intrinsics.X86.Avx2.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported && seqK >= 8)
                 {
-                    float ev = MathF.Exp(scratch[rowOff + j] - maxVal);
-                    scratch[rowOff + j] = ev;
+                    var vMax = System.Runtime.Intrinsics.Vector256.Create(maxVal);
+                    var vNegInf = System.Runtime.Intrinsics.Vector256.Create(negInfF);
+                    var vAcc = System.Runtime.Intrinsics.Vector256<float>.Zero;
+                    int bulkEnd = seqK - (seqK & 7);
+                    unsafe
+                    {
+                        fixed (float* pS = &scratch[rowOff])
+                        {
+                            for (; je < bulkEnd; je += 8)
+                            {
+                                var s = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pS + je);
+                                var ex = Engines.Simd.SimdKernels.FastExp256(
+                                    System.Runtime.Intrinsics.X86.Avx.Subtract(s, vMax));
+                                ex = System.Runtime.Intrinsics.X86.Avx.AndNot(
+                                    System.Runtime.Intrinsics.X86.Avx.CompareEqual(s, vNegInf), ex);
+                                System.Runtime.Intrinsics.X86.Avx.Store(pS + je, ex);
+                                vAcc = System.Runtime.Intrinsics.X86.Avx.Add(vAcc, ex);
+                            }
+                        }
+                    }
+                    sumExp = Engines.Simd.SimdKernels.HorizontalSum(vAcc);
+                }
+#endif
+                for (; je < seqK; je++)
+                {
+                    float ev = MathF.Exp(scratch[rowOff + je] - maxVal);
+                    scratch[rowOff + je] = ev;
                     sumExp += ev;
                 }
                 float inv = sumExp != 0f ? 1f / sumExp : 0f;
-                for (int j = 0; j < seqK; j++) scratch[rowOff + j] *= inv;
+                int jn = 0;
+#if NET5_0_OR_GREATER
+                if (System.Runtime.Intrinsics.X86.Avx.IsSupported && seqK >= 8)
+                {
+                    var vInv = System.Runtime.Intrinsics.Vector256.Create(inv);
+                    int bulkEnd = seqK - (seqK & 7);
+                    unsafe
+                    {
+                        fixed (float* pS = &scratch[rowOff])
+                        {
+                            for (; jn < bulkEnd; jn += 8)
+                            {
+                                var w = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pS + jn);
+                                System.Runtime.Intrinsics.X86.Avx.Store(pS + jn,
+                                    System.Runtime.Intrinsics.X86.Avx.Multiply(w, vInv));
+                            }
+                        }
+                    }
+                }
+#endif
+                for (; jn < seqK; jn++) scratch[rowOff + jn] *= inv;
             }
 
             // Step 3: the block's output rows = probs @ V -> outBuf (SgemmSequential overwrites, no pre-zero).
@@ -33580,19 +34520,72 @@ public partial class CpuEngine : ITensorLevelEngine
                     b: vF, bOffset: vOff, ldb: d_v, transB: true,
                     c: gradWeights, cOffset: 0, ldc: seqK);
 
-                // Step 3: softmax backward — row-wise. gradScores = W * (gradW - dot),
-                // where dot = sum_j(W[i,j] * gradW[i,j]) is the per-row inner product.
-                // We write gradScores in-place into gradWeights then premultiply by
-                // scaleF since both gradQ and gradK use gradScores·scale. Scaling
-                // once here avoids two elementwise passes after the GEMMs.
+                // Step 3: softmax backward — row-wise (AVX2/FMA vectorized).
                 for (int i = 0; i < seqQ; i++)
                 {
                     int rowOff = i * seqK;
                     int wRow = wOff + rowOff;
                     float dotProduct = 0f;
-                    for (int j = 0; j < seqK; j++)
+                    int j = 0;
+#if NET5_0_OR_GREATER
+                    if (System.Runtime.Intrinsics.X86.Avx.IsSupported && seqK >= 8)
+                    {
+                        var vAcc = System.Runtime.Intrinsics.Vector256<float>.Zero;
+                        int bulkEnd = seqK - (seqK & 7);
+                        unsafe
+                        {
+                            fixed (float* pW = &wF[wRow])
+                            fixed (float* pGW = &gradWeights[rowOff])
+                            {
+                                if (System.Runtime.Intrinsics.X86.Fma.IsSupported)
+                                {
+                                    for (; j < bulkEnd; j += 8)
+                                        vAcc = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(
+                                            System.Runtime.Intrinsics.X86.Avx.LoadVector256(pW + j),
+                                            System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGW + j), vAcc);
+                                }
+                                else
+                                {
+                                    for (; j < bulkEnd; j += 8)
+                                        vAcc = System.Runtime.Intrinsics.X86.Avx.Add(vAcc,
+                                            System.Runtime.Intrinsics.X86.Avx.Multiply(
+                                                System.Runtime.Intrinsics.X86.Avx.LoadVector256(pW + j),
+                                                System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGW + j)));
+                                }
+                            }
+                        }
+                        dotProduct = Engines.Simd.SimdKernels.HorizontalSum(vAcc);
+                    }
+#endif
+                    for (; j < seqK; j++)
                         dotProduct += wF[wRow + j] * gradWeights[rowOff + j];
-                    for (int j = 0; j < seqK; j++)
+
+                    j = 0;
+#if NET5_0_OR_GREATER
+                    if (System.Runtime.Intrinsics.X86.Avx.IsSupported && seqK >= 8)
+                    {
+                        var vDot = System.Runtime.Intrinsics.Vector256.Create(dotProduct);
+                        var vScale = System.Runtime.Intrinsics.Vector256.Create(scaleF);
+                        int bulkEnd = seqK - (seqK & 7);
+                        unsafe
+                        {
+                            fixed (float* pW = &wF[wRow])
+                            fixed (float* pGW = &gradWeights[rowOff])
+                            {
+                                for (; j < bulkEnd; j += 8)
+                                {
+                                    var w = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pW + j);
+                                    var gw = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGW + j);
+                                    var ds = System.Runtime.Intrinsics.X86.Avx.Multiply(
+                                        System.Runtime.Intrinsics.X86.Avx.Multiply(vScale, w),
+                                        System.Runtime.Intrinsics.X86.Avx.Subtract(gw, vDot));
+                                    System.Runtime.Intrinsics.X86.Avx.Store(pGW + j, ds);
+                                }
+                            }
+                        }
+                    }
+#endif
+                    for (; j < seqK; j++)
                     {
                         float w = wF[wRow + j];
                         gradWeights[rowOff + j] = scaleF * w * (gradWeights[rowOff + j] - dotProduct);
@@ -34529,6 +35522,328 @@ public partial class CpuEngine : ITensorLevelEngine
         gradValue = TensorAllocator.Rent<T>(value._shape, gradVData);
 
         return gradOutput;
+    }
+
+    // Vectorized head-dim primitives for the attention backward inner kernel. The
+    // per-(qi,ki) dot products and gradient axpys were scalar loops over headDim — the
+    // single-thread bottleneck of the diffusion attention backward (~19% of a train
+    // step). Vector256.LoadUnsafe takes a managed ref (no pinning), so these work inside
+    // the parallel-region lambda. Lane-then-horizontal summation differs from naive
+    // sequential order in the last FP bit — standard for any SIMD/BLAS kernel (PyTorch/
+    // oneDNN do the same); attention parity tests use tolerances, not bit-exactness.
+    [MethodImpl(Hot)]
+    private static float VDot(float[] a, int ao, float[] b, int bo, int n)
+    {
+        int i = 0;
+#if NET5_0_OR_GREATER
+        // Vector256 (System.Runtime.Intrinsics) is net5+ only; net471 uses the scalar tail.
+        if (Vector256.IsHardwareAccelerated && n >= 8)
+        {
+            var acc = Vector256<float>.Zero;
+            for (; i + 8 <= n; i += 8)
+                acc += Vector256.LoadUnsafe(ref a[ao + i]) * Vector256.LoadUnsafe(ref b[bo + i]);
+            float s = Vector256.Sum(acc);
+            for (; i < n; i++) s += a[ao + i] * b[bo + i];
+            return s;
+        }
+#endif
+        float sc = 0f;
+        for (; i < n; i++) sc += a[ao + i] * b[bo + i];
+        return sc;
+    }
+
+    /// <summary>
+    /// Float fast path for <see cref="FlashAttentionBackward{T}"/>. Direct
+    /// float arithmetic; no virtual dispatch; writes to disjoint per-(b, h)
+    /// slices so no locks are needed.
+    /// </summary>
+    [MethodImpl(Hot)]
+    private static void FlashAttentionBackwardFloat(
+        float[] queryData, float[] keyData, float[] valueData, float[] outputData,
+        float[] gradOutData, float[] statsData,
+        float[] gradQData, float[] gradKData, float[] gradVData,
+        AttentionBiasReader<float>? biasData, bool biasBroadcastBatch, float scaleFactor, bool isCausal,
+        int batch, int heads, int seqQ, int headDim, int seqK,
+        int BLOCK_Q, int BLOCK_KV)
+    {
+        int tileCap = Math.Min(BLOCK_Q, seqQ) * Math.Min(BLOCK_KV, seqK);
+        AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, batch * heads, (long)batch * heads * seqQ * seqK * headDim, [MethodImpl(Hot)] (bh) =>
+        {
+            int b = bh / heads;
+            int h = bh % heads;
+            int qOffset = (b * heads + h) * seqQ * headDim;
+            int kOffset = (b * heads + h) * seqK * headDim;
+            int vOffset = (b * heads + h) * seqK * headDim;
+            int oOffset = (b * heads + h) * seqQ * headDim;
+            int sOffset = (b * heads + h) * seqQ;
+            int biasHeadOffset = biasBroadcastBatch
+                ? h * seqQ * seqK
+                : (b * heads + h) * seqQ * seqK;
+
+            // Precompute doO[qi] = dot(dO[qi], O[qi]) once per head; skip fully-masked rows
+            // (lse == -Inf) so NaN in dO on masked rows never contaminates gradients.
+            var doOArr = System.Buffers.ArrayPool<float>.Shared.Rent(seqQ);
+            var pTile = System.Buffers.ArrayPool<float>.Shared.Rent(tileCap);
+            var dpTile = System.Buffers.ArrayPool<float>.Shared.Rent(tileCap);
+            var dsTile = System.Buffers.ArrayPool<float>.Shared.Rent(tileCap);
+            float[]? dOTileBuf = null;
+            try
+            {
+                bool anyMaskedRow = false;
+                for (int qi = 0; qi < seqQ; qi++)
+                {
+                    if (float.IsNegativeInfinity(statsData[sOffset + qi]))
+                    {
+                        doOArr[qi] = 0f;
+                        anyMaskedRow = true;
+                        continue;
+                    }
+                    int oRowOff = oOffset + qi * headDim;
+                    doOArr[qi] = VDot(gradOutData, oRowOff, outputData, oRowOff, headDim);
+                }
+                if (anyMaskedRow)
+                    dOTileBuf = System.Buffers.ArrayPool<float>.Shared.Rent(Math.Min(BLOCK_Q, seqQ) * headDim);
+
+                for (int kvBlockStart = 0; kvBlockStart < seqK; kvBlockStart += BLOCK_KV)
+                {
+                    int kvBlockEnd = Math.Min(kvBlockStart + BLOCK_KV, seqK);
+                    int kLen = kvBlockEnd - kvBlockStart;
+                    var kSpan = new ReadOnlySpan<float>(keyData, kOffset + kvBlockStart * headDim, kLen * headDim);
+                    var vSpan = new ReadOnlySpan<float>(valueData, vOffset + kvBlockStart * headDim, kLen * headDim);
+                    var gradKSpan = new Span<float>(gradKData, kOffset + kvBlockStart * headDim, kLen * headDim);
+                    var gradVSpan = new Span<float>(gradVData, vOffset + kvBlockStart * headDim, kLen * headDim);
+
+                    for (int qBlockStart = 0; qBlockStart < seqQ; qBlockStart += BLOCK_Q)
+                    {
+                        int qBlockEnd = Math.Min(qBlockStart + BLOCK_Q, seqQ);
+                        if (isCausal && kvBlockStart > qBlockEnd - 1) continue;
+                        int qLen = qBlockEnd - qBlockStart;
+                        int tileLen = qLen * kLen;
+
+                        var qSpan = new ReadOnlySpan<float>(queryData, qOffset + qBlockStart * headDim, qLen * headDim);
+                        ReadOnlySpan<float> dOSpan;
+                        if (dOTileBuf is not null)
+                        {
+                            var dst = dOTileBuf.AsSpan(0, qLen * headDim);
+                            new ReadOnlySpan<float>(gradOutData, oOffset + qBlockStart * headDim, qLen * headDim).CopyTo(dst);
+                            for (int ii = 0; ii < qLen; ii++)
+                                if (float.IsNegativeInfinity(statsData[sOffset + qBlockStart + ii]))
+                                    dst.Slice(ii * headDim, headDim).Clear();
+                            dOSpan = dst;
+                        }
+                        else
+                        {
+                            dOSpan = new ReadOnlySpan<float>(gradOutData, oOffset + qBlockStart * headDim, qLen * headDim);
+                        }
+                        var gradQSpan = new Span<float>(gradQData, qOffset + qBlockStart * headDim, qLen * headDim);
+
+                        var pSpan = pTile.AsSpan(0, tileLen);
+                        var dpSpan = dpTile.AsSpan(0, tileLen);
+                        var dsSpan = dsTile.AsSpan(0, tileLen);
+
+                        // 1. S_tile = Q_tile @ K_tile^T
+                        Engines.Simd.SimdGemm.Sgemm(
+                            qSpan, headDim, transA: false,
+                            kSpan, headDim, transB: true,
+                            pSpan, qLen, headDim, kLen);
+
+                        // 2. P_tile = exp(S_tile * scale + bias - lse), zeroing masked / -inf-lse positions
+                        for (int ii = 0; ii < qLen; ii++)
+                        {
+                            int qi = qBlockStart + ii;
+                            int rowOff = ii * kLen;
+                            float lse = statsData[sOffset + qi];
+                            if (float.IsNegativeInfinity(lse) || (isCausal && kvBlockStart > qi))
+                            {
+                                pSpan.Slice(rowOff, kLen).Clear();
+                                continue;
+                            }
+
+                            int validK = isCausal ? Math.Min(kLen, qi - kvBlockStart + 1) : kLen;
+                            int jj = 0;
+#if NET5_0_OR_GREATER
+                            if (biasData is null && System.Runtime.Intrinsics.X86.Avx2.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported && validK >= 8)
+                            {
+                                var vScale = System.Runtime.Intrinsics.Vector256.Create(scaleFactor);
+                                var vLse = System.Runtime.Intrinsics.Vector256.Create(lse);
+                                int bulkEnd = validK - (validK & 7);
+                                unsafe
+                                {
+                                    fixed (float* pP = &pTile[rowOff])
+                                    {
+                                        for (; jj < bulkEnd; jj += 8)
+                                        {
+                                            var s = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pP + jj);
+                                            var x = System.Runtime.Intrinsics.X86.Fma.MultiplySubtract(s, vScale, vLse);
+                                            System.Runtime.Intrinsics.X86.Avx.Store(pP + jj, Engines.Simd.SimdKernels.FastExp256(x));
+                                        }
+                                    }
+                                }
+                            }
+#endif
+                            for (; jj < validK; jj++)
+                            {
+                                float score = pTile[rowOff + jj] * scaleFactor;
+                                if (biasData is not null)
+                                    score += biasData[biasHeadOffset + qi * seqK + kvBlockStart + jj];
+                                pTile[rowOff + jj] = MathF.Exp(score - lse);
+                            }
+                            for (; jj < kLen; jj++)
+                                pTile[rowOff + jj] = 0f;
+                        }
+
+                        // 3. dP_tile = dO_tile @ V_tile^T
+                        Engines.Simd.SimdGemm.Sgemm(
+                            dOSpan, headDim, transA: false,
+                            vSpan, headDim, transB: true,
+                            dpSpan, qLen, headDim, kLen);
+
+                        // 4. dS_tile = P_tile * (dP_tile - doO) * scaleFactor
+                        for (int ii = 0; ii < qLen; ii++)
+                        {
+                            int rowOff = ii * kLen;
+                            float doO = doOArr[qBlockStart + ii];
+                            int jj = 0;
+#if NET5_0_OR_GREATER
+                            if (System.Runtime.Intrinsics.X86.Avx.IsSupported && kLen >= 8)
+                            {
+                                var vDoO = System.Runtime.Intrinsics.Vector256.Create(doO);
+                                var vScale = System.Runtime.Intrinsics.Vector256.Create(scaleFactor);
+                                int bulkEnd = kLen - (kLen & 7);
+                                unsafe
+                                {
+                                    fixed (float* pP = &pTile[rowOff])
+                                    fixed (float* pDP = &dpTile[rowOff])
+                                    fixed (float* pDS = &dsTile[rowOff])
+                                    {
+                                        for (; jj < bulkEnd; jj += 8)
+                                        {
+                                            var p = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pP + jj);
+                                            var dp = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pDP + jj);
+                                            var ds = System.Runtime.Intrinsics.X86.Avx.Multiply(
+                                                System.Runtime.Intrinsics.X86.Avx.Multiply(p, System.Runtime.Intrinsics.X86.Avx.Subtract(dp, vDoO)),
+                                                vScale);
+                                            System.Runtime.Intrinsics.X86.Avx.Store(pDS + jj, ds);
+                                        }
+                                    }
+                                }
+                            }
+#endif
+                            for (; jj < kLen; jj++)
+                                dsTile[rowOff + jj] = pTile[rowOff + jj] * (dpTile[rowOff + jj] - doO) * scaleFactor;
+                        }
+
+                        // 5. gradV_tile += P_tile^T @ dO_tile
+                        Engines.Simd.SimdGemm.SgemmAdd(
+                            pSpan, kLen, transA: true,
+                            dOSpan, headDim, transB: false,
+                            gradVSpan, kLen, qLen, headDim);
+
+                        // 6. gradQ_tile += dS_tile @ K_tile
+                        Engines.Simd.SimdGemm.SgemmAdd(
+                            dsSpan, kLen, transA: false,
+                            kSpan, headDim, transB: false,
+                            gradQSpan, qLen, kLen, headDim);
+
+                        // 7. gradK_tile += dS_tile^T @ Q_tile
+                        Engines.Simd.SimdGemm.SgemmAdd(
+                            dsSpan, kLen, transA: true,
+                            qSpan, headDim, transB: false,
+                            gradKSpan, kLen, qLen, headDim);
+                    }
+                }
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<float>.Shared.Return(doOArr, clearArray: false);
+                System.Buffers.ArrayPool<float>.Shared.Return(pTile, clearArray: false);
+                System.Buffers.ArrayPool<float>.Shared.Return(dpTile, clearArray: false);
+                System.Buffers.ArrayPool<float>.Shared.Return(dsTile, clearArray: false);
+                if (dOTileBuf is not null) System.Buffers.ArrayPool<float>.Shared.Return(dOTileBuf, clearArray: false);
+            }
+        });
+    }
+
+    /// <summary>Double fast path for <see cref="FlashAttentionBackward{T}"/>. Mirror of the float version.</summary>
+    [MethodImpl(Hot)]
+    private static void FlashAttentionBackwardDouble(
+        double[] queryData, double[] keyData, double[] valueData, double[] outputData,
+        double[] gradOutData, double[] statsData,
+        double[] gradQData, double[] gradKData, double[] gradVData,
+        AttentionBiasReader<double>? biasData, bool biasBroadcastBatch, double scaleFactor, bool isCausal,
+        int batch, int heads, int seqQ, int headDim, int seqK,
+        int BLOCK_Q, int BLOCK_KV)
+    {
+        AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, batch * heads, (long)batch * heads * seqQ * seqK * headDim, [MethodImpl(Hot)] (bh) =>
+        {
+            int b = bh / heads;
+            int h = bh % heads;
+            int qOffset = (b * heads + h) * seqQ * headDim;
+            int kOffset = (b * heads + h) * seqK * headDim;
+            int vOffset = (b * heads + h) * seqK * headDim;
+            int oOffset = (b * heads + h) * seqQ * headDim;
+            int sOffset = (b * heads + h) * seqQ;
+
+            for (int kvBlockStart = 0; kvBlockStart < seqK; kvBlockStart += BLOCK_KV)
+            {
+                int kvBlockEnd = Math.Min(kvBlockStart + BLOCK_KV, seqK);
+                for (int qBlockStart = 0; qBlockStart < seqQ; qBlockStart += BLOCK_Q)
+                {
+                    int qBlockEnd = Math.Min(qBlockStart + BLOCK_Q, seqQ);
+                    for (int qi = qBlockStart; qi < qBlockEnd; qi++)
+                    {
+                        if (isCausal && kvBlockStart > qi) continue;
+
+                        double logsumexp = statsData[sOffset + qi];
+                        if (double.IsNegativeInfinity(logsumexp)) continue; // Fully masked rows contribute no gradients.
+                        int qRowOff = qOffset + qi * headDim;
+                        int oRowOff = oOffset + qi * headDim;
+
+                        double doO = 0.0;
+                        for (int d = 0; d < headDim; d++)
+                            doO += gradOutData[oRowOff + d] * outputData[oRowOff + d];
+
+                        for (int ki = kvBlockStart; ki < kvBlockEnd; ki++)
+                        {
+                            if (isCausal && ki > qi) continue;
+
+                            int kRowOff = kOffset + ki * headDim;
+                            int vRowOff = vOffset + ki * headDim;
+
+                            double score = 0.0;
+                            for (int d = 0; d < headDim; d++)
+                                score += queryData[qRowOff + d] * keyData[kRowOff + d];
+                            score *= scaleFactor;
+
+                            if (biasData is not null)
+                            {
+                                int biasIdx = biasBroadcastBatch
+                                    ? (h * seqQ * seqK + qi * seqK + ki)
+                                    : (b * heads * seqQ * seqK + h * seqQ * seqK + qi * seqK + ki);
+                                score += biasData[biasIdx];
+                            }
+
+                            double attnWeight = Math.Exp(score - logsumexp);
+
+                            double doV = 0.0;
+                            for (int d = 0; d < headDim; d++)
+                                doV += gradOutData[oRowOff + d] * valueData[vRowOff + d];
+
+                            double dS = attnWeight * (doV - doO) * scaleFactor;
+
+                            for (int d = 0; d < headDim; d++)
+                                gradVData[vRowOff + d] += attnWeight * gradOutData[oRowOff + d];
+
+                            for (int d = 0; d < headDim; d++)
+                                gradQData[qRowOff + d] += dS * keyData[kRowOff + d];
+
+                            for (int d = 0; d < headDim; d++)
+                                gradKData[kRowOff + d] += dS * queryData[qRowOff + d];
+                        }
+                    }
+                }
+            }
+        });
     }
 
     /// <summary>
@@ -37673,16 +38988,45 @@ public partial class CpuEngine : ITensorLevelEngine
                 var result = AutoTensorCache.RentOrAllocate<T>(outShape);
                 using var fOutLease = result.LeaseArray();
                 var fOut = (float[])(object)fOutLease.Array;
-                for (int r = 0; r < rows; r++)
+                float invCols = 1f / cols;
+                CpuParallelSettings.ParallelForOrSerial(0, rows, (long)rows * cols * 2, r =>
                 {
                     int off = r * cols;
                     float rowSum = 0f;
-                    for (int c = 0; c < cols; c++) rowSum += fData[off + c];
-                    float rowMean = rowSum / cols;
+                    int c = 0;
+#if NET8_0_OR_GREATER
+                    if (System.Runtime.Intrinsics.Vector256.IsHardwareAccelerated && cols >= 8)
+                    {
+                        ref float rowRef = ref System.Runtime.CompilerServices.Unsafe.Add(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(fData), off);
+                        var vSum = System.Runtime.Intrinsics.Vector256<float>.Zero;
+                        int limit = cols - 8;
+                        for (; c <= limit; c += 8)
+                            vSum += System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref rowRef, (nuint)c);
+                        rowSum = System.Runtime.Intrinsics.Vector256.Sum(vSum);
+                    }
+#endif
+                    for (; c < cols; c++) rowSum += fData[off + c];
+                    float rowMean = rowSum * invCols;
                     float varSum = 0f;
-                    for (int c = 0; c < cols; c++) { float d = fData[off + c] - rowMean; varSum += d * d; }
-                    fOut[r] = varSum / cols;
-                }
+                    c = 0;
+#if NET8_0_OR_GREATER
+                    if (System.Runtime.Intrinsics.Vector256.IsHardwareAccelerated && cols >= 8)
+                    {
+                        ref float rowRef = ref System.Runtime.CompilerServices.Unsafe.Add(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(fData), off);
+                        var vMean = System.Runtime.Intrinsics.Vector256.Create(rowMean);
+                        var vVar = System.Runtime.Intrinsics.Vector256<float>.Zero;
+                        int limit = cols - 8;
+                        for (; c <= limit; c += 8)
+                        {
+                            var d = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref rowRef, (nuint)c) - vMean;
+                            vVar += d * d;
+                        }
+                        varSum = System.Runtime.Intrinsics.Vector256.Sum(vVar);
+                    }
+#endif
+                    for (; c < cols; c++) { float d = fData[off + c] - rowMean; varSum += d * d; }
+                    fOut[r] = varSum * invCols;
+                }, deterministicSafe: true);
                 return result;
             }
             else if (axis == 0) // variance along rows (per-column)
@@ -37691,23 +39035,80 @@ public partial class CpuEngine : ITensorLevelEngine
                 var result = AutoTensorCache.RentOrAllocate<T>(outShape);
                 using var fOutLease = result.LeaseArray();
                 var fOut = (float[])(object)fOutLease.Array;
-                // AutoTensorCache.RentOrAllocate returns an UNINITIALIZED
-                // buffer (the cache reuses pooled arrays without zeroing).
-                // The variance accumulator below uses `+=` so it must start
-                // from zero — otherwise the previous renter's stale bytes
-                // get folded into the variance and the result becomes
-                // nondeterministic across runs. Clear just the logical
-                // region so we don't pay for any backing-array padding.
-                Array.Clear(fOut, 0, cols);
-                // First compute means
-                var means = new float[cols];
-                for (int r = 0; r < rows; r++)
-                    for (int c = 0; c < cols; c++) means[c] += fData[r * cols + c];
-                for (int c = 0; c < cols; c++) means[c] /= rows;
-                // Then compute variance
-                for (int r = 0; r < rows; r++)
-                    for (int c = 0; c < cols; c++) { float d = fData[r * cols + c] - means[c]; fOut[c] += d * d; }
-                for (int c = 0; c < cols; c++) fOut[c] /= rows;
+                var means = System.Buffers.ArrayPool<float>.Shared.Rent(cols);
+                try
+                {
+                    float invRows = 1f / rows;
+                    const int colTile = 256;
+                    int tiles = (cols + colTile - 1) / colTile;
+                    CpuParallelSettings.ParallelForOrSerial(0, tiles, (long)rows * cols * 2, t =>
+                    {
+                        int cStart = t * colTile;
+                        int cEnd = Math.Min(cStart + colTile, cols);
+                        int cLen = cEnd - cStart;
+                        Array.Clear(means, cStart, cLen);
+                        Array.Clear(fOut, cStart, cLen);
+#if NET8_0_OR_GREATER
+                        if (System.Runtime.Intrinsics.Vector256.IsHardwareAccelerated && cLen >= 8)
+                        {
+                            ref float dataBase = ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(fData);
+                            ref float meanBase = ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(means);
+                            ref float outBase = ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(fOut);
+                            int cLimit = cEnd - 8;
+                            for (int r = 0; r < rows; r++)
+                            {
+                                ref float rowRef = ref System.Runtime.CompilerServices.Unsafe.Add(ref dataBase, r * cols);
+                                int c = cStart;
+                                for (; c <= cLimit; c += 8)
+                                {
+                                    var m = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref meanBase, (nuint)c)
+                                          + System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref rowRef, (nuint)c);
+                                    System.Runtime.Intrinsics.Vector256.StoreUnsafe(m, ref meanBase, (nuint)c);
+                                }
+                                for (; c < cEnd; c++) means[c] += fData[r * cols + c];
+                            }
+                            var vInvRows = System.Runtime.Intrinsics.Vector256.Create(invRows);
+                            int c2 = cStart;
+                            for (; c2 <= cLimit; c2 += 8)
+                                System.Runtime.Intrinsics.Vector256.StoreUnsafe(
+                                    System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref meanBase, (nuint)c2) * vInvRows,
+                                    ref meanBase, (nuint)c2);
+                            for (; c2 < cEnd; c2++) means[c2] *= invRows;
+
+                            for (int r = 0; r < rows; r++)
+                            {
+                                ref float rowRef = ref System.Runtime.CompilerServices.Unsafe.Add(ref dataBase, r * cols);
+                                int c = cStart;
+                                for (; c <= cLimit; c += 8)
+                                {
+                                    var d = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref rowRef, (nuint)c)
+                                          - System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref meanBase, (nuint)c);
+                                    var v = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref outBase, (nuint)c) + d * d;
+                                    System.Runtime.Intrinsics.Vector256.StoreUnsafe(v, ref outBase, (nuint)c);
+                                }
+                                for (; c < cEnd; c++) { float d = fData[r * cols + c] - means[c]; fOut[c] += d * d; }
+                            }
+                            int c3 = cStart;
+                            for (; c3 <= cLimit; c3 += 8)
+                                System.Runtime.Intrinsics.Vector256.StoreUnsafe(
+                                    System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref outBase, (nuint)c3) * vInvRows,
+                                    ref outBase, (nuint)c3);
+                            for (; c3 < cEnd; c3++) fOut[c3] *= invRows;
+                            return;
+                        }
+#endif
+                        for (int r = 0; r < rows; r++)
+                            for (int c = cStart; c < cEnd; c++) means[c] += fData[r * cols + c];
+                        for (int c = cStart; c < cEnd; c++) means[c] *= invRows;
+                        for (int r = 0; r < rows; r++)
+                            for (int c = cStart; c < cEnd; c++) { float d = fData[r * cols + c] - means[c]; fOut[c] += d * d; }
+                        for (int c = cStart; c < cEnd; c++) fOut[c] *= invRows;
+                    }, deterministicSafe: true);
+                }
+                finally
+                {
+                    System.Buffers.ArrayPool<float>.Shared.Return(means);
+                }
                 return result;
             }
         }
@@ -38247,27 +39648,10 @@ public partial class CpuEngine : ITensorLevelEngine
             && ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked()) is float[] inArr
             && output.GetDataArrayUnmarked() is float[] outArr)
         {
-            int h = height, w = width, sH = scaleH, sW = scaleW, nH = newHeight, nW = newWidth;
-            Action<int> kernel = [MethodImpl(Hot)] (fb) =>
-            {
-                int inBase = fb * h * w;
-                int outBase = fb * nH * nW;
-                for (int oh = 0; oh < nH; oh++)
-                {
-                    int ih = oh / sH;
-                    int rowOut = outBase + oh * nW;
-                    int rowIn  = inBase  + ih * w;
-                    for (int ow = 0; ow < nW; ow++)
-                    {
-                        outArr[rowOut + ow] = inArr[rowIn + ow / sW];
-                    }
-                }
-            };
-            // Issue #319: grain-size dispatch. Total work is the output size
-            // (one element write per (fb, oh, ow)). Avoids Parallel.For
-            // dispatch overhead for small upsamples (CIFAR-class shapes).
-            long upWork = (long)flatBatch * nH * nW;
-            CpuParallelSettings.LightweightParallel(flatBatch, upWork, kernel);
+            if (scaleH == 2 && scaleW == 2)
+                UpsampleFloat2x2(inArr, 0, outArr, 0, flatBatch, height, width);
+            else
+                UpsampleFloatGeneric(inArr, 0, outArr, 0, flatBatch, height, width, scaleH, scaleW);
             return;
         }
 
@@ -38336,29 +39720,28 @@ public partial class CpuEngine : ITensorLevelEngine
         int newHeight = height * scaleH;
         int newWidth = width * scaleW;
 
-        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
-        var outputData = new T[flatBatch * newHeight * newWidth];
+        // Create output shape preserving all leading dimensions
+        var outputShape = new int[shape.Length];
+        for (int i = 0; i < shape.Length - 2; i++)
+        {
+            outputShape[i] = shape[i];
+        }
+        outputShape[heightIdx] = newHeight;
+        outputShape[widthIdx] = newWidth;
 
-        // Primitive fast paths — avoid the generic T[] array covariance check
-        // and let JIT generate specialized code for float/double. Even though
-        // Upsample is a pure copy with no arithmetic, the generic path still
-        // incurs a per-element type check for the array store.
+        var upsampleResult = AutoTensorCache.RentOrAllocate<T>(outputShape);
+        using var upsampleOutLease = upsampleResult.LeaseArray();
+        var outputData = upsampleOutLease.Array;
+        var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
+
         if (typeof(T) == typeof(float))
         {
             var fIn = (float[])(object)inputData;
             var fOut = (float[])(object)outputData;
-            CpuParallelSettings.ParallelForOrSerial(0, flatBatch, fOut.Length, [MethodImpl(Hot)] (fb) =>
-            {
-                for (int oh = 0; oh < newHeight; oh++)
-                {
-                    int ih = oh / scaleH;
-                    for (int ow = 0; ow < newWidth; ow++)
-                    {
-                        int iw = ow / scaleW;
-                        fOut[(fb * newHeight + oh) * newWidth + ow] = fIn[(fb * height + ih) * width + iw];
-                    }
-                }
-            });
+            if (scaleH == 2 && scaleW == 2)
+                UpsampleFloat2x2(fIn, 0, fOut, 0, flatBatch, height, width);
+            else
+                UpsampleFloatGeneric(fIn, 0, fOut, 0, flatBatch, height, width, scaleH, scaleW);
         }
         else if (typeof(T) == typeof(double))
         {
@@ -38366,14 +39749,19 @@ public partial class CpuEngine : ITensorLevelEngine
             var dOut = (double[])(object)outputData;
             CpuParallelSettings.ParallelForOrSerial(0, flatBatch, dOut.Length, [MethodImpl(Hot)] (fb) =>
             {
-                for (int oh = 0; oh < newHeight; oh++)
+                for (int ih = 0; ih < height; ih++)
                 {
-                    int ih = oh / scaleH;
-                    for (int ow = 0; ow < newWidth; ow++)
+                    int inRow = (fb * height + ih) * width;
+                    int outRow0 = (fb * newHeight + ih * scaleH) * newWidth;
+                    for (int iw = 0; iw < width; iw++)
                     {
-                        int iw = ow / scaleW;
-                        dOut[(fb * newHeight + oh) * newWidth + ow] = dIn[(fb * height + ih) * width + iw];
+                        double v = dIn[inRow + iw];
+                        int outCol = outRow0 + iw * scaleW;
+                        for (int sw = 0; sw < scaleW; sw++)
+                            dOut[outCol + sw] = v;
                     }
+                    for (int sh = 1; sh < scaleH; sh++)
+                        Array.Copy(dOut, outRow0, dOut, outRow0 + sh * newWidth, newWidth);
                 }
             });
         }
@@ -38395,16 +39783,6 @@ public partial class CpuEngine : ITensorLevelEngine
             });
         }
 
-        // Create output shape preserving all leading dimensions
-        var outputShape = new int[shape.Length];
-        for (int i = 0; i < shape.Length - 2; i++)
-        {
-            outputShape[i] = shape[i];
-        }
-        outputShape[heightIdx] = newHeight;
-        outputShape[widthIdx] = newWidth;
-
-        var upsampleResult = TensorAllocator.Rent<T>(outputShape, outputData);
         DifferentiableOps.RecordUnary("Upsample", upsampleResult, input,
             BackwardFunctions<T>.UpsampleBackward,
             savedState: new object[] { scaleH, scaleW });
@@ -38440,9 +39818,52 @@ public partial class CpuEngine : ITensorLevelEngine
 
         int newHeight = height * scaleH;
         int newWidth = width * scaleW;
+        int expectedGradLength = checked(flatBatch * newHeight * newWidth);
+        if (gradOutput.Length != expectedGradLength)
+            throw new ArgumentException($"gradOutput length ({gradOutput.Length}) does not match expected upsampled length ({expectedGradLength}).", nameof(gradOutput));
 
         var gradOutputData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
-        var gradInputData = new T[totalInput];
+        var result = AutoTensorCache.RentOrAllocate<T>(inputShape);
+        using var gradInputLease = result.LeaseArray();
+        var gradInputData = gradInputLease.Array;
+
+        if (typeof(T) == typeof(float))
+        {
+            var fGradOut = (float[])(object)gradOutputData;
+            var fGradIn = (float[])(object)gradInputData;
+            if (scaleH == 2 && scaleW == 2)
+                UpsampleBackwardFloat2x2(fGradOut, 0, fGradIn, 0, flatBatch, height, width);
+            else
+                UpsampleBackwardFloatGeneric(fGradOut, 0, fGradIn, 0, flatBatch, height, width, scaleH, scaleW);
+            return result;
+        }
+
+        if (typeof(T) == typeof(double))
+        {
+            var dGradOut = (double[])(object)gradOutputData;
+            var dGradIn = (double[])(object)gradInputData;
+            CpuParallelSettings.ParallelForOrSerial(0, flatBatch, dGradOut.Length, [MethodImpl(Hot)] (fb) =>
+            {
+                for (int ih = 0; ih < height; ih++)
+                {
+                    int inRow = (fb * height + ih) * width;
+                    int ohBase = ih * scaleH;
+                    for (int iw = 0; iw < width; iw++)
+                    {
+                        double sum = 0.0;
+                        int owBase = iw * scaleW;
+                        for (int sh = 0; sh < scaleH; sh++)
+                        {
+                            int outRow = (fb * newHeight + ohBase + sh) * newWidth + owBase;
+                            for (int sw = 0; sw < scaleW; sw++)
+                                sum += dGradOut[outRow + sw];
+                        }
+                        dGradIn[inRow + iw] = sum;
+                    }
+                }
+            }, deterministicSafe: true);
+            return result;
+        }
 
         for (int i = 0; i < gradInputData.Length; i++)
             gradInputData[i] = numOps.Zero;
@@ -38463,7 +39884,7 @@ public partial class CpuEngine : ITensorLevelEngine
             }
         });
 
-        return TensorAllocator.Rent<T>(inputShape, gradInputData);
+        return result;
     }
 
     /// <summary>
@@ -40886,9 +42307,64 @@ public partial class CpuEngine : ITensorLevelEngine
         int runBase = start[k] * strides[k];
         int rows = totalElements / run;
 
+        bool allOuterFull = true;
+        for (int d = 0; d < k; d++)
+        {
+            if (start[d] != 0 || length[d] != shape[d]) { allOuterFull = false; break; }
+        }
+
         if (rows == 1)
         {
             Array.Copy(source, runBase + OuterOffset(0), destination, 0, run);
+            return;
+        }
+
+        bool fastBlit = typeof(T) == typeof(float) || typeof(T) == typeof(double) || typeof(T) == typeof(int) || typeof(T) == typeof(long) || typeof(T) == typeof(byte);
+        if (allOuterFull)
+        {
+            int srcOuterStride = shape[k] * strides[k];
+            int chunks = Math.Max(1, Math.Min(CpuParallelSettings.MaxDegreeOfParallelism * 4, rows));
+            int rowsPerChunk = (rows + chunks - 1) / chunks;
+            chunks = (rows + rowsPerChunk - 1) / rowsPerChunk;
+            if (fastBlit)
+            {
+                uint runBytes = (uint)(run * System.Runtime.CompilerServices.Unsafe.SizeOf<T>());
+                CpuParallelSettings.ParallelForOrSerial(0, chunks, totalElements, c =>
+                {
+                    int r0 = c * rowsPerChunk;
+                    int r1 = Math.Min(rows, r0 + rowsPerChunk);
+                    int srcOff = runBase + r0 * srcOuterStride;
+                    int dstOff = r0 * run;
+                    ref byte srcBase = ref System.Runtime.CompilerServices.Unsafe.As<T, byte>(ref source[0]);
+                    ref byte dstBase = ref System.Runtime.CompilerServices.Unsafe.As<T, byte>(ref destination[0]);
+                    int elemSize = System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
+                    for (int row = r0; row < r1; row++)
+                    {
+                        System.Runtime.CompilerServices.Unsafe.CopyBlockUnaligned(
+                            ref System.Runtime.CompilerServices.Unsafe.Add(ref dstBase, (IntPtr)((long)dstOff * elemSize)),
+                            ref System.Runtime.CompilerServices.Unsafe.Add(ref srcBase, (IntPtr)((long)srcOff * elemSize)),
+                            runBytes);
+                        srcOff += srcOuterStride;
+                        dstOff += run;
+                    }
+                }, deterministicSafe: true);
+            }
+            else
+            {
+                CpuParallelSettings.ParallelForOrSerial(0, chunks, totalElements, c =>
+                {
+                    int r0 = c * rowsPerChunk;
+                    int r1 = Math.Min(rows, r0 + rowsPerChunk);
+                    int srcOff = runBase + r0 * srcOuterStride;
+                    int dstOff = r0 * run;
+                    for (int row = r0; row < r1; row++)
+                    {
+                        Array.Copy(source, srcOff, destination, dstOff, run);
+                        srcOff += srcOuterStride;
+                        dstOff += run;
+                    }
+                }, deterministicSafe: true);
+            }
             return;
         }
 
@@ -41735,24 +43211,69 @@ public partial class CpuEngine : ITensorLevelEngine
         var resultData = resultDataLease.Array;
         var updatesData = ReadOnlyKernelArray.Of(updates.ReadFlattened());
 
-        for (int outer = 0; outer < outerSize; outer++)
+        // Validate indices up front so parallel outer execution is safe and preserves exact exception semantics.
+        for (int i = 0; i < srcAxisLen; i++)
         {
-            int outerDstStride = outer * dstAxisLen * innerSize;
-            int outerSrcStride = outer * srcAxisLen * innerSize;
-            for (int i = 0; i < srcAxisLen; i++)
+            int idx = indicesData[i];
+            if ((uint)idx >= (uint)dstAxisLen)
+                throw new ArgumentOutOfRangeException(
+                    nameof(indices),
+                    $"indices[{i}]={idx} is out of range for axis length {dstAxisLen}.");
+        }
+
+        long totalWork = (long)outerSize * srcAxisLen * innerSize;
+        if (typeof(T) == typeof(float) && innerSize >= 8)
+        {
+            var dstF = System.Runtime.CompilerServices.Unsafe.As<float[]>(resultData);
+            var updF = System.Runtime.CompilerServices.Unsafe.As<float[]>(updatesData);
+            void DoOuterFloat(int outer)
             {
-                int idx = indicesData[i];
-                // PyTorch's index_add_ throws "index out of range" rather than
-                // silently dropping; matching that here so callers see real bugs
-                // instead of mysteriously-zero update slots.
-                if ((uint)idx >= (uint)dstAxisLen)
-                    throw new ArgumentOutOfRangeException(
-                        nameof(indices),
-                        $"indices[{i}]={idx} is out of range for axis length {dstAxisLen}.");
-                int dstOffset = outerDstStride + idx * innerSize;
-                int srcOffset = outerSrcStride + i * innerSize;
-                for (int k = 0; k < innerSize; k++)
-                    resultData[dstOffset + k] = numOps.Add(resultData[dstOffset + k], updatesData[srcOffset + k]);
+                int outerDstStride = outer * dstAxisLen * innerSize;
+                int outerSrcStride = outer * srcAxisLen * innerSize;
+                for (int i = 0; i < srcAxisLen; i++)
+                {
+                    int idx = indicesData[i];
+                    AddInPlaceFloat(dstF, outerDstStride + idx * innerSize, updF, outerSrcStride + i * innerSize, innerSize);
+                }
+            }
+            if (outerSize > 1 && totalWork >= 65536)
+                CpuParallelSettings.ParallelForOrSerial(0, outerSize, totalWork, DoOuterFloat, deterministicSafe: true);
+            else
+                for (int outer = 0; outer < outerSize; outer++) DoOuterFloat(outer);
+        }
+        else if (typeof(T) == typeof(double) && innerSize >= 8)
+        {
+            var dstD = System.Runtime.CompilerServices.Unsafe.As<double[]>(resultData);
+            var updD = System.Runtime.CompilerServices.Unsafe.As<double[]>(updatesData);
+            void DoOuterDouble(int outer)
+            {
+                int outerDstStride = outer * dstAxisLen * innerSize;
+                int outerSrcStride = outer * srcAxisLen * innerSize;
+                for (int i = 0; i < srcAxisLen; i++)
+                {
+                    int idx = indicesData[i];
+                    AddInPlaceDouble(dstD, outerDstStride + idx * innerSize, updD, outerSrcStride + i * innerSize, innerSize);
+                }
+            }
+            if (outerSize > 1 && totalWork >= 65536)
+                CpuParallelSettings.ParallelForOrSerial(0, outerSize, totalWork, DoOuterDouble, deterministicSafe: true);
+            else
+                for (int outer = 0; outer < outerSize; outer++) DoOuterDouble(outer);
+        }
+        else
+        {
+            for (int outer = 0; outer < outerSize; outer++)
+            {
+                int outerDstStride = outer * dstAxisLen * innerSize;
+                int outerSrcStride = outer * srcAxisLen * innerSize;
+                for (int i = 0; i < srcAxisLen; i++)
+                {
+                    int idx = indicesData[i];
+                    int dstOffset = outerDstStride + idx * innerSize;
+                    int srcOffset = outerSrcStride + i * innerSize;
+                    for (int k = 0; k < innerSize; k++)
+                        resultData[dstOffset + k] = numOps.Add(resultData[dstOffset + k], updatesData[srcOffset + k]);
+                }
             }
         }
 
@@ -43300,13 +44821,60 @@ public partial class CpuEngine : ITensorLevelEngine
             result = AutoTensorCache.RentOrAllocate<T>(outShape);
             using var dataLease = result.LeaseArray();
             var data = dataLease.Array;
+            int numInputs = tensors.Length;
+            var srcArrays = new T[numInputs][];
+            var srcOffsets = new int[numInputs];
+            var srcLengths = new int[numInputs];
+            var dstOffsets = new int[numInputs];
             int offset = 0;
-            foreach (var t in tensors)
+            bool allBacking = true;
+            for (int i = 0; i < numInputs; i++)
             {
-                using var srcLease = t.LeaseReadMemory();
-                var src = ReadOnlyKernelArray.Of(srcLease.Memory);
-                Array.Copy(src, 0, data, offset, t.Length);
-                offset += t.Length;
+                var backing = tensors[i].GetCpuBackingForStridedRead(out srcOffsets[i]);
+                if (backing is null) { allBacking = false; break; }
+                srcArrays[i] = backing;
+                srcLengths[i] = tensors[i].Length;
+                dstOffsets[i] = offset;
+                offset += srcLengths[i];
+            }
+            if (allBacking && offset >= ConcatParallelMinElements && Helpers.CpuParallelSettings.MaxDegreeOfParallelism > 1)
+            {
+                bool useNt = typeof(T) == typeof(float) && offset >= ConcatNonTemporalThresholdFloats;
+                int chunkMin = Math.Max(ConcatParallelMinChunkElements, offset / (Helpers.CpuParallelSettings.MaxDegreeOfParallelism * 2));
+                Helpers.CpuParallelSettings.ParallelForChunks(offset, chunkMin, (chunkStart, chunkCount) =>
+                {
+                    int chunkEnd = chunkStart + chunkCount;
+                    int pos = chunkStart;
+                    for (int i = 0; i < numInputs && pos < chunkEnd; i++)
+                    {
+                        int tStart = dstOffsets[i];
+                        int tEnd = tStart + srcLengths[i];
+                        if (tEnd <= pos) continue;
+                        if (tStart >= chunkEnd) break;
+                        int copyStart = srcOffsets[i] + (pos - tStart);
+                        int copyLen = Math.Min(tEnd, chunkEnd) - pos;
+                        if (typeof(T) == typeof(float))
+                        {
+                            CopyFloatBlock((float[])(object)srcArrays[i], copyStart, (float[])(object)data, pos, copyLen, useNt);
+                        }
+                        else
+                        {
+                            Array.Copy(srcArrays[i], copyStart, data, pos, copyLen);
+                        }
+                        pos += copyLen;
+                    }
+                });
+            }
+            else
+            {
+                offset = 0;
+                foreach (var t in tensors)
+                {
+                    using var srcLease = t.LeaseReadMemory();
+                    var src = ReadOnlyKernelArray.Of(srcLease.Memory);
+                    Array.Copy(src, 0, data, offset, t.Length);
+                    offset += t.Length;
+                }
             }
             // The output buffer comes from RentOrAllocate UNINITIALIZED, and its element count
             // (product of outShape, derived by summing _shape[0]) equals the copied total only when
@@ -43374,7 +44942,7 @@ public partial class CpuEngine : ITensorLevelEngine
         long rowLength = 0;
         for (int i = 0; i < tensors.Length; i++) { blocks[i] = tensors[i]._shape[axis] * inner; rowLength += blocks[i]; }
         long total = rowLength * outer;
-        if (outer < 2 || total < 256L * 1024) return false;
+        if (outer < 2 || total < ConcatParallelMinElements) return false;
 
         var dest = destination.GetCpuBackingForContiguousWrite(out int destOffset);
         if (dest is null) return false;
@@ -43387,16 +44955,133 @@ public partial class CpuEngine : ITensorLevelEngine
             sources[i] = source;
         }
         int row = (int)rowLength;
-        CpuParallelSettings.ParallelForOrSerial(0, outer, total, r =>
+        int chunks = Math.Max(1, Math.Min(CpuParallelSettings.MaxDegreeOfParallelism * 4, outer));
+        int rowsPerChunk = (outer + chunks - 1) / chunks;
+        chunks = (outer + rowsPerChunk - 1) / rowsPerChunk;
+        bool useNt = typeof(T) == typeof(float) && total >= ConcatNonTemporalThresholdFloats;
+        if (useNt)
         {
-            int d = destOffset + r * row;
-            for (int i = 0; i < sources.Length; i++)
+            CpuParallelSettings.ParallelForOrSerial(0, chunks, total, c =>
             {
-                Array.Copy(sources[i], sourceOffsets[i] + r * blocks[i], dest, d, blocks[i]);
-                d += blocks[i];
-            }
-        }, deterministicSafe: true);   // a copy: the same bytes at any thread count
+                int r0 = c * rowsPerChunk;
+                int r1 = Math.Min(outer, r0 + rowsPerChunk);
+                for (int r = r0; r < r1; r++)
+                {
+                    int d = destOffset + r * row;
+                    for (int i = 0; i < sources.Length; i++)
+                    {
+                        CopyFloatBlock((float[])(object)sources[i], sourceOffsets[i] + r * blocks[i], (float[])(object)dest, d, blocks[i], useNonTemporal: true);
+                        d += blocks[i];
+                    }
+                }
+            }, deterministicSafe: true);
+        }
+        else if (typeof(T) == typeof(float) || typeof(T) == typeof(double) || typeof(T) == typeof(int) || typeof(T) == typeof(long) || typeof(T) == typeof(byte))
+        {
+            int elemSize = System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
+            var blockBytes = new uint[blocks.Length];
+            for (int i = 0; i < blocks.Length; i++) blockBytes[i] = (uint)(blocks[i] * elemSize);
+            CpuParallelSettings.ParallelForOrSerial(0, chunks, total, c =>
+            {
+                int r0 = c * rowsPerChunk;
+                int r1 = Math.Min(outer, r0 + rowsPerChunk);
+                ref byte dstBase = ref System.Runtime.CompilerServices.Unsafe.As<T, byte>(ref dest[0]);
+                for (int r = r0; r < r1; r++)
+                {
+                    int d = destOffset + r * row;
+                    for (int i = 0; i < sources.Length; i++)
+                    {
+                        int blk = blocks[i];
+                        if (blk > 0)
+                        {
+                            ref byte srcBase = ref System.Runtime.CompilerServices.Unsafe.As<T, byte>(ref sources[i][0]);
+                            System.Runtime.CompilerServices.Unsafe.CopyBlockUnaligned(
+                                ref System.Runtime.CompilerServices.Unsafe.Add(ref dstBase, (IntPtr)((long)d * elemSize)),
+                                ref System.Runtime.CompilerServices.Unsafe.Add(ref srcBase, (IntPtr)((long)(sourceOffsets[i] + r * blk) * elemSize)),
+                                blockBytes[i]);
+                            d += blk;
+                        }
+                    }
+                }
+            }, deterministicSafe: true);
+        }
+        else
+        {
+            CpuParallelSettings.ParallelForOrSerial(0, chunks, total, c =>
+            {
+                int r0 = c * rowsPerChunk;
+                int r1 = Math.Min(outer, r0 + rowsPerChunk);
+                for (int r = r0; r < r1; r++)
+                {
+                    int d = destOffset + r * row;
+                    for (int i = 0; i < sources.Length; i++)
+                    {
+                        Array.Copy(sources[i], sourceOffsets[i] + r * blocks[i], dest, d, blocks[i]);
+                        d += blocks[i];
+                    }
+                }
+            }, deterministicSafe: true);   // a copy: the same bytes at any thread count
+        }
         return true;
+    }
+
+    private const int ConcatParallelMinElements = 262_144;
+    private const int ConcatParallelMinChunkElements = 65_536;
+    private const int ConcatNonTemporalThresholdFloats = 4_194_304;
+    private const int EmbeddingParallelMinIndices = 64;
+    private const long EmbeddingParallelMinElements = 16_384;
+
+    private static unsafe void CopyFloatBlock(float[] src, int srcOffset, float[] dst, int dstOffset, int count, bool useNonTemporal)
+    {
+        if (count <= 0) return;
+#if NET5_0_OR_GREATER
+        if (useNonTemporal && System.Runtime.Intrinsics.X86.Avx.IsSupported && count >= 1024)
+        {
+            fixed (float* pSrcBase = src)
+            fixed (float* pDstBase = dst)
+            {
+                float* pSrc = pSrcBase + srcOffset;
+                float* pDst = pDstBase + dstOffset;
+                int i = 0;
+                // Align destination pointer to 32-byte boundary for Avx.StoreAlignedNonTemporal
+                nuint misalignBytes = ((nuint)pDst) & 31u;
+                if (misalignBytes != 0)
+                {
+                    int prefix = (int)((32u - misalignBytes) >> 2);
+                    if (prefix > count) prefix = count;
+                    for (; i < prefix; i++)
+                        pDst[i] = pSrc[i];
+                }
+                int vecEnd = count - 32;
+                for (; i <= vecEnd; i += 32)
+                {
+                    var v0 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pSrc + i);
+                    var v1 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pSrc + i + 8);
+                    var v2 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pSrc + i + 16);
+                    var v3 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pSrc + i + 24);
+                    System.Runtime.Intrinsics.X86.Avx.StoreAlignedNonTemporal(pDst + i, v0);
+                    System.Runtime.Intrinsics.X86.Avx.StoreAlignedNonTemporal(pDst + i + 8, v1);
+                    System.Runtime.Intrinsics.X86.Avx.StoreAlignedNonTemporal(pDst + i + 16, v2);
+                    System.Runtime.Intrinsics.X86.Avx.StoreAlignedNonTemporal(pDst + i + 24, v3);
+                }
+                for (; i <= count - 8; i += 8)
+                {
+                    var v = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pSrc + i);
+                    System.Runtime.Intrinsics.X86.Avx.StoreAlignedNonTemporal(pDst + i, v);
+                }
+                for (; i < count; i++)
+                    pDst[i] = pSrc[i];
+                System.Runtime.Intrinsics.X86.Sse.StoreFence();
+                return;
+            }
+        }
+#endif
+        fixed (float* pSrc = src)
+        fixed (float* pDst = dst)
+        {
+            long bytes = (long)count * sizeof(float);
+            Buffer.MemoryCopy(pSrc + srcOffset, pDst + dstOffset, bytes, bytes);
+        }
     }
 
     /// <summary>
@@ -49051,7 +50736,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 var dstMem = AsFloatMemory(softplusResult.DataUnmarked);
                 using var pinSrc = srcMem.Pin();
                 using var pinDst = dstMem.Pin();
-                SimdKernels.SoftplusUnsafe((float*)pinSrc.Pointer, (float*)pinDst.Pointer, length);
+                ParallelComputeBound((float*)pinSrc.Pointer, (float*)pinDst.Pointer, length, SimdKernels.SoftplusUnsafe);
             }
         }
         else
@@ -49107,7 +50792,7 @@ public partial class CpuEngine : ITensorLevelEngine
                 var dstMem = AsFloatMemory(hardSwishResult.DataUnmarked);
                 using var pinSrc = srcMem.Pin();
                 using var pinDst = dstMem.Pin();
-                SimdKernels.HardSwishUnsafe((float*)pinSrc.Pointer, (float*)pinDst.Pointer, length);
+                ParallelComputeBound((float*)pinSrc.Pointer, (float*)pinDst.Pointer, length, SimdKernels.HardSwishUnsafe);
             }
         }
         else
@@ -49622,27 +51307,29 @@ public partial class CpuEngine : ITensorLevelEngine
     /// <inheritdoc/>
     public virtual Tensor<T> LeakyReluBackward<T>(Tensor<T> gradOutput, Tensor<T> input, double negativeSlope)
     {
+        ValidateElementwisePair("LeakyReluBackward", gradOutput, input);
+        if (typeof(T) == typeof(float))
+        {
+            unsafe
+            {
+                return (Tensor<T>)(object)LeakyReluBackwardFloatPooled(
+                    (Tensor<float>)(object)gradOutput, (Tensor<float>)(object)input, (float)negativeSlope);
+            }
+        }
+
         var numOps = MathHelper.GetNumericOperations<T>();
+        if (!gradOutput.IsContiguous) gradOutput = gradOutput.Contiguous();
+        if (!input.IsContiguous) input = input.Contiguous();
         using var gradDataLease = gradOutput.LeaseReadMemory();
         var gradData = ReadOnlyKernelArray.Of(gradDataLease.Memory);
         using var inputDataLease = input.LeaseReadMemory();
         var inputData = ReadOnlyKernelArray.Of(inputDataLease.Memory);
-        var result = new T[gradOutput.Length];
         int length = gradOutput.Length;
-        var gradOutputOrig = gradOutput;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
-        if (!gradOutput.IsContiguous) gradOutput = gradOutput.Contiguous();
-        var inputOrig = input;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
-        if (!input.IsContiguous) input = input.Contiguous();
+        var resultTensor = AutoTensorCache.RentOrAllocate<T>(gradOutput._shape);
+        using var resultLease = resultTensor.LeaseArray();
+        var result = resultLease.Array;
 
-        // #294 NumericFastPath: float fast path was already inline; add
-        // the matching double fast path so both primitive cases skip
-        // the per-element virtual dispatch.
-        if (gradData is float[] gF && inputData is float[] iF && result is float[] rF)
-        {
-            float slopeF = (float)negativeSlope;
-            for (int i = 0; i < length; i++) rF[i] = iF[i] > 0f ? gF[i] : gF[i] * slopeF;
-        }
-        else if (gradData is double[] gD && inputData is double[] iD && result is double[] rD)
+        if (gradData is double[] gD && inputData is double[] iD && result is double[] rD)
         {
             for (int i = 0; i < length; i++) rD[i] = iD[i] > 0.0 ? gD[i] : gD[i] * negativeSlope;
         }
@@ -49656,7 +51343,88 @@ public partial class CpuEngine : ITensorLevelEngine
             }
         }
 
-        return TensorAllocator.Rent<T>(gradOutput._shape, result);
+        return resultTensor;
+    }
+
+    private static unsafe Tensor<float> LeakyReluBackwardFloatPooled(Tensor<float> gradOutput, Tensor<float> input, float slope)
+    {
+        if (!gradOutput.IsContiguous) gradOutput = gradOutput.Contiguous();
+        if (!input.IsContiguous) input = input.Contiguous();
+        var result = AutoTensorCache.RentOrAllocate<float>(gradOutput._shape);
+        using var gKeep = new KeepAliveScope(gradOutput);
+        using var pinG = gradOutput.ReadOnlyDataUnmarked.Pin();
+        using var iKeep = new KeepAliveScope(input);
+        using var pinI = input.ReadOnlyDataUnmarked.Pin();
+        using var rKeep = new KeepAliveScope(result);
+        using var pinR = result.DataUnmarked.Pin();
+        nint pg = (nint)pinG.Pointer, pi = (nint)pinI.Pointer, pr = (nint)pinR.Pointer;
+        int length = result.Length;
+        int chunks = CpuParallelSettings.ElementwiseChunkCount(length);
+        if (chunks < 2)
+        {
+            LeakyReluBackwardPtr((float*)pg, (float*)pi, (float*)pr, length, slope);
+            return result;
+        }
+
+        int chunkSize = AlignFloatChunk((length + chunks - 1) / chunks);
+        CpuParallelSettings.ParallelForOrSerial(0, chunks, length, c =>
+        {
+            int start = c * chunkSize;
+            int count = Math.Min(chunkSize, length - start);
+            if (count > 0)
+                LeakyReluBackwardPtr((float*)pg + start, (float*)pi + start, (float*)pr + start, count, slope);
+        }, deterministicSafe: true);
+        return result;
+    }
+
+    [MethodImpl(Hot)]
+    private static unsafe void LeakyReluBackwardPtr([ReadOnlyOperand] float* grad, [ReadOnlyOperand] float* input, float* result, int length, float slope)
+    {
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (System.Runtime.Intrinsics.X86.Avx.IsSupported)
+        {
+            var zero = System.Runtime.Intrinsics.Vector256<float>.Zero;
+            var vSlope = System.Runtime.Intrinsics.Vector256.Create(slope);
+            int simdLen = length & ~31;
+            for (; i < simdLen; i += 32)
+            {
+                var g0 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i);
+                var x0 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i);
+                var m0 = System.Runtime.Intrinsics.X86.Avx.CompareGreaterThan(x0, zero);
+                System.Runtime.Intrinsics.X86.Avx.Store(result + i,
+                    System.Runtime.Intrinsics.X86.Avx.BlendVariable(System.Runtime.Intrinsics.X86.Avx.Multiply(g0, vSlope), g0, m0));
+
+                var g1 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i + 8);
+                var x1 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i + 8);
+                var m1 = System.Runtime.Intrinsics.X86.Avx.CompareGreaterThan(x1, zero);
+                System.Runtime.Intrinsics.X86.Avx.Store(result + i + 8,
+                    System.Runtime.Intrinsics.X86.Avx.BlendVariable(System.Runtime.Intrinsics.X86.Avx.Multiply(g1, vSlope), g1, m1));
+
+                var g2 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i + 16);
+                var x2 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i + 16);
+                var m2 = System.Runtime.Intrinsics.X86.Avx.CompareGreaterThan(x2, zero);
+                System.Runtime.Intrinsics.X86.Avx.Store(result + i + 16,
+                    System.Runtime.Intrinsics.X86.Avx.BlendVariable(System.Runtime.Intrinsics.X86.Avx.Multiply(g2, vSlope), g2, m2));
+
+                var g3 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i + 24);
+                var x3 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i + 24);
+                var m3 = System.Runtime.Intrinsics.X86.Avx.CompareGreaterThan(x3, zero);
+                System.Runtime.Intrinsics.X86.Avx.Store(result + i + 24,
+                    System.Runtime.Intrinsics.X86.Avx.BlendVariable(System.Runtime.Intrinsics.X86.Avx.Multiply(g3, vSlope), g3, m3));
+            }
+            for (; i + 8 <= length; i += 8)
+            {
+                var g = System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i);
+                var x = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i);
+                var m = System.Runtime.Intrinsics.X86.Avx.CompareGreaterThan(x, zero);
+                System.Runtime.Intrinsics.X86.Avx.Store(result + i,
+                    System.Runtime.Intrinsics.X86.Avx.BlendVariable(System.Runtime.Intrinsics.X86.Avx.Multiply(g, vSlope), g, m));
+            }
+        }
+#endif
+        for (; i < length; i++)
+            result[i] = input[i] > 0f ? grad[i] : grad[i] * slope;
     }
 
     // ──────────────────────────────────────────────────────────────
@@ -49745,29 +51513,28 @@ public partial class CpuEngine : ITensorLevelEngine
     public virtual Tensor<T> MishBackward<T>(Tensor<T> gradOutput, Tensor<T> input)
     {
         ValidateElementwisePair("MishBackward", gradOutput, input);
+        if (typeof(T) == typeof(float))
+        {
+            unsafe
+            {
+                return (Tensor<T>)(object)RunPooledBinary(
+                    (Tensor<float>)(object)gradOutput, (Tensor<float>)(object)input, MishBackwardPtr);
+            }
+        }
+
         var numOps = MathHelper.GetNumericOperations<T>();
-        var result = new T[gradOutput.Length];
+        var resultTensor = AutoTensorCache.RentOrAllocate<T>(gradOutput._shape);
+        using var resultLease = resultTensor.LeaseArray();
+        var result = resultLease.Array;
+        int length = gradOutput.Length;
         using var gDataLease = gradOutput.LeaseReadMemory();
         var gData = ReadOnlyKernelArray.Of(gDataLease.Memory);
         using var iDataLease = input.LeaseReadMemory();
         var iData = ReadOnlyKernelArray.Of(iDataLease.Memory);
 
-        // #294 NumericFastPath: float / double primitive fast paths.
-        if (gData is float[] gF && iData is float[] iF && result is float[] rF)
+        if (gData is double[] gD && iData is double[] iD && result is double[] rD)
         {
-            for (int i = 0; i < rF.Length; i++)
-            {
-                float x = iF[i];
-                float sp = MathF.Log(1f + MathF.Exp(x));
-                float tsp = MathF.Tanh(sp);
-                float sig = 1f / (1f + MathF.Exp(-x));
-                float deriv = tsp + x * sig * (1f - tsp * tsp);
-                rF[i] = gF[i] * deriv;
-            }
-        }
-        else if (gData is double[] gD && iData is double[] iD && result is double[] rD)
-        {
-            for (int i = 0; i < rD.Length; i++)
+            for (int i = 0; i < length; i++)
             {
                 double x = iD[i];
                 double sp = Math.Log(1.0 + Math.Exp(x));
@@ -49779,7 +51546,7 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         else
         {
-            for (int i = 0; i < result.Length; i++)
+            for (int i = 0; i < length; i++)
             {
                 double x = numOps.ToDouble(iData[i]);
                 double sp = Math.Log(1.0 + Math.Exp(x));
@@ -49789,74 +51556,186 @@ public partial class CpuEngine : ITensorLevelEngine
                 result[i] = numOps.FromDouble(numOps.ToDouble(gData[i]) * deriv);
             }
         }
-        return new Tensor<T>(result, gradOutput.Shape.ToArray());
+        return resultTensor;
+    }
+
+    [MethodImpl(Hot)]
+    private static unsafe void MishBackwardPtr([ReadOnlyOperand] float* grad, [ReadOnlyOperand] float* input, float* result, int length)
+    {
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (System.Runtime.Intrinsics.X86.Avx2.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported)
+        {
+            var one = System.Runtime.Intrinsics.Vector256.Create(1.0f);
+            var two = System.Runtime.Intrinsics.Vector256.Create(2.0f);
+            var v20 = System.Runtime.Intrinsics.Vector256.Create(20.0f);
+            for (; i + 8 <= length; i += 8)
+            {
+                var x = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i);
+                var g = System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i);
+                var xClamped = System.Runtime.Intrinsics.X86.Avx.Min(x, v20);
+                var e = SimdKernels.FastExp256(xClamped);
+                // tanh(softplus(x)) = tanh(ln(1+e)) = (e^2 + 2e) / (e^2 + 2e + 2)
+                var e2Plus2e = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(e, e, System.Runtime.Intrinsics.X86.Avx.Add(e, e));
+                var tsp = System.Runtime.Intrinsics.X86.Avx.Divide(e2Plus2e, System.Runtime.Intrinsics.X86.Avx.Add(e2Plus2e, two));
+                var sig = System.Runtime.Intrinsics.X86.Avx.Divide(e, System.Runtime.Intrinsics.X86.Avx.Add(one, e));
+                var oneMinusTsp2 = System.Runtime.Intrinsics.X86.Fma.MultiplyAddNegated(tsp, tsp, one);
+                var deriv = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(
+                    System.Runtime.Intrinsics.X86.Avx.Multiply(x, sig), oneMinusTsp2, tsp);
+                var satMask = System.Runtime.Intrinsics.X86.Avx.CompareGreaterThan(x, v20);
+                deriv = System.Runtime.Intrinsics.X86.Avx.BlendVariable(deriv, one, satMask);
+                System.Runtime.Intrinsics.X86.Avx.Store(result + i, System.Runtime.Intrinsics.X86.Avx.Multiply(g, deriv));
+            }
+        }
+#endif
+        for (; i < length; i++)
+        {
+            float x = input[i];
+            if (x > 20f)
+            {
+                result[i] = grad[i];
+            }
+            else
+            {
+                float e = MathF.Exp(x);
+                float e2Plus2e = e * (e + 2f);
+                float tsp = e2Plus2e / (e2Plus2e + 2f);
+                float sig = e / (1f + e);
+                float deriv = tsp + x * sig * (1f - tsp * tsp);
+                result[i] = grad[i] * deriv;
+            }
+        }
     }
 
     /// <inheritdoc/>
     public virtual Tensor<T> SoftplusBackward<T>(Tensor<T> gradOutput, Tensor<T> input)
     {
         ValidateElementwisePair("SoftplusBackward", gradOutput, input);
+        if (typeof(T) == typeof(float))
+        {
+            unsafe
+            {
+                return (Tensor<T>)(object)RunPooledBinary(
+                    (Tensor<float>)(object)gradOutput, (Tensor<float>)(object)input, SoftplusBackwardPtr);
+            }
+        }
+
         var numOps = MathHelper.GetNumericOperations<T>();
-        var result = new T[gradOutput.Length];
+        var resultTensor = AutoTensorCache.RentOrAllocate<T>(gradOutput._shape);
+        using var resultLease = resultTensor.LeaseArray();
+        var result = resultLease.Array;
+        int length = gradOutput.Length;
         using var gDataLease = gradOutput.LeaseReadMemory();
         var gData = ReadOnlyKernelArray.Of(gDataLease.Memory);
         using var iDataLease = input.LeaseReadMemory();
         var iData = ReadOnlyKernelArray.Of(iDataLease.Memory);
-        // softplus' = sigmoid(x) = 1/(1+exp(-x)). Float path had no primitive fast path at all
-        // (full per-element NumOps box/dispatch) — add float (vectorized, FastExp256 ~1e-6 rel
-        // err) + double primitive paths.
-        if (gData is float[] gF && iData is float[] iF && result is float[] rF)
+
+        if (gData is double[] gD && iData is double[] iD && result is double[] rD)
         {
-            int i = 0;
-#if NET5_0_OR_GREATER
-            // FastExp256 needs Avx2 and Fma, not just a hardware-accelerated Vector256 (see SwishBackward).
-            if (System.Runtime.Intrinsics.X86.Avx2.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported)
-            {
-                var one = Vector256.Create(1f);
-                int n = rF.Length;
-                for (; i + 8 <= n; i += 8)
-                {
-                    var sig = one / (one + SimdKernels.FastExp256(-Vector256.LoadUnsafe(ref iF[i])));
-                    (Vector256.LoadUnsafe(ref gF[i]) * sig).StoreUnsafe(ref rF[i]);
-                }
-            }
-#endif
-            for (; i < rF.Length; i++) { float x = iF[i]; rF[i] = gF[i] * (1f / (1f + MathF.Exp(-x))); }
-        }
-        else if (gData is double[] gD && iData is double[] iD && result is double[] rD)
-        {
-            for (int i = 0; i < rD.Length; i++) { double x = iD[i]; rD[i] = gD[i] * (1.0 / (1.0 + Math.Exp(-x))); }
+            for (int i = 0; i < length; i++) { double x = iD[i]; rD[i] = gD[i] * (1.0 / (1.0 + Math.Exp(-x))); }
         }
         else
         {
-            for (int i = 0; i < result.Length; i++)
+            for (int i = 0; i < length; i++)
             {
                 double x = numOps.ToDouble(iData[i]);
                 double sig = 1.0 / (1.0 + Math.Exp(-x));
                 result[i] = numOps.FromDouble(numOps.ToDouble(gData[i]) * sig);
             }
         }
-        return new Tensor<T>(result, gradOutput.Shape.ToArray());
+        return resultTensor;
+    }
+
+    [MethodImpl(Hot)]
+    private static unsafe void SoftplusBackwardPtr([ReadOnlyOperand] float* grad, [ReadOnlyOperand] float* input, float* result, int length)
+    {
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (System.Runtime.Intrinsics.X86.Avx2.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported)
+        {
+            var one = System.Runtime.Intrinsics.Vector256.Create(1.0f);
+            var negZero = System.Runtime.Intrinsics.Vector256.Create(-0.0f);
+            for (; i + 8 <= length; i += 8)
+            {
+                var x = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i);
+                var g = System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i);
+                var negX = System.Runtime.Intrinsics.X86.Avx.Xor(x, negZero);
+                var sig = System.Runtime.Intrinsics.X86.Avx.Divide(one, System.Runtime.Intrinsics.X86.Avx.Add(one, SimdKernels.FastExp256(negX)));
+                System.Runtime.Intrinsics.X86.Avx.Store(result + i, System.Runtime.Intrinsics.X86.Avx.Multiply(g, sig));
+            }
+        }
+#endif
+        for (; i < length; i++)
+        {
+            float x = input[i];
+            result[i] = grad[i] * (1f / (1f + MathF.Exp(-x)));
+        }
     }
 
     /// <inheritdoc/>
     public virtual Tensor<T> HardswishBackward<T>(Tensor<T> gradOutput, Tensor<T> input)
     {
         ValidateElementwisePair("HardswishBackward", gradOutput, input);
+        if (typeof(T) == typeof(float))
+        {
+            unsafe
+            {
+                return (Tensor<T>)(object)RunPooledBinary(
+                    (Tensor<float>)(object)gradOutput, (Tensor<float>)(object)input, HardswishBackwardPtr);
+            }
+        }
+
         var numOps = MathHelper.GetNumericOperations<T>();
-        var result = new T[gradOutput.Length];
+        var resultTensor = AutoTensorCache.RentOrAllocate<T>(gradOutput._shape);
+        using var resultLease = resultTensor.LeaseArray();
+        var result = resultLease.Array;
+        int length = gradOutput.Length;
         using var gDataLease = gradOutput.LeaseReadMemory();
         var gData = ReadOnlyKernelArray.Of(gDataLease.Memory);
         using var iDataLease = input.LeaseReadMemory();
         var iData = ReadOnlyKernelArray.Of(iDataLease.Memory);
-        for (int i = 0; i < result.Length; i++)
+        for (int i = 0; i < length; i++)
         {
             double x = numOps.ToDouble(iData[i]);
             // torch hardswish_backward: the ramp includes both endpoints (-0.5 at -3, 1.5 at 3).
             double deriv = x < -3.0 ? 0.0 : x > 3.0 ? 1.0 : (2.0 * x + 3.0) / 6.0;
             result[i] = numOps.FromDouble(numOps.ToDouble(gData[i]) * deriv);
         }
-        return new Tensor<T>(result, gradOutput.Shape.ToArray());
+        return resultTensor;
+    }
+
+    [MethodImpl(Hot)]
+    private static unsafe void HardswishBackwardPtr([ReadOnlyOperand] float* grad, [ReadOnlyOperand] float* input, float* result, int length)
+    {
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (System.Runtime.Intrinsics.X86.Avx.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported)
+        {
+            var zero = System.Runtime.Intrinsics.Vector256<float>.Zero;
+            var one = System.Runtime.Intrinsics.Vector256.Create(1.0f);
+            var vNeg3 = System.Runtime.Intrinsics.Vector256.Create(-3.0f);
+            var vPos3 = System.Runtime.Intrinsics.Vector256.Create(3.0f);
+            var vThird = System.Runtime.Intrinsics.Vector256.Create(1.0f / 3.0f);
+            var vHalf = System.Runtime.Intrinsics.Vector256.Create(0.5f);
+            for (; i + 8 <= length; i += 8)
+            {
+                var x = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i);
+                var g = System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i);
+                var ramp = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(x, vThird, vHalf);
+                var ltNeg3 = System.Runtime.Intrinsics.X86.Avx.CompareLessThan(x, vNeg3);
+                var gtPos3 = System.Runtime.Intrinsics.X86.Avx.CompareGreaterThan(x, vPos3);
+                var deriv = System.Runtime.Intrinsics.X86.Avx.BlendVariable(ramp, zero, ltNeg3);
+                deriv = System.Runtime.Intrinsics.X86.Avx.BlendVariable(deriv, one, gtPos3);
+                System.Runtime.Intrinsics.X86.Avx.Store(result + i, System.Runtime.Intrinsics.X86.Avx.Multiply(g, deriv));
+            }
+        }
+#endif
+        for (; i < length; i++)
+        {
+            float x = input[i];
+            float deriv = x < -3f ? 0f : x > 3f ? 1f : (2f * x + 3f) * (1f / 6f);
+            result[i] = grad[i] * deriv;
+        }
     }
 
     /// <inheritdoc/>
@@ -49935,19 +51814,31 @@ public partial class CpuEngine : ITensorLevelEngine
     /// <inheritdoc/>
     public virtual Tensor<T> EluBackward<T>(Tensor<T> gradOutput, Tensor<T> input, Tensor<T> output, double alpha)
     {
+        ValidateElementwisePair("EluBackward", gradOutput, input);
+        ValidateElementwisePair("EluBackward", gradOutput, output);
+        if (typeof(T) == typeof(float))
+        {
+            unsafe
+            {
+                return (Tensor<T>)(object)EluBackwardFloatPooled(
+                    (Tensor<float>)(object)gradOutput, (Tensor<float>)(object)input, (Tensor<float>)(object)output, (float)alpha);
+            }
+        }
+
         var numOps = MathHelper.GetNumericOperations<T>();
         // A pooled result, so a caller that is done with it (a compiled backward copies it into its planned gradient)
         // can hand the buffer to the next one instead of each call allocating a fresh activation-sized array.
         var resultTensor = TensorAllocator.RentUninitialized<T>(gradOutput.Shape.ToArray());
         using var resultLease = resultTensor.LeaseArray();
         var result = resultLease.Array;
+        int length = gradOutput.Length;
         using var gDataLease = gradOutput.LeaseReadMemory();
         var gData = ReadOnlyKernelArray.Of(gDataLease.Memory);
         using var iDataLease = input.LeaseReadMemory();
         var iData = ReadOnlyKernelArray.Of(iDataLease.Memory);
         using var oDataLease = output.LeaseReadMemory();
         var oData = ReadOnlyKernelArray.Of(oDataLease.Memory);
-        for (int i = 0; i < result.Length; i++)
+        for (int i = 0; i < length; i++)
         {
             double x = numOps.ToDouble(iData[i]);
             // PyTorch convention (and every other backend's once aligned): the alpha branch at exactly x == 0,
@@ -49956,6 +51847,65 @@ public partial class CpuEngine : ITensorLevelEngine
             result[i] = numOps.FromDouble(numOps.ToDouble(gData[i]) * deriv);
         }
         return resultTensor;
+    }
+
+    private static unsafe Tensor<float> EluBackwardFloatPooled(Tensor<float> gradOutput, Tensor<float> input, Tensor<float> output, float alpha)
+    {
+        if (!gradOutput.IsContiguous) gradOutput = gradOutput.Contiguous();
+        if (!input.IsContiguous) input = input.Contiguous();
+        if (!output.IsContiguous) output = output.Contiguous();
+        var result = AutoTensorCache.RentOrAllocate<float>(gradOutput._shape);
+        using var gKeep = new KeepAliveScope(gradOutput);
+        using var pinG = gradOutput.ReadOnlyDataUnmarked.Pin();
+        using var iKeep = new KeepAliveScope(input);
+        using var pinI = input.ReadOnlyDataUnmarked.Pin();
+        using var oKeep = new KeepAliveScope(output);
+        using var pinO = output.ReadOnlyDataUnmarked.Pin();
+        using var rKeep = new KeepAliveScope(result);
+        using var pinR = result.DataUnmarked.Pin();
+        nint pg = (nint)pinG.Pointer, pi = (nint)pinI.Pointer, po = (nint)pinO.Pointer, pr = (nint)pinR.Pointer;
+        int length = result.Length;
+        int chunks = CpuParallelSettings.ElementwiseChunkCount(length);
+        if (chunks < 2)
+        {
+            EluBackwardPtr((float*)pg, (float*)pi, (float*)po, (float*)pr, length, alpha);
+            return result;
+        }
+
+        int chunkSize = AlignFloatChunk((length + chunks - 1) / chunks);
+        CpuParallelSettings.ParallelForOrSerial(0, chunks, length, c =>
+        {
+            int start = c * chunkSize;
+            int count = Math.Min(chunkSize, length - start);
+            if (count > 0)
+                EluBackwardPtr((float*)pg + start, (float*)pi + start, (float*)po + start, (float*)pr + start, count, alpha);
+        }, deterministicSafe: true);
+        return result;
+    }
+
+    [MethodImpl(Hot)]
+    private static unsafe void EluBackwardPtr([ReadOnlyOperand] float* grad, [ReadOnlyOperand] float* input, [ReadOnlyOperand] float* output, float* result, int length, float alpha)
+    {
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (System.Runtime.Intrinsics.X86.Avx.IsSupported)
+        {
+            var zero = System.Runtime.Intrinsics.Vector256<float>.Zero;
+            var vAlpha = System.Runtime.Intrinsics.Vector256.Create(alpha);
+            for (; i + 8 <= length; i += 8)
+            {
+                var g = System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i);
+                var x = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i);
+                var o = System.Runtime.Intrinsics.X86.Avx.LoadVector256(output + i);
+                var m = System.Runtime.Intrinsics.X86.Avx.CompareGreaterThan(x, zero);
+                var neg = System.Runtime.Intrinsics.X86.Avx.Multiply(g, System.Runtime.Intrinsics.X86.Avx.Add(o, vAlpha));
+                System.Runtime.Intrinsics.X86.Avx.Store(result + i,
+                    System.Runtime.Intrinsics.X86.Avx.BlendVariable(neg, g, m));
+            }
+        }
+#endif
+        for (; i < length; i++)
+            result[i] = input[i] > 0f ? grad[i] : grad[i] * (output[i] + alpha);
     }
 
     /// <inheritdoc/>
@@ -50135,40 +52085,78 @@ public partial class CpuEngine : ITensorLevelEngine
         var inputData = ReadOnlyKernelArray.Of(input.ReadFlattened());
         var gammaData = ReadOnlyKernelArray.Of(gamma.ReadRealized());
         var betaData = ReadOnlyKernelArray.Of(beta.ReadRealized());
-        var meanData = new T[batch * channels];
-        var varData = new T[batch * channels];
-        var resultData = new T[input.Length];
+        var meanData = RentLiveWritableOutput<T>([batch, channels], out var meanTensor, avoidArena: true);
+        var varData = RentLiveWritableOutput<T>([batch, channels], out var varTensor, avoidArena: true);
+        var resultData = RentLiveWritableOutput<T>(input._shape, out var inResult);
+        using var keepMean = new KeepAliveScope(meanTensor);
+        using var keepVar = new KeepAliveScope(varTensor);
+        using var keepResult = new KeepAliveScope(inResult);
 
         if (inputData is float[] iF && gammaData is float[] gF && betaData is float[] bF
             && meanData is float[] mF && varData is float[] vF && resultData is float[] rF)
         {
             float epsF = (float)epsilon;
+            float invSpatial = 1f / spatialSize;
             CpuParallelSettings.ParallelForOrSerial(0, batch * channels, rF.Length, [MethodImpl(Hot)] (idx) =>
             {
-                int b2 = idx / channels;
                 int c2 = idx % channels;
-                int offset = (b2 * channels + c2) * spatialSize;
+                int offset = idx * spatialSize;
 
                 float sum = 0f;
-                for (int s = 0; s < spatialSize; s++)
+                int s = 0;
+#if NET5_0_OR_GREATER
+                if (Vector256.IsHardwareAccelerated && spatialSize >= 8)
+                {
+                    var vSum = Vector256<float>.Zero;
+                    for (; s + 8 <= spatialSize; s += 8)
+                        vSum += Vector256.LoadUnsafe(ref iF[offset + s]);
+                    sum = Vector256.Sum(vSum);
+                }
+#endif
+                for (; s < spatialSize; s++)
                     sum += iF[offset + s];
-                float meanVal = sum / spatialSize;
+                float meanVal = sum * invSpatial;
                 mF[idx] = meanVal;
 
                 float sumSq = 0f;
-                for (int s = 0; s < spatialSize; s++)
+                s = 0;
+#if NET5_0_OR_GREATER
+                if (Vector256.IsHardwareAccelerated && spatialSize >= 8)
+                {
+                    var vMean = Vector256.Create(meanVal);
+                    var vSumSq = Vector256<float>.Zero;
+                    for (; s + 8 <= spatialSize; s += 8)
+                    {
+                        var diff = Vector256.LoadUnsafe(ref iF[offset + s]) - vMean;
+                        vSumSq += diff * diff;
+                    }
+                    sumSq = Vector256.Sum(vSumSq);
+                }
+#endif
+                for (; s < spatialSize; s++)
                 {
                     float diff = iF[offset + s] - meanVal;
                     sumSq += diff * diff;
                 }
-                float varVal = sumSq / spatialSize;
+                float varVal = sumSq * invSpatial;
                 vF[idx] = varVal;
                 float invStd = 1f / MathF.Sqrt(varVal + epsF);
-                float gVal = gF[c2];
-                float bVal = bF[c2];
+                float scale = invStd * gF[c2];
+                float beta = bF[c2];
 
-                for (int s = 0; s < spatialSize; s++)
-                    rF[offset + s] = (iF[offset + s] - meanVal) * invStd * gVal + bVal;
+                s = 0;
+#if NET5_0_OR_GREATER
+                if (Vector256.IsHardwareAccelerated && spatialSize >= 8)
+                {
+                    var vMean = Vector256.Create(meanVal);
+                    var vScale = Vector256.Create(scale);
+                    var vBeta = Vector256.Create(beta);
+                    for (; s + 8 <= spatialSize; s += 8)
+                        ((Vector256.LoadUnsafe(ref iF[offset + s]) - vMean) * vScale + vBeta).StoreUnsafe(ref rF[offset + s]);
+                }
+#endif
+                for (; s < spatialSize; s++)
+                    rF[offset + s] = (iF[offset + s] - meanVal) * scale + beta;
             });
         }
         else
@@ -50205,9 +52193,8 @@ public partial class CpuEngine : ITensorLevelEngine
             }
         }
 
-        mean = TensorAllocator.Rent<T>([batch, channels], meanData);
-        variance = TensorAllocator.Rent<T>([batch, channels], varData);
-        var inResult = TensorAllocator.Rent<T>(input._shape, resultData);
+        mean = meanTensor;
+        variance = varTensor;
         DifferentiableOps.RecordIfActive("InstanceNorm", inResult, new[] { input, gamma, beta },
             BackwardFunctions<T>.InstanceNormBackward, new object[] { mean, variance, epsilon });
         AutoTracer.RecordOp("InstanceNorm", inResult, eng => inResult);
@@ -50233,14 +52220,127 @@ public partial class CpuEngine : ITensorLevelEngine
         var meanData = ReadOnlyKernelArray.Of(meanDataLease.Memory);
         using var varDataLease = variance.LeaseReadMemory();
         var varData = ReadOnlyKernelArray.Of(varDataLease.Memory);
-        var gradInputData = new T[input.Length];
-        var gradGammaData = new T[channels];
-        var gradBetaData = new T[channels];
+
+        var gradInputData = RentLiveWritableOutput<T>(input._shape, out var gradInputTensor);
+        var gradGammaData = RentLiveWritableOutput<T>([channels], out var gradGammaTensor, avoidArena: true);
+        var gradBetaData = RentLiveWritableOutput<T>([channels], out var gradBetaTensor, avoidArena: true);
+        Array.Clear(gradGammaData, 0, channels);
+        Array.Clear(gradBetaData, 0, channels);
+        using var keepGradInput = new KeepAliveScope(gradInputTensor);
+        using var keepGradGamma = new KeepAliveScope(gradGammaTensor);
+        using var keepGradBeta = new KeepAliveScope(gradBetaTensor);
+
+        if (typeof(T) == typeof(float))
+        {
+            var fGradOut = (float[])(object)gradOutData;
+            var fInput = (float[])(object)inputData;
+            var fGamma = (float[])(object)gammaData;
+            var fMean = (float[])(object)meanData;
+            var fVar = (float[])(object)varData;
+            var fGradInput = (float[])(object)gradInputData;
+            var fGradGamma = (float[])(object)gradGammaData;
+            var fGradBeta = (float[])(object)gradBetaData;
+            float epsF = (float)epsilon;
+            int items = batch * channels;
+            float invN = 1f / spatialSize;
+            var stats = System.Buffers.ArrayPool<float>.Shared.Rent(2 * items);
+            try
+            {
+                CpuParallelSettings.ParallelForOrSerial(0, items, (long)items * spatialSize, [MethodImpl(Hot)] (bc) =>
+                {
+                    int c = bc % channels;
+                    int off = bc * spatialSize;
+                    float meanVal = fMean[bc];
+                    float invStd = 1f / MathF.Sqrt(fVar[bc] + epsF);
+                    float g = fGamma[c];
+
+                    float sumGo = 0f, sumGoXNorm = 0f;
+                    int s = 0;
+#if NET5_0_OR_GREATER
+                    if (Vector256.IsHardwareAccelerated && spatialSize >= 8)
+                    {
+                        var vMean = Vector256.Create(meanVal);
+                        var vInvStd = Vector256.Create(invStd);
+                        var accGo = Vector256<float>.Zero;
+                        var accGoXNorm = Vector256<float>.Zero;
+                        for (; s + 8 <= spatialSize; s += 8)
+                        {
+                            var go = Vector256.LoadUnsafe(ref fGradOut[off + s]);
+                            var xNorm = (Vector256.LoadUnsafe(ref fInput[off + s]) - vMean) * vInvStd;
+                            accGo += go;
+                            accGoXNorm += go * xNorm;
+                        }
+                        sumGo = Vector256.Sum(accGo);
+                        sumGoXNorm = Vector256.Sum(accGoXNorm);
+                    }
+#endif
+                    for (; s < spatialSize; s++)
+                    {
+                        float go = fGradOut[off + s];
+                        float xNorm = (fInput[off + s] - meanVal) * invStd;
+                        sumGo += go;
+                        sumGoXNorm += go * xNorm;
+                    }
+                    stats[bc] = sumGoXNorm;
+                    stats[items + bc] = sumGo;
+
+                    float aTerm = g * invStd;
+                    float scale = aTerm * invN;
+                    float cTerm = -scale * sumGoXNorm * invStd;
+                    float bTerm = -scale * sumGo - cTerm * meanVal;
+                    s = 0;
+#if NET5_0_OR_GREATER
+                    if (Vector256.IsHardwareAccelerated && spatialSize >= 8)
+                    {
+                        var vA = Vector256.Create(aTerm);
+                        var vC = Vector256.Create(cTerm);
+                        var vB = Vector256.Create(bTerm);
+                        for (; s + 8 <= spatialSize; s += 8)
+                        {
+                            var x = Vector256.LoadUnsafe(ref fInput[off + s]);
+                            var go = Vector256.LoadUnsafe(ref fGradOut[off + s]);
+                            (vA * go + vC * x + vB).StoreUnsafe(ref fGradInput[off + s]);
+                        }
+                    }
+#endif
+                    for (; s < spatialSize; s++)
+                    {
+                        fGradInput[off + s] = aTerm * fGradOut[off + s] + cTerm * fInput[off + s] + bTerm;
+                    }
+                }, deterministicSafe: true);
+
+                for (int c = 0; c < channels; c++)
+                {
+                    float gAcc = 0f, bAcc = 0f;
+                    for (int bi = 0; bi < batch; bi++)
+                    {
+                        gAcc += stats[bi * channels + c];
+                        bAcc += stats[items + bi * channels + c];
+                    }
+                    fGradGamma[c] = gAcc;
+                    fGradBeta[c] = bAcc;
+                }
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<float>.Shared.Return(stats);
+            }
+
+            gradGamma = gradGammaTensor;
+            gradBeta = gradBetaTensor;
+            return gradInputTensor;
+        }
 
         // Instance normalization backward pass with correct gradient computation.
         // The gradient includes correction terms for the dependency of mean and variance on input.
         // Formula: dx = (1/N) * invStd * (N * δ - sum(δ) - xNorm * sum(δ * xNorm))
         // where δ = gradOutput * γ, N = spatialSize
+
+        for (int c = 0; c < channels; c++)
+        {
+            gradGammaData[c] = numOps.Zero;
+            gradBetaData[c] = numOps.Zero;
+        }
 
         for (int b = 0; b < batch; b++)
         {
@@ -50285,9 +52385,9 @@ public partial class CpuEngine : ITensorLevelEngine
             }
         }
 
-        gradGamma = TensorAllocator.Rent<T>([channels], gradGammaData);
-        gradBeta = TensorAllocator.Rent<T>([channels], gradBetaData);
-        return TensorAllocator.Rent<T>(input._shape, gradInputData);
+        gradGamma = gradGammaTensor;
+        gradBeta = gradBetaTensor;
+        return gradInputTensor;
     }
 
     /// <inheritdoc/>
@@ -50532,16 +52632,79 @@ public partial class CpuEngine : ITensorLevelEngine
         using var resultDataLease = embResult.LeaseArray();
         var resultData = resultDataLease.Array;
 
-        for (int i = 0; i < numIndices; i++)
+        if (numIndices >= EmbeddingParallelMinIndices && (long)numIndices * embeddingDim >= EmbeddingParallelMinElements && Helpers.CpuParallelSettings.MaxDegreeOfParallelism > 1)
         {
-            int idx = indicesData[i];
-            if (idx < 0 || idx >= vocabSize)
+            int badPos = -1;
+            int minChunk = Math.Max(16, numIndices / (Helpers.CpuParallelSettings.MaxDegreeOfParallelism * 2));
+            if (typeof(T) == typeof(float))
             {
+                var tableF = (float[])(object)tableData;
+                var resultF = (float[])(object)resultData;
+                long rowBytes = (long)embeddingDim * sizeof(float);
+                Helpers.CpuParallelSettings.ParallelForChunks(numIndices, minChunk, (start, count) =>
+                {
+                    int end = start + count;
+                    unsafe
+                    {
+                        fixed (float* pTable = tableF)
+                        fixed (float* pResult = resultF)
+                        fixed (int* pIdx = indicesData)
+                        {
+                            for (int i = start; i < end; i++)
+                            {
+                                int idx = pIdx[i];
+                                if ((uint)idx >= (uint)vocabSize)
+                                {
+                                    Interlocked.CompareExchange(ref badPos, i, -1);
+                                    return;
+                                }
+                                Buffer.MemoryCopy(
+                                    pTable + (long)idx * embeddingDim,
+                                    pResult + (long)i * embeddingDim,
+                                    rowBytes, rowBytes);
+                            }
+                        }
+                    }
+                });
+            }
+            else
+            {
+                Helpers.CpuParallelSettings.ParallelForChunks(numIndices, minChunk, (start, count) =>
+                {
+                    int end = start + count;
+                    for (int i = start; i < end; i++)
+                    {
+                        int idx = indicesData[i];
+                        if ((uint)idx >= (uint)vocabSize)
+                        {
+                            Interlocked.CompareExchange(ref badPos, i, -1);
+                            return;
+                        }
+                        Array.Copy(tableData, idx * embeddingDim, resultData, i * embeddingDim, embeddingDim);
+                    }
+                });
+            }
+            if (badPos >= 0)
+            {
+                int badIdx = indicesData[badPos];
                 throw new ArgumentOutOfRangeException(
                     nameof(indices),
-                    $"Embedding index {idx} at position {i} is out of bounds. Valid range: [0, {vocabSize - 1}].");
+                    $"Embedding index {badIdx} at position {badPos} is out of bounds. Valid range: [0, {vocabSize - 1}].");
             }
-            Array.Copy(tableData, idx * embeddingDim, resultData, i * embeddingDim, embeddingDim);
+        }
+        else
+        {
+            for (int i = 0; i < numIndices; i++)
+            {
+                int idx = indicesData[i];
+                if (idx < 0 || idx >= vocabSize)
+                {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(indices),
+                        $"Embedding index {idx} at position {i} is out of bounds. Valid range: [0, {vocabSize - 1}].");
+                }
+                Array.Copy(tableData, idx * embeddingDim, resultData, i * embeddingDim, embeddingDim);
+            }
         }
         DifferentiableOps.RecordUnary("Embedding", embResult, embeddingTableOrig, BackwardFunctions<T>.EmbeddingBackward,
             new object[] { indicesOrig, vocabSize, embeddingDim });
@@ -50556,28 +52719,91 @@ public partial class CpuEngine : ITensorLevelEngine
         if (!gradOutput.IsContiguous) gradOutput = gradOutput.Contiguous();
         var indicesOrig = indices;  // #257: preserve user-facing ref before .Contiguous() discards GradFn.
         if (!indices.IsContiguous) indices = indices.Contiguous();
-        var numOps = MathHelper.GetNumericOperations<T>();
         var gradData = ReadOnlyKernelArray.Of(gradOutput.ReadFlattened());
         var indicesData = ReadOnlyKernelArray.Of(indices.ReadFlattened());
-        var resultData = new T[vocabSize * embeddingDim];
-
-        for (int i = 0; i < indices.Length; i++)
+        int numIndices = indices.Length;
+        for (int i = 0; i < numIndices; i++)
         {
             int idx = indicesData[i];
-            if (idx < 0 || idx >= vocabSize)
+            if ((uint)idx >= (uint)vocabSize)
             {
                 throw new ArgumentOutOfRangeException(
                     nameof(indices),
                     $"Embedding index {idx} at position {i} is out of bounds. Valid range: [0, {vocabSize - 1}].");
             }
-
-            int srcOffset = i * embeddingDim;
-            int dstOffset = idx * embeddingDim;
-            for (int j = 0; j < embeddingDim; j++)
-                resultData[dstOffset + j] = numOps.Add(resultData[dstOffset + j], gradData[srcOffset + j]);
         }
 
-        return TensorAllocator.Rent<T>([vocabSize, embeddingDim], resultData);
+        var result = AutoTensorCache.RentOrAllocate<T>(new[] { vocabSize, embeddingDim });
+        using var resultDataLease = result.LeaseArray();
+        var resultData = resultDataLease.Array;
+        Array.Clear(resultData, 0, vocabSize * embeddingDim);
+
+        if (typeof(T) == typeof(float) && embeddingDim > 0)
+        {
+            var dstF = System.Runtime.CompilerServices.Unsafe.As<float[]>(resultData);
+            var srcF = System.Runtime.CompilerServices.Unsafe.As<float[]>(gradData);
+            for (int i = 0; i < numIndices; i++)
+            {
+                int idx = indicesData[i];
+                AddInPlaceFloat(dstF, idx * embeddingDim, srcF, i * embeddingDim, embeddingDim);
+            }
+        }
+        else if (typeof(T) == typeof(double) && embeddingDim > 0)
+        {
+            var dstD = System.Runtime.CompilerServices.Unsafe.As<double[]>(resultData);
+            var srcD = System.Runtime.CompilerServices.Unsafe.As<double[]>(gradData);
+            for (int i = 0; i < numIndices; i++)
+            {
+                int idx = indicesData[i];
+                AddInPlaceDouble(dstD, idx * embeddingDim, srcD, i * embeddingDim, embeddingDim);
+            }
+        }
+        else
+        {
+            var numOps = MathHelper.GetNumericOperations<T>();
+            for (int i = 0; i < numIndices; i++)
+            {
+                int idx = indicesData[i];
+                int srcOffset = i * embeddingDim;
+                int dstOffset = idx * embeddingDim;
+                for (int j = 0; j < embeddingDim; j++)
+                    resultData[dstOffset + j] = numOps.Add(resultData[dstOffset + j], gradData[srcOffset + j]);
+            }
+        }
+
+        return result;
+    }
+
+    [MethodImpl(Hot)]
+    private static void AddInPlaceFloat(float[] dst, int dstOff, [ReadOnlyOperand] float[] src, int srcOff, int count)
+    {
+        int j = 0;
+        int simdWidth = System.Numerics.Vector<float>.Count;
+        int simdEnd = count - simdWidth;
+        for (; j <= simdEnd; j += simdWidth)
+        {
+            var vd = new System.Numerics.Vector<float>(dst, dstOff + j);
+            var vs = new System.Numerics.Vector<float>(src, srcOff + j);
+            (vd + vs).CopyTo(dst, dstOff + j);
+        }
+        for (; j < count; j++)
+            dst[dstOff + j] += src[srcOff + j];
+    }
+
+    [MethodImpl(Hot)]
+    private static void AddInPlaceDouble(double[] dst, int dstOff, [ReadOnlyOperand] double[] src, int srcOff, int count)
+    {
+        int j = 0;
+        int simdWidth = System.Numerics.Vector<double>.Count;
+        int simdEnd = count - simdWidth;
+        for (; j <= simdEnd; j += simdWidth)
+        {
+            var vd = new System.Numerics.Vector<double>(dst, dstOff + j);
+            var vs = new System.Numerics.Vector<double>(src, srcOff + j);
+            (vd + vs).CopyTo(dst, dstOff + j);
+        }
+        for (; j < count; j++)
+            dst[dstOff + j] += src[srcOff + j];
     }
 
     /// <inheritdoc/>
@@ -51513,21 +53739,30 @@ public partial class CpuEngine : ITensorLevelEngine
         }
         t_lastElementwiseDispatchChunks = numChunks;
 
+        bool useNt = length >= SimdKernels.NonTemporalThresholdFloats;
         int chunkSize = AlignFloatChunk((length + numChunks - 1) / numChunks);
         CpuParallelSettings.ParallelForOrSerial(0, numChunks, length, chunk =>
         {
             int start = chunk * chunkSize;
             int count = Math.Min(chunkSize, length - start);
             if (count > 0)
-                RunBinary(pA + start, pB + start, pR + start, count, op);
+                RunBinary(pA + start, pB + start, pR + start, count, op, useNt);
         }, deterministicSafe: true);
     }
 
-    private static unsafe void RunBinary([ReadOnlyOperand] float* a, [ReadOnlyOperand] float* b, float* r, int count, JitBinaryOp op)
+    private static unsafe void RunBinary([ReadOnlyOperand] float* a, [ReadOnlyOperand] float* b, float* r, int count, JitBinaryOp op, bool useNonTemporal = false)
     {
-        if (ReferenceEquals(op, JitBinaryOp.Add)) SimdKernels.VectorAddUnsafe(a, b, r, count);
+        if (ReferenceEquals(op, JitBinaryOp.Add))
+        {
+            if (useNonTemporal) SimdKernels.VectorAddNonTemporalUnsafe(a, b, r, count);
+            else SimdKernels.VectorAddUnsafe(a, b, r, count);
+        }
         else if (ReferenceEquals(op, JitBinaryOp.Subtract)) SimdKernels.VectorSubtractUnsafe(a, b, r, count);
-        else if (ReferenceEquals(op, JitBinaryOp.Multiply)) SimdKernels.VectorMultiplyUnsafe(a, b, r, count);
+        else if (ReferenceEquals(op, JitBinaryOp.Multiply))
+        {
+            if (useNonTemporal) SimdKernels.VectorMultiplyNonTemporalUnsafe(a, b, r, count);
+            else SimdKernels.VectorMultiplyUnsafe(a, b, r, count);
+        }
         else if (ReferenceEquals(op, JitBinaryOp.Divide)) SimdKernels.VectorDivideUnsafe(a, b, r, count);
         else CpuJitKernels.GetBinaryKernel(op, count)(a, b, r, count);   // Min / Max: no SimdKernels pointer form
     }
@@ -52316,6 +54551,7 @@ public partial class CpuEngine : ITensorLevelEngine
             IntPtr pOut = (IntPtr)dst;
             int totalLength = length;
 
+            bool useNt = length >= Simd.SimdKernels.NonTemporalThresholdFloats;
             Helpers.PersistentParallelExecutor.Instance.Execute(nChunks, chunk =>
             {
                 int start = chunk * chunkSize;
@@ -52324,7 +54560,8 @@ public partial class CpuEngine : ITensorLevelEngine
                 {
                     float* s = (float*)pIn + start;
                     float* d = (float*)pOut + start;
-                    Simd.SimdKernels.FusedSwishUnsafe(s, d, count);
+                    if (useNt) Simd.SimdKernels.FusedSwishNonTemporalUnsafe(s, d, count);
+                    else Simd.SimdKernels.FusedSwishUnsafe(s, d, count);
                 }
             });
         }
@@ -52391,41 +54628,23 @@ public partial class CpuEngine : ITensorLevelEngine
             }
         }
 
-        // Float fast path: fused diff^2 sum in a single pass, no intermediate allocations
+        // Float fast path: SIMD + parallel fused diff^2 sum in a single pass, no intermediate allocations
         if (typeof(T) == typeof(float) && predictions.IsContiguous && targets.IsContiguous)
         {
-            using var pArrLease = predictions.LeaseReadMemory();
-            var pArr = (float[])(object)ReadOnlyKernelArray.Of(pArrLease.Memory);
-            using var tArrLease = targets.LeaseReadMemory();
-            var tArr = (float[])(object)ReadOnlyKernelArray.Of(tArrLease.Memory);
-            int len = predictions.Length;
-            float sumSq = 0f;
-            for (int i = 0; i < len; i++)
-            {
-                float d = pArr[i] - tArr[i];
-                sumSq += d * d;
-            }
-            float fMean = sumSq / len;
+            var pArr = (float[])(object)predictions.GetDataArray();
+            var tArr = (float[])(object)targets.GetDataArray();
+            float fMean = Simd.LossKernels.MseForwardFloat(pArr, tArr, predictions.Length);
             var scalarResult = new Tensor<T>(new[] { Unsafe.As<float, T>(ref fMean) }, [1]);
             DifferentiableOps.RecordBinary("MSELoss", scalarResult, predictions, targets, BackwardFunctions<T>.MSELossBackward);
             if (AutoTracer.ShouldRecord) { var cp = predictions; var ct = targets; AutoTracer.RecordOp("MSELoss", scalarResult, eng => eng.TensorMSELoss(cp, ct)); }
             return scalarResult;
         }
-        // Double fast path: same fused single-pass diff² sum.
+        // Double fast path: SIMD + parallel fused single-pass diff² sum.
         if (typeof(T) == typeof(double) && predictions.IsContiguous && targets.IsContiguous)
         {
-            using var pArrLease = predictions.LeaseReadMemory();
-            var pArr = (double[])(object)ReadOnlyKernelArray.Of(pArrLease.Memory);
-            using var tArrLease = targets.LeaseReadMemory();
-            var tArr = (double[])(object)ReadOnlyKernelArray.Of(tArrLease.Memory);
-            int len = predictions.Length;
-            double sumSq = 0.0;
-            for (int i = 0; i < len; i++)
-            {
-                double d = pArr[i] - tArr[i];
-                sumSq += d * d;
-            }
-            double dMean = sumSq / len;
+            var pArr = (double[])(object)predictions.GetDataArray();
+            var tArr = (double[])(object)targets.GetDataArray();
+            double dMean = Simd.LossKernels.MseForwardDouble(pArr, tArr, predictions.Length);
             var scalarResult = new Tensor<T>(new[] { Unsafe.As<double, T>(ref dMean) }, [1]);
             DifferentiableOps.RecordBinary("MSELoss", scalarResult, predictions, targets, BackwardFunctions<T>.MSELossBackward);
             if (AutoTracer.ShouldRecord) { var cp = predictions; var ct = targets; AutoTracer.RecordOp("MSELoss", scalarResult, eng => eng.TensorMSELoss(cp, ct)); }
@@ -52552,24 +54771,12 @@ public partial class CpuEngine : ITensorLevelEngine
             }
         }
 
-        // Float fast path: fused Huber loss over contiguous arrays.
+        // Float fast path: SIMD + parallel fused Huber loss over contiguous arrays.
         if (typeof(T) == typeof(float) && predictions.IsContiguous && targets.IsContiguous)
         {
-            using var pArrLease = predictions.LeaseReadMemory();
-            var pArr = (float[])(object)ReadOnlyKernelArray.Of(pArrLease.Memory);
-            using var tArrLease = targets.LeaseReadMemory();
-            var tArr = (float[])(object)ReadOnlyKernelArray.Of(tArrLease.Memory);
-            int len = predictions.Length;
-            float deltaF = (float)delta;
-            float halfDelta = 0.5f * deltaF;
-            float sum = 0f;
-            for (int i = 0; i < len; i++)
-            {
-                float d = pArr[i] - tArr[i];
-                float ad = MathF.Abs(d);
-                sum += ad <= deltaF ? 0.5f * d * d : deltaF * (ad - halfDelta);
-            }
-            float fMean = sum / len;
+            var pArr = (float[])(object)predictions.GetDataArray();
+            var tArr = (float[])(object)targets.GetDataArray();
+            float fMean = Simd.LossKernels.HuberForwardFloat(pArr, tArr, predictions.Length, (float)delta);
             var scalarResult = new Tensor<T>(new[] { Unsafe.As<float, T>(ref fMean) }, [1]);
             DifferentiableOps.RecordBinary("HuberLoss", scalarResult, predictions, targets,
                 BackwardFunctions<T>.HuberLossBackward, savedState: new object[] { delta });
@@ -52579,20 +54786,9 @@ public partial class CpuEngine : ITensorLevelEngine
         // Double fast path
         if (typeof(T) == typeof(double) && predictions.IsContiguous && targets.IsContiguous)
         {
-            using var pArrLease = predictions.LeaseReadMemory();
-            var pArr = (double[])(object)ReadOnlyKernelArray.Of(pArrLease.Memory);
-            using var tArrLease = targets.LeaseReadMemory();
-            var tArr = (double[])(object)ReadOnlyKernelArray.Of(tArrLease.Memory);
-            int len = predictions.Length;
-            double halfDelta = 0.5 * delta;
-            double sum = 0.0;
-            for (int i = 0; i < len; i++)
-            {
-                double d = pArr[i] - tArr[i];
-                double ad = Math.Abs(d);
-                sum += ad <= delta ? 0.5 * d * d : delta * (ad - halfDelta);
-            }
-            double dMean = sum / len;
+            var pArr = (double[])(object)predictions.GetDataArray();
+            var tArr = (double[])(object)targets.GetDataArray();
+            double dMean = Simd.LossKernels.HuberForwardDouble(pArr, tArr, predictions.Length, delta);
             var scalarResult = new Tensor<T>(new[] { Unsafe.As<double, T>(ref dMean) }, [1]);
             DifferentiableOps.RecordBinary("HuberLoss", scalarResult, predictions, targets,
                 BackwardFunctions<T>.HuberLossBackward, savedState: new object[] { delta });
@@ -52650,46 +54846,24 @@ public partial class CpuEngine : ITensorLevelEngine
             }
         }
 
-        // Float fast path: fused stable BCE.
+        // Float fast path: SIMD + parallel fused stable BCE.
         if (typeof(T) == typeof(float) && logits.IsContiguous && targets.IsContiguous)
         {
-            using var lArrLease = logits.LeaseReadMemory();
-            var lArr = (float[])(object)ReadOnlyKernelArray.Of(lArrLease.Memory);
-            using var tArrLease = targets.LeaseReadMemory();
-            var tArr = (float[])(object)ReadOnlyKernelArray.Of(tArrLease.Memory);
-            int len = logits.Length;
-            float sumF = 0f;
-            for (int i = 0; i < len; i++)
-            {
-                float x = lArr[i];
-                float ti = tArr[i];
-                float loss = MathF.Max(x, 0f) - x * ti + MathF.Log(1f + MathF.Exp(-MathF.Abs(x)));
-                sumF += loss;
-            }
-            float meanF = sumF / len;
+            var lArr = (float[])(object)logits.GetDataArray();
+            var tArr = (float[])(object)targets.GetDataArray();
+            float meanF = Simd.LossKernels.BceWithLogitsForwardFloat(lArr, tArr, logits.Length);
             var scalarResultF = new Tensor<T>(new[] { Unsafe.As<float, T>(ref meanF) }, [1]);
             DifferentiableOps.RecordBinary("BCEWithLogitsLoss", scalarResultF, logits, targets,
                 BackwardFunctions<T>.BCEWithLogitsLossBackward);
             if (AutoTracer.ShouldRecord) { var cl = logits; var ct = targets; AutoTracer.RecordOp("BCEWithLogitsLoss", scalarResultF, eng => eng.TensorBCEWithLogitsLoss(cl, ct)); }
             return scalarResultF;
         }
-        // Double fast path: same numerically stable form, inline arithmetic.
+        // Double fast path: parallel numerically stable form.
         if (typeof(T) == typeof(double) && logits.IsContiguous && targets.IsContiguous)
         {
-            using var lArrLease = logits.LeaseReadMemory();
-            var lArr = (double[])(object)ReadOnlyKernelArray.Of(lArrLease.Memory);
-            using var tArrLease = targets.LeaseReadMemory();
-            var tArr = (double[])(object)ReadOnlyKernelArray.Of(tArrLease.Memory);
-            int len = logits.Length;
-            double sumD = 0.0;
-            for (int i = 0; i < len; i++)
-            {
-                double x = lArr[i];
-                double ti = tArr[i];
-                double loss = Math.Max(x, 0.0) - x * ti + Math.Log(1.0 + Math.Exp(-Math.Abs(x)));
-                sumD += loss;
-            }
-            double meanD = sumD / len;
+            var lArr = (double[])(object)logits.GetDataArray();
+            var tArr = (double[])(object)targets.GetDataArray();
+            double meanD = Simd.LossKernels.BceWithLogitsForwardDouble(lArr, tArr, logits.Length);
             var scalarResultD = new Tensor<T>(new[] { Unsafe.As<double, T>(ref meanD) }, [1]);
             DifferentiableOps.RecordBinary("BCEWithLogitsLoss", scalarResultD, logits, targets,
                 BackwardFunctions<T>.BCEWithLogitsLossBackward);
@@ -52763,28 +54937,33 @@ public partial class CpuEngine : ITensorLevelEngine
         using var targetDataLease = targets.LeaseReadMemory();
         var targetData = ReadOnlyKernelArray.Of(targetDataLease.Memory);
 
-        T mean;
         if (typeof(T) == typeof(float))
         {
-            double meanF = ComputeCrossEntropyLossFastFloat(
+            float meanF = Simd.LossKernels.CrossEntropyForwardFloat(
                 (float[])(object)logitData, (float[])(object)targetData, batchSize, numClasses, sparse);
-            mean = numOps.FromDouble(meanF);
+            var scalarResult = new Tensor<T>(new[] { Unsafe.As<float, T>(ref meanF) }, [1]);
+            DifferentiableOps.RecordBinary("CrossEntropyLoss", scalarResult, logitsOrig, targetsOrig,
+                BackwardFunctions<T>.CrossEntropyLossBackward);
+            AutoTracer.RecordOp("CrossEntropyLoss", scalarResult, eng => eng.TensorCrossEntropyLoss(logitsOrig, targetsOrig));
+            return scalarResult;
         }
-        else if (typeof(T) == typeof(double))
+        if (typeof(T) == typeof(double))
         {
-            double meanD = ComputeCrossEntropyLossFastDouble(
+            double meanD = Simd.LossKernels.CrossEntropyForwardDouble(
                 (double[])(object)logitData, (double[])(object)targetData, batchSize, numClasses, sparse);
-            mean = numOps.FromDouble(meanD);
+            var scalarResult = new Tensor<T>(new[] { Unsafe.As<double, T>(ref meanD) }, [1]);
+            DifferentiableOps.RecordBinary("CrossEntropyLoss", scalarResult, logitsOrig, targetsOrig,
+                BackwardFunctions<T>.CrossEntropyLossBackward);
+            AutoTracer.RecordOp("CrossEntropyLoss", scalarResult, eng => eng.TensorCrossEntropyLoss(logitsOrig, targetsOrig));
+            return scalarResult;
         }
-        else
+
+        for (int b = 0; b < batchSize; b++)
         {
-            for (int b = 0; b < batchSize; b++)
-            {
-                totalLoss = numOps.Add(totalLoss,
-                    numOps.FromDouble(ComputeCrossEntropyBatch(numOps, logitData, targetData, b, numClasses, 1, sparse)));
-            }
-            mean = numOps.Divide(totalLoss, numOps.FromDouble(batchSize));
+            totalLoss = numOps.Add(totalLoss,
+                numOps.FromDouble(ComputeCrossEntropyBatch(numOps, logitData, targetData, b, numClasses, 1, sparse)));
         }
+        T mean = numOps.Divide(totalLoss, numOps.FromDouble(batchSize));
         var result = new Tensor<T>(new[] { mean }, [1]);
         DifferentiableOps.RecordBinary("CrossEntropyLoss", result, logitsOrig, targetsOrig,
             BackwardFunctions<T>.CrossEntropyLossBackward);
@@ -52853,6 +55032,28 @@ public partial class CpuEngine : ITensorLevelEngine
             }
         }
 
+        if (typeof(T) == typeof(float) && input.IsContiguous && target.IsContiguous && input.Length == target.Length)
+        {
+            var iArr = (float[])(object)input.GetDataArray();
+            var tArr = (float[])(object)target.GetDataArray();
+            float meanF = Simd.LossKernels.KlDivForwardFloat(iArr, tArr, input.Length);
+            var scalarResult = new Tensor<T>(new[] { Unsafe.As<float, T>(ref meanF) }, [1]);
+            DifferentiableOps.RecordBinary("KLDivLoss", scalarResult, input, target,
+                BackwardFunctions<T>.KLDivLossBackward);
+            AutoTracer.RecordOp("KLDivLoss", scalarResult, eng => eng.TensorKLDivLoss(input, target));
+            return scalarResult;
+        }
+        if (typeof(T) == typeof(double) && input.IsContiguous && target.IsContiguous && input.Length == target.Length)
+        {
+            var iArr = (double[])(object)input.GetDataArray();
+            var tArr = (double[])(object)target.GetDataArray();
+            double meanD = Simd.LossKernels.KlDivForwardDouble(iArr, tArr, input.Length);
+            var scalarResult = new Tensor<T>(new[] { Unsafe.As<double, T>(ref meanD) }, [1]);
+            DifferentiableOps.RecordBinary("KLDivLoss", scalarResult, input, target,
+                BackwardFunctions<T>.KLDivLossBackward);
+            AutoTracer.RecordOp("KLDivLoss", scalarResult, eng => eng.TensorKLDivLoss(input, target));
+            return scalarResult;
+        }
         if (IsLowPrecisionFloat<T>())
         {
             // Half/BFloat16: float32 terms, sum and divide (the count overflows Half above 65,504).

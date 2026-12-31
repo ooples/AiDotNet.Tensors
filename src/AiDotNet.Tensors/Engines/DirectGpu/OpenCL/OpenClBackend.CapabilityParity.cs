@@ -51,8 +51,12 @@ public sealed partial class OpenClBackend : IFftBackend, IGenericFftBackend, IMe
         PerTensorMultiTensorOptimizer.ValidateAdam(parameters, gradients, firstMoments, secondMoments, sizes, epsilon, step);
         var k = _kernelCache[decoupledWeightDecay ? "adamw_update_guarded" : "adam_update_guarded"];
         var guard = ((DirectOpenClGpuBuffer)finiteGuard).Buffer.Handle;
+        float bc1 = (float)ComputeOpenClBiasCorrection(beta1, step);
+        float bc2 = (float)ComputeOpenClBiasCorrection(beta2, step);
         for (int t = 0; t < parameters.Count; t++)
         {
+            int sz = sizes[t];
+            if (sz <= 0) continue;
             uint arg = 0;
             k.SetArg(arg++, ((DirectOpenClGpuBuffer)parameters[t]).Buffer.Handle);
             k.SetArg(arg++, ((DirectOpenClGpuBuffer)gradients[t]).Buffer.Handle);
@@ -61,12 +65,14 @@ public sealed partial class OpenClBackend : IFftBackend, IGenericFftBackend, IMe
             k.SetArg(arg++, learningRate);
             k.SetArg(arg++, beta1);
             k.SetArg(arg++, beta2);
+            k.SetArg(arg++, bc1);
+            k.SetArg(arg++, bc2);
             k.SetArg(arg++, epsilon);
             k.SetArg(arg++, weightDecay);
-            k.SetArg(arg++, step);
-            k.SetArg(arg++, sizes[t]);
+            k.SetArg(arg++, sz);
             k.SetArg(arg++, guard);
-            k.Execute1D(sizes[t], Math.Min(256, sizes[t]));
+            int work = (sz >> 2) + (sz & 3);
+            k.Execute1D(work, Math.Min(256, work));
         }
     }
 

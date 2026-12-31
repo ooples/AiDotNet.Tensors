@@ -135,6 +135,28 @@ public static class Stft
 
             double frameScale = normalized ? 1.0 / Math.Sqrt(nFft) : 1.0;
 
+            if (isFloat && FftBatchFloat.IsPowerOfTwo(nFft) && nFft >= 2)
+            {
+                float[] winF = ArrayPool<float>.Shared.Rent(nFft);
+                try
+                {
+                    for (int i = 0; i < nFft; i++) winF[i] = (float)winPadded[i];
+                    var inArr = (float[])(object)ReadOnlyKernelArray.Of(input.ReadFlattenedUnmarked());
+                    var outArr = (float[])(object)outD;
+                    if (FftBatchFloat.TryStftForward(
+                        inArr, sigLen, winF, outArr,
+                        batch, nFft, hop, nFrames, nFreqs,
+                        center, padMode, (float)frameScale, onesided))
+                    {
+                        return output;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<float>.Shared.Return(winF);
+                }
+            }
+
             AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, batch,
                 (long)batch * sigLen * (long)Math.Log(Math.Max(nFft, 2), 2), b =>
             {

@@ -275,7 +275,12 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
         /// <summary>
         /// Executes kernel with 1D work distribution.
         /// </summary>
-        public void Execute1D(int globalSize, int localSize)
+        public void Execute1D(int globalSize, int localSize) => Execute1D((long)globalSize, localSize);
+
+        /// <summary>
+        /// Executes kernel with 1D work distribution using a 64-bit global work size.
+        /// </summary>
+        public void Execute1D(long globalSize, int localSize)
         {
             ThrowIfUnusable();
             GpuLaunchProbe.OnLaunch();
@@ -718,7 +723,9 @@ namespace AiDotNet.Tensors.Engines.DirectGpu.OpenCL
             return total;
         }
 
-        internal static UIntPtr AlignWorkSize(int globalSize, int localSize)
+        internal static UIntPtr AlignWorkSize(int globalSize, int localSize) => AlignWorkSize((long)globalSize, localSize);
+
+        internal static UIntPtr AlignWorkSize(long globalSize, int localSize)
         {
             if (globalSize <= 0) throw new ArgumentOutOfRangeException(nameof(globalSize));
             ulong local = (ulong)PositiveWorkSize(localSize, nameof(localSize));

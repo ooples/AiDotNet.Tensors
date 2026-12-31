@@ -4608,13 +4608,19 @@ public partial class CpuEngine
     {
         if (typeof(T) == typeof(float))
         {
-            for (int i = 0; i < src.Length; i++)
-                dst[i] = (T)(object)(float)ErrorFunction.Erfc((float)(object)src[i]!);
+            ref float sRef = ref Unsafe.As<T, float>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(src));
+            ref float dRef = ref Unsafe.As<T, float>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(dst));
+            int len = src.Length;
+            int i = 0;
+            for (; i < len; i++)
+                Unsafe.Add(ref dRef, i) = (float)ErrorFunction.Erfc(Unsafe.Add(ref sRef, i));
         }
         else if (typeof(T) == typeof(double))
         {
+            ref double sRef = ref Unsafe.As<T, double>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(src));
+            ref double dRef = ref Unsafe.As<T, double>(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(dst));
             for (int i = 0; i < src.Length; i++)
-                dst[i] = (T)(object)ErrorFunction.Erfc((double)(object)src[i]!);
+                Unsafe.Add(ref dRef, i) = ErrorFunction.Erfc(Unsafe.Add(ref sRef, i));
         }
         else
         {

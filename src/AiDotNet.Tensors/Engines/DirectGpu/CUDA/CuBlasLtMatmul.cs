@@ -23,6 +23,29 @@ public sealed class CuBlasLtMatmul : IDisposable
     private IntPtr _handle;
     private bool _disposed;
 
+    private readonly record struct LtDescKey(
+        bool TransA, bool TransB, int M, int N, int K, int Lda, int Ldb, int Ldd,
+        CublasComputeType ComputeType, CublasDataType InputType);
+
+    private readonly struct CachedLtDescriptors
+    {
+        public readonly IntPtr OpDesc;
+        public readonly IntPtr ADesc;
+        public readonly IntPtr BDesc;
+        public readonly IntPtr DDesc;
+
+        public CachedLtDescriptors(IntPtr opDesc, IntPtr aDesc, IntPtr bDesc, IntPtr dDesc)
+        {
+            OpDesc = opDesc;
+            ADesc = aDesc;
+            BDesc = bDesc;
+            DDesc = dDesc;
+        }
+    }
+
+    private readonly ConcurrentDictionary<LtDescKey, CachedLtDescriptors> _descCache = new();
+    private const int MaxCachedDescriptors = 4096;
+
     /// <summary>True iff libcublasLt can be loaded at runtime.</summary>
     public static bool IsAvailable
     {
@@ -152,22 +175,54 @@ public sealed class CuBlasLtMatmul : IDisposable
         CublasDataType inputType = CublasDataType.Float32, bool nonBlockingStream = false)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(CuBlasLtMatmul));
-        IntPtr opDesc = IntPtr.Zero, aDesc = IntPtr.Zero, bDesc = IntPtr.Zero, dDesc = IntPtr.Zero;
+        var descKey = new LtDescKey(transA, transB, m, n, k, lda, ldb, ldd, computeType, inputType);
+        IntPtr opDesc, aDesc, bDesc, dDesc;
+        bool ownedLocally = false;
+        if (_descCache.TryGetValue(descKey, out var cachedDescs))
+        {
+            opDesc = cachedDescs.OpDesc;
+            aDesc = cachedDescs.ADesc;
+            bDesc = cachedDescs.BDesc;
+            dDesc = cachedDescs.DDesc;
+        }
+        else
+        {
+            opDesc = IntPtr.Zero; aDesc = IntPtr.Zero; bDesc = IntPtr.Zero; dDesc = IntPtr.Zero;
+            var createStatus = CuBlasLtNative.cublasLtMatmulDescCreate(out opDesc, computeType, CublasDataType.Float32);
+            if (createStatus != CublasStatus.Success) return createStatus;
+            int tA = transA ? 1 : 0, tB = transB ? 1 : 0;
+            if ((createStatus = SetAttrStatus(opDesc, CublasLtMatmulDescAttributes.TransA, ref tA)) != CublasStatus.Success
+                || (createStatus = SetAttrStatus(opDesc, CublasLtMatmulDescAttributes.TransB, ref tB)) != CublasStatus.Success
+                || (createStatus = CuBlasLtNative.cublasLtMatrixLayoutCreate(out aDesc, inputType,
+                        (ulong)(transA ? k : m), (ulong)(transA ? m : k), lda)) != CublasStatus.Success
+                || (createStatus = CuBlasLtNative.cublasLtMatrixLayoutCreate(out bDesc, inputType,
+                        (ulong)(transB ? n : k), (ulong)(transB ? k : n), ldb)) != CublasStatus.Success
+                || (createStatus = CuBlasLtNative.cublasLtMatrixLayoutCreate(out dDesc, CublasDataType.Float32,
+                        (ulong)m, (ulong)n, ldd)) != CublasStatus.Success)
+            {
+                DestroyDescriptors(opDesc, aDesc, bDesc, dDesc);
+                return createStatus;
+            }
+            var newDescs = new CachedLtDescriptors(opDesc, aDesc, bDesc, dDesc);
+            if (_descCache.Count < MaxCachedDescriptors && _descCache.TryAdd(descKey, newDescs))
+            {
+                ownedLocally = false;
+            }
+            else if (_descCache.TryGetValue(descKey, out var existingDescs))
+            {
+                DestroyDescriptors(opDesc, aDesc, bDesc, dDesc);
+                opDesc = existingDescs.OpDesc;
+                aDesc = existingDescs.ADesc;
+                bDesc = existingDescs.BDesc;
+                dDesc = existingDescs.DDesc;
+            }
+            else
+            {
+                ownedLocally = true;
+            }
+        }
         try
         {
-            var status = CuBlasLtNative.cublasLtMatmulDescCreate(out opDesc, computeType, CublasDataType.Float32);
-            if (status != CublasStatus.Success) return status;
-            int tA = transA ? 1 : 0, tB = transB ? 1 : 0;
-            if ((status = SetAttrStatus(opDesc, CublasLtMatmulDescAttributes.TransA, ref tA)) != CublasStatus.Success
-                || (status = SetAttrStatus(opDesc, CublasLtMatmulDescAttributes.TransB, ref tB)) != CublasStatus.Success)
-                return status;
-            if ((status = CuBlasLtNative.cublasLtMatrixLayoutCreate(out aDesc, inputType,
-                    (ulong)(transA ? k : m), (ulong)(transA ? m : k), lda)) != CublasStatus.Success
-                || (status = CuBlasLtNative.cublasLtMatrixLayoutCreate(out bDesc, inputType,
-                    (ulong)(transB ? n : k), (ulong)(transB ? k : n), ldb)) != CublasStatus.Success
-                || (status = CuBlasLtNative.cublasLtMatrixLayoutCreate(out dDesc, CublasDataType.Float32,
-                    (ulong)m, (ulong)n, ldd)) != CublasStatus.Success)
-                return status;
             var key = new LtProblem(transA, transB, m, n, k, lda, ldb, ldd, computeType, workspaceSizeInBytes,
                 GpuDeterminism.IsActive, inputType);
             // The lock covers the lookup and the insert only. Measuring a new problem times up to eight candidates on
@@ -193,7 +248,7 @@ public sealed class CuBlasLtMatmul : IDisposable
                 else
                 {
                     var problem = new MeasuredProblem(a, b, ldd, n, alpha, beta, workspace, stream);
-                    status = ChooseAlgorithm(opDesc, aDesc, bDesc, dDesc, workspaceSizeInBytes, key, problem, out measured);
+                    var status = ChooseAlgorithm(opDesc, aDesc, bDesc, dDesc, workspaceSizeInBytes, key, problem, out measured);
                     if (status != CublasStatus.Success) return status;
                 }
                 lock (_algoCache)
@@ -211,11 +266,17 @@ public sealed class CuBlasLtMatmul : IDisposable
         }
         finally
         {
-            if (dDesc != IntPtr.Zero) CuBlasLtNative.cublasLtMatrixLayoutDestroy(dDesc);
-            if (bDesc != IntPtr.Zero) CuBlasLtNative.cublasLtMatrixLayoutDestroy(bDesc);
-            if (aDesc != IntPtr.Zero) CuBlasLtNative.cublasLtMatrixLayoutDestroy(aDesc);
-            if (opDesc != IntPtr.Zero) CuBlasLtNative.cublasLtMatmulDescDestroy(opDesc);
+            if (ownedLocally)
+                DestroyDescriptors(opDesc, aDesc, bDesc, dDesc);
         }
+    }
+
+    private static void DestroyDescriptors(IntPtr opDesc, IntPtr aDesc, IntPtr bDesc, IntPtr dDesc)
+    {
+        if (dDesc != IntPtr.Zero) CuBlasLtNative.cublasLtMatrixLayoutDestroy(dDesc);
+        if (bDesc != IntPtr.Zero) CuBlasLtNative.cublasLtMatrixLayoutDestroy(bDesc);
+        if (aDesc != IntPtr.Zero) CuBlasLtNative.cublasLtMatrixLayoutDestroy(aDesc);
+        if (opDesc != IntPtr.Zero) CuBlasLtNative.cublasLtMatmulDescDestroy(opDesc);
     }
 
     private static unsafe CublasStatus SetAttrStatus(IntPtr desc, CublasLtMatmulDescAttributes attr, ref int value)
@@ -700,6 +761,11 @@ public sealed class CuBlasLtMatmul : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        foreach (var kv in _descCache)
+        {
+            try { DestroyDescriptors(kv.Value.OpDesc, kv.Value.ADesc, kv.Value.BDesc, kv.Value.DDesc); } catch { }
+        }
+        _descCache.Clear();
         if (_handle != IntPtr.Zero)
         {
             try { CuBlasLtNative.cublasLtDestroy(_handle); } catch { }

@@ -150,7 +150,16 @@ public sealed partial class WebGpuBackend : IGpuBatchExecution
     public void NormalizeL2(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)
         => Portable.NormalizeL2(input, output, outerSize, innerSize);
     public void LogSoftmax(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)
-        => Portable.LogSoftmax(input, output, outerSize, innerSize);
+    {
+        if (outerSize <= 0 || innerSize <= 0) return;
+        if (innerSize >= 32)
+        {
+            Dispatch2BufferAsync("LogSoftmaxBlock", WebGpuKernels.LogSoftmaxBlockSource, "log_softmax_block", input, output,
+                MakeUniformInts2(outerSize, innerSize), checked(outerSize * 256)).GetAwaiter().GetResult();
+            return;
+        }
+        Portable.LogSoftmax(input, output, outerSize, innerSize);
+    }
     public void TaylorSoftmax(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)
         => Portable.TaylorSoftmax(input, output, outerSize, innerSize);
     public void SphericalSoftmax(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)

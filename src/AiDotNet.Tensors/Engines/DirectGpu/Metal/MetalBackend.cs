@@ -185,7 +185,7 @@ public sealed partial class MetalBackend : IDirectGpuBackend, IFusedAdvancedKern
         try
         {
             // Compile element-wise operations
-            _elementWiseLibrary = _shaderLibrary.CompileLibrary("ElementWise", MetalKernels.ElementWiseKernels);
+            _elementWiseLibrary = _shaderLibrary.CompileLibrary("ElementWise", MetalKernels.ElementWiseKernels + MetalKernels.ElementWisePerfKernels);
 
             // Compile activation functions
             _activationLibrary = _shaderLibrary.CompileLibrary("Activation", MetalKernels.ActivationKernels);
