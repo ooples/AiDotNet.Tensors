@@ -97,17 +97,36 @@ extern ""C"" __global__ __launch_bounds__(256) void mish(const float* __restrict
 
 // Algebraic identity: tanh(ln(1 + e^x)) = (e^(2x) + 2e^x) / (e^(2x) + 2e^x + 2) = t / (t + 2) where t = e^x * (e^x + 2)
 // Exact to fp32 ULP for x <= 20; for x > 20, tanh(softplus(x)) == 1.0f in fp32.
+// 2x float4 per thread for ILP and 2x fewer blocks on large tensors (e.g. 16M).
 extern ""C"" __global__ __launch_bounds__(256) void mish_vec4(const float* __restrict__ input, float* __restrict__ output, int size4)
 {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= size4) return;
-    float4 v = __ldg(reinterpret_cast<const float4*>(input) + idx);
-    float4 o;
-    { float e = __expf(v.x); float t = e * (e + 2.0f); o.x = (v.x > 20.0f) ? v.x : (v.x * __fdividef(t, t + 2.0f)); }
-    { float e = __expf(v.y); float t = e * (e + 2.0f); o.y = (v.y > 20.0f) ? v.y : (v.y * __fdividef(t, t + 2.0f)); }
-    { float e = __expf(v.z); float t = e * (e + 2.0f); o.z = (v.z > 20.0f) ? v.z : (v.z * __fdividef(t, t + 2.0f)); }
-    { float e = __expf(v.w); float t = e * (e + 2.0f); o.w = (v.w > 20.0f) ? v.w : (v.w * __fdividef(t, t + 2.0f)); }
-    reinterpret_cast<float4*>(output)[idx] = o;
+    int idx0 = blockIdx.x * (blockDim.x * 2) + threadIdx.x;
+    int idx1 = idx0 + blockDim.x;
+    const float4* in4 = reinterpret_cast<const float4*>(input);
+    float4* out4 = reinterpret_cast<float4*>(output);
+    if (idx1 < size4) {
+        float4 v0 = __ldg(in4 + idx0);
+        float4 v1 = __ldg(in4 + idx1);
+        float4 o0, o1;
+        { float e = __expf(v0.x); float t = e * (e + 2.0f); o0.x = (v0.x > 20.0f) ? v0.x : (v0.x * __fdividef(t, t + 2.0f)); }
+        { float e = __expf(v0.y); float t = e * (e + 2.0f); o0.y = (v0.y > 20.0f) ? v0.y : (v0.y * __fdividef(t, t + 2.0f)); }
+        { float e = __expf(v0.z); float t = e * (e + 2.0f); o0.z = (v0.z > 20.0f) ? v0.z : (v0.z * __fdividef(t, t + 2.0f)); }
+        { float e = __expf(v0.w); float t = e * (e + 2.0f); o0.w = (v0.w > 20.0f) ? v0.w : (v0.w * __fdividef(t, t + 2.0f)); }
+        { float e = __expf(v1.x); float t = e * (e + 2.0f); o1.x = (v1.x > 20.0f) ? v1.x : (v1.x * __fdividef(t, t + 2.0f)); }
+        { float e = __expf(v1.y); float t = e * (e + 2.0f); o1.y = (v1.y > 20.0f) ? v1.y : (v1.y * __fdividef(t, t + 2.0f)); }
+        { float e = __expf(v1.z); float t = e * (e + 2.0f); o1.z = (v1.z > 20.0f) ? v1.z : (v1.z * __fdividef(t, t + 2.0f)); }
+        { float e = __expf(v1.w); float t = e * (e + 2.0f); o1.w = (v1.w > 20.0f) ? v1.w : (v1.w * __fdividef(t, t + 2.0f)); }
+        out4[idx0] = o0;
+        out4[idx1] = o1;
+    } else if (idx0 < size4) {
+        float4 v0 = __ldg(in4 + idx0);
+        float4 o0;
+        { float e = __expf(v0.x); float t = e * (e + 2.0f); o0.x = (v0.x > 20.0f) ? v0.x : (v0.x * __fdividef(t, t + 2.0f)); }
+        { float e = __expf(v0.y); float t = e * (e + 2.0f); o0.y = (v0.y > 20.0f) ? v0.y : (v0.y * __fdividef(t, t + 2.0f)); }
+        { float e = __expf(v0.z); float t = e * (e + 2.0f); o0.z = (v0.z > 20.0f) ? v0.z : (v0.z * __fdividef(t, t + 2.0f)); }
+        { float e = __expf(v0.w); float t = e * (e + 2.0f); o0.w = (v0.w > 20.0f) ? v0.w : (v0.w * __fdividef(t, t + 2.0f)); }
+        out4[idx0] = o0;
+    }
 }
 
 // Softplus: ln(1 + e^x)
@@ -780,6 +799,61 @@ __device__ __forceinline__ float warpReduceSum(float val) {
     for (int offset = 16; offset > 0; offset >>= 1)
         val += __shfl_down_sync(0xffffffff, val, offset);
     return val;
+}
+
+// Warp-per-row register-cached float4 softmax (4 warps = 4 rows per 128-thread block, zero __syncthreads, zero shared memory)
+// Supports features <= 1024, (features & 3) == 0, 16-byte aligned input/output, in-place safe.
+extern ""C"" __global__ __launch_bounds__(128) void softmax_warp_vec4(const float* input, float* output, int batchSize, int features)
+{
+    int row = (blockIdx.x << 2) + (threadIdx.x >> 5);
+    if (row >= batchSize) return;
+    int lane = threadIdx.x & 31;
+    int vecCount = features >> 2;
+    const float4* in4 = reinterpret_cast<const float4*>(input + (size_t)row * features);
+    float4* out4 = reinterpret_cast<float4*>(output + (size_t)row * features);
+
+    float4 vals[8];
+    float localMax = -INFINITY;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        int idx = lane + (k << 5);
+        if (idx < vecCount) {
+            float4 v = __ldg(&in4[idx]);
+            vals[k] = v;
+            localMax = fmaxf(localMax, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        localMax = fmaxf(localMax, __shfl_xor_sync(0xffffffffu, localMax, offset));
+
+    float localSum = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        int idx = lane + (k << 5);
+        if (idx < vecCount) {
+            float4 v = vals[k];
+            v.x = __expf(v.x - localMax);
+            v.y = __expf(v.y - localMax);
+            v.z = __expf(v.z - localMax);
+            v.w = __expf(v.w - localMax);
+            vals[k] = v;
+            localSum += (v.x + v.y) + (v.z + v.w);
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        localSum += __shfl_xor_sync(0xffffffffu, localSum, offset);
+
+    float invSum = (localSum > 0.0f) ? __fdividef(1.0f, localSum) : 1.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        int idx = lane + (k << 5);
+        if (idx < vecCount) {
+            float4 v = vals[k];
+            out4[idx] = make_float4(v.x * invSum, v.y * invSum, v.z * invSum, v.w * invSum);
+        }
+    }
 }
 
 // Parallel softmax: 1 block per row, 256 threads cooperate on reduction
@@ -1831,15 +1905,33 @@ extern ""C"" __global__ __launch_bounds__(256) void gelu_vec4(const float* __res
 
 extern ""C"" __global__ __launch_bounds__(256) void swish_vec4(const float* __restrict__ input, float* __restrict__ output, int size4)
 {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= size4) return;
-    float4 v = __ldg(reinterpret_cast<const float4*>(input) + idx);
-    float4 r;
-    r.x = __fdividef(v.x, 1.0f + __expf(-v.x));
-    r.y = __fdividef(v.y, 1.0f + __expf(-v.y));
-    r.z = __fdividef(v.z, 1.0f + __expf(-v.z));
-    r.w = __fdividef(v.w, 1.0f + __expf(-v.w));
-    reinterpret_cast<float4*>(output)[idx] = r;
+    int idx0 = blockIdx.x * (blockDim.x * 2) + threadIdx.x;
+    int idx1 = idx0 + blockDim.x;
+    const float4* in4 = reinterpret_cast<const float4*>(input);
+    float4* out4 = reinterpret_cast<float4*>(output);
+    if (idx1 < size4) {
+        float4 v0 = __ldg(in4 + idx0);
+        float4 v1 = __ldg(in4 + idx1);
+        float4 r0, r1;
+        r0.x = __fdividef(v0.x, 1.0f + __expf(-v0.x));
+        r0.y = __fdividef(v0.y, 1.0f + __expf(-v0.y));
+        r0.z = __fdividef(v0.z, 1.0f + __expf(-v0.z));
+        r0.w = __fdividef(v0.w, 1.0f + __expf(-v0.w));
+        r1.x = __fdividef(v1.x, 1.0f + __expf(-v1.x));
+        r1.y = __fdividef(v1.y, 1.0f + __expf(-v1.y));
+        r1.z = __fdividef(v1.z, 1.0f + __expf(-v1.z));
+        r1.w = __fdividef(v1.w, 1.0f + __expf(-v1.w));
+        out4[idx0] = r0;
+        out4[idx1] = r1;
+    } else if (idx0 < size4) {
+        float4 v0 = __ldg(in4 + idx0);
+        float4 r0;
+        r0.x = __fdividef(v0.x, 1.0f + __expf(-v0.x));
+        r0.y = __fdividef(v0.y, 1.0f + __expf(-v0.y));
+        r0.z = __fdividef(v0.z, 1.0f + __expf(-v0.z));
+        r0.w = __fdividef(v0.w, 1.0f + __expf(-v0.w));
+        out4[idx0] = r0;
+    }
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void abs_vector_vec4(const float* __restrict__ A, float* __restrict__ B, int size4)
@@ -2114,6 +2206,7 @@ extern ""C"" __global__ __launch_bounds__(256) void max_vectors_vec4(const float
                 "tanh_activation_vec4",
                 "gelu_vec4",
                 "swish_vec4",
+                "softmax_warp_vec4",
                 "abs_vector_vec4",
                 "exp_vector_vec4",
                 "log_vector_vec4",

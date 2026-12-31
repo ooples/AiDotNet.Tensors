@@ -5486,8 +5486,21 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         LaunchUnaryKernel("gelu", A, B, size);
     }
 
-    public void Softmax(IGpuBuffer A, IGpuBuffer B, int batchSize, int features)
+    public unsafe void Softmax(IGpuBuffer A, IGpuBuffer B, int batchSize, int features)
     {
+        // Fast warp-per-row register-cached float4 softmax (4 rows per 128-thread block, zero sync)
+        if (features > 0 && features <= 1024 && (features & 3) == 0 && Vec4Aligned(A, B) &&
+            _kernelCache.TryGetValue("softmax_warp_vec4", out var warpKernel))
+        {
+            using var _w = PushContext();
+            uint gridW = (uint)((batchSize + 3) >> 2);
+            IntPtr inPtr = A.Handle, outPtr = B.Handle;
+            int batches = batchSize, feats = features;
+            void** argsW = stackalloc void*[4];
+            argsW[0] = &inPtr; argsW[1] = &outPtr; argsW[2] = &batches; argsW[3] = &feats;
+            LaunchKernel(warpKernel, gridW, 128u, argsW);
+            return;
+        }
         // Fast block-per-row peeled-float4 online softmax for large rows (> 1024)
         if (features > 1024)
         {
@@ -12983,7 +12996,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         {
             using var _v = PushContext();
             int size4 = size >> 2;
-            uint gridV = (uint)((size4 + DefaultBlockSize - 1) / DefaultBlockSize);
+            uint gridV = (uint)((size4 + (DefaultBlockSize * 2) - 1) / (DefaultBlockSize * 2));
             IntPtr aPtr = A.Handle;
             IntPtr bPtr = B.Handle;
             void** argsV = stackalloc void*[3];
@@ -13035,7 +13048,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public void Silu(IGpuBuffer A, IGpuBuffer B, int size)
     {
-        LaunchUnaryKernel("swish", A, B, size);
+        Swish(A, B, size);
     }
 
     public unsafe void Mish(IGpuBuffer A, IGpuBuffer B, int size)
@@ -13045,7 +13058,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         {
             using var _v = PushContext();
             int size4 = size >> 2;
-            uint gridV = (uint)((size4 + DefaultBlockSize - 1) / DefaultBlockSize);
+            uint gridV = (uint)((size4 + (DefaultBlockSize * 2) - 1) / (DefaultBlockSize * 2));
             IntPtr aPtr = A.Handle;
             IntPtr bPtr = B.Handle;
             void** argsV = stackalloc void*[3];
@@ -23540,6 +23553,18 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     public unsafe void LogSoftmax(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)
     {
         if (outerSize <= 0 || innerSize <= 0) return;
+        // Fast warp-per-row register-cached float4 LogSoftmax (4 rows per 128-thread block, zero sync)
+        if (innerSize <= 1024 && (innerSize & 3) == 0 && Vec4Aligned(input, output) &&
+            _kernelCache.TryGetValue("log_softmax_warp_vec4", out var warpKernel))
+        {
+            using var _w = PushContext();
+            uint gridW = (uint)((outerSize + 3) >> 2);
+            IntPtr inPtrW = input.Handle, outPtrW = output.Handle;
+            void** argsW = stackalloc void*[4];
+            argsW[0] = &inPtrW; argsW[1] = &outPtrW; argsW[2] = &outerSize; argsW[3] = &innerSize;
+            LaunchKernel(warpKernel, gridW, 128u, argsW);
+            return;
+        }
         // Fail-closed direct-PTX fast path (issue #840); returns false until GPU-promoted.
         if (TryDirectPtxLogSoftmax(input, output, outerSize, innerSize)) return;
         if (outerSize <= 0 || innerSize <= 0) return;

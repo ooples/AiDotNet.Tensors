@@ -14,6 +14,63 @@ public static class CudaSoftmaxVariantKernels
 #define INFINITY __int_as_float(0x7f800000)
 #endif
 
+// Warp-per-row register-cached float4 LogSoftmax (4 warps = 4 rows per 128-thread block, zero __syncthreads, zero shared memory)
+// Supports innerSize <= 1024, (innerSize & 3) == 0, 16-byte aligned input/output.
+extern ""C"" __global__ __launch_bounds__(128) void log_softmax_warp_vec4(
+    const float* __restrict__ input, float* __restrict__ output,
+    int outerSize, int innerSize)
+{
+    int row = (blockIdx.x << 2) + (threadIdx.x >> 5);
+    if (row >= outerSize) return;
+    int lane = threadIdx.x & 31;
+    int vecCount = innerSize >> 2;
+    const float4* in4 = reinterpret_cast<const float4*>(input + (size_t)row * innerSize);
+    float4* out4 = reinterpret_cast<float4*>(output + (size_t)row * innerSize);
+
+    float4 vals[8];
+    float localMax = -INFINITY;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        int idx = lane + (k << 5);
+        if (idx < vecCount) {
+            float4 v = __ldg(&in4[idx]);
+            vals[k] = v;
+            localMax = fmaxf(localMax, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        localMax = fmaxf(localMax, __shfl_xor_sync(0xffffffffu, localMax, offset));
+
+    float localSum = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        int idx = lane + (k << 5);
+        if (idx < vecCount) {
+            float4 v = vals[k];
+            localSum += (__expf(v.x - localMax) + __expf(v.y - localMax)) +
+                        (__expf(v.z - localMax) + __expf(v.w - localMax));
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        localSum += __shfl_xor_sync(0xffffffffu, localSum, offset);
+
+    float logSum = __logf(localSum);
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        int idx = lane + (k << 5);
+        if (idx < vecCount) {
+            float4 v = vals[k];
+            out4[idx] = make_float4(
+                (v.x - localMax) - logSum,
+                (v.y - localMax) - logSum,
+                (v.z - localMax) - logSum,
+                (v.w - localMax) - logSum);
+        }
+    }
+}
+
 // ============================================================================
 // LogSoftmax: log(softmax(x)) = x - max(x) - log(sum(exp(x - max(x))))
 // Numerically stable, single-pass per row (small innerSize fallback)
@@ -670,6 +727,7 @@ extern ""C"" __global__ __launch_bounds__(256) void pairwise_distance_squared(
         return
         [
             "log_softmax",
+            "log_softmax_warp_vec4",
             "log_softmax_block",
             "gumbel_softmax",
             "sparsemax",
