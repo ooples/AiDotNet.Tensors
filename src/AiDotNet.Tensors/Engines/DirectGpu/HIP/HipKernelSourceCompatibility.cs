@@ -27,6 +27,10 @@ internal static class HipKernelSourceCompatibility
 #ifndef __shfl_down_sync
 #define __shfl_down_sync(activeMask, value, delta) __shfl_down(value, delta, 32)
 #endif
+
+#ifndef __shfl_xor_sync
+#define __shfl_xor_sync(activeMask, value, laneMask) __shfl_xor(value, laneMask, 32)
+#endif
 ";
 
     internal static string Prepare(string source)

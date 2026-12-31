@@ -34406,10 +34406,13 @@ public partial class CpuEngine : ITensorLevelEngine
 
         void ProcessHeadRange(int startBh, int endBh)
         {
-            var ktScratch = System.Buffers.ArrayPool<float>.Shared.Rent(Math.Max(1, d_k * seqK));
+            int ktLen = Math.Max(1, d_k * seqK);
+            var ktScratch = System.Buffers.ArrayPool<float>.Shared.Rent(ktLen);
             var scoresScratch = System.Buffers.ArrayPool<float>.Shared.Rent(tileScoresLen);
             try
             {
+                if (ktScratch.Length < ktLen || scoresScratch.Length < tileScoresLen)
+                    throw new InvalidOperationException("Rented scratch buffer is smaller than requested.");
                 unsafe
                 {
                     fixed (float* pQ = qf, pK = kf, pV = vf, pW = weightsData, pO = outputData, pKT = ktScratch, pS = scoresScratch)
@@ -34443,6 +34446,8 @@ public partial class CpuEngine : ITensorLevelEngine
                                     int i = i0 + r;
                                     int sRowOff = r * seqK;
                                     int wRowOff = wOff + i * seqK;
+                                    if ((uint)sRowOff + (uint)seqK > (uint)scoresScratch.Length)
+                                        throw new InvalidOperationException("Scratch buffer overflow.");
                                     float* pSR = pS + sRowOff;
                                     float* pWR = pW + wRowOff;
                                     float maxVal = negInfF;
@@ -35244,11 +35249,15 @@ public partial class CpuEngine : ITensorLevelEngine
 
         void ProcessBackwardHeadRange(int startBh, int endBh)
         {
-            var wtScratch = System.Buffers.ArrayPool<float>.Shared.Rent(Math.Max(1, scratchLen));
-            var vtScratch = System.Buffers.ArrayPool<float>.Shared.Rent(Math.Max(1, d_v * seqK));
-            var gradWeights = System.Buffers.ArrayPool<float>.Shared.Rent(Math.Max(1, scratchLen));
+            int wtLen = Math.Max(1, scratchLen);
+            int vtLen = Math.Max(1, d_v * seqK);
+            var wtScratch = System.Buffers.ArrayPool<float>.Shared.Rent(wtLen);
+            var vtScratch = System.Buffers.ArrayPool<float>.Shared.Rent(vtLen);
+            var gradWeights = System.Buffers.ArrayPool<float>.Shared.Rent(wtLen);
             try
             {
+                if (wtScratch.Length < wtLen || vtScratch.Length < vtLen || gradWeights.Length < wtLen)
+                    throw new InvalidOperationException("Rented scratch buffer is smaller than requested.");
                 unsafe
                 {
                     fixed (float* pGO = gradOutF, pQ = qF, pK = kF, pV = vF, pW = wF, pGQ = gradQData, pGK = gradKData, pGV = gradVData, pWT = wtScratch, pVT = vtScratch, pGW = gradWeights)
@@ -35273,6 +35282,8 @@ public partial class CpuEngine : ITensorLevelEngine
                             for (int i = 0; i < seqQ; i++)
                             {
                                 int rowOff = i * seqK;
+                                if ((uint)rowOff + (uint)seqK > (uint)gradWeights.Length)
+                                    throw new InvalidOperationException("Scratch buffer overflow.");
                                 float* pWR = pW + wOff + rowOff;
                                 float* pGWR = pGW + rowOff;
                                 float dotProduct = 0f;
