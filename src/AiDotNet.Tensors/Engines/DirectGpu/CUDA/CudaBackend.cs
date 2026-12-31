@@ -9013,6 +9013,25 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
                 kernelH, kernelW, strideH, strideW, padH, padW))
             return;
 
+        // Fast shared-memory tiled 3x3 stride-1 path (32x8 block, register-cached weights, __ldg)
+        if (kernelH == 3 && kernelW == 3 && strideH == 1 && strideW == 1 &&
+            _kernelCache.TryGetValue("depthwise_conv2d_3x3s1", out var fastKernel))
+        {
+            using var _fast = PushContext();
+            IntPtr fIn = input.Handle, fK = kernel.Handle, fOut = output.Handle;
+            void** fargs = stackalloc void*[11];
+            fargs[0] = &fIn; fargs[1] = &fK; fargs[2] = &fOut;
+            fargs[3] = &batch; fargs[4] = &channels;
+            fargs[5] = &inHeight; fargs[6] = &inWidth;
+            fargs[7] = &outHeight; fargs[8] = &outWidth;
+            fargs[9] = &padH; fargs[10] = &padW;
+            uint fgx = (uint)((outWidth + 31) / 32);
+            uint fgy = (uint)((outHeight + 7) / 8);
+            uint fgz = (uint)Math.Min((long)(batch * channels), MaxGridDimY);
+            LaunchKernel3D(fastKernel, fgx, fgy, fgz, 32, 8, 1, fargs);
+            return;
+        }
+
         if (!_kernelCache.TryGetValue("depthwise_conv2d", out var cudaKernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: depthwise_conv2d");
 
@@ -12437,6 +12456,20 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     {
         if (!IsAvailable)
             throw new GpuCapabilityUnavailableException("CUDA backend is not available.");
+
+        if (scaleFactor == 2 && _kernelCache.TryGetValue("nearest_neighbor_upsample_2x", out var fastKernel2x))
+        {
+            using var _fast = PushContext();
+            IntPtr fSrc = input.Handle, fDst = output.Handle;
+            void** fargs = stackalloc void*[5];
+            fargs[0] = &fSrc; fargs[1] = &fDst;
+            fargs[2] = &batchChannels; fargs[3] = &height; fargs[4] = &width;
+            uint gx = (uint)((width + 31) / 32);
+            uint gy = (uint)((height + 7) / 8);
+            uint gz = (uint)Math.Min((long)batchChannels, MaxGridDimY);
+            LaunchKernel3D(fastKernel2x, gx, gy, gz, 32, 8, 1, fargs);
+            return;
+        }
 
         if (!_kernelCache.TryGetValue("nearest_neighbor_upsample", out var kernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: nearest_neighbor_upsample");

@@ -240,22 +240,27 @@ __device__ __forceinline__ void depthwise_conv2d_at(
 
     if (ow >= outWidth || oh >= outHeight || b >= batch) return;
 
+    const float* inPlane = input + (long long)gridStrideZ * inHeight * inWidth;
+    const float* kPlane = kernel + (long long)c * kernelH * kernelW;
     float sum = 0.0f;
 
+    int ihBase = oh * strideH - padH;
+    int iwBase = ow * strideW - padW;
     for (int kh = 0; kh < kernelH; kh++) {
-        for (int kw = 0; kw < kernelW; kw++) {
-            int ih = oh * strideH - padH + kh;
-            int iw = ow * strideW - padW + kw;
-
-            if (ih >= 0 && ih < inHeight && iw >= 0 && iw < inWidth) {
-                float inVal = input[((b * channels + c) * inHeight + ih) * inWidth + iw];
-                float kernelVal = kernel[(c * kernelH + kh) * kernelW + kw];
-                sum += inVal * kernelVal;
+        int ih = ihBase + kh;
+        if (ih >= 0 && ih < inHeight) {
+            const float* inRow = inPlane + ih * inWidth;
+            const float* kRow = kPlane + kh * kernelW;
+            for (int kw = 0; kw < kernelW; kw++) {
+                int iw = iwBase + kw;
+                if (iw >= 0 && iw < inWidth) {
+                    sum = fmaf(__ldg(&inRow[iw]), __ldg(&kRow[kw]), sum);
+                }
             }
         }
     }
 
-    output[((b * channels + c) * outHeight + oh) * outWidth + ow] = sum;
+    output[(long long)gridStrideZ * outHeight * outWidth + oh * outWidth + ow] = sum;
 }
 extern "C" __global__ __launch_bounds__(256) void depthwise_conv2d(
     const float* __restrict__ input, const float* __restrict__ kernel, float* __restrict__ output,
@@ -266,6 +271,59 @@ extern "C" __global__ __launch_bounds__(256) void depthwise_conv2d(
     // gridDim.z is capped at 65535; the host clamps it and this loop covers the rest.
     for (int gridStrideZ = blockIdx.z; gridStrideZ < batch * channels; gridStrideZ += gridDim.z)
         depthwise_conv2d_at(input, kernel, output, batch, channels, inHeight, inWidth, outHeight, outWidth, kernelH, kernelW, strideH, strideW, padH, padW, gridStrideZ);
+}
+
+// Fast shared-memory tiled Depthwise Conv2D for 3x3 stride 1 (blockDim = 32x8 = 256)
+extern "C" __global__ __launch_bounds__(256) void depthwise_conv2d_3x3s1(
+    const float* __restrict__ input, const float* __restrict__ kernel, float* __restrict__ output,
+    int batch, int channels, int inHeight, int inWidth,
+    int outHeight, int outWidth, int padH, int padW)
+{
+    __shared__ float smem[10][34];
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * 32 + tx;
+    const int tileW0 = blockIdx.x * 32;
+    const int tileH0 = blockIdx.y * 8;
+    const int ow = tileW0 + tx;
+    const int oh = tileH0 + ty;
+    const int totalPlanes = batch * channels;
+
+    for (int z = blockIdx.z; z < totalPlanes; z += gridDim.z) {
+        int c = z % channels;
+        const float* inPlane = input + (long long)z * inHeight * inWidth;
+        const float* kPlane = kernel + (long long)c * 9;
+
+        // Cache 3x3 kernel weights in registers
+        float w00 = __ldg(&kPlane[0]), w01 = __ldg(&kPlane[1]), w02 = __ldg(&kPlane[2]);
+        float w10 = __ldg(&kPlane[3]), w11 = __ldg(&kPlane[4]), w12 = __ldg(&kPlane[5]);
+        float w20 = __ldg(&kPlane[6]), w21 = __ldg(&kPlane[7]), w22 = __ldg(&kPlane[8]);
+
+        // Collaboratively load 10 x 34 input tile into shared memory (340 floats with 256 threads)
+        for (int idx = tid; idx < 340; idx += 256) {
+            int sh = idx / 34;
+            int sw = idx - sh * 34;
+            int ih = tileH0 + sh - padH;
+            int iw = tileW0 + sw - padW;
+            smem[sh][sw] = (ih >= 0 && ih < inHeight && iw >= 0 && iw < inWidth)
+                ? __ldg(&inPlane[ih * inWidth + iw]) : 0.0f;
+        }
+        __syncthreads();
+
+        if (ow < outWidth && oh < outHeight) {
+            float sum = w00 * smem[ty][tx];
+            sum = fmaf(w01, smem[ty][tx + 1], sum);
+            sum = fmaf(w02, smem[ty][tx + 2], sum);
+            sum = fmaf(w10, smem[ty + 1][tx], sum);
+            sum = fmaf(w11, smem[ty + 1][tx + 1], sum);
+            sum = fmaf(w12, smem[ty + 1][tx + 2], sum);
+            sum = fmaf(w20, smem[ty + 2][tx], sum);
+            sum = fmaf(w21, smem[ty + 2][tx + 1], sum);
+            sum = fmaf(w22, smem[ty + 2][tx + 2], sum);
+            output[(long long)z * outHeight * outWidth + oh * outWidth + ow] = sum;
+        }
+        __syncthreads();
+    }
 }
 
 // Transposed Conv2D (deconvolution) with output padding support
@@ -967,6 +1025,189 @@ extern "C" __global__ __launch_bounds__(256) void spiral_conv_backward_weights(
         sum += gradOutput[v * outC + oc] * vertexFeatures[neighborIdx * inC + ic];
     }
     gradWeights[idx] = sum;
+}
+
+// Fast shared-memory tiled Depthwise Conv2D backward input for 3x3 stride 1, M=1 (blockDim = 32x8 = 256)
+extern "C" __global__ __launch_bounds__(256) void depthwise_conv2d_backward_input_3x3s1(
+    const float* __restrict__ gradOutput,
+    const float* __restrict__ weights,
+    float* __restrict__ gradInput,
+    int N, int inC, int H, int W,
+    int outH, int outW, int padH, int padW)
+{
+    __shared__ float smem[10][34];
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * 32 + tx;
+    const int tileW0 = blockIdx.x * 32;
+    const int tileH0 = blockIdx.y * 8;
+    const int iw = tileW0 + tx;
+    const int ih = tileH0 + ty;
+    const int totalPlanes = N * inC;
+
+    for (int z = blockIdx.z; z < totalPlanes; z += gridDim.z) {
+        int c = z % inC;
+        const float* dyPlane = gradOutput + (long long)z * outH * outW;
+        const float* kPlane = weights + (long long)c * 9;
+
+        // Flipped 3x3 weights: oh = ih + padH - kh => for sh = 0,1,2 corresponding to oh = ih + padH - 2, -1, 0
+        // So smem[ty + 0][tx + 0] multiplies k[2][2], smem[ty + 2][tx + 2] multiplies k[0][0]
+        float w22 = __ldg(&kPlane[8]), w21 = __ldg(&kPlane[7]), w20 = __ldg(&kPlane[6]);
+        float w12 = __ldg(&kPlane[5]), w11 = __ldg(&kPlane[4]), w10 = __ldg(&kPlane[3]);
+        float w02 = __ldg(&kPlane[2]), w01 = __ldg(&kPlane[1]), w00 = __ldg(&kPlane[0]);
+
+        for (int idx = tid; idx < 340; idx += 256) {
+            int sh = idx / 34;
+            int sw = idx - sh * 34;
+            int oh = tileH0 + sh + padH - 2;
+            int ow = tileW0 + sw + padW - 2;
+            smem[sh][sw] = (oh >= 0 && oh < outH && ow >= 0 && ow < outW)
+                ? __ldg(&dyPlane[oh * outW + ow]) : 0.0f;
+        }
+        __syncthreads();
+
+        if (iw < W && ih < H) {
+            float sum = w22 * smem[ty][tx];
+            sum = fmaf(w21, smem[ty][tx + 1], sum);
+            sum = fmaf(w20, smem[ty][tx + 2], sum);
+            sum = fmaf(w12, smem[ty + 1][tx], sum);
+            sum = fmaf(w11, smem[ty + 1][tx + 1], sum);
+            sum = fmaf(w10, smem[ty + 1][tx + 2], sum);
+            sum = fmaf(w02, smem[ty + 2][tx], sum);
+            sum = fmaf(w01, smem[ty + 2][tx + 1], sum);
+            sum = fmaf(w00, smem[ty + 2][tx + 2], sum);
+            gradInput[(long long)z * H * W + ih * W + iw] = sum;
+        }
+        __syncthreads();
+    }
+}
+
+// Fast block-reduced Depthwise Conv2D backward weights: grid = (outC, numSplits, 1), blockDim = 256.
+// When numSplits == 1, writes directly to gradKernel (deterministic); when numSplits > 1, uses atomicAdd.
+extern "C" __global__ __launch_bounds__(256) void depthwise_conv2d_backward_weights_fast(
+    const float* __restrict__ gradOutput,
+    const float* __restrict__ input,
+    float* __restrict__ gradKernel,
+    int N, int inC, int H, int W,
+    int M, int outH, int outW,
+    int kH, int kW,
+    int strideH, int strideW, int padH, int padW,
+    int useAtomic)
+{
+    __shared__ float smem[8][9];
+    const int oc = blockIdx.x;
+    const int ic = oc / M;
+    const int outC = inC * M;
+    const int tid = threadIdx.x;
+    const int warpId = tid >> 5;
+    const int laneId = tid & 31;
+    const int spatialOut = outH * outW;
+
+    const int bStart = blockIdx.y;
+    const int bStep = gridDim.y;
+
+    if (kH == 3 && kW == 3) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+        float a3 = 0.0f, a4 = 0.0f, a5 = 0.0f;
+        float a6 = 0.0f, a7 = 0.0f, a8 = 0.0f;
+
+        for (int b = bStart; b < N; b += bStep) {
+            const float* dyPlane = gradOutput + (long long)(b * outC + oc) * spatialOut;
+            const float* inPlane = input + (long long)(b * inC + ic) * H * W;
+            for (int pos = tid; pos < spatialOut; pos += 256) {
+                int oh = pos / outW;
+                int ow = pos - oh * outW;
+                float dy = __ldg(&dyPlane[pos]);
+                int ih0 = oh * strideH - padH;
+                int iw0 = ow * strideW - padW;
+
+                if (ih0 >= 0 && ih0 < H) {
+                    const float* r0 = inPlane + ih0 * W;
+                    if (iw0 >= 0 && iw0 < W) a0 = fmaf(dy, __ldg(&r0[iw0]), a0);
+                    if (iw0 + 1 >= 0 && iw0 + 1 < W) a1 = fmaf(dy, __ldg(&r0[iw0 + 1]), a1);
+                    if (iw0 + 2 >= 0 && iw0 + 2 < W) a2 = fmaf(dy, __ldg(&r0[iw0 + 2]), a2);
+                }
+                int ih1 = ih0 + 1;
+                if (ih1 >= 0 && ih1 < H) {
+                    const float* r1 = inPlane + ih1 * W;
+                    if (iw0 >= 0 && iw0 < W) a3 = fmaf(dy, __ldg(&r1[iw0]), a3);
+                    if (iw0 + 1 >= 0 && iw0 + 1 < W) a4 = fmaf(dy, __ldg(&r1[iw0 + 1]), a4);
+                    if (iw0 + 2 >= 0 && iw0 + 2 < W) a5 = fmaf(dy, __ldg(&r1[iw0 + 2]), a5);
+                }
+                int ih2 = ih0 + 2;
+                if (ih2 >= 0 && ih2 < H) {
+                    const float* r2 = inPlane + ih2 * W;
+                    if (iw0 >= 0 && iw0 < W) a6 = fmaf(dy, __ldg(&r2[iw0]), a6);
+                    if (iw0 + 1 >= 0 && iw0 + 1 < W) a7 = fmaf(dy, __ldg(&r2[iw0 + 1]), a7);
+                    if (iw0 + 2 >= 0 && iw0 + 2 < W) a8 = fmaf(dy, __ldg(&r2[iw0 + 2]), a8);
+                }
+            }
+        }
+
+        // Warp-level reduction
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            a0 += __shfl_down_sync(0xffffffff, a0, offset);
+            a1 += __shfl_down_sync(0xffffffff, a1, offset);
+            a2 += __shfl_down_sync(0xffffffff, a2, offset);
+            a3 += __shfl_down_sync(0xffffffff, a3, offset);
+            a4 += __shfl_down_sync(0xffffffff, a4, offset);
+            a5 += __shfl_down_sync(0xffffffff, a5, offset);
+            a6 += __shfl_down_sync(0xffffffff, a6, offset);
+            a7 += __shfl_down_sync(0xffffffff, a7, offset);
+            a8 += __shfl_down_sync(0xffffffff, a8, offset);
+        }
+        if (laneId == 0) {
+            smem[warpId][0] = a0; smem[warpId][1] = a1; smem[warpId][2] = a2;
+            smem[warpId][3] = a3; smem[warpId][4] = a4; smem[warpId][5] = a5;
+            smem[warpId][6] = a6; smem[warpId][7] = a7; smem[warpId][8] = a8;
+        }
+        __syncthreads();
+
+        if (tid < 9) {
+            float total = smem[0][tid] + smem[1][tid] + smem[2][tid] + smem[3][tid]
+                        + smem[4][tid] + smem[5][tid] + smem[6][tid] + smem[7][tid];
+            if (useAtomic) {
+                atomicAdd(&gradKernel[oc * 9 + tid], total);
+            } else {
+                gradKernel[oc * 9 + tid] = total;
+            }
+        }
+        return;
+    }
+
+    // General kH x kW fallback
+    for (int kh = 0; kh < kH; kh++) {
+        for (int kw = 0; kw < kW; kw++) {
+            float sum = 0.0f;
+            for (int b = bStart; b < N; b += bStep) {
+                const float* dyPlane = gradOutput + (long long)(b * outC + oc) * spatialOut;
+                const float* inPlane = input + (long long)(b * inC + ic) * H * W;
+                for (int pos = tid; pos < spatialOut; pos += 256) {
+                    int oh = pos / outW;
+                    int ow = pos - oh * outW;
+                    int ih = oh * strideH - padH + kh;
+                    int iw = ow * strideW - padW + kw;
+                    if (ih >= 0 && ih < H && iw >= 0 && iw < W) {
+                        sum = fmaf(__ldg(&dyPlane[pos]), __ldg(&inPlane[ih * W + iw]), sum);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1)
+                sum += __shfl_down_sync(0xffffffff, sum, offset);
+            if (laneId == 0) smem[warpId][0] = sum;
+            __syncthreads();
+            if (tid == 0) {
+                float total = smem[0][0] + smem[1][0] + smem[2][0] + smem[3][0]
+                            + smem[4][0] + smem[5][0] + smem[6][0] + smem[7][0];
+                int kIdx = (oc * kH + kh) * kW + kw;
+                if (useAtomic) atomicAdd(&gradKernel[kIdx], total);
+                else gradKernel[kIdx] = total;
+            }
+            __syncthreads();
+        }
+    }
 }
 
 // #775: Depthwise Conv2D backward w.r.t. input (NCHW, oc = ic*M + m). GATHER over gradInput. CUDA mirror.

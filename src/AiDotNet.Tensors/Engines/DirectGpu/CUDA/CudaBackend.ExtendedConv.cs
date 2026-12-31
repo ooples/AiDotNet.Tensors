@@ -61,17 +61,59 @@ public sealed partial class CudaBackend : ITrilinearInterpolationKernels, IConvT
         LaunchKernel(kernel, gridDim, DefaultBlockSize, args);
     }
 
-    private void DepthwiseConv2DBackwardInputIncumbent(IGpuBuffer gradOutput, IGpuBuffer kernel, IGpuBuffer gradInput,
+    private unsafe void DepthwiseConv2DBackwardInputIncumbent(IGpuBuffer gradOutput, IGpuBuffer kernel, IGpuBuffer gradInput,
         int n, int inC, int h, int w, int m, int outH, int outW, int kH, int kW,
-        int strideH, int strideW, int padH, int padW) =>
+        int strideH, int strideW, int padH, int padW)
+    {
+        if (kH == 3 && kW == 3 && strideH == 1 && strideW == 1 && m == 1 &&
+            _kernelCache.TryGetValue("depthwise_conv2d_backward_input_3x3s1", out var fastKernel))
+        {
+            using var _ = PushContext();
+            IntPtr dyPtr = gradOutput.Handle, wPtr = kernel.Handle, dxPtr = gradInput.Handle;
+            void** args11 = stackalloc void*[11];
+            args11[0] = &dyPtr; args11[1] = &wPtr; args11[2] = &dxPtr;
+            args11[3] = &n; args11[4] = &inC; args11[5] = &h; args11[6] = &w;
+            args11[7] = &outH; args11[8] = &outW; args11[9] = &padH; args11[10] = &padW;
+            uint gx = (uint)((w + 31) / 32);
+            uint gy = (uint)((h + 7) / 8);
+            uint gz = (uint)Math.Min((long)(n * inC), MaxGridDimY);
+            LaunchKernel3D(fastKernel, gx, gy, gz, 32, 8, 1, args11);
+            return;
+        }
         LaunchDepthwise2DGrid("depthwise_conv2d_backward_input", checked(n * inC * h * w),
             gradOutput, kernel, gradInput, n, inC, h, w, m, outH, outW, kH, kW, strideH, strideW, padH, padW);
+    }
 
-    private void DepthwiseConv2DBackwardKernelIncumbent(IGpuBuffer gradOutput, IGpuBuffer input, IGpuBuffer gradKernel,
+    private unsafe void DepthwiseConv2DBackwardKernelIncumbent(IGpuBuffer gradOutput, IGpuBuffer input, IGpuBuffer gradKernel,
         int n, int inC, int h, int w, int m, int outH, int outW, int kH, int kW,
-        int strideH, int strideW, int padH, int padW) =>
+        int strideH, int strideW, int padH, int padW)
+    {
+        int outC = checked(inC * m);
+        if (outC > 0 && n > 0 && outH > 0 && outW > 0 &&
+            _kernelCache.TryGetValue("depthwise_conv2d_backward_weights_fast", out var fastKernel))
+        {
+            using var _ = PushContext();
+            int numSplits = GpuDeterminism.IsActive ? 1 : Math.Min(n, (int)MaxGridDimY);
+            int useAtomic = numSplits > 1 ? 1 : 0;
+            IntPtr dyPtr = gradOutput.Handle, inPtr = input.Handle, dwPtr = gradKernel.Handle;
+            if (useAtomic != 0)
+            {
+                CuBlasNative.CheckCudaResult(
+                    CudaNativeBindings.cuMemsetD8Async(dwPtr, 0, (ulong)((long)outC * kH * kW * sizeof(float)), _stream),
+                    "cuMemsetD8Async(depthwise_conv2d_backward_weights_fast)");
+            }
+            void** args = stackalloc void*[17];
+            args[0] = &dyPtr; args[1] = &inPtr; args[2] = &dwPtr;
+            args[3] = &n; args[4] = &inC; args[5] = &h; args[6] = &w; args[7] = &m;
+            args[8] = &outH; args[9] = &outW; args[10] = &kH; args[11] = &kW;
+            args[12] = &strideH; args[13] = &strideW; args[14] = &padH; args[15] = &padW;
+            args[16] = &useAtomic;
+            LaunchKernel3D(fastKernel, (uint)outC, (uint)numSplits, 1, 256, 1, 1, args);
+            return;
+        }
         LaunchDepthwise2DGrid("depthwise_conv2d_backward_weights", checked(inC * m * kH * kW),
             gradOutput, input, gradKernel, n, inC, h, w, m, outH, outW, kH, kW, strideH, strideW, padH, padW);
+    }
 
     private unsafe void LaunchDepthwise2DGrid(string kernelName, int total,
         IGpuBuffer a, IGpuBuffer b, IGpuBuffer c,
