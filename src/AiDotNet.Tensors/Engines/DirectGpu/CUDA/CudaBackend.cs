@@ -22733,7 +22733,9 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             && _kernelCache.TryGetValue("reduce_mean_stage1", out var s1)
             && _kernelCache.TryGetValue("reduce_mean_stage2", out var s2))
         {
-            var scratch = GetFullReduceScratch();
+            bool capturing = IsCapturingOnThisThread || _backendStreamCaptureActive || CaptureMemoryPool.Current is not null;
+            using var captureScratch = capturing ? AllocateBuffer(256) : null;
+            var scratch = captureScratch ?? GetFullReduceScratch();
             lock (GpuDispatchLock)
             {
                 using var _ = PushContext();
@@ -22808,7 +22810,9 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             && _kernelCache.TryGetValue("reduce_logsumexp_stage1", out var s1)
             && _kernelCache.TryGetValue("reduce_logsumexp_stage2", out var s2))
         {
-            var scratch = GetFullReduceScratch();
+            bool capturing = IsCapturingOnThisThread || _backendStreamCaptureActive || CaptureMemoryPool.Current is not null;
+            using var captureScratch = capturing ? AllocateBuffer(256) : null;
+            var scratch = captureScratch ?? GetFullReduceScratch();
             lock (GpuDispatchLock)
             {
                 using var _ = PushContext();

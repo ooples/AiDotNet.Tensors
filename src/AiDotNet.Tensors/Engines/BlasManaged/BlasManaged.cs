@@ -890,7 +890,7 @@ public static partial class BlasManaged
         // The deterministic route also serves an explicit thread count (-1 or 1: on this thread; N: at most N tiles at
         // once): the same shape must give the same bits whatever count is asked for.
         if (typeof(T) == typeof(float) && !s_disableGotoGemm && !transB
-            && (!transA || (k >= 1024 && options.NumThreads == 0 && options.Mc == 0 && options.Nc == 0 && options.Kc == 0))
+            && (!transA || (!deterministic && k >= 1024 && options.NumThreads == 0 && options.Mc == 0 && options.Nc == 0 && options.Kc == 0))
             && options.PackedA is null && options.PackedB is null
             // only the default (all-core) budget; explicit -1/>0 requests honored below, except on the deterministic route
             && (options.NumThreads == 0 || deterministicGoto)
@@ -918,9 +918,8 @@ public static partial class BlasManaged
                         var (gmc, gnc, gkc) = GotoGemmFp32.ChooseParallelBlocks(m, n);
                         if (transA)
                         {
-                            if (deterministicGoto) t_deterministicGotoRuns++;
                             GotoGemmFp32.RunParallelTransA(pa, lda, pb, ldb, pc, ldc, m, n, k, gmc, gnc, gkc,
-                                maxWorkers: options.NumThreads < 0 ? 1 : options.NumThreads);
+                                maxWorkers: 0);
                         }
                         // OPT-IN bf16-B (AIDOTNET_GEMM_BF16=1): on large bandwidth-bound shapes store B as
                         // bf16 to halve the streamed bytes (beats fp32 AND MKL on the big squares). Precision-

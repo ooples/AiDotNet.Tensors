@@ -60,6 +60,9 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss(
 
 // High-throughput 1-block-per-row online softmax cross-entropy loss with warp-shuffle reduction.
 // Single pass over predictions and targets, 100% coalesced across 256 threads per row.
+// Parity tracking (per CudaConvWinogradKernels pattern): CUDA-only fast path for now; peer backend
+// follow-up parity tracked under #2023 for HIP, Metal, OpenCL, Vulkan, and WebGPU (which continue to
+// serve their existing cross_entropy_loss / bx_row_loss routes until each backend port lands).
 extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_block(
     const float* __restrict__ predictions,
     const float* __restrict__ targets,
@@ -78,12 +81,15 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_block(
     float shifted = 0.0f;
     float targetSum = 0.0f;
     int hasMaskedTarget = 0;
+    int hasNaN = 0;
 
     for (int c = tid; c < numClasses; c += blockDim.x) {
         float v = rowPred[c];
         float rawT = rowTgt[c];
         float t = (rawT > 0.0f) ? rawT : 0.0f;
-        if (v > -INFINITY) {
+        if (isnan(v) || isnan(rawT)) {
+            hasNaN = 1;
+        } else if (v > -INFINITY) {
             if (v > m) {
                 if (m != -INFINITY) {
                     float diff = m - v;
@@ -108,7 +114,7 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_block(
         }
     }
 
-    // Warp-level reduction of (m, d, shifted, targetSum, hasMaskedTarget)
+    // Warp-level reduction of (m, d, shifted, targetSum, hasMaskedTarget, hasNaN)
     unsigned int mask = 0xffffffffu;
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -117,7 +123,9 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_block(
         float os = __shfl_down_sync(mask, shifted, offset);
         float ots = __shfl_down_sync(mask, targetSum, offset);
         int ohmt = __shfl_down_sync(mask, hasMaskedTarget, offset);
+        int onan = __shfl_down_sync(mask, hasNaN, offset);
         hasMaskedTarget |= ohmt;
+        hasNaN |= onan;
         if (om != -INFINITY) {
             if (m == -INFINITY) {
                 m = om; d = od; shifted = os; targetSum = ots;
@@ -141,6 +149,7 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_block(
     __shared__ float s_s[8];
     __shared__ float s_ts[8];
     __shared__ int s_hmt[8];
+    __shared__ int s_nan[8];
 
     int lane = tid & 31;
     int warp = tid >> 5;
@@ -150,6 +159,7 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_block(
         s_s[warp] = shifted;
         s_ts[warp] = targetSum;
         s_hmt[warp] = hasMaskedTarget;
+        s_nan[warp] = hasNaN;
     }
     __syncthreads();
 
@@ -159,6 +169,7 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_block(
         shifted = (lane < 8) ? s_s[lane] : 0.0f;
         targetSum = (lane < 8) ? s_ts[lane] : 0.0f;
         hasMaskedTarget = (lane < 8) ? s_hmt[lane] : 0;
+        hasNaN = (lane < 8) ? s_nan[lane] : 0;
 
         #pragma unroll
         for (int offset = 4; offset > 0; offset >>= 1) {
@@ -167,7 +178,9 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_block(
             float os = __shfl_down_sync(mask, shifted, offset);
             float ots = __shfl_down_sync(mask, targetSum, offset);
             int ohmt = __shfl_down_sync(mask, hasMaskedTarget, offset);
+            int onan = __shfl_down_sync(mask, hasNaN, offset);
             hasMaskedTarget |= ohmt;
+            hasNaN |= onan;
             if (om != -INFINITY) {
                 if (m == -INFINITY) {
                     m = om; d = od; shifted = os; targetSum = ots;
@@ -187,7 +200,7 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_block(
         }
 
         if (lane == 0) {
-            loss[b] = hasMaskedTarget ? INFINITY : (logf(d) * targetSum - shifted);
+            loss[b] = hasNaN ? __int_as_float(0x7fc00000) : (hasMaskedTarget ? INFINITY : (logf(d) * targetSum - shifted));
         }
     }
 }
