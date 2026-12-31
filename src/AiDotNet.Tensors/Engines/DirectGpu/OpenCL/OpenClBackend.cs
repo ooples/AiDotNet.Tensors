@@ -10626,7 +10626,7 @@ KERNEL VARIANTS (A/B testing):
             k.SetArg(arg++, batchSize);
             k.SetArg(arg++, numFeatures);
             k.SetArg(arg++, delta);
-            k.Execute1D(checked(batchSize * localSize), localSize);
+            k.Execute1D(checked((long)batchSize * localSize), localSize);
         }
 
         public void BceWithLogitsLoss(IGpuBuffer logits, IGpuBuffer targets, IGpuBuffer loss, int size)
@@ -10845,7 +10845,7 @@ KERNEL VARIANTS (A/B testing):
             k.SetArg(arg++, numClasses);
 
             // 1 workgroup (256 threads) per batch row: O(batchSize * numClasses).
-            k.Execute1D(checked(batchSize * localSize), localSize);
+            k.Execute1D(checked((long)batchSize * localSize), localSize);
         }
 
         public float BinaryCrossEntropyLoss(IGpuBuffer predictions, IGpuBuffer targets, int size)

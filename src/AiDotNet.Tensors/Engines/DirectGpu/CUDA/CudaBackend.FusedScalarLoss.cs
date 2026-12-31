@@ -25,6 +25,20 @@ public sealed partial class CudaBackend : IFusedScalarLossBackend
         return _scalarLossOut ??= AllocateBuffer(1);
     }
 
+    private void DisposeScalarLossScratch()
+    {
+        lock (_scalarLossLock)
+        {
+            var partials = _scalarLossPartials;
+            _scalarLossPartials = null;
+            partials?.Dispose();
+
+            var output = _scalarLossOut;
+            _scalarLossOut = null;
+            output?.Dispose();
+        }
+    }
+
     private unsafe void LaunchScalarMeanFromPartials(IGpuBuffer partials, IGpuBuffer outputScalar, int count, float invTotal)
     {
         if (!_kernelCache.TryGetValue("scalar_mean_from_partials", out var reduceKernel))

@@ -1531,8 +1531,13 @@ void main() {
         if (tid < stride) {
             float m2 = sm_m[tid + stride];
             float s2 = sm_s[tid + stride];
-            if (s2 > 0.0) {
-                if (sm_s[tid] == 0.0) {
+            if (isnan(m2) || isnan(s2)) {
+                sm_m[tid] = m2;
+                sm_s[tid] = s2;
+            } else if (s2 > 0.0) {
+                if (isnan(sm_m[tid]) || isnan(sm_s[tid])) {
+                    // Preserve existing NaN
+                } else if (sm_s[tid] == 0.0) {
                     sm_m[tid] = m2;
                     sm_s[tid] = s2;
                 } else if (m2 > sm_m[tid]) {

@@ -2228,7 +2228,7 @@ public sealed partial class CuDnnConvolution : IDisposable
 
     private CuDnnNative.CudnnConvolutionBwdDataAlgo FindOrHeuristicBackwardDataAlgorithm(
         IntPtr wDesc, IntPtr wPtr, IntPtr dyDesc, IntPtr dyPtr, IntPtr convDesc, IntPtr dxDesc, IntPtr dxPtr,
-        CuDnnNative.CudnnMathType mathType, bool deterministic)
+        CuDnnNative.CudnnMathType mathType, bool deterministic, bool allowFind = true)
     {
         var chosen = CuDnnNative.CudnnConvolutionBwdDataAlgo.Algo1;
         const int requested = (int)CuDnnNative.CudnnConvolutionBwdDataAlgo.Count * 2;
@@ -2243,7 +2243,7 @@ public sealed partial class CuDnnConvolution : IDisposable
                 ulong wsSize = _workspaceSize;
                 CuDnnNative.CudnnStatus status;
                 int returned;
-                if (!IsContextStreamCapturing())
+                if (allowFind && !IsContextStreamCapturing())
                 {
                     if (wsSize < FindWorkspaceBytes)
                     {
@@ -2296,7 +2296,7 @@ public sealed partial class CuDnnConvolution : IDisposable
 
     private CuDnnNative.CudnnConvolutionBwdFilterAlgo FindOrHeuristicBackwardFilterAlgorithm(
         IntPtr xDesc, IntPtr xPtr, IntPtr dyDesc, IntPtr dyPtr, IntPtr convDesc, IntPtr dwDesc, IntPtr dwPtr,
-        CuDnnNative.CudnnMathType mathType, bool deterministic)
+        CuDnnNative.CudnnMathType mathType, bool deterministic, bool allowFind = true)
     {
         var chosen = CuDnnNative.CudnnConvolutionBwdFilterAlgo.Algo1;
         const int requested = (int)CuDnnNative.CudnnConvolutionBwdFilterAlgo.Count * 2;
@@ -2311,7 +2311,7 @@ public sealed partial class CuDnnConvolution : IDisposable
                 ulong wsSize = _workspaceSize;
                 CuDnnNative.CudnnStatus status;
                 int returned;
-                if (!IsContextStreamCapturing())
+                if (allowFind && !IsContextStreamCapturing())
                 {
                     if (wsSize < FindWorkspaceBytes)
                     {
@@ -2555,7 +2555,8 @@ public sealed partial class CuDnnConvolution : IDisposable
                     ? (CuDnnNative.CudnnConvolutionBwdDataAlgo)algorithm
                     : FindOrHeuristicBackwardDataAlgorithm(filterDesc.Handle, filterDevPtr,
                         gradOutputDesc.Handle, gradOutputDevPtr, convDesc.Handle,
-                        gradInputDesc.Handle, gradInputDevPtr, mathType, deterministic);
+                        gradInputDesc.Handle, gradInputDevPtr, mathType, deterministic,
+                        allowFind: _convPlanCache.Count < MaxCachedConvPlans);
                 ulong workspaceSize;
                 var status = CuDnnNative.cudnnGetConvolutionBackwardDataWorkspaceSize(
                     _context.Handle, filterDesc.Handle, gradOutputDesc.Handle,
@@ -2679,7 +2680,8 @@ public sealed partial class CuDnnConvolution : IDisposable
                     ? (CuDnnNative.CudnnConvolutionBwdFilterAlgo)algorithm
                     : FindOrHeuristicBackwardFilterAlgorithm(inputDesc.Handle, inputDevPtr,
                         gradOutputDesc.Handle, gradOutputDevPtr, convDesc.Handle,
-                        gradFilterDesc.Handle, gradFilterDevPtr, mathType, deterministic);
+                        gradFilterDesc.Handle, gradFilterDevPtr, mathType, deterministic,
+                        allowFind: _convPlanCache.Count < MaxCachedConvPlans);
                 ulong workspaceSize;
                 var status = CuDnnNative.cudnnGetConvolutionBackwardFilterWorkspaceSize(
                     _context.Handle, inputDesc.Handle, gradOutputDesc.Handle,
