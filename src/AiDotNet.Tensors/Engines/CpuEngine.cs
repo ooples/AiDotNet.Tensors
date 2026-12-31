@@ -26870,7 +26870,7 @@ public partial class CpuEngine : ITensorLevelEngine
         // Parallelize across batch*groups — each group is independent. The degree of parallelism is a process-wide
         // setting another thread may change at any time, so it is read once: the chunk count and the chunk size must
         // come from the same value, or a change between two reads leaves groups no chunk covers.
-        int workers = Math.Max(1, Math.Min(totalGroups, Math.Min(CpuParallelSettings.MaxDegreeOfParallelism, 16)));
+        int workers = Math.Max(1, Math.Min(totalGroups, Math.Min(CpuParallelSettings.MaxDegreeOfParallelism, NormMaxParallelWorkers)));
         int chunkSize = (totalGroups + workers - 1) / workers;
         GroupNormDegreeDecidedForTests?.Invoke();
         PersistentParallelExecutor.Instance.Execute(
@@ -29337,7 +29337,7 @@ public partial class CpuEngine : ITensorLevelEngine
         // positive contribute +0, exactly as the separate ReLU backward (ReluBackwardUnsafe) wrote them.
         // Both channel sums and the derived coefficients are formed in double, as PyTorch's CPU kernel does for FP32.
         double elements = (double)batch * spatialSize;
-        int bnWorkers = Math.Max(1, Math.Min(channels, Math.Min(CpuParallelSettings.MaxDegreeOfParallelism, 16)));
+        int bnWorkers = Math.Max(1, Math.Min(channels, Math.Min(CpuParallelSettings.MaxDegreeOfParallelism, NormMaxParallelWorkers)));
         long bnWork = (long)channels * batch * spatialSize;
         if (bnWorkers <= 1 || bnWork < Helpers.PersistentParallelExecutor.DefaultSerialGrainSize)
         {
@@ -29428,13 +29428,13 @@ public partial class CpuEngine : ITensorLevelEngine
                 float k1 = (float)(gammaC * invStd);
                 float k2 = (float)(-gammaC * invStd * invStd * invStd * sumGradX / elements);
                 float k3 = (float)(-gammaC * invStd * sumGrad / elements);
-                float k3Shifted = k3 - k2 * meanC;
 #if NET5_0_OR_GREATER
                 if (reluOutput is null && System.Runtime.Intrinsics.X86.Avx.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported && spatialSize >= 8)
                 {
                     var vK1 = System.Runtime.Intrinsics.Vector256.Create(k1);
                     var vK2 = System.Runtime.Intrinsics.Vector256.Create(k2);
-                    var vK3S = System.Runtime.Intrinsics.Vector256.Create(k3Shifted);
+                    var vK3 = System.Runtime.Intrinsics.Vector256.Create(k3);
+                    var vMean256 = System.Runtime.Intrinsics.Vector256.Create(meanC);
                     int simd32 = spatialSize & ~31;
                     int simd8 = spatialSize & ~7;
                     for (int n = 0; n < batch; n++)
@@ -29448,10 +29448,10 @@ public partial class CpuEngine : ITensorLevelEngine
                         {
                             for (; s < simd32; s += 32)
                             {
-                                var r0 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK1, System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGo + s), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK2, System.Runtime.Intrinsics.X86.Avx.LoadVector256(pIn + s), vK3S));
-                                var r1 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK1, System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGo + s + 8), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK2, System.Runtime.Intrinsics.X86.Avx.LoadVector256(pIn + s + 8), vK3S));
-                                var r2 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK1, System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGo + s + 16), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK2, System.Runtime.Intrinsics.X86.Avx.LoadVector256(pIn + s + 16), vK3S));
-                                var r3 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK1, System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGo + s + 24), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK2, System.Runtime.Intrinsics.X86.Avx.LoadVector256(pIn + s + 24), vK3S));
+                                var r0 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK1, System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGo + s), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK2, System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(pIn + s), vMean256), vK3));
+                                var r1 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK1, System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGo + s + 8), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK2, System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(pIn + s + 8), vMean256), vK3));
+                                var r2 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK1, System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGo + s + 16), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK2, System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(pIn + s + 16), vMean256), vK3));
+                                var r3 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK1, System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGo + s + 24), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK2, System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(pIn + s + 24), vMean256), vK3));
                                 System.Runtime.Intrinsics.X86.Avx.Store(pGi + s, r0);
                                 System.Runtime.Intrinsics.X86.Avx.Store(pGi + s + 8, r1);
                                 System.Runtime.Intrinsics.X86.Avx.Store(pGi + s + 16, r2);
@@ -29459,21 +29459,21 @@ public partial class CpuEngine : ITensorLevelEngine
                             }
                             for (; s < simd8; s += 8)
                             {
-                                var r = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK1, System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGo + s), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK2, System.Runtime.Intrinsics.X86.Avx.LoadVector256(pIn + s), vK3S));
+                                var r = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK1, System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGo + s), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK2, System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(pIn + s), vMean256), vK3));
                                 System.Runtime.Intrinsics.X86.Avx.Store(pGi + s, r);
                             }
                             for (; s < spatialSize; s++)
-                                pGi[s] = k1 * pGo[s] + k2 * pIn[s] + k3Shifted;
+                                pGi[s] = k1 * pGo[s] + k2 * (pIn[s] - meanC) + k3;
                         }
                         else
                         {
                             for (; s < simd8; s += 8)
                             {
-                                var r = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK1, System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGo + s), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK2, System.Runtime.Intrinsics.X86.Avx.LoadVector256(pIn + s), vK3S));
+                                var r = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK1, System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGo + s), System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(vK2, System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(pIn + s), vMean256), vK3));
                                 System.Runtime.Intrinsics.X86.Avx.Store(pGi + s, System.Runtime.Intrinsics.X86.Avx.Add(System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGi + s), r));
                             }
                             for (; s < spatialSize; s++)
-                                pGi[s] += k1 * pGo[s] + k2 * pIn[s] + k3Shifted;
+                                pGi[s] += k1 * pGo[s] + k2 * (pIn[s] - meanC) + k3;
                         }
                     }
                     continue;
@@ -29523,41 +29523,48 @@ public partial class CpuEngine : ITensorLevelEngine
     {
         sumGrad = 0;
         sumGradX = 0;
-        int simd32 = length & ~31;
-        int simd8 = length & ~7;
+        int simd16 = length & ~15;
+        int simd4 = length & ~3;
         fixed (float* pg = goF, px = inF)
         {
-            var vm = System.Runtime.Intrinsics.Vector256.Create(mean);
+            var vm = System.Runtime.Intrinsics.Vector256.Create((double)mean);
             for (int r = 0; r < rows; r++)
             {
                 float* g = pg + offset + r * rowStride, x = px + offset + r * rowStride;
-                var a0 = System.Runtime.Intrinsics.Vector256<float>.Zero;
+                var a0 = System.Runtime.Intrinsics.Vector256<double>.Zero;
                 var a1 = a0; var a2 = a0; var a3 = a0;
                 var b0 = a0; var b1 = a0; var b2 = a0; var b3 = a0;
                 int i = 0;
-                for (; i < simd32; i += 32)
+                for (; i < simd16; i += 16)
                 {
-                    var g0 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(g + i);
-                    var g1 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(g + i + 8);
-                    var g2 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(g + i + 16);
-                    var g3 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(g + i + 24);
+                    var g0 = System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(System.Runtime.Intrinsics.X86.Sse.LoadVector128(g + i));
+                    var g1 = System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(System.Runtime.Intrinsics.X86.Sse.LoadVector128(g + i + 4));
+                    var g2 = System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(System.Runtime.Intrinsics.X86.Sse.LoadVector128(g + i + 8));
+                    var g3 = System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(System.Runtime.Intrinsics.X86.Sse.LoadVector128(g + i + 12));
                     a0 = System.Runtime.Intrinsics.X86.Avx.Add(a0, g0);
                     a1 = System.Runtime.Intrinsics.X86.Avx.Add(a1, g1);
                     a2 = System.Runtime.Intrinsics.X86.Avx.Add(a2, g2);
                     a3 = System.Runtime.Intrinsics.X86.Avx.Add(a3, g3);
-                    b0 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(g0, System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(x + i), vm), b0);
-                    b1 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(g1, System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(x + i + 8), vm), b1);
-                    b2 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(g2, System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(x + i + 16), vm), b2);
-                    b3 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(g3, System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(x + i + 24), vm), b3);
+                    var x0 = System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(System.Runtime.Intrinsics.X86.Sse.LoadVector128(x + i));
+                    var x1 = System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(System.Runtime.Intrinsics.X86.Sse.LoadVector128(x + i + 4));
+                    var x2 = System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(System.Runtime.Intrinsics.X86.Sse.LoadVector128(x + i + 8));
+                    var x3 = System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(System.Runtime.Intrinsics.X86.Sse.LoadVector128(x + i + 12));
+                    b0 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(g0, System.Runtime.Intrinsics.X86.Avx.Subtract(x0, vm), b0);
+                    b1 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(g1, System.Runtime.Intrinsics.X86.Avx.Subtract(x1, vm), b1);
+                    b2 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(g2, System.Runtime.Intrinsics.X86.Avx.Subtract(x2, vm), b2);
+                    b3 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(g3, System.Runtime.Intrinsics.X86.Avx.Subtract(x3, vm), b3);
                 }
-                for (; i < simd8; i += 8)
+                for (; i < simd4; i += 4)
                 {
-                    var g0 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(g + i);
+                    var g0 = System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(System.Runtime.Intrinsics.X86.Sse.LoadVector128(g + i));
+                    var x0 = System.Runtime.Intrinsics.X86.Avx.ConvertToVector256Double(System.Runtime.Intrinsics.X86.Sse.LoadVector128(x + i));
                     a0 = System.Runtime.Intrinsics.X86.Avx.Add(a0, g0);
-                    b0 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(g0, System.Runtime.Intrinsics.X86.Avx.Subtract(System.Runtime.Intrinsics.X86.Avx.LoadVector256(x + i), vm), b0);
+                    b0 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(g0, System.Runtime.Intrinsics.X86.Avx.Subtract(x0, vm), b0);
                 }
-                sumGrad += SimdKernels.HorizontalSum(System.Runtime.Intrinsics.X86.Avx.Add(System.Runtime.Intrinsics.X86.Avx.Add(a0, a1), System.Runtime.Intrinsics.X86.Avx.Add(a2, a3)));
-                sumGradX += SimdKernels.HorizontalSum(System.Runtime.Intrinsics.X86.Avx.Add(System.Runtime.Intrinsics.X86.Avx.Add(b0, b1), System.Runtime.Intrinsics.X86.Avx.Add(b2, b3)));
+                var aSum = System.Runtime.Intrinsics.X86.Avx.Add(System.Runtime.Intrinsics.X86.Avx.Add(a0, a1), System.Runtime.Intrinsics.X86.Avx.Add(a2, a3));
+                var bSum = System.Runtime.Intrinsics.X86.Avx.Add(System.Runtime.Intrinsics.X86.Avx.Add(b0, b1), System.Runtime.Intrinsics.X86.Avx.Add(b2, b3));
+                sumGrad += aSum.GetElement(0) + aSum.GetElement(1) + aSum.GetElement(2) + aSum.GetElement(3);
+                sumGradX += bSum.GetElement(0) + bSum.GetElement(1) + bSum.GetElement(2) + bSum.GetElement(3);
                 for (; i < length; i++)
                 {
                     sumGrad += g[i];
@@ -29567,6 +29574,15 @@ public partial class CpuEngine : ITensorLevelEngine
         }
     }
 #endif
+
+    // Scheduling and scratch-sizing constants for normalization and SDPA CPU paths.
+    private const int NormMaxParallelWorkers = 16;
+    private const long SdpaForwardParallelMinWork = 65536;
+    private const int SdpaTileSeqKThreshold = 256;
+    private const int SdpaDefaultQueryTileRows = 48;
+    private const int SdpaQueryTileRowAlignment = 6;
+    private const int SdpaTileScoresElementBudget = 12288;
+    private const long SdpaBackwardParallelMinWork = 4096;
 
     /// <summary>
     /// Backward pass for 4D batch normalization [batch, channels, height, width].
@@ -30506,7 +30522,7 @@ public partial class CpuEngine : ITensorLevelEngine
             }
             else
             {
-                int chunks = Math.Max(1, Math.Min(Math.Min(CpuParallelSettings.MaxDegreeOfParallelism, 16), batchSize));
+                int chunks = Math.Max(1, Math.Min(Math.Min(CpuParallelSettings.MaxDegreeOfParallelism, NormMaxParallelWorkers), batchSize));
                 int chunkSize = (batchSize + chunks - 1) / chunks;
                 int totalBatch = batchSize;
                 Helpers.PersistentParallelExecutor.Instance.Execute(chunks, [MethodImpl(Hot)] (c) =>
@@ -30528,7 +30544,7 @@ public partial class CpuEngine : ITensorLevelEngine
         else
         {
             if (batchSize == 0) return;
-            int chunks = Math.Max(1, Math.Min(Math.Min(CpuParallelSettings.MaxDegreeOfParallelism, 16), batchSize));
+            int chunks = Math.Max(1, Math.Min(Math.Min(CpuParallelSettings.MaxDegreeOfParallelism, NormMaxParallelWorkers), batchSize));
             int chunkSize = (batchSize + chunks - 1) / chunks;
             int totalBatch = batchSize;
             Helpers.PersistentParallelExecutor.Instance.Execute(chunks, [MethodImpl(Hot)] (c) =>
@@ -31444,7 +31460,7 @@ public partial class CpuEngine : ITensorLevelEngine
         long totalWork = 3L * rows * fs;
         if (blocks > 1 && totalWork >= Helpers.PersistentParallelExecutor.DefaultSerialGrainSize)
         {
-            int chunks = Math.Min(Math.Min(CpuParallelSettings.MaxDegreeOfParallelism, 16), blocks);
+            int chunks = Math.Min(Math.Min(CpuParallelSettings.MaxDegreeOfParallelism, NormMaxParallelWorkers), blocks);
             int blksPerChunk = (blocks + chunks - 1) / chunks;
             Helpers.PersistentParallelExecutor.Instance.Execute(chunks, [MethodImpl(Hot)] (c) =>
             {
@@ -31604,9 +31620,9 @@ public partial class CpuEngine : ITensorLevelEngine
                 float scale = invStd * (1f / featureSizeF);
                 float c1 = -scale * sumGrad;
                 float c2 = -scale * invStd * invStd * sumGradX;
-                float c1Shifted = c1 - c2 * m;
                 var vC2 = Vector256.Create(c2);
-                var vC1S = Vector256.Create(c1Shifted);
+                var vC1 = Vector256.Create(c1);
+                var vMean = Vector256.Create(m);
                 int fw = 0;
                 if (!accumulate)
                 {
@@ -31614,29 +31630,29 @@ public partial class CpuEngine : ITensorLevelEngine
                     {
                         var gn0 = Avx.Multiply(Avx.LoadVector256(pG + fw), Avx.LoadVector256(pDy + fw));
                         var gn1 = Avx.Multiply(Avx.LoadVector256(pG + fw + 8), Avx.LoadVector256(pDy + fw + 8));
-                        var r0 = Fma.MultiplyAdd(vInvStd, gn0, Fma.MultiplyAdd(vC2, Avx.LoadVector256(pX + fw), vC1S));
-                        var r1 = Fma.MultiplyAdd(vInvStd, gn1, Fma.MultiplyAdd(vC2, Avx.LoadVector256(pX + fw + 8), vC1S));
+                        var r0 = Fma.MultiplyAdd(vInvStd, gn0, Fma.MultiplyAdd(vC2, Avx.Subtract(Avx.LoadVector256(pX + fw), vMean), vC1));
+                        var r1 = Fma.MultiplyAdd(vInvStd, gn1, Fma.MultiplyAdd(vC2, Avx.Subtract(Avx.LoadVector256(pX + fw + 8), vMean), vC1));
                         Avx.Store(pDx + fw, r0);
                         Avx.Store(pDx + fw + 8, r1);
                     }
                     for (; fw < simd8; fw += 8)
                     {
                         var gn0 = Avx.Multiply(Avx.LoadVector256(pG + fw), Avx.LoadVector256(pDy + fw));
-                        Avx.Store(pDx + fw, Fma.MultiplyAdd(vInvStd, gn0, Fma.MultiplyAdd(vC2, Avx.LoadVector256(pX + fw), vC1S)));
+                        Avx.Store(pDx + fw, Fma.MultiplyAdd(vInvStd, gn0, Fma.MultiplyAdd(vC2, Avx.Subtract(Avx.LoadVector256(pX + fw), vMean), vC1)));
                     }
                     for (; fw < fs; fw++)
-                        pDx[fw] = invStd * (pG[fw] * pDy[fw]) + c2 * pX[fw] + c1Shifted;
+                        pDx[fw] = invStd * (pG[fw] * pDy[fw]) + c2 * (pX[fw] - m) + c1;
                 }
                 else
                 {
                     for (; fw < simd8; fw += 8)
                     {
                         var gn0 = Avx.Multiply(Avx.LoadVector256(pG + fw), Avx.LoadVector256(pDy + fw));
-                        var r0 = Fma.MultiplyAdd(vInvStd, gn0, Fma.MultiplyAdd(vC2, Avx.LoadVector256(pX + fw), vC1S));
+                        var r0 = Fma.MultiplyAdd(vInvStd, gn0, Fma.MultiplyAdd(vC2, Avx.Subtract(Avx.LoadVector256(pX + fw), vMean), vC1));
                         Avx.Store(pDx + fw, Avx.Add(Avx.LoadVector256(pDx + fw), r0));
                     }
                     for (; fw < fs; fw++)
-                        pDx[fw] += invStd * (pG[fw] * pDy[fw]) + c2 * pX[fw] + c1Shifted;
+                        pDx[fw] += invStd * (pG[fw] * pDy[fw]) + c2 * (pX[fw] - m) + c1;
                 }
                 return;
             }
@@ -32547,7 +32563,7 @@ public partial class CpuEngine : ITensorLevelEngine
         var stats = System.Buffers.ArrayPool<float>.Shared.Rent(2 * items);
         try
         {
-            int workers = Math.Max(1, Math.Min(totalGroups, Math.Min(CpuParallelSettings.MaxDegreeOfParallelism, 16)));
+            int workers = Math.Max(1, Math.Min(totalGroups, Math.Min(CpuParallelSettings.MaxDegreeOfParallelism, NormMaxParallelWorkers)));
             if (workers <= 1 || (long)items * spatial < Helpers.PersistentParallelExecutor.DefaultSerialGrainSize)
             {
                 GroupNormBackwardFloatGroupRange(gradOut, input, gamma, mean, variance, gradInput, stats, items,
@@ -34392,14 +34408,16 @@ public partial class CpuEngine : ITensorLevelEngine
 
         int maxThreads = CpuParallelSettings.MaxDegreeOfParallelism;
         long totalWork = (long)bhCount * seqQ * seqK * (d_k + d_v);
-        int nChunks = (bhCount >= 2 && totalWork >= 65536 && maxThreads > 1)
+        int nChunks = (bhCount >= 2 && totalWork >= SdpaForwardParallelMinWork && maxThreads > 1)
             ? Math.Min(bhCount, maxThreads)
             : 1;
 
         // Choose L2/L1-friendly query row tile Br (multiple of 6 for 6x16 AVX2+FMA microkernel).
         // Br=48 keeps S_tile (48 KB for seqK=256) + K^T (64 KB) + V (64 KB) well inside 512 KB L2
         // while amortizing K^T and V reads across 48 query rows (only 6 tiles for seqQ=256).
-        int br = seqK <= 256 ? 48 : Math.Max(6, (12288 / Math.Max(1, seqK) / 6) * 6);
+        int br = seqK <= SdpaTileSeqKThreshold
+            ? SdpaDefaultQueryTileRows
+            : Math.Max(SdpaQueryTileRowAlignment, (SdpaTileScoresElementBudget / Math.Max(1, seqK) / SdpaQueryTileRowAlignment) * SdpaQueryTileRowAlignment);
         if (br > seqQ) br = seqQ;
         int tileScoresLen = Math.Max(1, br * seqK);
         bool fastUnmasked = !useSoftcap && maskData is null;
@@ -35243,7 +35261,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         int maxThreads = CpuParallelSettings.MaxDegreeOfParallelism;
         long totalWork = (long)bhCount * seqQ * d_k;
-        int nChunks = (bhCount >= 2 && totalWork >= 4096 && maxThreads > 1)
+        int nChunks = (bhCount >= 2 && totalWork >= SdpaBackwardParallelMinWork && maxThreads > 1)
             ? Math.Min(bhCount, maxThreads)
             : 1;
 

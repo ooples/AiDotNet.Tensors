@@ -573,14 +573,18 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_row_reduc
     __syncthreads();
     float maxVal = sMax;
 
-    // Pass 2: sumExp, shifted, targetSum in a single coalesced pass
+    // Pass 2: sumExp, shifted, targetSum in a single coalesced pass.
+    // Skip non-positive targets to match cross_entropy_loss_warp_vec4 / TensorCrossEntropyLoss
+    // and avoid 0 * -INFINITY = NaN for masked logits.
     float sumExp = 0.0f, shifted = 0.0f, targetSum = 0.0f;
     for (int c = tid; c < numClasses; c += blockDim.x) {
         float d = predictions[rowOffset + c] - maxVal;
         float t = targets[rowOffset + c];
         sumExp += expf(d);
-        shifted += t * d;
-        targetSum += t;
+        if (t > 0.0f) {
+            shifted += t * d;
+            targetSum += t;
+        }
     }
     for (int offset = 16; offset > 0; offset >>= 1) {
         sumExp += __shfl_down_sync(0xffffffff, sumExp, offset);

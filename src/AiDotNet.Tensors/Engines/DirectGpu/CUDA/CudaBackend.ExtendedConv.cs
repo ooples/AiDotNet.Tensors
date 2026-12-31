@@ -66,6 +66,7 @@ public sealed partial class CudaBackend : ITrilinearInterpolationKernels, IConvT
         int strideH, int strideW, int padH, int padW)
     {
         if (kH == 3 && kW == 3 && strideH == 1 && strideW == 1 && m == 1 &&
+            h <= MaxGridDimY * DepthwiseTileHeight &&
             _kernelCache.TryGetValue("depthwise_conv2d_backward_input_3x3s1", out var fastKernel))
         {
             using var _ = PushContext();
@@ -74,10 +75,10 @@ public sealed partial class CudaBackend : ITrilinearInterpolationKernels, IConvT
             args11[0] = &dyPtr; args11[1] = &wPtr; args11[2] = &dxPtr;
             args11[3] = &n; args11[4] = &inC; args11[5] = &h; args11[6] = &w;
             args11[7] = &outH; args11[8] = &outW; args11[9] = &padH; args11[10] = &padW;
-            uint gx = (uint)((w + 31) / 32);
-            uint gy = (uint)((h + 7) / 8);
+            uint gx = (uint)((w + DepthwiseTileWidth - 1) / DepthwiseTileWidth);
+            uint gy = (uint)((h + DepthwiseTileHeight - 1) / DepthwiseTileHeight);
             uint gz = (uint)Math.Min((long)(n * inC), MaxGridDimY);
-            LaunchKernel3D(fastKernel, gx, gy, gz, 32, 8, 1, args11);
+            LaunchKernel3D(fastKernel, gx, gy, gz, DepthwiseTileWidth, DepthwiseTileHeight, 1, args11);
             return;
         }
         LaunchDepthwise2DGrid("depthwise_conv2d_backward_input", checked(n * inC * h * w),

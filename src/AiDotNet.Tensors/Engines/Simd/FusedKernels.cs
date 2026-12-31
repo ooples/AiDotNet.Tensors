@@ -166,7 +166,7 @@ internal static class FusedKernels
         }
     }
 
-    /// <summary>GELU: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))) — single pass AVX2</summary>
+    /// <summary>GELU: x * sigmoid(2 * sqrt(2/pi) * (x + 0.044715 * x^3)) — cancellation-free single pass AVX2</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
     internal static unsafe void GeGluUnsafe(
         [AiDotNet.Tensors.Helpers.ReadOnlyOperand] float* a,
@@ -178,28 +178,46 @@ internal static class FusedKernels
 #if NET5_0_OR_GREATER
         if (Avx2.IsSupported && Fma.IsSupported && length >= 8)
         {
-            var half = Vector256.Create(0.5f);
-            var one = Vector256.Create(1f);
-            var sqrt2OverPi = Vector256.Create(0.7978845608028654f);
+            var twoSqrt2OverPi = Vector256.Create(2f * 0.7978845608028654f);
             var coeff = Vector256.Create(0.044715f);
+            var absMask = Vector256.Create(0x7FFFFFFF).AsSingle();
+            var limit = Vector256.Create(87.0f);
             int simdLen = length & ~7;
             for (; i < simdLen; i += 8)
             {
                 var va = Avx.LoadVector256(a + i);
                 var vb = Avx.LoadVector256(b + i);
                 var bCubed = Avx.Multiply(Avx.Multiply(vb, vb), vb);
-                var inner = Avx.Multiply(sqrt2OverPi, Fma.MultiplyAdd(coeff, bCubed, vb));
-                var tanhVal = SimdKernels.FastTanh256(inner);
-                var geluB = Avx.Multiply(Avx.Multiply(half, vb), Avx.Add(one, tanhVal));
+                var twoInner = Avx.Multiply(twoSqrt2OverPi, Fma.MultiplyAdd(coeff, bCubed, vb));
+                var oob = Avx.Compare(Avx.And(twoInner, absMask), limit, FloatComparisonMode.UnorderedNotLessThanOrEqualNonSignaling);
+                var geluB = Avx.Multiply(vb, PadeSigmoid.Sigmoid8(twoInner));
                 Avx.Store(output + i, Avx.Multiply(va, geluB));
+                int m = Avx.MoveMask(oob);
+                if (m != 0)
+                {
+                    for (int lane = 0; lane < 8; lane++)
+                    {
+                        if ((m & (1 << lane)) != 0)
+                        {
+                            float bv = b[i + lane];
+                            float ti = 2f * 0.7978845608028654f * (bv + 0.044715f * bv * bv * bv);
+                            output[i + lane] = a[i + lane] * (bv / (1f + MathF.Exp(-ti)));
+                        }
+                    }
+                }
             }
         }
 #endif
         for (; i < length; i++)
         {
             float bv = b[i];
-            float inner = 0.7978845608028654f * (bv + 0.044715f * bv * bv * bv);
-            output[i] = a[i] * (0.5f * bv * (1f + MathF.Tanh(inner)));
+            float twoInner = 2f * 0.7978845608028654f * (bv + 0.044715f * bv * bv * bv);
+#if NET5_0_OR_GREATER
+            float sig = 1f / (1f + MathF.Exp(-twoInner));
+#else
+            float sig = 1f / (1f + (float)Math.Exp(-twoInner));
+#endif
+            output[i] = a[i] * (bv * sig);
         }
     }
 
