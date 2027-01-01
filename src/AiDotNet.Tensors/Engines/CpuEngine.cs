@@ -30519,7 +30519,10 @@ public partial class CpuEngine : ITensorLevelEngine
 
         long lnWork = (long)batchSize * fs;
 #if NET5_0_OR_GREATER
-        if (useSimd && !fusedFs64 && fs >= 32)
+        // Minimum feature width for the AVX2 horizontal-reduction LayerNorm path;
+        // also preserves bit-exact parity with the scalar reference for smaller widths (e.g. cols=31).
+        const int LayerNormAvx2MinFeatureSize = 32;
+        if (useSimd && !fusedFs64 && fs >= LayerNormAvx2MinFeatureSize)
         {
             if (batchSize == 0) return;
             if (lnWork < _lnParallelMinWork && batchSize < _lnParallelMinRows)

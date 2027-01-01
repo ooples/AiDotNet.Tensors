@@ -1203,6 +1203,9 @@ extern ""C"" __global__ __launch_bounds__(256) void max_axis_rows(
 }
 
 // Warp-per-row float4 (uint4) max_axis: 8 warps per 256-thread block, zero shared memory, exact NaN & tie-breaking.
+// Backend parity follow-up: HIP shares this CUDA source via HipKernelSourceCompatibility; OpenCL, Metal,
+// Vulkan, and WebGPU currently fall back to their existing axis-reduction/indexing kernels and are tracked
+// for dedicated subgroup/vec4 parity kernels in a follow-up pass per backend.
 extern ""C"" __global__ __launch_bounds__(256) void max_axis_rows_warp(
     const float* __restrict__ input, float* __restrict__ output, int outerSize, int axisSize)
 {
