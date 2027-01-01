@@ -1333,7 +1333,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
         // GFLOPS = cores * 2 (FMA = multiply + add) * clock_GHz
         double clockGHz = clockRateKHz / 1_000_000.0;
-        return smCount * coresPerSm * 2.0 * clockGHz;
+        return (double)smCount * coresPerSm * 2.0 * clockGHz;
     }
 
 
