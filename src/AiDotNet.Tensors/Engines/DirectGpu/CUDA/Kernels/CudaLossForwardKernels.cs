@@ -613,7 +613,10 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_row_reduc
     }
 }
 
-// Warp-per-row register-cached float4 CrossEntropy loss (numClasses % 4 == 0 && numClasses <= 1024)
+// Warp-per-row register-cached float4 CrossEntropy loss (numClasses % 4 == 0 && numClasses <= 1024).
+// Note: HIP shares this CUDA kernel source via HipKernelSourceCompatibility; OpenCL, Metal, Vulkan,
+// and WebGPU currently fall back to their existing cross_entropy_loss/backward kernels and can
+// adopt warp/subgroup vec4 variants in a follow-up backend parity pass.
 extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_warp_vec4(
     const float* __restrict__ predictions,
     const float* __restrict__ targets,

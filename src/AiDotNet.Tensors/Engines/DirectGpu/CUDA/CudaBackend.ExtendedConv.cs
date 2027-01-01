@@ -100,12 +100,6 @@ public sealed partial class CudaBackend : ITrilinearInterpolationKernels, IConvT
             int numSplits = 1;
             int useAtomic = 0;
             IntPtr dyPtr = gradOutput.Handle, inPtr = input.Handle, dwPtr = gradKernel.Handle;
-            if (useAtomic != 0)
-            {
-                CuBlasNative.CheckCudaResult(
-                    CudaNativeBindings.cuMemsetD8Async(dwPtr, 0, (ulong)((long)outC * kH * kW * sizeof(float)), _stream),
-                    "cuMemsetD8Async(depthwise_conv2d_backward_weights_fast)");
-            }
             void** args = stackalloc void*[17];
             args[0] = &dyPtr; args[1] = &inPtr; args[2] = &dwPtr;
             args[3] = &n; args[4] = &inC; args[5] = &h; args[6] = &w; args[7] = &m;
