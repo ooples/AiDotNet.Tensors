@@ -598,6 +598,13 @@ public static partial class BlasManaged
         in BlasOptions<T> options = default) where T : unmanaged
     {
         if (m <= 0 || n <= 0) return;
+        // Validate row-major leading dimensions before any span-length arithmetic or unsafe pointer dispatch.
+        if (ldc < n)
+            throw new ArgumentException("Leading dimension 'ldc' must be at least n.", nameof(ldc));
+        if (k > 0 && options.PackedA is null && lda < (transA ? m : k))
+            throw new ArgumentException("Leading dimension 'lda' is too small for the given m, k, and transA.", nameof(lda));
+        if (k > 0 && options.PackedB is null && ldb < (transB ? k : n))
+            throw new ArgumentException("Leading dimension 'ldb' is too small for the given k, n, and transB.", nameof(ldb));
         // The SIMD kernels read and write through raw pointers with no bounds checks of their own, so an undersized
         // span must fail here rather than read or write past its end. A pre-packed operand comes from its handle,
         // not the span, which may then be empty.
@@ -882,7 +889,8 @@ public static partial class BlasManaged
         if (deterministicGoto) gotoThreadBudget = Environment.ProcessorCount;
         // The deterministic route also serves an explicit thread count (-1 or 1: on this thread; N: at most N tiles at
         // once): the same shape must give the same bits whatever count is asked for.
-        if (typeof(T) == typeof(float) && !s_disableGotoGemm && !transA && !transB
+        if (typeof(T) == typeof(float) && !s_disableGotoGemm && !transB
+            && (!transA || (!deterministic && k >= 1024 && options.NumThreads == 0 && options.Mc == 0 && options.Nc == 0 && options.Kc == 0 && options.ParallelismAxis is null))
             && options.PackedA is null && options.PackedB is null
             // only the default (all-core) budget; explicit -1/>0 requests honored below, except on the deterministic route
             && (options.NumThreads == 0 || deterministicGoto)
@@ -908,10 +916,15 @@ public static partial class BlasManaged
                     fixed (float* pc = gfc)
                     {
                         var (gmc, gnc, gkc) = GotoGemmFp32.ChooseParallelBlocks(m, n);
+                        if (transA)
+                        {
+                            GotoGemmFp32.RunParallelTransA(pa, lda, pb, ldb, pc, ldc, m, n, k, gmc, gnc, gkc,
+                                maxWorkers: 0);
+                        }
                         // OPT-IN bf16-B (AIDOTNET_GEMM_BF16=1): on large bandwidth-bound shapes store B as
                         // bf16 to halve the streamed bytes (beats fp32 AND MKL on the big squares). Precision-
                         // changing ⇒ never default; falls through to exact fp32 for smaller/wide-N shapes.
-                        if (deterministicGoto)
+                        else if (deterministicGoto)
                         {
                             t_deterministicGotoRuns++;
                             GotoGemmFp32.RunParallel(pa, lda, pb, ldb, pc, ldc, m, n, k, gmc, gnc, gkc,

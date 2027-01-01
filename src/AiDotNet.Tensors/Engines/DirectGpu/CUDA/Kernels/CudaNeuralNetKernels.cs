@@ -54,22 +54,39 @@ extern ""C"" __global__ __launch_bounds__(256) void tanh_backward(
     gradInput[idx] = gradOutput[idx] * (1.0f - t * t);
 }
 
+__device__ __forceinline__ float gelu_bwd_elem(float x)
+{
+    const float sqrt2OverPi = 0.7978845608f;
+    const float coeff = 0.044715f;
+    float inner = sqrt2OverPi * (x + coeff * x * x * x);
+    float tanhVal = tanhf(inner);
+    float sech2 = 1.0f - tanhVal * tanhVal;
+    if (sech2 == 0.0f) return 0.5f * (1.0f + tanhVal);
+    float dinnerDx = sqrt2OverPi * (1.0f + 3.0f * coeff * x * x);
+    return 0.5f * (1.0f + tanhVal) + 0.5f * x * sech2 * dinnerDx;
+}
+
 extern ""C"" __global__ __launch_bounds__(256) void gelu_backward(
     const float* __restrict__ gradOutput, const float* __restrict__ input, float* __restrict__ gradInput, int size)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= size) return;
+    gradInput[idx] = gradOutput[idx] * gelu_bwd_elem(input[idx]);
+}
 
-    const float sqrt2OverPi = 0.7978845608f;
-    const float coeff = 0.044715f;
-    float x = input[idx];
-    float x3 = x * x * x;
-    float inner = sqrt2OverPi * (x + coeff * x3);
-    float tanhVal = tanhf(inner);
-    float sech2 = 1.0f - tanhVal * tanhVal;
-    float dinnerDx = sqrt2OverPi * (1.0f + 3.0f * coeff * x * x);
-    float grad = 0.5f * (1.0f + tanhVal) + 0.5f * x * sech2 * dinnerDx;
-    gradInput[idx] = gradOutput[idx] * grad;
+extern ""C"" __global__ __launch_bounds__(256) void gelu_backward_vec4(
+    const float* __restrict__ gradOutput, const float* __restrict__ input, float* __restrict__ gradInput, int size4)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= size4) return;
+    float4 g = reinterpret_cast<const float4*>(gradOutput)[idx];
+    float4 x = reinterpret_cast<const float4*>(input)[idx];
+    float4 r;
+    r.x = g.x * gelu_bwd_elem(x.x);
+    r.y = g.y * gelu_bwd_elem(x.y);
+    r.z = g.z * gelu_bwd_elem(x.z);
+    r.w = g.w * gelu_bwd_elem(x.w);
+    reinterpret_cast<float4*>(gradInput)[idx] = r;
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void softmax_backward(
@@ -86,6 +103,123 @@ extern ""C"" __global__ __launch_bounds__(256) void softmax_backward(
     for (int f = 0; f < features; f++) {
         int idx = baseIdx + f;
         gradInput[idx] = output[idx] * (gradOutput[idx] - dot);
+    }
+}
+
+// High-throughput Softmax backward: 1 block (256 threads) per row, float4 vectorized loads/stores,
+// warp-shuffle (__shfl_down_sync) reduction, and single-pass register caching for features <= 1024.
+extern ""C"" __global__ __launch_bounds__(256) void softmax_backward_vec4(
+    const float* __restrict__ gradOutput, const float* __restrict__ output, float* __restrict__ gradInput, int batchSize, int features)
+{
+    int row = blockIdx.x;
+    if (row >= batchSize) return;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warpId = tid >> 5;
+
+    const float* dyRow = gradOutput + (size_t)row * features;
+    const float* yRow = output + (size_t)row * features;
+    float* dxRow = gradInput + (size_t)row * features;
+
+    __shared__ float warpSums[8];
+
+    // Fast single-pass register-cached path when features <= 1024 and 16-byte aligned (e.g. [4096, 768])
+    if (features <= 1024 && (features & 3) == 0 &&
+        (((size_t)dyRow | (size_t)yRow | (size_t)dxRow) & 15) == 0)
+    {
+        int vecCount = features >> 2;
+        float4 dy4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 y4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float localDot = 0.0f;
+        if (tid < vecCount) {
+            dy4 = reinterpret_cast<const float4*>(dyRow)[tid];
+            y4 = reinterpret_cast<const float4*>(yRow)[tid];
+            localDot = dy4.x * y4.x + dy4.y * y4.y + dy4.z * y4.z + dy4.w * y4.w;
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            localDot += __shfl_down_sync(0xffffffff, localDot, offset);
+        if (lane == 0) warpSums[warpId] = localDot;
+        __syncthreads();
+        if (warpId == 0) {
+            float v = (lane < 8) ? warpSums[lane] : 0.0f;
+            #pragma unroll
+            for (int offset = 4; offset > 0; offset >>= 1)
+                v += __shfl_down_sync(0xffffffff, v, offset);
+            if (lane == 0) warpSums[0] = v;
+        }
+        __syncthreads();
+        float dot = warpSums[0];
+        if (tid < vecCount) {
+            float4 dx4;
+            dx4.x = y4.x * (dy4.x - dot);
+            dx4.y = y4.y * (dy4.y - dot);
+            dx4.z = y4.z * (dy4.z - dot);
+            dx4.w = y4.w * (dy4.w - dot);
+            reinterpret_cast<float4*>(dxRow)[tid] = dx4;
+        }
+        return;
+    }
+
+    // General path: align row pointers to 16-byte boundary for float4 body (handles e.g. [256, 50257])
+    int alignOffset = (int)((4 - (((size_t)dyRow >> 2) & 3)) & 3);
+    bool sameAlign = ((((size_t)dyRow ^ (size_t)yRow) | ((size_t)dyRow ^ (size_t)dxRow)) & 15) == 0;
+    int head = (sameAlign && alignOffset < features) ? alignOffset : 0;
+    int vecCount = sameAlign ? ((features - head) >> 2) : 0;
+    int tailStart = head + (vecCount << 2);
+
+    float localDot = 0.0f;
+    if (tid < head) {
+        localDot += dyRow[tid] * yRow[tid];
+    }
+    if (vecCount > 0) {
+        const float4* dy4Ptr = reinterpret_cast<const float4*>(dyRow + head);
+        const float4* y4Ptr = reinterpret_cast<const float4*>(yRow + head);
+        for (int i = tid; i < vecCount; i += 256) {
+            float4 dy4 = dy4Ptr[i];
+            float4 y4 = y4Ptr[i];
+            localDot += dy4.x * y4.x + dy4.y * y4.y + dy4.z * y4.z + dy4.w * y4.w;
+        }
+    }
+    for (int i = tailStart + tid; i < features; i += 256) {
+        localDot += dyRow[i] * yRow[i];
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        localDot += __shfl_down_sync(0xffffffff, localDot, offset);
+    if (lane == 0) warpSums[warpId] = localDot;
+    __syncthreads();
+    if (warpId == 0) {
+        float v = (lane < 8) ? warpSums[lane] : 0.0f;
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1)
+            v += __shfl_down_sync(0xffffffff, v, offset);
+        if (lane == 0) warpSums[0] = v;
+    }
+    __syncthreads();
+    float dot = warpSums[0];
+
+    if (tid < head) {
+        dxRow[tid] = yRow[tid] * (dyRow[tid] - dot);
+    }
+    if (vecCount > 0) {
+        const float4* dy4Ptr = reinterpret_cast<const float4*>(dyRow + head);
+        const float4* y4Ptr = reinterpret_cast<const float4*>(yRow + head);
+        float4* dx4Ptr = reinterpret_cast<float4*>(dxRow + head);
+        for (int i = tid; i < vecCount; i += 256) {
+            float4 dy4 = dy4Ptr[i];
+            float4 y4 = y4Ptr[i];
+            float4 dx4;
+            dx4.x = y4.x * (dy4.x - dot);
+            dx4.y = y4.y * (dy4.y - dot);
+            dx4.z = y4.z * (dy4.z - dot);
+            dx4.w = y4.w * (dy4.w - dot);
+            dx4Ptr[i] = dx4;
+        }
+    }
+    for (int i = tailStart + tid; i < features; i += 256) {
+        dxRow[i] = yRow[i] * (dyRow[i] - dot);
     }
 }
 
@@ -133,15 +267,34 @@ extern ""C"" __global__ __launch_bounds__(256) void silu(const float* __restrict
     output[idx] = x * sig;
 }
 
+__device__ __forceinline__ float swish_bwd_elem(float x)
+{
+    float sig = 1.0f / (1.0f + __expf(-x));
+    float swishVal = x * sig;
+    return swishVal + sig * (1.0f - swishVal);
+}
+
 extern ""C"" __global__ __launch_bounds__(256) void swish_backward(
     const float* __restrict__ gradOutput, const float* __restrict__ input, float* __restrict__ gradInput, int size)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= size) return;
-    float x = input[idx];
-    float sig = 1.0f / (1.0f + expf(-x));
-    float swishVal = x * sig;
-    gradInput[idx] = gradOutput[idx] * (swishVal + sig * (1.0f - swishVal));
+    gradInput[idx] = gradOutput[idx] * swish_bwd_elem(input[idx]);
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void swish_backward_vec4(
+    const float* __restrict__ gradOutput, const float* __restrict__ input, float* __restrict__ gradInput, int size4)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= size4) return;
+    float4 g = reinterpret_cast<const float4*>(gradOutput)[idx];
+    float4 x = reinterpret_cast<const float4*>(input)[idx];
+    float4 r;
+    r.x = g.x * swish_bwd_elem(x.x);
+    r.y = g.y * swish_bwd_elem(x.y);
+    r.z = g.z * swish_bwd_elem(x.z);
+    r.w = g.w * swish_bwd_elem(x.w);
+    reinterpret_cast<float4*>(gradInput)[idx] = r;
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void mish(const float* __restrict__ input, float* __restrict__ output, int size)
@@ -183,6 +336,58 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss(
         sampleLoss -= targets[baseIdx + c] * logf(pred);
     }
     loss[batch] = sampleLoss;
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_backward_warp_vec4(
+    const float* __restrict__ predictions, const float* __restrict__ targets, float* __restrict__ gradInput,
+    int batchSize, int numClasses)
+{
+    long long warpId = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warpId >= (long long)batchSize) return;
+
+    int vecN = numClasses >> 2;
+    long long rowOff = warpId * numClasses;
+    const float4* __restrict__ p4 = reinterpret_cast<const float4*>(predictions + rowOff);
+    const float4* __restrict__ t4 = reinterpret_cast<const float4*>(targets + rowOff);
+    float4* __restrict__ g4 = reinterpret_cast<float4*>(gradInput + rowOff);
+
+    float4 pCache[8];
+    float localMax = -INFINITY;
+    int count = 0;
+    for (int i = lane; i < vecN; i += 32) {
+        float4 p = p4[i];
+        pCache[count++] = p;
+        localMax = fmaxf(localMax, fmaxf(fmaxf(p.x, p.y), fmaxf(p.z, p.w)));
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        localMax = fmaxf(localMax, __shfl_xor_sync(0xffffffff, localMax, offset));
+
+    float sumExp = 0.0f;
+    for (int k = 0, i = lane; k < count; k++, i += 32) {
+        float4 p = pCache[k];
+        float4 e = make_float4(expf(p.x - localMax), expf(p.y - localMax), expf(p.z - localMax), expf(p.w - localMax));
+        pCache[k] = e;
+        sumExp += (e.x + e.y) + (e.z + e.w);
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sumExp += __shfl_xor_sync(0xffffffff, sumExp, offset);
+    }
+
+    float invSumExp = 1.0f / sumExp;
+    float invBatch = 1.0f / (float)batchSize;
+    for (int k = 0, i = lane; k < count; k++, i += 32) {
+        float4 e = pCache[k];
+        float4 t = t4[i];
+        float4 o;
+        o.x = (e.x * invSumExp - t.x) * invBatch;
+        o.y = (e.y * invSumExp - t.y) * invBatch;
+        o.z = (e.z * invSumExp - t.z) * invBatch;
+        o.w = (e.w * invSumExp - t.w) * invBatch;
+        g4[i] = o;
+    }
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_backward(
@@ -917,51 +1122,77 @@ extern ""C"" __global__ __launch_bounds__(256) void copy_buffer(const float* src
 // ===========================================================================
 
 extern ""C"" __global__ __launch_bounds__(256) void greater_than(
-    const float* A, const float* B, float* C, int size)
+    const float* __restrict__ A, const float* __restrict__ B, float* __restrict__ C, int size)
 {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= size) return;
-    // Exact on the bit patterns: --use_fast_math flushed subnormals in the float compare (1.4e-45 > 0 was false).
-    C[idx] = xf_gtf(A[idx], B[idx]);
+    int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (base >= size) return;
+    if (base + 3 < size && ((((size_t)A | (size_t)B | (size_t)C) & 15u) == 0u)) {
+        float4 a4 = __ldg(reinterpret_cast<const float4*>(A + base));
+        float4 b4 = __ldg(reinterpret_cast<const float4*>(B + base));
+        float4 c4;
+        c4.x = xf_gtf(a4.x, b4.x);
+        c4.y = xf_gtf(a4.y, b4.y);
+        c4.z = xf_gtf(a4.z, b4.z);
+        c4.w = xf_gtf(a4.w, b4.w);
+        *reinterpret_cast<float4*>(C + base) = c4;
+    } else {
+        for (int k = 0; k < 4 && base + k < size; ++k) {
+            C[base + k] = xf_gtf(A[base + k], B[base + k]);
+        }
+    }
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void less_than(
-    const float* A, const float* B, float* C, int size)
+    const float* __restrict__ A, const float* __restrict__ B, float* __restrict__ C, int size)
 {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= size) return;
-    C[idx] = xf_ltf(A[idx], B[idx]);
+    int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (base >= size) return;
+    if (base + 3 < size && ((((size_t)A | (size_t)B | (size_t)C) & 15u) == 0u)) {
+        float4 a4 = __ldg(reinterpret_cast<const float4*>(A + base));
+        float4 b4 = __ldg(reinterpret_cast<const float4*>(B + base));
+        float4 c4;
+        c4.x = xf_ltf(a4.x, b4.x);
+        c4.y = xf_ltf(a4.y, b4.y);
+        c4.z = xf_ltf(a4.z, b4.z);
+        c4.w = xf_ltf(a4.w, b4.w);
+        *reinterpret_cast<float4*>(C + base) = c4;
+    } else {
+        for (int k = 0; k < 4 && base + k < size; ++k) {
+            C[base + k] = xf_ltf(A[base + k], B[base + k]);
+        }
+    }
 }
 
-extern ""C"" __global__ __launch_bounds__(256) void equals(
-    const float* A, const float* B, float* C, int size)
+__device__ __forceinline__ float xf_eqf(float a, float b)
 {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= size) return;
-
-    // IEEE equality, NOT a tolerance. This kernel used fabsf(a-b) < 1e-6f, which is a different
-    // predicate and was measurably wrong in three distinct ways against CpuEngine:
-    //     idx  a           b       CPU  GPU(old)
-    //     0    0.0         1e-8     0    1        near-equal counted as equal
-    //     2    3.0000002   3.0      0    1        near-equal counted as equal
-    //     5    +Inf        +Inf     1    0        Inf-Inf = NaN, NaN < 1e-6 is false
-    // Measured raw masks: CPU 00010101 (exactly IEEE ==) vs GPU 10110001.
-    //
-    // NOTE there are TWO equality kernels in this backend: the bit-exact equals_kernel in
-    // CudaBroadcastKernels, and this one. CudaBackend.Equal looks up the name equals - this one - so the correct
-    // implementation was present but unreachable. Bodies are kept in sync rather than rewiring the lookup,
-    // because several callers (TensorEq, TensorEqScalar, TensorIsIn, the mode/threshold masks) go through
-    // backend.Equal and all of them want IEEE semantics.
-    //
-    // Bit-pattern form: aa/ba <= 0x7F800000 rejects NaN on either side (NaN != NaN); ab == bb covers the
-    // ordinary case; (aa | ba) == 0 makes -0.0 == +0.0 as IEEE requires.
-    unsigned int ab = __float_as_uint(A[idx]);
-    unsigned int bb = __float_as_uint(B[idx]);
+    unsigned int ab = __float_as_uint(a);
+    unsigned int bb = __float_as_uint(b);
     unsigned int aa = ab & 0x7FFFFFFFu;
     unsigned int ba = bb & 0x7FFFFFFFu;
     bool eq = aa <= 0x7F800000u && ba <= 0x7F800000u
         && (ab == bb || ((aa | ba) == 0u));
-    C[idx] = eq ? 1.0f : 0.0f;
+    return eq ? 1.0f : 0.0f;
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void equals(
+    const float* __restrict__ A, const float* __restrict__ B, float* __restrict__ C, int size)
+{
+    int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (base >= size) return;
+    if (base + 3 < size && ((((size_t)A | (size_t)B | (size_t)C) & 15u) == 0u)) {
+        float4 a4 = __ldg(reinterpret_cast<const float4*>(A + base));
+        float4 b4 = __ldg(reinterpret_cast<const float4*>(B + base));
+        float4 c4;
+        c4.x = xf_eqf(a4.x, b4.x);
+        c4.y = xf_eqf(a4.y, b4.y);
+        c4.z = xf_eqf(a4.z, b4.z);
+        c4.w = xf_eqf(a4.w, b4.w);
+        *reinterpret_cast<float4*>(C + base) = c4;
+    } else {
+        for (int k = 0; k < 4 && base + k < size; ++k) {
+            C[base + k] = xf_eqf(A[base + k], B[base + k]);
+        }
+    }
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void where_cond(
@@ -1148,6 +1379,431 @@ extern ""C"" __global__ __launch_bounds__(256) void max_axis_rows(
         __syncthreads();
     }
     if (threadIdx.x == 0) output[outer] = __uint_as_float(bestBits[0]);
+}
+
+// Warp-per-row float4 (uint4) max_axis: 8 warps per 256-thread block, zero shared memory, exact NaN & tie-breaking.
+// Backend parity follow-up: HIP shares this CUDA source via HipKernelSourceCompatibility; OpenCL, Metal,
+// Vulkan, and WebGPU currently fall back to their existing axis-reduction/indexing kernels and are tracked
+// for dedicated subgroup/vec4 parity kernels in a follow-up pass per backend.
+extern ""C"" __global__ __launch_bounds__(256) void max_axis_rows_warp(
+    const float* __restrict__ input, float* __restrict__ output, int outerSize, int axisSize)
+{
+    unsigned int warpGlobal = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (warpGlobal >= (unsigned int)outerSize) return;
+    unsigned int lane = threadIdx.x & 31;
+    const unsigned int* row = reinterpret_cast<const unsigned int*>(input) + (size_t)warpGlobal * (unsigned int)axisSize;
+    unsigned int best = 0xFF800000u;
+    int bestAt = 0x7FFFFFFF;
+    if ((((size_t)row) & 15ULL) == 0ULL)
+    {
+        unsigned int n4 = (unsigned int)axisSize >> 2;
+        const uint4* __restrict__ row4 = reinterpret_cast<const uint4*>(row);
+        for (unsigned int i = lane; i < n4; i += 32)
+        {
+            uint4 v = __ldg(&row4[i]);
+            int baseIdx = (int)(i << 2);
+            if (xf_isnan(v.x)) { best = v.x; bestAt = baseIdx; break; }
+            if (xf_gt(v.x, best)) { best = v.x; bestAt = baseIdx; }
+            if (xf_isnan(v.y)) { best = v.y; bestAt = baseIdx + 1; break; }
+            if (xf_gt(v.y, best)) { best = v.y; bestAt = baseIdx + 1; }
+            if (xf_isnan(v.z)) { best = v.z; bestAt = baseIdx + 2; break; }
+            if (xf_gt(v.z, best)) { best = v.z; bestAt = baseIdx + 2; }
+            if (xf_isnan(v.w)) { best = v.w; bestAt = baseIdx + 3; break; }
+            if (xf_gt(v.w, best)) { best = v.w; bestAt = baseIdx + 3; }
+        }
+        if (!xf_isnan(best))
+        {
+            unsigned int tail = n4 << 2;
+            for (unsigned int i = tail + lane; i < (unsigned int)axisSize; i += 32)
+            {
+                unsigned int v = __ldg(&row[i]);
+                if (xf_isnan(v)) { best = v; bestAt = (int)i; break; }
+                if (xf_gt(v, best)) { best = v; bestAt = (int)i; }
+            }
+        }
+    }
+    else
+    {
+        for (unsigned int i = lane; i < (unsigned int)axisSize; i += 32)
+        {
+            unsigned int v = __ldg(&row[i]);
+            if (xf_isnan(v)) { best = v; bestAt = (int)i; break; }
+            if (xf_gt(v, best)) { best = v; bestAt = (int)i; }
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+    {
+        unsigned int other = __shfl_xor_sync(0xFFFFFFFF, best, offset);
+        int otherAt = __shfl_xor_sync(0xFFFFFFFF, bestAt, offset);
+        bool mineNaN = xf_isnan(best), otherNaN = xf_isnan(other);
+        bool take = otherNaN
+            ? (!mineNaN || otherAt < bestAt)
+            : (!mineNaN && (xf_gt(other, best) || (!xf_gt(best, other) && otherAt < bestAt)));
+        if (take) { best = other; bestAt = otherAt; }
+    }
+    if (lane == 0) output[warpGlobal] = __uint_as_float(best);
+}
+
+// 2-stage split max/min reduction with uint4 vectorized loads (findMin: 0=max, 1=min).
+extern ""C"" __global__ __launch_bounds__(256) void extreme_axis_rows_split(
+    const float* __restrict__ input, float* __restrict__ partial,
+    int reduceSize, int chunks, int chunkLen, int findMin)
+{
+    __shared__ unsigned int sBits[8];
+    __shared__ int sAt[8];
+    unsigned int chunk = blockIdx.x, row = blockIdx.y;
+    size_t start = (size_t)chunk * (unsigned int)chunkLen;
+    size_t end = start + (unsigned int)chunkLen;
+    if (end > (size_t)(unsigned int)reduceSize) end = (size_t)(unsigned int)reduceSize;
+    const unsigned int* rowPtr = reinterpret_cast<const unsigned int*>(input) + (size_t)row * (unsigned int)reduceSize;
+    unsigned int identity = findMin ? 0x7F800000u : 0xFF800000u;
+    unsigned int best = identity;
+    int bestAt = 0x7FFFFFFF;
+    if (start < end)
+    {
+        const unsigned int* chunkPtr = rowPtr + start;
+        size_t len = end - start;
+        if ((((size_t)chunkPtr) & 15ULL) == 0ULL && len >= 4)
+        {
+            size_t len4 = len >> 2;
+            const uint4* __restrict__ ptr4 = reinterpret_cast<const uint4*>(chunkPtr);
+            for (size_t i = threadIdx.x; i < len4; i += blockDim.x)
+            {
+                uint4 v = __ldg(&ptr4[i]);
+                int baseIdx = (int)(i << 2);
+                unsigned int vals[4] = { v.x, v.y, v.z, v.w };
+                #pragma unroll
+                for (int k = 0; k < 4; ++k)
+                {
+                    unsigned int u = vals[k];
+                    if (xf_isnan(u)) { best = u; bestAt = baseIdx + k; break; }
+                    if (findMin ? xf_lt(u, best) : xf_gt(u, best)) { best = u; bestAt = baseIdx + k; }
+                }
+                if (xf_isnan(best)) break;
+            }
+            if (!xf_isnan(best))
+            {
+                size_t tail = len4 << 2;
+                for (size_t i = tail + threadIdx.x; i < len; i += blockDim.x)
+                {
+                    unsigned int u = __ldg(&chunkPtr[i]);
+                    if (xf_isnan(u)) { best = u; bestAt = (int)i; break; }
+                    if (findMin ? xf_lt(u, best) : xf_gt(u, best)) { best = u; bestAt = (int)i; }
+                }
+            }
+        }
+        else
+        {
+            for (size_t i = threadIdx.x; i < len; i += blockDim.x)
+            {
+                unsigned int u = __ldg(&chunkPtr[i]);
+                if (xf_isnan(u)) { best = u; bestAt = (int)i; break; }
+                if (findMin ? xf_lt(u, best) : xf_gt(u, best)) { best = u; bestAt = (int)i; }
+            }
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+    {
+        unsigned int other = __shfl_xor_sync(0xFFFFFFFF, best, offset);
+        int otherAt = __shfl_xor_sync(0xFFFFFFFF, bestAt, offset);
+        bool mineNaN = xf_isnan(best), otherNaN = xf_isnan(other);
+        bool better = findMin ? xf_lt(other, best) : xf_gt(other, best);
+        bool worse  = findMin ? xf_lt(best, other) : xf_gt(best, other);
+        bool take = otherNaN
+            ? (!mineNaN || otherAt < bestAt)
+            : (!mineNaN && (better || (!worse && otherAt < bestAt)));
+        if (take) { best = other; bestAt = otherAt; }
+    }
+    unsigned int lane = threadIdx.x & 31;
+    unsigned int wid = threadIdx.x >> 5;
+    if (lane == 0) { sBits[wid] = best; sAt[wid] = bestAt; }
+    __syncthreads();
+    if (wid == 0)
+    {
+        unsigned int numWarps = (blockDim.x + 31) >> 5;
+        best = lane < numWarps ? sBits[lane] : identity;
+        bestAt = lane < numWarps ? sAt[lane] : 0x7FFFFFFF;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+        {
+            unsigned int other = __shfl_xor_sync(0xFFFFFFFF, best, offset);
+            int otherAt = __shfl_xor_sync(0xFFFFFFFF, bestAt, offset);
+            bool mineNaN = xf_isnan(best), otherNaN = xf_isnan(other);
+            bool better = findMin ? xf_lt(other, best) : xf_gt(other, best);
+            bool worse  = findMin ? xf_lt(best, other) : xf_gt(best, other);
+            bool take = otherNaN
+                ? (!mineNaN || otherAt < bestAt)
+                : (!mineNaN && (better || (!worse && otherAt < bestAt)));
+            if (take) { best = other; bestAt = otherAt; }
+        }
+        if (lane == 0)
+            partial[(size_t)row * (unsigned int)chunks + chunk] = __uint_as_float(best);
+    }
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void extreme_axis_rows_merge(
+    const float* __restrict__ partial, float* __restrict__ output, int outerSize, int chunks, int findMin)
+{
+    __shared__ unsigned int sBits[8];
+    __shared__ int sAt[8];
+    unsigned int row = blockIdx.x;
+    if (row >= (unsigned int)outerSize) return;
+    const unsigned int* rowPtr = reinterpret_cast<const unsigned int*>(partial) + (size_t)row * (unsigned int)chunks;
+    unsigned int identity = findMin ? 0x7F800000u : 0xFF800000u;
+    unsigned int best = identity;
+    int bestAt = 0x7FFFFFFF;
+    for (int i = threadIdx.x; i < chunks; i += blockDim.x)
+    {
+        unsigned int u = __ldg(&rowPtr[i]);
+        if (xf_isnan(u)) { best = u; bestAt = i; break; }
+        if (findMin ? xf_lt(u, best) : xf_gt(u, best)) { best = u; bestAt = i; }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+    {
+        unsigned int other = __shfl_xor_sync(0xFFFFFFFF, best, offset);
+        int otherAt = __shfl_xor_sync(0xFFFFFFFF, bestAt, offset);
+        bool mineNaN = xf_isnan(best), otherNaN = xf_isnan(other);
+        bool better = findMin ? xf_lt(other, best) : xf_gt(other, best);
+        bool worse  = findMin ? xf_lt(best, other) : xf_gt(best, other);
+        bool take = otherNaN
+            ? (!mineNaN || otherAt < bestAt)
+            : (!mineNaN && (better || (!worse && otherAt < bestAt)));
+        if (take) { best = other; bestAt = otherAt; }
+    }
+    unsigned int lane = threadIdx.x & 31;
+    unsigned int wid = threadIdx.x >> 5;
+    if (lane == 0) { sBits[wid] = best; sAt[wid] = bestAt; }
+    __syncthreads();
+    if (wid == 0)
+    {
+        unsigned int numWarps = (blockDim.x + 31) >> 5;
+        best = lane < numWarps ? sBits[lane] : identity;
+        bestAt = lane < numWarps ? sAt[lane] : 0x7FFFFFFF;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+        {
+            unsigned int other = __shfl_xor_sync(0xFFFFFFFF, best, offset);
+            int otherAt = __shfl_xor_sync(0xFFFFFFFF, bestAt, offset);
+            bool mineNaN = xf_isnan(best), otherNaN = xf_isnan(other);
+            bool better = findMin ? xf_lt(other, best) : xf_gt(other, best);
+            bool worse  = findMin ? xf_lt(best, other) : xf_gt(best, other);
+            bool take = otherNaN
+                ? (!mineNaN || otherAt < bestAt)
+                : (!mineNaN && (better || (!worse && otherAt < bestAt)));
+            if (take) { best = other; bestAt = otherAt; }
+        }
+        if (lane == 0) output[row] = __uint_as_float(best);
+    }
+}
+
+// Warp-per-row uint4 argmax/argmin: 8 warps per 256-thread block, zero shared memory, exact tie-breaking & NaN semantics.
+extern ""C"" __global__ __launch_bounds__(256) void arg_extreme_axis_rows_warp(
+    const float* __restrict__ input, float* __restrict__ indices, int outerSize, int axisSize, int findMin)
+{
+    unsigned int warpGlobal = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (warpGlobal >= (unsigned int)outerSize) return;
+    unsigned int lane = threadIdx.x & 31;
+    if (axisSize <= 0) { if (lane == 0) indices[warpGlobal] = 0.0f; return; }
+    const unsigned int* row = reinterpret_cast<const unsigned int*>(input) + (size_t)warpGlobal * (unsigned int)axisSize;
+    if (xf_isnan(__ldg(&row[0]))) { if (lane == 0) indices[warpGlobal] = 0.0f; return; }
+
+    int bestKey = (int)0x80000000;
+    int bestIdx = 0x7FFFFFFF;
+    if ((((size_t)row) & 15ULL) == 0ULL)
+    {
+        unsigned int n4 = (unsigned int)axisSize >> 2;
+        const uint4* __restrict__ row4 = reinterpret_cast<const uint4*>(row);
+        for (unsigned int i = lane; i < n4; i += 32)
+        {
+            uint4 v = __ldg(&row4[i]);
+            int baseIdx = (int)(i << 2);
+            unsigned int vals[4] = { v.x, v.y, v.z, v.w };
+            #pragma unroll
+            for (int k = 0; k < 4; ++k)
+            {
+                unsigned int u = vals[k];
+                if (!xf_isnan(u))
+                {
+                    int key = findMin ? -xf_key(u) : xf_key(u);
+                    if (key > bestKey) { bestKey = key; bestIdx = baseIdx + k; }
+                }
+            }
+        }
+        unsigned int tail = n4 << 2;
+        for (unsigned int i = tail + lane; i < (unsigned int)axisSize; i += 32)
+        {
+            unsigned int u = __ldg(&row[i]);
+            if (!xf_isnan(u))
+            {
+                int key = findMin ? -xf_key(u) : xf_key(u);
+                if (key > bestKey) { bestKey = key; bestIdx = (int)i; }
+            }
+        }
+    }
+    else
+    {
+        for (unsigned int i = lane; i < (unsigned int)axisSize; i += 32)
+        {
+            unsigned int u = __ldg(&row[i]);
+            if (!xf_isnan(u))
+            {
+                int key = findMin ? -xf_key(u) : xf_key(u);
+                if (key > bestKey) { bestKey = key; bestIdx = (int)i; }
+            }
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+    {
+        int k2 = __shfl_xor_sync(0xFFFFFFFF, bestKey, offset);
+        int i2 = __shfl_xor_sync(0xFFFFFFFF, bestIdx, offset);
+        if (k2 > bestKey || (k2 == bestKey && i2 < bestIdx)) { bestKey = k2; bestIdx = i2; }
+    }
+    if (lane == 0) indices[warpGlobal] = (float)bestIdx;
+}
+
+// 2-stage split argmax/argmin with uint4 vectorized loads.
+extern ""C"" __global__ __launch_bounds__(256) void arg_extreme_axis_rows_split(
+    const float* __restrict__ input, int* __restrict__ partialKeys, int* __restrict__ partialIndices,
+    int reduceSize, int chunks, int chunkLen, int findMin)
+{
+    __shared__ int sKey[8];
+    __shared__ int sIdx[8];
+    unsigned int chunk = blockIdx.x, row = blockIdx.y;
+    size_t start = (size_t)chunk * (unsigned int)chunkLen;
+    size_t end = start + (unsigned int)chunkLen;
+    if (end > (size_t)(unsigned int)reduceSize) end = (size_t)(unsigned int)reduceSize;
+    const unsigned int* rowPtr = reinterpret_cast<const unsigned int*>(input) + (size_t)row * (unsigned int)reduceSize;
+    int bestKey = (int)0x80000000;
+    int bestIdx = 0x7FFFFFFF;
+    if (start < end)
+    {
+        const unsigned int* chunkPtr = rowPtr + start;
+        size_t len = end - start;
+        if ((((size_t)chunkPtr) & 15ULL) == 0ULL && len >= 4)
+        {
+            size_t len4 = len >> 2;
+            const uint4* __restrict__ ptr4 = reinterpret_cast<const uint4*>(chunkPtr);
+            for (size_t i = threadIdx.x; i < len4; i += blockDim.x)
+            {
+                uint4 v = __ldg(&ptr4[i]);
+                int baseIdx = (int)(start + (i << 2));
+                unsigned int vals[4] = { v.x, v.y, v.z, v.w };
+                #pragma unroll
+                for (int k = 0; k < 4; ++k)
+                {
+                    unsigned int u = vals[k];
+                    if (!xf_isnan(u))
+                    {
+                        int key = findMin ? -xf_key(u) : xf_key(u);
+                        if (key > bestKey) { bestKey = key; bestIdx = baseIdx + k; }
+                    }
+                }
+            }
+            size_t tail = len4 << 2;
+            for (size_t i = tail + threadIdx.x; i < len; i += blockDim.x)
+            {
+                unsigned int u = __ldg(&chunkPtr[i]);
+                if (!xf_isnan(u))
+                {
+                    int key = findMin ? -xf_key(u) : xf_key(u);
+                    if (key > bestKey) { bestKey = key; bestIdx = (int)(start + i); }
+                }
+            }
+        }
+        else
+        {
+            for (size_t i = threadIdx.x; i < len; i += blockDim.x)
+            {
+                unsigned int u = __ldg(&chunkPtr[i]);
+                if (!xf_isnan(u))
+                {
+                    int key = findMin ? -xf_key(u) : xf_key(u);
+                    if (key > bestKey) { bestKey = key; bestIdx = (int)(start + i); }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+    {
+        int k2 = __shfl_xor_sync(0xFFFFFFFF, bestKey, offset);
+        int i2 = __shfl_xor_sync(0xFFFFFFFF, bestIdx, offset);
+        if (k2 > bestKey || (k2 == bestKey && i2 < bestIdx)) { bestKey = k2; bestIdx = i2; }
+    }
+    unsigned int lane = threadIdx.x & 31;
+    unsigned int wid = threadIdx.x >> 5;
+    if (lane == 0) { sKey[wid] = bestKey; sIdx[wid] = bestIdx; }
+    __syncthreads();
+    if (wid == 0)
+    {
+        unsigned int numWarps = (blockDim.x + 31) >> 5;
+        bestKey = lane < numWarps ? sKey[lane] : (int)0x80000000;
+        bestIdx = lane < numWarps ? sIdx[lane] : 0x7FFFFFFF;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+        {
+            int k2 = __shfl_xor_sync(0xFFFFFFFF, bestKey, offset);
+            int i2 = __shfl_xor_sync(0xFFFFFFFF, bestIdx, offset);
+            if (k2 > bestKey || (k2 == bestKey && i2 < bestIdx)) { bestKey = k2; bestIdx = i2; }
+        }
+        if (lane == 0)
+        {
+            size_t outIdx = (size_t)row * (unsigned int)chunks + chunk;
+            partialKeys[outIdx] = bestKey;
+            partialIndices[outIdx] = bestIdx;
+        }
+    }
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void arg_extreme_axis_rows_merge(
+    const float* __restrict__ input, const int* __restrict__ partialKeys, const int* __restrict__ partialIndices,
+    float* __restrict__ indices, int outerSize, int reduceSize, int chunks)
+{
+    __shared__ int sKey[8];
+    __shared__ int sIdx[8];
+    unsigned int row = blockIdx.x;
+    if (row >= (unsigned int)outerSize) return;
+    const unsigned int* rowPtr = reinterpret_cast<const unsigned int*>(input) + (size_t)row * (unsigned int)reduceSize;
+    if (xf_isnan(__ldg(&rowPtr[0]))) { if (threadIdx.x == 0) indices[row] = 0.0f; return; }
+
+    size_t base = (size_t)row * (unsigned int)chunks;
+    int bestKey = (int)0x80000000;
+    int bestIdx = 0x7FFFFFFF;
+    for (int i = threadIdx.x; i < chunks; i += blockDim.x)
+    {
+        int k = partialKeys[base + i];
+        int idx = partialIndices[base + i];
+        if (k > bestKey || (k == bestKey && idx < bestIdx)) { bestKey = k; bestIdx = idx; }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+    {
+        int k2 = __shfl_xor_sync(0xFFFFFFFF, bestKey, offset);
+        int i2 = __shfl_xor_sync(0xFFFFFFFF, bestIdx, offset);
+        if (k2 > bestKey || (k2 == bestKey && i2 < bestIdx)) { bestKey = k2; bestIdx = i2; }
+    }
+    unsigned int lane = threadIdx.x & 31;
+    unsigned int wid = threadIdx.x >> 5;
+    if (lane == 0) { sKey[wid] = bestKey; sIdx[wid] = bestIdx; }
+    __syncthreads();
+    if (wid == 0)
+    {
+        unsigned int numWarps = (blockDim.x + 31) >> 5;
+        bestKey = lane < numWarps ? sKey[lane] : (int)0x80000000;
+        bestIdx = lane < numWarps ? sIdx[lane] : 0x7FFFFFFF;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+        {
+            int k2 = __shfl_xor_sync(0xFFFFFFFF, bestKey, offset);
+            int i2 = __shfl_xor_sync(0xFFFFFFFF, bestIdx, offset);
+            if (k2 > bestKey || (k2 == bestKey && i2 < bestIdx)) { bestKey = k2; bestIdx = i2; }
+        }
+        if (lane == 0) indices[row] = (float)bestIdx;
+    }
 }
 
 // ===========================================================================
@@ -1841,6 +2497,51 @@ extern ""C"" __global__ __launch_bounds__(256) void coordinate_descent_step(
 // DROPOUT AND EMBEDDING KERNELS
 // ===========================================================================
 
+__device__ __forceinline__ float dropout_philox_mask(unsigned int idx, unsigned int key, float keepProb, float invKeep)
+{
+    unsigned int counter = idx;
+    unsigned long long product = (unsigned long long)counter * 0xCD9E8D57u;
+    counter = (unsigned int)(product >> 32) ^ key ^ (unsigned int)product;
+    product = (unsigned long long)counter * 0xCD9E8D57u;
+    counter = (unsigned int)(product >> 32) ^ (key + 1u) ^ (unsigned int)product;
+    float u = (float)(counter >> 8) * (1.0f / 16777216.0f);
+    return (u < keepProb) ? invKeep : 0.0f;
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void dropout_fused_forward(
+    const float* __restrict__ input, float* __restrict__ output, float* __restrict__ mask,
+    int size, float keepProb, unsigned long long seed)
+{
+    int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (base >= size) return;
+
+    unsigned int key = (unsigned int)(seed ^ (seed >> 32));
+    float invKeep = (keepProb > 1e-7f) ? (1.0f / keepProb) : 0.0f;
+
+    if (base + 3 < size && ((((size_t)input | (size_t)output | (size_t)mask) & 15u) == 0u)) {
+        float4 in4 = __ldg(reinterpret_cast<const float4*>(input + base));
+        float4 m4;
+        m4.x = dropout_philox_mask((unsigned int)(base + 0), key, keepProb, invKeep);
+        m4.y = dropout_philox_mask((unsigned int)(base + 1), key, keepProb, invKeep);
+        m4.z = dropout_philox_mask((unsigned int)(base + 2), key, keepProb, invKeep);
+        m4.w = dropout_philox_mask((unsigned int)(base + 3), key, keepProb, invKeep);
+        float4 out4;
+        out4.x = in4.x * m4.x;
+        out4.y = in4.y * m4.y;
+        out4.z = in4.z * m4.z;
+        out4.w = in4.w * m4.w;
+        *reinterpret_cast<float4*>(mask + base) = m4;
+        *reinterpret_cast<float4*>(output + base) = out4;
+    } else {
+        for (int k = 0; k < 4 && base + k < size; ++k) {
+            int idx = base + k;
+            float m = dropout_philox_mask((unsigned int)idx, key, keepProb, invKeep);
+            mask[idx] = m;
+            output[idx] = input[idx] * m;
+        }
+    }
+}
+
 extern ""C"" __global__ __launch_bounds__(256) void dropout_forward(
     const float* input, float* output, const float* mask,
     float scale, int size)
@@ -1851,12 +2552,128 @@ extern ""C"" __global__ __launch_bounds__(256) void dropout_forward(
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void dropout_backward(
-    const float* gradOutput, const float* mask, float* gradInput,
+    const float* __restrict__ gradOutput, const float* __restrict__ mask, float* __restrict__ gradInput,
     float scale, int size)
 {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= size) return;
-    gradInput[idx] = gradOutput[idx] * mask[idx] * scale;
+    int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (base >= size) return;
+    if (base + 3 < size && ((((size_t)gradOutput | (size_t)mask | (size_t)gradInput) & 15u) == 0u)) {
+        float4 g4 = __ldg(reinterpret_cast<const float4*>(gradOutput + base));
+        float4 m4 = __ldg(reinterpret_cast<const float4*>(mask + base));
+        float4 o4;
+        o4.x = g4.x * m4.x * scale;
+        o4.y = g4.y * m4.y * scale;
+        o4.z = g4.z * m4.z * scale;
+        o4.w = g4.w * m4.w * scale;
+        *reinterpret_cast<float4*>(gradInput + base) = o4;
+    } else {
+        for (int k = 0; k < 4 && base + k < size; ++k) {
+            gradInput[base + k] = gradOutput[base + k] * mask[base + k] * scale;
+        }
+    }
+}
+
+// ===========================================================================
+// High-throughput last-axis CumSum: 1 block (256 threads = 8 warps) per row,
+// float4 coalesced loads/stores (1024 elements/tile) + warp-shuffle scan.
+// ===========================================================================
+extern ""C"" __global__ __launch_bounds__(256) void cumsum_axis_warp_scan(
+    const float* __restrict__ input, float* __restrict__ output,
+    int outerSize, int innerSize)
+{
+    int row = blockIdx.x;
+    if (row >= outerSize) return;
+
+    const float* in_row = input + (size_t)row * (size_t)innerSize;
+    float* out_row = output + (size_t)row * (size_t)innerSize;
+
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warpId = tid >> 5;
+
+    __shared__ float warpTotals[8];
+    __shared__ float warpOffsets[8];
+    __shared__ float tileTotal;
+
+    bool rowAligned = ((((size_t)in_row | (size_t)out_row) & 15u) == 0u);
+    float carry = 0.0f;
+
+    for (int tileStart = 0; tileStart < innerSize; tileStart += 1024) {
+        int base = tileStart + tid * 4;
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+        bool fullVec = rowAligned && (base + 3 < innerSize);
+
+        if (fullVec) {
+            float4 v = *reinterpret_cast<const float4*>(in_row + base);
+            v0 = v.x; v1 = v.y; v2 = v.z; v3 = v.w;
+        } else if (base < innerSize) {
+            v0 = in_row[base];
+            if (base + 1 < innerSize) v1 = in_row[base + 1];
+            if (base + 2 < innerSize) v2 = in_row[base + 2];
+            if (base + 3 < innerSize) v3 = in_row[base + 3];
+        }
+
+        float s0 = v0;
+        float s1 = s0 + v1;
+        float s2 = s1 + v2;
+        float s3 = s2 + v3;
+
+        // Inclusive warp-level scan of s3 using warp shuffles
+        float val = s3;
+        #pragma unroll
+        for (int offset = 1; offset < 32; offset <<= 1) {
+            float n = __shfl_up_sync(0xFFFFFFFFu, val, offset);
+            if (lane >= offset) val += n;
+        }
+
+        if (lane == 31) {
+            warpTotals[warpId] = val;
+        }
+        __syncthreads();
+
+        // Warp 0 scans the 8 warp totals
+        if (warpId == 0) {
+            float w = (lane < 8) ? warpTotals[lane] : 0.0f;
+            float wInc = w;
+            #pragma unroll
+            for (int offset = 1; offset < 8; offset <<= 1) {
+                float n = __shfl_up_sync(0xFFFFFFFFu, wInc, offset);
+                if (lane >= offset) wInc += n;
+            }
+            float wExcl = __shfl_up_sync(0xFFFFFFFFu, wInc, 1);
+            if (lane == 0) wExcl = 0.0f;
+            if (lane < 8) {
+                warpOffsets[lane] = wExcl; // exclusive prefix for each warp
+            }
+            if (lane == 7) {
+                tileTotal = wInc;
+            }
+        }
+        __syncthreads();
+
+        float prevVal = __shfl_up_sync(0xFFFFFFFFu, val, 1);
+        float threadExcl = (lane == 0) ? 0.0f : prevVal;
+        float threadPrefix = carry + warpOffsets[warpId] + threadExcl;
+        s0 += threadPrefix;
+        s1 += threadPrefix;
+        s2 += threadPrefix;
+        s3 += threadPrefix;
+
+        if (fullVec) {
+            float4 o4 = make_float4(s0, s1, s2, s3);
+            *reinterpret_cast<float4*>(out_row + base) = o4;
+        } else if (base < innerSize) {
+            out_row[base] = s0;
+            if (base + 1 < innerSize) out_row[base + 1] = s1;
+            if (base + 2 < innerSize) out_row[base + 2] = s2;
+            if (base + 3 < innerSize) out_row[base + 3] = s3;
+        }
+
+        if (tileStart + 1024 < innerSize) {
+            carry += tileTotal;
+            __syncthreads();
+        }
+    }
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void embedding_forward(
@@ -1873,6 +2690,20 @@ extern ""C"" __global__ __launch_bounds__(256) void embedding_forward(
     int idx = indices[i];
     for (int d = 0; d < embeddingDim; d++) {
         output[i * embeddingDim + d] = embeddingTable[idx * embeddingDim + d];
+    }
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void embedding_forward_vec4(
+    const int* __restrict__ indices, const float4* __restrict__ embeddingTable,
+    float4* __restrict__ output, int numIndices, int dimVec4)
+{
+    int row = blockIdx.x;
+    if (row >= numIndices) return;
+    int idx = indices[row];
+    const float4* src = embeddingTable + (size_t)idx * dimVec4;
+    float4* dst = output + (size_t)row * dimVec4;
+    for (int d = threadIdx.x; d < dimVec4; d += blockDim.x) {
+        dst[d] = __ldg(&src[d]);
     }
 }
 
@@ -1893,6 +2724,21 @@ extern ""C"" __global__ __launch_bounds__(256) void embedding_backward(
     for (int d = 0; d < embeddingDim; d++) {
         // Atomic add for thread safety. NON-DETERMINISTIC across runs (issue #382).
         atomicAdd(&gradEmbedding[idx * embeddingDim + d], gradOutput[i * embeddingDim + d]);
+    }
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void embedding_backward_coop(
+    const float* __restrict__ gradOutput, const int* __restrict__ indices,
+    float* __restrict__ gradEmbedding, int numIndices, int embeddingDim, int vocabSize)
+{
+    int row = blockIdx.x;
+    if (row >= numIndices) return;
+    int idx = indices[row];
+    if (idx < 0 || idx >= vocabSize) return;
+    const float* src = gradOutput + (size_t)row * embeddingDim;
+    float* dst = gradEmbedding + (size_t)idx * embeddingDim;
+    for (int d = threadIdx.x; d < embeddingDim; d += blockDim.x) {
+        atomicAdd(&dst[d], __ldg(&src[d]));
     }
 }
 
@@ -1920,38 +2766,106 @@ extern ""C"" __global__ __launch_bounds__(256) void embedding_backward_determini
     gradEmbedding[v * embeddingDim + d] = sum;
 }
 
+extern ""C"" __global__ __launch_bounds__(256) void scatter_add_1d(
+    const float* __restrict__ source, const int* __restrict__ indices, float* __restrict__ destination,
+    int sourceSize, int destSize)
+{
+    long long tid = ((long long)blockIdx.x * blockDim.x + threadIdx.x) << 2;
+    long long stride = ((long long)gridDim.x * blockDim.x) << 2;
+    long long srcN = (long long)sourceSize;
+    for (long long i = tid; i < srcN; i += stride) {
+        if (i + 3 < srcN) {
+            int4 idxs = __ldg(reinterpret_cast<const int4*>(&indices[i]));
+            float4 vals = __ldg(reinterpret_cast<const float4*>(&source[i]));
+            if ((unsigned int)idxs.x < (unsigned int)destSize) atomicAdd(&destination[idxs.x], vals.x);
+            if ((unsigned int)idxs.y < (unsigned int)destSize) atomicAdd(&destination[idxs.y], vals.y);
+            if ((unsigned int)idxs.z < (unsigned int)destSize) atomicAdd(&destination[idxs.z], vals.z);
+            if ((unsigned int)idxs.w < (unsigned int)destSize) atomicAdd(&destination[idxs.w], vals.w);
+        } else {
+            for (long long k = i; k < srcN; k++) {
+                int idx = __ldg(&indices[k]);
+                if ((unsigned int)idx < (unsigned int)destSize)
+                    atomicAdd(&destination[idx], __ldg(&source[k]));
+            }
+        }
+    }
+}
+
 // ===========================================================================
 // TRANSPOSE KERNELS
 // ===========================================================================
 
 extern ""C"" __global__ __launch_bounds__(256) void transpose_2d(
-    const float* A, float* B, int rows, int cols)
+    const float* __restrict__ A, float* __restrict__ B, int rows, int cols)
 {
-    int row = blockIdx.y * blockDim.y + threadIdx.y;
-    int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= rows || col >= cols) return;
-    B[col * rows + row] = A[row * cols + col];
+    __shared__ float tile[32][33];
+    // Diagonal block swizzling eliminates DRAM partition camping on power-of-2 strides (e.g. 2048x2048)
+    int bIdxX, bIdxY;
+    if (gridDim.x == gridDim.y) {
+        bIdxY = blockIdx.x;
+        bIdxX = (blockIdx.x + blockIdx.y) % gridDim.x;
+    } else {
+        int bid = blockIdx.x + gridDim.x * blockIdx.y;
+        bIdxY = bid % gridDim.y;
+        bIdxX = ((bid / gridDim.y) + bIdxY) % gridDim.x;
+    }
+
+    int x = bIdxX * 32 + threadIdx.x;
+    int y = bIdxY * 32 + threadIdx.y;
+    if (x < cols) {
+        #pragma unroll
+        for (int j = 0; j < 32; j += 8) {
+            int r = y + j;
+            if (r < rows)
+                tile[threadIdx.y + j][threadIdx.x] = __ldg(&A[(size_t)r * cols + x]);
+        }
+    }
+    __syncthreads();
+    int bx = bIdxY * 32 + threadIdx.x;
+    int by = bIdxX * 32 + threadIdx.y;
+    if (bx < rows) {
+        #pragma unroll
+        for (int j = 0; j < 32; j += 8) {
+            int c = by + j;
+            if (c < cols)
+                B[(size_t)c * rows + bx] = tile[threadIdx.x][threadIdx.y + j];
+        }
+    }
 }
 
-__device__ __forceinline__ void batched_transpose_at(
-    const float* A, float* B, int batch, int rows, int cols, int gridStrideZ)
-{
-    int col = blockIdx.x * blockDim.x + threadIdx.x;
-    int row = blockIdx.y * blockDim.y + threadIdx.y;
-    int b = gridStrideZ;
-
-    if (col >= cols || row >= rows || b >= batch) return;
-
-    int inIdx = b * rows * cols + row * cols + col;
-    int outIdx = b * cols * rows + col * rows + row;
-    B[outIdx] = A[inIdx];
-}
 extern ""C"" __global__ __launch_bounds__(256) void batched_transpose(
-    const float* A, float* B, int batch, int rows, int cols)
+    const float* __restrict__ A, float* __restrict__ B, int batch, int rows, int cols)
 {
+    __shared__ float tile[32][33];
+    int x = blockIdx.x * 32 + threadIdx.x;
+    int y = blockIdx.y * 32 + threadIdx.y;
+    int bx = blockIdx.y * 32 + threadIdx.x;
+    int by = blockIdx.x * 32 + threadIdx.y;
+    size_t sliceStride = (size_t)rows * cols;
+
     // gridDim.z is capped at 65535; the host clamps it and this loop covers the rest.
-    for (int gridStrideZ = blockIdx.z; gridStrideZ < batch; gridStrideZ += gridDim.z)
-        batched_transpose_at(A, B, batch, rows, cols, gridStrideZ);
+    for (int b = blockIdx.z; b < batch; b += gridDim.z) {
+        const float* __restrict__ Ab = A + (size_t)b * sliceStride;
+        float* __restrict__ Bb = B + (size_t)b * sliceStride;
+        if (x < cols) {
+            #pragma unroll
+            for (int j = 0; j < 32; j += 8) {
+                int r = y + j;
+                if (r < rows)
+                    tile[threadIdx.y + j][threadIdx.x] = __ldg(&Ab[(size_t)r * cols + x]);
+            }
+        }
+        __syncthreads();
+        if (bx < rows) {
+            #pragma unroll
+            for (int j = 0; j < 32; j += 8) {
+                int c = by + j;
+                if (c < cols)
+                    Bb[(size_t)c * rows + bx] = tile[threadIdx.x][threadIdx.y + j];
+            }
+        }
+        __syncthreads();
+    }
 }
 
 // Rectangular N-d slice (rank <= 8) in ONE launch: each thread maps its index in the slice [outDims] to the
@@ -2021,7 +2935,7 @@ extern ""C"" __global__ __launch_bounds__(256) void permute_4d(
     int c2 = t % outD2; t /= outD2;
     int c1 = t % outD1;
     int c0 = t / outD1;
-    output[outIdx] = input[c0 * inS0 + c1 * inS1 + c2 * inS2 + c3 * inS3];
+    output[outIdx] = __ldg(&input[c0 * inS0 + c1 * inS1 + c2 * inS2 + c3 * inS3]);
 }
 
 // ===========================================================================
@@ -3034,6 +3948,7 @@ extern ""C"" __global__ __launch_bounds__(256) void adaptive_avgpool_backward(
                 "tanh_backward",
                 "gelu_backward",
                 "softmax_backward",
+                "softmax_backward_vec4",
                 "leaky_relu",
                 "leaky_relu_backward",
                 "elu",
@@ -3045,6 +3960,7 @@ extern ""C"" __global__ __launch_bounds__(256) void adaptive_avgpool_backward(
                 // Loss functions
                 "cross_entropy_loss",
                 "cross_entropy_backward",
+                "cross_entropy_backward_warp_vec4",
                 "bce_loss",
                 "bce_backward",
                 "mse_loss_elementwise",
@@ -3106,8 +4022,14 @@ extern ""C"" __global__ __launch_bounds__(256) void adaptive_avgpool_backward(
                 "argmax_axis",
                 "argmin_axis",
                 "arg_extreme_axis_rows",
+                "arg_extreme_axis_rows_warp",
+                "arg_extreme_axis_rows_split",
+                "arg_extreme_axis_rows_merge",
                 "max_axis",
                 "max_axis_rows",
+                "max_axis_rows_warp",
+                "extreme_axis_rows_split",
+                "extreme_axis_rows_merge",
                 // Optimizers
                 "sgd_step",
                 "adam_step",
@@ -3144,10 +4066,14 @@ extern ""C"" __global__ __launch_bounds__(256) void adaptive_avgpool_backward(
                 "dfp_step",
                 "coordinate_descent_step",
                 // Dropout and embedding
+                "dropout_fused_forward",
                 "dropout_forward",
                 "dropout_backward",
+                "cumsum_axis_warp_scan",
                 "embedding_forward",
+                "embedding_forward_vec4",
                 "embedding_backward",
+                "embedding_backward_coop",
                 "embedding_backward_deterministic",
                 // Transpose
                 "transpose_2d",
@@ -3165,6 +4091,7 @@ extern ""C"" __global__ __launch_bounds__(256) void adaptive_avgpool_backward(
                 // Scatter/Gather for GNNs (issue #382: deterministic variants for
                 // bit-reproducible scatter accumulation)
                 "scatter_add",
+                "scatter_add_1d",
                 "scatter_add_deterministic",
                 "scatter_add_accumulate_deterministic",
                 "scatter_add_batched",
@@ -3188,7 +4115,9 @@ extern ""C"" __global__ __launch_bounds__(256) void adaptive_avgpool_backward(
                 // Global pooling backward
                 "global_avgpool_backward",
                 "global_maxpool_backward",
-                "adaptive_avgpool_backward"
+                "adaptive_avgpool_backward",
+                "gelu_backward_vec4",
+                "swish_backward_vec4"
             };
         }
     }

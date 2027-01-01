@@ -650,7 +650,7 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
         // materialization reuse across fused-training steps instead of GC-allocating a
         // fresh backing each step (the transpose/permute → Contiguous path is a large
         // slice of the per-step allocation on foundation-scale training).
-        var result = Helpers.TensorAllocator.RentUninitialized<T>(_shape);
+        var result = Helpers.AutoTensorCache.RentOrAllocate<T>(_shape);
         var dstSpan = result._data.AsWritableSpan();
 
         if (IsContiguous)
@@ -660,16 +660,62 @@ public partial class Tensor<T> : TensorBase<T>, IEnumerable<T>, Engines.IScopedD
             return FinalizeContiguousCopy(result);
         }
 
-        // Non-contiguous materialization — "odometer" stride walk.
-        // Previous implementation decomposed each flat destination index via
-        // N divisions per element, which dominated DiT forward wall clock
-        // whenever a permuted/sliced tensor reached a Contiguous() call (the
-        // SelfAttention output → DenseLayer.Forward path hits this). The
-        // odometer replaces N divisions with at most one per-axis increment:
-        // each step rolls the counter like a car odometer, and srcIdx tracks
-        // the current strided source offset incrementally — no divisions at
-        // all on the hot path.
         if (Rank == 0 || Length == 0) return FinalizeContiguousCopy(result);
+
+#if NET5_0_OR_GREATER
+        // Fast SIMD path for 2D transpose and 4D NCHW<->NHWC permuted views (zero storage offset).
+        if (_storageOffset == 0 && (typeof(T) == typeof(float) || typeof(T) == typeof(double)))
+        {
+            if (Rank == 2 && _strides[0] == 1 && _strides[1] == _shape[0])
+            {
+                if (typeof(T) == typeof(float))
+                    Engines.Simd.SimdTranspose.Transpose(
+                        ((Tensor<float>)(object)this)._data.AsSpan(),
+                        ((Tensor<float>)(object)result)._data.AsWritableSpan(),
+                        _shape[1], _shape[0]);
+                else
+                    Engines.Simd.SimdTranspose.Transpose(
+                        ((Tensor<double>)(object)this)._data.AsSpan(),
+                        ((Tensor<double>)(object)result)._data.AsWritableSpan(),
+                        _shape[1], _shape[0]);
+                return FinalizeContiguousCopy(result);
+            }
+            if (Rank == 4)
+            {
+                int d0 = _shape[0], d1 = _shape[1], d2 = _shape[2], d3 = _shape[3];
+                // NCHW -> NHWC view: shape [N, H, W, C], strides [C*H*W, W, 1, H*W]
+                if (_strides[2] == 1 && _strides[1] == d2 && _strides[3] == d1 * d2 && _strides[0] == d1 * d2 * d3)
+                {
+                    if (typeof(T) == typeof(float))
+                        Engines.Simd.SimdTranspose.TransposeBatched(
+                            ((Tensor<float>)(object)this)._data.AsSpan(),
+                            ((Tensor<float>)(object)result)._data.AsWritableSpan(),
+                            d0, d3, d1 * d2);
+                    else
+                        Engines.Simd.SimdTranspose.TransposeBatched(
+                            ((Tensor<double>)(object)this)._data.AsSpan(),
+                            ((Tensor<double>)(object)result)._data.AsWritableSpan(),
+                            d0, d3, d1 * d2);
+                    return FinalizeContiguousCopy(result);
+                }
+                // NHWC -> NCHW view: shape [N, C, H, W], strides [H*W*C, 1, W*C, C]
+                if (_strides[1] == 1 && _strides[3] == d1 && _strides[2] == d3 * d1 && _strides[0] == d1 * d2 * d3)
+                {
+                    if (typeof(T) == typeof(float))
+                        Engines.Simd.SimdTranspose.TransposeBatched(
+                            ((Tensor<float>)(object)this)._data.AsSpan(),
+                            ((Tensor<float>)(object)result)._data.AsWritableSpan(),
+                            d0, d2 * d3, d1);
+                    else
+                        Engines.Simd.SimdTranspose.TransposeBatched(
+                            ((Tensor<double>)(object)this)._data.AsSpan(),
+                            ((Tensor<double>)(object)result)._data.AsWritableSpan(),
+                            d0, d2 * d3, d1);
+                    return FinalizeContiguousCopy(result);
+                }
+            }
+        }
+#endif
         // Large views: tiled / row-chunked copy across threads straight between the backing arrays (#653).
         // (On one thread the span walk below is faster than the tiled copy.)
         if (Length >= ParallelStridedCopyMinElements && Helpers.CpuParallelSettings.MaxDegreeOfParallelism > 1

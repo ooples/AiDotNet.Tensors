@@ -222,6 +222,322 @@ extern ""C"" __global__ __launch_bounds__(256) void topk_small(
 }
 
 // ===========================================================================
+// FAST RADIX-SELECT TOP-K KERNEL (512 threads/block, k <= 1024)
+// ===========================================================================
+
+__device__ __forceinline__ unsigned int topk_float_to_uint(float x)
+{
+    if (x != x) return 0xFFFFFFFFu; // NaN sorts above +inf, matching topk_before
+    if (x == 0.0f) return 0x80000000u; // -0.0f and +0.0f tie by index
+    unsigned int u = __float_as_uint(x);
+    return (u & 0x80000000u) ? (~u) : (u ^ 0x80000000u);
+}
+
+__device__ __forceinline__ bool topk_pair_before(unsigned int ka, int ia, unsigned int kb, int ib)
+{
+    return (ka > kb) || (ka == kb && ia < ib);
+}
+
+// In-place descending bitonic sort on shared memory arrays of length nPow2 (power of 2, <= 2048).
+// Unused padding slots must have key = 0, idx = 0x7FFFFFFF so they sort to the end.
+__device__ void topk_bitonic_sort_desc(unsigned int* keys, int* idxs, int nPow2)
+{
+    int tid = threadIdx.x;
+    for (int size = 2; size <= nPow2; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = tid; i < (nPow2 >> 1); i += blockDim.x) {
+                int pos = (i / stride) * (stride << 1) + (i % stride);
+                int partner = pos + stride;
+                bool ascending = ((pos & size) != 0);
+                unsigned int ka = keys[pos];
+                int ia = idxs[pos];
+                unsigned int kb = keys[partner];
+                int ib = idxs[partner];
+                bool aBeforeB = topk_pair_before(ka, ia, kb, ib);
+                if (ascending ? aBeforeB : !aBeforeB) {
+                    keys[pos] = kb;
+                    idxs[pos] = ib;
+                    keys[partner] = ka;
+                    idxs[partner] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+extern ""C"" __global__ __launch_bounds__(512) void topk_radix(
+    const float* __restrict__ input,
+    float* __restrict__ values,
+    int* __restrict__ indices,
+    int outerSize,
+    int reduceSize,
+    int k,
+    int sorted)
+{
+    int row = blockIdx.x;
+    if (row >= outerSize) return;
+
+    const float* rowData = input + (long long)row * reduceSize;
+    float* outValues = values + (long long)row * k;
+    int* outIndices = indices + (long long)row * k;
+
+    __shared__ unsigned int hist[2048];
+    __shared__ unsigned int warpSums[16];
+    __shared__ unsigned int outKeys[1024];
+    __shared__ int outIdx[1024];
+    __shared__ unsigned int candKeys[2048];
+    __shared__ int candIdx[2048];
+    __shared__ unsigned int sB1;
+    __shared__ unsigned int sGtCount;
+    __shared__ unsigned int sEqCount;
+    __shared__ unsigned int sOutCount;
+    __shared__ unsigned int sCandCount;
+    __shared__ unsigned int sThreshKey;
+
+    int tid = threadIdx.x;
+
+    // Pass 1: 11-bit histogram over top bits [31..21]
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        hist[tid + i * 512] = 0u;
+    }
+    __syncthreads();
+
+    for (int i = tid; i < reduceSize; i += 512) {
+        unsigned int key = topk_float_to_uint(__ldg(rowData + i));
+        atomicAdd(&hist[key >> 21], 1u);
+    }
+    __syncthreads();
+
+    // Parallel reduction of 2048 histogram buckets into 16 warp sums (128 buckets/warp)
+    int warpId = tid >> 5;
+    int laneId = tid & 31;
+    unsigned int wSum = 0u;
+    int wBase = warpId * 128;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        wSum += hist[wBase + laneId + j * 32];
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        wSum += __shfl_down_sync(0xFFFFFFFFu, wSum, off);
+    }
+    if (laneId == 0) warpSums[warpId] = wSum;
+    __syncthreads();
+
+    if (tid == 0) {
+        unsigned int acc = 0u;
+        int targetWarp = 0;
+        for (int w = 15; w >= 0; --w) {
+            if (acc + warpSums[w] >= (unsigned int)k) {
+                targetWarp = w;
+                break;
+            }
+            acc += warpSums[w];
+        }
+        int bStart = targetWarp * 128 + 127;
+        int bEnd = targetWarp * 128;
+        unsigned int bFound = (unsigned int)bEnd;
+        for (int b = bStart; b >= bEnd; --b) {
+            unsigned int c = hist[b];
+            if (acc + c >= (unsigned int)k) {
+                bFound = (unsigned int)b;
+                sEqCount = c;
+                break;
+            }
+            acc += c;
+        }
+        sB1 = bFound;
+        sGtCount = acc;
+        sOutCount = 0u;
+        sCandCount = 0u;
+    }
+    __syncthreads();
+
+    unsigned int b1 = sB1;
+    unsigned int gtCount = sGtCount;
+    unsigned int eqCount = sEqCount;
+
+    if (eqCount <= 2048u) {
+        // Fast path: 1 more global memory read collects all > b1 into outKeys and == b1 into candKeys
+        for (int i = tid; i < reduceSize; i += 512) {
+            unsigned int key = topk_float_to_uint(__ldg(rowData + i));
+            unsigned int bucket = key >> 21;
+            if (bucket > b1) {
+                unsigned int pos = atomicAdd(&sOutCount, 1u);
+                outKeys[pos] = key;
+                outIdx[pos] = i;
+            } else if (bucket == b1) {
+                unsigned int pos = atomicAdd(&sCandCount, 1u);
+                candKeys[pos] = key;
+                candIdx[pos] = i;
+            }
+        }
+        __syncthreads();
+
+        int rem = k - (int)gtCount;
+        if (rem > 0) {
+            int nPow2 = 1;
+            while (nPow2 < (int)eqCount) nPow2 <<= 1;
+            for (int i = (int)eqCount + tid; i < nPow2; i += 512) {
+                candKeys[i] = 0u;
+                candIdx[i] = 0x7FFFFFFF;
+            }
+            __syncthreads();
+
+            topk_bitonic_sort_desc(candKeys, candIdx, nPow2);
+
+            for (int i = tid; i < rem; i += 512) {
+                outKeys[gtCount + i] = candKeys[i];
+                outIdx[gtCount + i] = candIdx[i];
+            }
+            __syncthreads();
+        }
+    } else {
+        // Fallback path when > 2048 elements share the same top 11 bits:
+        // Pass 2: bits [20..10] (11 bits)
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) hist[tid + i * 512] = 0u;
+        __syncthreads();
+
+        for (int i = tid; i < reduceSize; i += 512) {
+            unsigned int key = topk_float_to_uint(__ldg(rowData + i));
+            if ((key >> 21) == b1) {
+                atomicAdd(&hist[(key >> 10) & 0x7FFu], 1u);
+            }
+        }
+        __syncthreads();
+
+        unsigned int wSum2 = 0u;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) wSum2 += hist[wBase + laneId + j * 32];
+        for (int off = 16; off > 0; off >>= 1) wSum2 += __shfl_down_sync(0xFFFFFFFFu, wSum2, off);
+        if (laneId == 0) warpSums[warpId] = wSum2;
+        __syncthreads();
+
+        if (tid == 0) {
+            unsigned int acc = gtCount;
+            int targetWarp = 0;
+            for (int w = 15; w >= 0; --w) {
+                if (acc + warpSums[w] >= (unsigned int)k) { targetWarp = w; break; }
+                acc += warpSums[w];
+            }
+            int bStart = targetWarp * 128 + 127;
+            int bEnd = targetWarp * 128;
+            unsigned int b2Found = (unsigned int)bEnd;
+            for (int b = bStart; b >= bEnd; --b) {
+                unsigned int c = hist[b];
+                if (acc + c >= (unsigned int)k) { b2Found = (unsigned int)b; break; }
+                acc += c;
+            }
+            sThreshKey = (b1 << 21) | (b2Found << 10);
+            sGtCount = acc;
+        }
+        __syncthreads();
+
+        unsigned int prefix22 = sThreshKey;
+        gtCount = sGtCount;
+
+        // Pass 3: bits [9..0] (10 bits, 1024 buckets)
+        if (tid < 512) {
+            hist[tid] = 0u;
+            hist[tid + 512] = 0u;
+        }
+        __syncthreads();
+
+        for (int i = tid; i < reduceSize; i += 512) {
+            unsigned int key = topk_float_to_uint(__ldg(rowData + i));
+            if ((key & 0xFFFFFC00u) == prefix22) {
+                atomicAdd(&hist[key & 0x3FFu], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            unsigned int acc = gtCount;
+            unsigned int b3Found = 0u;
+            for (int b = 1023; b >= 0; --b) {
+                unsigned int c = hist[b];
+                if (acc + c >= (unsigned int)k) { b3Found = (unsigned int)b; break; }
+                acc += c;
+            }
+            sThreshKey = prefix22 | b3Found;
+            sGtCount = acc;
+            sOutCount = 0u;
+        }
+        __syncthreads();
+
+        unsigned int threshKey = sThreshKey;
+        gtCount = sGtCount;
+        int rem = k - (int)gtCount;
+
+        // Collect strictly greater elements
+        for (int i = tid; i < reduceSize; i += 512) {
+            unsigned int key = topk_float_to_uint(__ldg(rowData + i));
+            if (key > threshKey) {
+                unsigned int pos = atomicAdd(&sOutCount, 1u);
+                outKeys[pos] = key;
+                outIdx[pos] = i;
+            }
+        }
+        __syncthreads();
+
+        // Collect the first `rem` elements with key == threshKey in ascending index order
+        if (rem > 0) {
+            __shared__ unsigned int sRemFound;
+            if (tid == 0) sRemFound = 0u;
+            __syncthreads();
+            for (int base = 0; base < reduceSize && sRemFound < (unsigned int)rem; base += 512) {
+                int i = base + tid;
+                int match = (i < reduceSize && topk_float_to_uint(__ldg(rowData + i)) == threshKey) ? 1 : 0;
+                // Warp ballot prefix sum to preserve exact ascending index order
+                unsigned int mask = __ballot_sync(0xFFFFFFFFu, match);
+                int wCount = __popc(mask);
+                if (laneId == 0) warpSums[warpId] = (unsigned int)wCount;
+                __syncthreads();
+                if (tid == 0) {
+                    unsigned int off = sRemFound;
+                    for (int w = 0; w < 16; ++w) {
+                        unsigned int c = warpSums[w];
+                        warpSums[w] = off;
+                        off += c;
+                    }
+                    sRemFound = off;
+                }
+                __syncthreads();
+                if (match) {
+                    unsigned int laneOff = (unsigned int)__popc(mask & ((1u << laneId) - 1u));
+                    unsigned int eqPos = warpSums[warpId] + laneOff;
+                    if (eqPos < (unsigned int)rem) {
+                        outKeys[gtCount + eqPos] = threshKey;
+                        outIdx[gtCount + eqPos] = i;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    // Sort final k elements descending (ties to lower index)
+    if (sorted && k > 1) {
+        int kPow2 = 1;
+        while (kPow2 < k) kPow2 <<= 1;
+        for (int i = k + tid; i < kPow2; i += 512) {
+            outKeys[i] = 0u;
+            outIdx[i] = 0x7FFFFFFF;
+        }
+        __syncthreads();
+        topk_bitonic_sort_desc(outKeys, outIdx, kPow2);
+    }
+
+    for (int i = tid; i < k; i += 512) {
+        int idx = outIdx[i];
+        outValues[i] = rowData[idx];
+        outIndices[i] = idx;
+    }
+}
+
+// ===========================================================================
 // AFFINE GRID GENERATION KERNEL
 // ===========================================================================
 
@@ -743,6 +1059,7 @@ extern ""C"" __global__ __launch_bounds__(256) void spherical_harmonics_backward
             {
                 "topk",
                 "topk_small",
+                "topk_radix",
                 "affine_grid",
                 "grid_sample",
                 "grid_sample_backward",

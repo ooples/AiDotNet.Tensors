@@ -206,6 +206,46 @@ extern ""C"" __global__ __launch_bounds__(256) void maxpool2d_backward_tiled(
         }
     }
 }
+
+// PERF-164: Vectorized float4 non-overlapping 2x2 stride-2 maxpool2d backward (outWidth even).
+// Each thread processes 2 horizontally adjacent output windows -> 2 float4 stores (8 floats) with zero atomics.
+extern ""C"" __global__ __launch_bounds__(256) void maxpool2d_backward_2x2_s2_vec4(
+    const float* __restrict__ gradOutput, const int* __restrict__ indices, float* __restrict__ gradInput,
+    int planes, int outHeight, int outWidth)
+{
+    const int halfOutW = outWidth >> 1;
+    const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long total = (long long)planes * outHeight * halfOutW;
+    if (idx >= total) return;
+
+    const int ow2 = (int)(idx % halfOutW);
+    const long long t = idx / halfOutW;
+    const int oh = (int)(t % outHeight);
+    const long long plane = t / outHeight;
+
+    const float2 g = __ldg(&reinterpret_cast<const float2*>(gradOutput)[idx]);
+    const int2 win = __ldg(&reinterpret_cast<const int2*>(indices)[idx]);
+
+    const int inWidth = outWidth << 1;
+    const int inHeight = outHeight << 1;
+    const int cell00 = (oh << 1) * inWidth + (ow2 << 2);
+    const int cell10 = cell00 + inWidth;
+
+    const float4 r0 = make_float4(
+        win.x == cell00     ? g.x : 0.0f,
+        win.x == cell00 + 1 ? g.x : 0.0f,
+        win.y == cell00 + 2 ? g.y : 0.0f,
+        win.y == cell00 + 3 ? g.y : 0.0f);
+    const float4 r1 = make_float4(
+        win.x == cell10     ? g.x : 0.0f,
+        win.x == cell10 + 1 ? g.x : 0.0f,
+        win.y == cell10 + 2 ? g.y : 0.0f,
+        win.y == cell10 + 3 ? g.y : 0.0f);
+
+    float* base = gradInput + plane * (long long)inHeight * inWidth;
+    *reinterpret_cast<float4*>(base + cell00) = r0;
+    *reinterpret_cast<float4*>(base + cell10) = r1;
+}
 // As maxpool2d_backward_tiled, with each window's winner found again from the input instead of read from saved
 // indices: the window's first strict maximum, a winnerless window (all -inf or NaN) its first cell -- maxpool2d's and
 // the CPU engine's rule. A compiled step recorded without indices replayed the whole pool under a tape to recover
@@ -346,6 +386,60 @@ extern ""C"" __global__ __launch_bounds__(256) void avgpool2d_backward(
     // gridDim.z is capped at 65535; the host clamps it and this loop covers the rest.
     for (int gridStrideZ = blockIdx.z; gridStrideZ < batch * channels; gridStrideZ += gridDim.z)
         avgpool2d_backward_at(gradOutput, gradInput, batch, channels, inHeight, inWidth, outHeight, outWidth, kernelH, kernelW, strideH, strideW, padH, padW, countIncludePad, gridStrideZ);
+}
+
+// PERF-164: Vectorized float4 non-overlapping 2x2 stride-2 avgpool2d backward (outWidth even).
+// Every 2x2 window is fully in-bounds (pad=0, in=2*out), so divisor is always 4 (scale 0.25f).
+extern ""C"" __global__ __launch_bounds__(256) void avgpool2d_backward_2x2_s2_vec4(
+    const float* __restrict__ gradOutput, float* __restrict__ gradInput,
+    int planes, int outHeight, int outWidth)
+{
+    const int halfOutW = outWidth >> 1;
+    const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long total = (long long)planes * outHeight * halfOutW;
+    if (idx >= total) return;
+
+    const int ow2 = (int)(idx % halfOutW);
+    const long long t = idx / halfOutW;
+    const int oh = (int)(t % outHeight);
+    const long long plane = t / outHeight;
+
+    const float2 g = __ldg(&reinterpret_cast<const float2*>(gradOutput)[idx]);
+    const float g0 = g.x * 0.25f;
+    const float g1 = g.y * 0.25f;
+    const float4 v = make_float4(g0, g0, g1, g1);
+
+    const int inWidth = outWidth << 1;
+    const int inHeight = outHeight << 1;
+    const int cell00 = (oh << 1) * inWidth + (ow2 << 2);
+    float* base = gradInput + plane * (long long)inHeight * inWidth;
+    *reinterpret_cast<float4*>(base + cell00) = v;
+    *reinterpret_cast<float4*>(base + cell00 + inWidth) = v;
+}
+
+// PERF-164: Vectorized float2 non-overlapping 2x2 stride-2 avgpool2d backward (any outWidth).
+extern ""C"" __global__ __launch_bounds__(256) void avgpool2d_backward_2x2_s2(
+    const float* __restrict__ gradOutput, float* __restrict__ gradInput,
+    int planes, int outHeight, int outWidth)
+{
+    const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long total = (long long)planes * outHeight * outWidth;
+    if (idx >= total) return;
+
+    const int ow = (int)(idx % outWidth);
+    const long long t = idx / outWidth;
+    const int oh = (int)(t % outHeight);
+    const long long plane = t / outHeight;
+
+    const float g = __ldg(&gradOutput[idx]) * 0.25f;
+    const float2 v = make_float2(g, g);
+
+    const int inWidth = outWidth << 1;
+    const int inHeight = outHeight << 1;
+    const int cell00 = (oh << 1) * inWidth + (ow << 1);
+    float* base = gradInput + plane * (long long)inHeight * inWidth;
+    *reinterpret_cast<float2*>(base + cell00) = v;
+    *reinterpret_cast<float2*>(base + cell00 + inWidth) = v;
 }
 
 // Global Average Pooling 2D
@@ -824,6 +918,28 @@ extern ""C"" __global__ __launch_bounds__(256) void avgpool3d_backward(
 // 2D UPSAMPLING KERNELS
 // ===========================================================================
 
+// Nearest Neighbor Upsample 2D (fast 2x vectorized path: 3D grid over input, float2 stores, zero div/mod)
+extern ""C"" __global__ __launch_bounds__(256) void nearest_neighbor_upsample_2x(
+    const float* __restrict__ input, float* __restrict__ output,
+    int batchChannels, int height, int width)
+{
+    int iw = blockIdx.x * blockDim.x + threadIdx.x;
+    int ih = blockIdx.y * blockDim.y + threadIdx.y;
+    if (iw >= width || ih >= height) return;
+
+    int outWidth = width * 2;
+    long long inPlaneStride = (long long)height * width;
+    long long outPlaneStride = (long long)(height * 2) * outWidth;
+
+    for (int bc = blockIdx.z; bc < batchChannels; bc += gridDim.z) {
+        float v = __ldg(&input[bc * inPlaneStride + ih * width + iw]);
+        float2 v2 = make_float2(v, v);
+        float* outBase = output + bc * outPlaneStride + (long long)(ih * 2) * outWidth;
+        reinterpret_cast<float2*>(outBase)[iw] = v2;
+        reinterpret_cast<float2*>(outBase + outWidth)[iw] = v2;
+    }
+}
+
 // Nearest Neighbor Upsample 2D
 // Each thread handles one output element
 extern ""C"" __global__ __launch_bounds__(256) void nearest_neighbor_upsample(
@@ -1165,6 +1281,62 @@ extern ""C"" __global__ __launch_bounds__(256) void bilinear_upsample_backward_d
     gradInput[baseIdx + ihIdx * inWidth + iwIdx] += sum;
 }
 
+// PERF-164: Zero-atomic, deterministic shared-memory 2x bilinear upsample backward (outH == 2*inH, outW == 2*inW).
+// Uses separable [0.25, 0.75, 0.75, 0.25] gather with coordinate-clamped halo so boundary weights (1.0) are exact.
+extern ""C"" __global__ __launch_bounds__(256) void bilinear_upsample_backward_2x_smem(
+    const float* __restrict__ gradOutput, float* __restrict__ gradInput,
+    int batchChannels, int inHeight, int inWidth)
+{
+    __shared__ float smem[34][36];
+
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * 16 + tx;
+    const int baseInX = blockIdx.x * 16;
+    const int baseInY = blockIdx.y * 16;
+    const int outHeight = inHeight << 1;
+    const int outWidth = inWidth << 1;
+    const int baseOutX = (baseInX << 1) - 1;
+    const int baseOutY = (baseInY << 1) - 1;
+    const long long outPlaneSize = (long long)outHeight * outWidth;
+    const long long inPlaneSize = (long long)inHeight * inWidth;
+
+    for (int bc = blockIdx.z; bc < batchChannels; bc += gridDim.z)
+    {
+        const float* __restrict__ goPlane = gradOutput + (long long)bc * outPlaneSize;
+
+        // Cooperatively load 34x34 halo tile (1156 elements across 256 threads)
+        #pragma unroll
+        for (int idx = tid; idx < 1156; idx += 256)
+        {
+            int sy = idx / 34;
+            int sx = idx - sy * 34;
+            int oy = baseOutY + sy;
+            int ox = baseOutX + sx;
+            oy = oy < 0 ? 0 : (oy >= outHeight ? outHeight - 1 : oy);
+            ox = ox < 0 ? 0 : (ox >= outWidth ? outWidth - 1 : ox);
+            smem[sy][sx] = __ldg(&goPlane[oy * outWidth + ox]);
+        }
+        __syncthreads();
+
+        const int ix = baseInX + tx;
+        const int iy = baseInY + ty;
+        if (ix < inWidth && iy < inHeight)
+        {
+            const int sy = ty << 1;
+            const int sx = tx << 1;
+            float r0 = 0.25f * (smem[sy    ][sx] + smem[sy    ][sx + 3]) + 0.75f * (smem[sy    ][sx + 1] + smem[sy    ][sx + 2]);
+            float r1 = 0.25f * (smem[sy + 1][sx] + smem[sy + 1][sx + 3]) + 0.75f * (smem[sy + 1][sx + 1] + smem[sy + 1][sx + 2]);
+            float r2 = 0.25f * (smem[sy + 2][sx] + smem[sy + 2][sx + 3]) + 0.75f * (smem[sy + 2][sx + 1] + smem[sy + 2][sx + 2]);
+            float r3 = 0.25f * (smem[sy + 3][sx] + smem[sy + 3][sx + 3]) + 0.75f * (smem[sy + 3][sx + 1] + smem[sy + 3][sx + 2]);
+            float sum = 0.25f * (r0 + r3) + 0.75f * (r1 + r2);
+            gradInput[(long long)bc * inPlaneSize + iy * inWidth + ix] = sum;
+        }
+        if (bc + gridDim.z < batchChannels)
+            __syncthreads();
+    }
+}
+
 // #775: Adaptive max pooling 2D (NCHW). One thread per output element; the pooling window bounds derive
 // from the output/input ratio. CUDA mirror of the OpenCL adaptive_max_pool2d kernel (1D-dispatched here).
 extern ""C"" __global__ __launch_bounds__(256) void adaptive_max_pool2d(
@@ -1192,6 +1364,111 @@ extern ""C"" __global__ __launch_bounds__(256) void adaptive_max_pool2d(
     }
     output[((b * channels + c) * outHeight + oh) * outWidth + ow] = __uint_as_float(maxBits);
 }
+
+// Warp-per-plane Global Average Pooling 2D: 8 warps (256 threads) per block, each warp reduces one (b, c) plane
+// with coalesced memory accesses and __shfl_down_sync warp reduction.
+extern ""C"" __global__ __launch_bounds__(256) void global_avgpool2d_warp(
+    const float* __restrict__ input, float* __restrict__ output, int batch, int channels, int height, int width)
+{
+    int warpGlobal = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    int totalPlanes = batch * channels;
+    if (warpGlobal >= totalPlanes) return;
+
+    int spatialSize = height * width;
+    const float* plane = input + (size_t)warpGlobal * (unsigned int)spatialSize;
+    float sum = 0.0f;
+
+    if ((((size_t)plane & 15) == 0) && spatialSize >= 4) {
+        int n4 = spatialSize >> 2;
+        const float4* p4 = (const float4*)plane;
+        for (int i = lane; i < n4; i += 32) {
+            float4 v = __ldg(&p4[i]);
+            sum += (v.x + v.y) + (v.z + v.w);
+        }
+        int tailStart = n4 << 2;
+        for (int i = tailStart + lane; i < spatialSize; i += 32) {
+            sum += __ldg(&plane[i]);
+        }
+    } else {
+        for (int i = lane; i < spatialSize; i += 32) {
+            sum += __ldg(&plane[i]);
+        }
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
+    }
+
+    if (lane == 0) {
+        output[warpGlobal] = sum / (float)spatialSize;
+    }
+}
+
+// Specialized 2x2 stride-2 pad-0 MaxPool2D: unrolled 4-cell comparison with exact pool_take semantics.
+extern ""C"" __global__ __launch_bounds__(256) void maxpool2d_k2s2_p0(
+    const float* __restrict__ input, float* __restrict__ output, int* __restrict__ indices,
+    int batch, int channels, int inHeight, int inWidth, int outHeight, int outWidth, int saveIndices)
+{
+    int ow = blockIdx.x * blockDim.x + threadIdx.x;
+    int oh = blockIdx.y * blockDim.y + threadIdx.y;
+    if (ow >= outWidth || oh >= outHeight) return;
+
+    int totalPlanes = batch * channels;
+    int ih = oh << 1;
+    int iw = ow << 1;
+    int inPlaneStride = inHeight * inWidth;
+    int outPlaneStride = outHeight * outWidth;
+    int row0 = ih * inWidth + iw;
+    int row1 = row0 + inWidth;
+    int outOff = oh * outWidth + ow;
+
+    for (int plane = blockIdx.z; plane < totalPlanes; plane += gridDim.z) {
+        const float* inP = input + (size_t)plane * (unsigned int)inPlaneStride;
+        unsigned int b0 = __float_as_uint(__ldg(&inP[row0]));
+        unsigned int b1 = __float_as_uint(__ldg(&inP[row0 + 1]));
+        unsigned int b2 = __float_as_uint(__ldg(&inP[row1]));
+        unsigned int b3 = __float_as_uint(__ldg(&inP[row1 + 1]));
+
+        unsigned int maxBits = b0;
+        int maxIdx = row0;
+        if (xf_gt(b1, maxBits)) { maxBits = b1; maxIdx = row0 + 1; }
+        if (xf_gt(b2, maxBits)) { maxBits = b2; maxIdx = row1; }
+        if (xf_gt(b3, maxBits)) { maxBits = b3; maxIdx = row1 + 1; }
+
+        size_t outIdx = (size_t)plane * (unsigned int)outPlaneStride + (unsigned int)outOff;
+        output[outIdx] = __uint_as_float(maxBits);
+        if (saveIndices) {
+            indices[outIdx] = maxIdx;
+        }
+    }
+}
+
+// Specialized 2x2 stride-2 pad-0 AvgPool2D: unrolled 4-cell average with zero bounds checks.
+extern ""C"" __global__ __launch_bounds__(256) void avgpool2d_k2s2_p0(
+    const float* __restrict__ input, float* __restrict__ output,
+    int batch, int channels, int inHeight, int inWidth, int outHeight, int outWidth)
+{
+    int ow = blockIdx.x * blockDim.x + threadIdx.x;
+    int oh = blockIdx.y * blockDim.y + threadIdx.y;
+    if (ow >= outWidth || oh >= outHeight) return;
+
+    int totalPlanes = batch * channels;
+    int ih = oh << 1;
+    int iw = ow << 1;
+    int inPlaneStride = inHeight * inWidth;
+    int outPlaneStride = outHeight * outWidth;
+    int row0 = ih * inWidth + iw;
+    int row1 = row0 + inWidth;
+    int outOff = oh * outWidth + ow;
+
+    for (int plane = blockIdx.z; plane < totalPlanes; plane += gridDim.z) {
+        const float* inP = input + (size_t)plane * (unsigned int)inPlaneStride;
+        float sum = (__ldg(&inP[row0]) + __ldg(&inP[row0 + 1])) + (__ldg(&inP[row1]) + __ldg(&inP[row1 + 1]));
+        output[(size_t)plane * (unsigned int)outPlaneStride + (unsigned int)outOff] = sum * 0.25f;
+    }
+}
 ";
         }
 
@@ -1203,10 +1480,16 @@ extern ""C"" __global__ __launch_bounds__(256) void adaptive_max_pool2d(
                 "maxpool2d_backward",
                 "maxpool2d_backward_deterministic",
             "maxpool2d_backward_tiled",
+            "maxpool2d_backward_2x2_s2_vec4",
             "maxpool2d_backward_recompute_tiled",
                 "avgpool2d",
                 "avgpool2d_backward",
+                "avgpool2d_backward_2x2_s2_vec4",
+                "avgpool2d_backward_2x2_s2",
                 "global_avgpool2d",
+                "global_avgpool2d_warp",
+                "maxpool2d_k2s2_p0",
+                "avgpool2d_k2s2_p0",
                 "global_maxpool2d",
                 "global_avgpool2d_backward",
                 "global_maxpool2d_backward",
@@ -1218,9 +1501,11 @@ extern ""C"" __global__ __launch_bounds__(256) void adaptive_max_pool2d(
                 "maxpool3d_backward_deterministic",
                 "nearest_upsample3d_backward_deterministic",
                 "bilinear_upsample_backward_deterministic",
+                "bilinear_upsample_backward_2x_smem",
                 "avgpool3d",
                 "avgpool3d_backward",
                 "nearest_neighbor_upsample",
+                "nearest_neighbor_upsample_2x",
                 "nearest_neighbor_upsample_backward",
                 "nearest_upsample3d",
                 "nearest_upsample3d_backward",

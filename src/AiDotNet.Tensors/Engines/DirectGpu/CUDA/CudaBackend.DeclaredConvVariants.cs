@@ -341,10 +341,33 @@ public sealed partial class CudaBackend
     private static bool s_transposeAsConvDisabled =>
         !AiDotNet.Tensors.Engines.DirectGpu.CudaBackendOptions.TransposeAsConvolution;
 
-    public void DepthwiseConv2D(IGpuBuffer input, IGpuBuffer kernel, IGpuBuffer output,
+    public unsafe void DepthwiseConv2D(IGpuBuffer input, IGpuBuffer kernel, IGpuBuffer output,
         int batch, int channels, int inHeight, int inWidth, int outHeight, int outWidth,
         int kernelH, int kernelW, int strideH, int strideW, int padH, int padW)
     {
+        if (kernelH == 3 && kernelW == 3 && strideH == 1 && strideW == 1 && padH == 1 && padW == 1
+            && inHeight == outHeight && inWidth == outWidth && batch > 0 && channels > 0
+            && inHeight > 0 && inWidth > 0
+            && _kernelCache.TryGetValue("depthwise_conv2d_3x3_s1p1_smem", out var smemKernel))
+        {
+            using var _ = PushContext();
+            IntPtr inputPtr = input.Handle;
+            IntPtr kernelPtr = kernel.Handle;
+            IntPtr outputPtr = output.Handle;
+            void** kArgs = stackalloc void*[7];
+            kArgs[0] = &inputPtr;
+            kArgs[1] = &kernelPtr;
+            kArgs[2] = &outputPtr;
+            kArgs[3] = &batch;
+            kArgs[4] = &channels;
+            kArgs[5] = &inHeight;
+            kArgs[6] = &inWidth;
+            uint gx = (uint)((inWidth + 31) / 32);
+            uint gy = (uint)((inHeight + 7) / 8);
+            uint gz = (uint)Math.Min((long)batch * channels, MaxGridDimY);
+            LaunchKernel3D(smemKernel, gx, gy, gz, 32, 8, 1, kArgs);
+            return;
+        }
         var args = new CudaConvVariantArgs(DeclaredConvVariant.DepthwiseForward, input, kernel, output, batch, channels,
             inHeight, inWidth, channels, outHeight, outWidth, kernelH, kernelW, strideH, strideW, padH, padW);
         if (!TryConvVariantSlot(args)) RunConvVariantIncumbent(args);

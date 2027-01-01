@@ -490,6 +490,16 @@ void main() {
     {
         EnsureInitialized();
         int total = checked(checked(batch * channels) * outHeight * outWidth);
+        if (kernelH == 2 && kernelW == 2 && strideH == 2 && strideW == 2 && padH == 0 && padW == 0
+            && inHeight >= outHeight * 2 && inWidth >= outWidth * 2)
+        {
+            var pc2 = new uint[] { (uint)(batch * channels), (uint)inHeight, (uint)inWidth, (uint)outHeight, (uint)outWidth };
+            if (indices is null)
+                TryDispatchConvPoolGlsl(VulkanConvPoolKernels.MaxPool2DNoIndices_2x2s2, pc2, total, input, output);
+            else
+                TryDispatchConvPoolGlsl(VulkanConvPoolKernels.MaxPool2D_2x2s2, pc2, total, input, output, indices);
+            return;
+        }
         var pc = new uint[] { (uint)batch, (uint)channels, (uint)inHeight, (uint)inWidth,
             (uint)outHeight, (uint)outWidth, (uint)kernelH, (uint)kernelW,
             (uint)strideH, (uint)strideW, (uint)padH, (uint)padW };
@@ -522,6 +532,12 @@ void main() {
         try
         {
             int total = batch * channels * outHeight * outWidth;
+            if (kernelH == 2 && kernelW == 2 && strideH == 2 && strideW == 2 && padH == 0 && padW == 0
+                && inHeight >= outHeight * 2 && inWidth >= outWidth * 2)
+            {
+                var pc2 = new uint[] { (uint)(batch * channels), (uint)inHeight, (uint)inWidth, (uint)outHeight, (uint)outWidth };
+                if (TryDispatchConvPoolGlsl(VulkanConvPoolKernels.AvgPool2D_2x2s2, pc2, total, input, output)) return;
+            }
             var pc = new uint[] { (uint)batch, (uint)channels, (uint)inHeight, (uint)inWidth,
                 (uint)outHeight, (uint)outWidth, (uint)kernelH, (uint)kernelW,
                 (uint)strideH, (uint)strideW, (uint)padH, (uint)padW, (uint)(countIncludePad ? 1 : 0) };
@@ -553,8 +569,9 @@ void main() {
         EnsureInitialized();
         try
         {
+            // One 256-thread workgroup per (b, c) plane for shared-memory parallel reduction.
             var pc = new uint[] { (uint)batch, (uint)channels, (uint)height, (uint)width };
-            if (TryDispatchConvPoolGlsl(VulkanConvPoolKernels.GlobalAvgPool2D, pc, batch * channels, input, output)) return;
+            if (TryDispatchConvPoolGlsl(VulkanConvPoolKernels.GlobalAvgPool2D, pc, checked(batch * channels * 256), input, output)) return;
         }
         catch { throw; }
     }
@@ -607,6 +624,11 @@ void main() {
     public void AdaptiveAvgPool2D(IGpuBuffer input, IGpuBuffer output, int batch, int channels, int inHeight, int inWidth, int outHeight, int outWidth)
     {
         EnsureInitialized();
+        if (outHeight == 1 && outWidth == 1)
+        {
+            GlobalAvgPool2D(input, output, batch, channels, inHeight, inWidth);
+            return;
+        }
         try
         {
             var pc = new uint[] { (uint)batch, (uint)channels, (uint)inHeight, (uint)inWidth, (uint)outHeight, (uint)outWidth };

@@ -216,6 +216,32 @@ __kernel void avgpool2d(
     output[((b * channels + c) * outHeight + oh) * outWidth + ow] = sum / (float)max(divisor, 1);
 }
 
+// Average Pooling 2D — 2x2 stride-2 unpadded fast path (vectorized vload4/vstore2, 2 adjacent outputs per item)
+__kernel void avgpool2d_2x2s2(
+    __global const float* input,
+    __global float* output,
+    const int planes,
+    const int inHeight,
+    const int inWidth,
+    const int outHeight,
+    const int outWidth)
+{
+    const int pairs = outWidth >> 1;
+    const long gid = get_global_id(0);
+    if (gid >= (long)planes * outHeight * pairs) return;
+    const int pr = (int)(gid % pairs);
+    const long t = gid / pairs;
+    const int oh = (int)(t % outHeight);
+    const long plane = t / outHeight;
+    const int ih = 2 * oh, iw = 4 * pr;
+    __global const float* row = input + (plane * inHeight + ih) * inWidth + iw;
+    const float4 a = vload4(0, row), b = vload4(0, row + inWidth);
+    const float s0 = (a.x + a.y + b.x + b.y) * 0.25f;
+    const float s1 = (a.z + a.w + b.z + b.w) * 0.25f;
+    const long o = (plane * outHeight + oh) * outWidth + 2 * pr;
+    vstore2((float2)(s0, s1), 0, output + o);
+}
+
 // Average Pooling 2D backward pass
 __kernel void avgpool2d_backward(
     __global const float* gradOutput,
@@ -271,7 +297,7 @@ __kernel void avgpool2d_backward(
     gradInput[((b * channels + c) * inHeight + ih) * inWidth + iw] = sum;
 }
 
-// Global Average Pooling 2D
+// Global Average Pooling 2D — 256-thread workgroup shared-memory parallel reduction (one workgroup per (b, c) plane)
 __kernel void global_avgpool2d(
     __global const float* input,
     __global float* output,
@@ -280,22 +306,31 @@ __kernel void global_avgpool2d(
     const int height,
     const int width)
 {
-    const int idx = get_global_id(0);
-    const int c = idx % channels;
-    const int b = idx / channels;
+    __local float sdata[256];
+    const int plane = get_group_id(0);
+    const int lid = get_local_id(0);
+    const int lsize = get_local_size(0);
+    if (plane >= batch * channels) return;
 
-    if (b >= batch) return;
-
+    const int spatialSize = height * width;
+    __global const float* src = input + (long)plane * spatialSize;
     float sum = 0.0f;
-    int spatialSize = height * width;
+    for (int i = lid; i < spatialSize; i += lsize) {
+        sum += src[i];
+    }
+    sdata[lid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
 
-    for (int h = 0; h < height; h++) {
-        for (int w = 0; w < width; w++) {
-            sum += input[((b * channels + c) * height + h) * width + w];
+    for (int stride = lsize >> 1; stride > 0; stride >>= 1) {
+        if (lid < stride) {
+            sdata[lid] += sdata[lid + stride];
         }
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    output[b * channels + c] = sum / (float)spatialSize;
+    if (lid == 0) {
+        output[plane] = spatialSize > 0 ? (sdata[0] / (float)spatialSize) : 0.0f;
+    }
 }
 
 // Global Max Pooling 2D
@@ -915,6 +950,7 @@ __kernel void adaptive_max_pool2d(
                 "maxpool2d_2x2s2",
                 "maxpool2d_backward",
                 "avgpool2d",
+                "avgpool2d_2x2s2",
                 "avgpool2d_backward",
                 "global_avgpool2d",
                 "global_maxpool2d",

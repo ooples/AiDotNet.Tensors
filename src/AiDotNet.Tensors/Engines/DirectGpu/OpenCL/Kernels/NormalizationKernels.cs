@@ -224,10 +224,16 @@ __kernel void layernorm_forward(
     if (b >= batchSize) return;
 
     __global const float* rowIn = input + b * normalizedSize;
+    const int vecCount = normalizedSize >> 2;
+    const int tailStart = vecCount << 2;
 
-    // Phase 1: Parallel sum for mean
-    float threadSum = 0.0f;
-    for (int i = lid; i < normalizedSize; i += localSize) {
+    // Phase 1: Parallel sum for mean (float4 vectorized with scalar tail)
+    float4 sum4 = (float4)(0.0f);
+    for (int i = lid; i < vecCount; i += localSize) {
+        sum4 += vload4(i, rowIn);
+    }
+    float threadSum = sum4.x + sum4.y + sum4.z + sum4.w;
+    for (int i = tailStart + lid; i < normalizedSize; i += localSize) {
         threadSum += rowIn[i];
     }
     localBuf[lid] = threadSum;
@@ -239,9 +245,15 @@ __kernel void layernorm_forward(
     float mean = localBuf[0] / (float)normalizedSize;
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // Phase 2: Parallel sum for variance
-    float threadVar = 0.0f;
-    for (int i = lid; i < normalizedSize; i += localSize) {
+    // Phase 2: Parallel sum for variance (float4 vectorized with scalar tail)
+    float4 mean4 = (float4)(mean);
+    float4 var4 = (float4)(0.0f);
+    for (int i = lid; i < vecCount; i += localSize) {
+        float4 diff4 = vload4(i, rowIn) - mean4;
+        var4 += diff4 * diff4;
+    }
+    float threadVar = var4.x + var4.y + var4.z + var4.w;
+    for (int i = tailStart + lid; i < normalizedSize; i += localSize) {
         float diff = rowIn[i] - mean;
         threadVar += diff * diff;
     }
@@ -261,9 +273,16 @@ __kernel void layernorm_forward(
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // Phase 3: Normalize and apply affine transform
+    // Phase 3: Normalize and apply affine transform (float4 vectorized with scalar tail)
     __global float* rowOut = output + b * normalizedSize;
-    for (int i = lid; i < normalizedSize; i += localSize) {
+    float4 invVar4 = (float4)(invVar);
+    for (int i = lid; i < vecCount; i += localSize) {
+        float4 x4 = vload4(i, rowIn);
+        float4 g4 = vload4(i, gamma);
+        float4 b4 = vload4(i, beta);
+        vstore4(g4 * ((x4 - mean4) * invVar4) + b4, i, rowOut);
+    }
+    for (int i = tailStart + lid; i < normalizedSize; i += localSize) {
         float normalized = (rowIn[i] - mean) * invVar;
         rowOut[i] = gamma[i] * normalized + beta[i];
     }
@@ -482,10 +501,17 @@ __kernel void rmsnorm_forward(
     if (b >= batchSize) return;
 
     __global const float* rowIn = input + b * normalizedSize;
+    const int vecCount = normalizedSize >> 2;
+    const int tailStart = vecCount << 2;
 
-    // Phase 1: Parallel sum of squares
-    float threadSumSq = 0.0f;
-    for (int i = lid; i < normalizedSize; i += localSize) {
+    // Phase 1: Parallel sum of squares (float4 vectorized with scalar tail)
+    float4 sumSq4 = (float4)(0.0f);
+    for (int i = lid; i < vecCount; i += localSize) {
+        float4 x4 = vload4(i, rowIn);
+        sumSq4 += x4 * x4;
+    }
+    float threadSumSq = sumSq4.x + sumSq4.y + sumSq4.z + sumSq4.w;
+    for (int i = tailStart + lid; i < normalizedSize; i += localSize) {
         float x = rowIn[i];
         threadSumSq += x * x;
     }
@@ -504,9 +530,15 @@ __kernel void rmsnorm_forward(
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // Phase 2: Normalize and scale
+    // Phase 2: Normalize and scale (float4 vectorized with scalar tail)
     __global float* rowOut = output + b * normalizedSize;
-    for (int i = lid; i < normalizedSize; i += localSize) {
+    float4 invRms4 = (float4)(invRms);
+    for (int i = lid; i < vecCount; i += localSize) {
+        float4 x4 = vload4(i, rowIn);
+        float4 g4 = vload4(i, gamma);
+        vstore4(x4 * invRms4 * g4, i, rowOut);
+    }
+    for (int i = tailStart + lid; i < normalizedSize; i += localSize) {
         rowOut[i] = rowIn[i] * invRms * gamma[i];
     }
 }

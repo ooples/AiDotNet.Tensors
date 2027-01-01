@@ -58,6 +58,153 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss(
     loss[b] = logf(sumExp) * targetSum - shifted;
 }
 
+// High-throughput 1-block-per-row online softmax cross-entropy loss with warp-shuffle reduction.
+// Single pass over predictions and targets, 100% coalesced across 256 threads per row.
+// Parity tracking (per CudaConvWinogradKernels pattern): CUDA-only fast path for now; peer backend
+// follow-up parity tracked under #2023 for HIP, Metal, OpenCL, Vulkan, and WebGPU (which continue to
+// serve their existing cross_entropy_loss / bx_row_loss routes until each backend port lands).
+extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_block(
+    const float* __restrict__ predictions,
+    const float* __restrict__ targets,
+    float* __restrict__ loss,
+    int batchSize, int numClasses)
+{
+    int b = blockIdx.x;
+    if (b >= batchSize) return;
+
+    const float* rowPred = predictions + (size_t)b * numClasses;
+    const float* rowTgt = targets + (size_t)b * numClasses;
+
+    int tid = threadIdx.x;
+    float m = -INFINITY;
+    float d = 0.0f;
+    float shifted = 0.0f;
+    float targetSum = 0.0f;
+    int hasMaskedTarget = 0;
+    int hasNaN = 0;
+
+    for (int c = tid; c < numClasses; c += blockDim.x) {
+        float v = rowPred[c];
+        float rawT = rowTgt[c];
+        float t = (rawT > 0.0f) ? rawT : 0.0f;
+        if (isnan(v) || isnan(rawT)) {
+            hasNaN = 1;
+        } else if (v > -INFINITY) {
+            if (v > m) {
+                if (m != -INFINITY) {
+                    float diff = m - v;
+                    d *= __expf(diff);
+                    if (targetSum > 0.0f) {
+                        shifted += targetSum * diff;
+                    }
+                }
+                m = v;
+                d += 1.0f;
+                targetSum += t;
+            } else {
+                d += __expf(v - m);
+                if (t > 0.0f) {
+                    shifted += t * (v - m);
+                    targetSum += t;
+                }
+            }
+        } else if (t > 0.0f) {
+            hasMaskedTarget = 1;
+            targetSum += t;
+        }
+    }
+
+    // Warp-level reduction of (m, d, shifted, targetSum, hasMaskedTarget, hasNaN)
+    unsigned int mask = 0xffffffffu;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float om = __shfl_down_sync(mask, m, offset);
+        float od = __shfl_down_sync(mask, d, offset);
+        float os = __shfl_down_sync(mask, shifted, offset);
+        float ots = __shfl_down_sync(mask, targetSum, offset);
+        int ohmt = __shfl_down_sync(mask, hasMaskedTarget, offset);
+        int onan = __shfl_down_sync(mask, hasNaN, offset);
+        hasMaskedTarget |= ohmt;
+        hasNaN |= onan;
+        if (om != -INFINITY) {
+            if (m == -INFINITY) {
+                m = om; d = od; shifted = os; targetSum = ots;
+            } else if (om > m) {
+                float diff = m - om;
+                d = d * __expf(diff) + od;
+                shifted = shifted + (targetSum > 0.0f ? targetSum * diff : 0.0f) + os;
+                targetSum += ots;
+                m = om;
+            } else {
+                float diff = om - m;
+                d += od * __expf(diff);
+                shifted += os + (ots > 0.0f ? ots * diff : 0.0f);
+                targetSum += ots;
+            }
+        }
+    }
+
+    __shared__ float s_m[8];
+    __shared__ float s_d[8];
+    __shared__ float s_s[8];
+    __shared__ float s_ts[8];
+    __shared__ int s_hmt[8];
+    __shared__ int s_nan[8];
+
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    if (lane == 0) {
+        s_m[warp] = m;
+        s_d[warp] = d;
+        s_s[warp] = shifted;
+        s_ts[warp] = targetSum;
+        s_hmt[warp] = hasMaskedTarget;
+        s_nan[warp] = hasNaN;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        m = (lane < 8) ? s_m[lane] : -INFINITY;
+        d = (lane < 8) ? s_d[lane] : 0.0f;
+        shifted = (lane < 8) ? s_s[lane] : 0.0f;
+        targetSum = (lane < 8) ? s_ts[lane] : 0.0f;
+        hasMaskedTarget = (lane < 8) ? s_hmt[lane] : 0;
+        hasNaN = (lane < 8) ? s_nan[lane] : 0;
+
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            float om = __shfl_down_sync(mask, m, offset);
+            float od = __shfl_down_sync(mask, d, offset);
+            float os = __shfl_down_sync(mask, shifted, offset);
+            float ots = __shfl_down_sync(mask, targetSum, offset);
+            int ohmt = __shfl_down_sync(mask, hasMaskedTarget, offset);
+            int onan = __shfl_down_sync(mask, hasNaN, offset);
+            hasMaskedTarget |= ohmt;
+            hasNaN |= onan;
+            if (om != -INFINITY) {
+                if (m == -INFINITY) {
+                    m = om; d = od; shifted = os; targetSum = ots;
+                } else if (om > m) {
+                    float diff = m - om;
+                    d = d * __expf(diff) + od;
+                    shifted = shifted + (targetSum > 0.0f ? targetSum * diff : 0.0f) + os;
+                    targetSum += ots;
+                    m = om;
+                } else {
+                    float diff = om - m;
+                    d += od * __expf(diff);
+                    shifted += os + (ots > 0.0f ? ots * diff : 0.0f);
+                    targetSum += ots;
+                }
+            }
+        }
+
+        if (lane == 0) {
+            loss[b] = hasNaN ? __int_as_float(0x7fc00000) : (hasMaskedTarget ? INFINITY : (logf(d) * targetSum - shifted));
+        }
+    }
+}
+
 // ============================================================================
 // MSE Loss: mean((pred - target)^2) per sample
 // ============================================================================
@@ -573,14 +720,18 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_row_reduc
     __syncthreads();
     float maxVal = sMax;
 
-    // Pass 2: sumExp, shifted, targetSum in a single coalesced pass
+    // Pass 2: sumExp, shifted, targetSum in a single coalesced pass.
+    // Skip non-positive targets to match cross_entropy_loss_warp_vec4 / TensorCrossEntropyLoss
+    // and avoid 0 * -INFINITY = NaN for masked logits.
     float sumExp = 0.0f, shifted = 0.0f, targetSum = 0.0f;
     for (int c = tid; c < numClasses; c += blockDim.x) {
         float d = predictions[rowOffset + c] - maxVal;
         float t = targets[rowOffset + c];
         sumExp += expf(d);
-        shifted += t * d;
-        targetSum += t;
+        if (t > 0.0f) {
+            shifted += t * d;
+            targetSum += t;
+        }
     }
     for (int offset = 16; offset > 0; offset >>= 1) {
         sumExp += __shfl_down_sync(0xffffffff, sumExp, offset);
@@ -605,8 +756,68 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_row_reduc
             ts += __shfl_down_sync(0xffffffff, ts, offset);
         }
         if (lane == 0)
-            loss[b] = logf(se) * ts - sh;
+            loss[b] = (ts > 0.0f) ? (logf(se) * ts - sh) : 0.0f;
     }
+}
+
+// Warp-per-row register-cached float4 CrossEntropy loss (numClasses % 4 == 0 && numClasses <= 1024).
+// Note: HIP shares this CUDA kernel source via HipKernelSourceCompatibility; OpenCL, Metal, Vulkan,
+// and WebGPU currently fall back to their existing cross_entropy_loss/backward kernels and can
+// adopt warp/subgroup vec4 variants in a follow-up backend parity pass.
+extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_warp_vec4(
+    const float* __restrict__ predictions,
+    const float* __restrict__ targets,
+    float* __restrict__ loss,
+    int batchSize, int numClasses)
+{
+    long long warpId = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warpId >= (long long)batchSize) return;
+
+    int vecN = numClasses >> 2;
+    long long rowOff = warpId * numClasses;
+    const float4* __restrict__ p4 = reinterpret_cast<const float4*>(predictions + rowOff);
+    const float4* __restrict__ t4 = reinterpret_cast<const float4*>(targets + rowOff);
+
+    float4 pCache[8];
+    float localMax = -INFINITY;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        int i = lane + (k << 5);
+        if (i < vecN) {
+            float4 p = p4[i];
+            pCache[k] = p;
+            localMax = fmaxf(localMax, fmaxf(fmaxf(p.x, p.y), fmaxf(p.z, p.w)));
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        localMax = fmaxf(localMax, __shfl_xor_sync(0xffffffff, localMax, offset));
+
+    // A target that is zero or negative adds nothing; a NaN target passes the test and makes the row NaN.
+    float sumExp = 0.0f, shifted = 0.0f, targetSum = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        int i = lane + (k << 5);
+        if (i < vecN) {
+            float4 p = pCache[k];
+            float4 t = t4[i];
+            float d0 = p.x - localMax, d1 = p.y - localMax, d2 = p.z - localMax, d3 = p.w - localMax;
+            sumExp += (expf(d0) + expf(d1)) + (expf(d2) + expf(d3));
+            if (!(t.x <= 0.0f)) { shifted += t.x * d0; targetSum += t.x; }
+            if (!(t.y <= 0.0f)) { shifted += t.y * d1; targetSum += t.y; }
+            if (!(t.z <= 0.0f)) { shifted += t.z * d2; targetSum += t.z; }
+            if (!(t.w <= 0.0f)) { shifted += t.w * d3; targetSum += t.w; }
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sumExp += __shfl_xor_sync(0xffffffff, sumExp, offset);
+        shifted += __shfl_xor_sync(0xffffffff, shifted, offset);
+        targetSum += __shfl_xor_sync(0xffffffff, targetSum, offset);
+    }
+    if (lane == 0)
+        loss[warpId] = (targetSum == 0.0f) ? 0.0f : (logf(sumExp) * targetSum - shifted);
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_clamped_row_reduce(
@@ -674,7 +885,7 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_clamped_r
             ts += __shfl_down_sync(0xffffffff, ts, offset);
         }
         if (lane == 0)
-            loss[b] = logf(se) * ts - sh;
+            loss[b] = (ts > 0.0f) ? (logf(se) * ts - sh) : 0.0f;
     }
 }
 
@@ -713,6 +924,7 @@ extern ""C"" __global__ __launch_bounds__(256) void scalar_mean_from_partials(
         return
         [
             "cross_entropy_loss",
+            "cross_entropy_loss_block",
             "mse_loss",
             "bce_loss",
             "dropout_mask",
@@ -736,6 +948,7 @@ extern ""C"" __global__ __launch_bounds__(256) void scalar_mean_from_partials(
             "huber_loss_reduce_sum",
             "bce_with_logits_loss_reduce_sum",
             "cross_entropy_loss_row_reduce",
+            "cross_entropy_loss_warp_vec4",
             "cross_entropy_loss_clamped_row_reduce",
             "scalar_mean_from_partials"
         ];

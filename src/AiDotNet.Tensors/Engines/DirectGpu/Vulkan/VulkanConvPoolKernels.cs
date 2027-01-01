@@ -44,6 +44,25 @@ void main() {
     outp[((b * channels + c) * outHeight + oh) * outWidth + ow] = sum / float(divisor);
 }";
 
+    // ---- Specialized 2x2 stride-2 unpadded AvgPool2D fast path ----
+    public const string AvgPool2D_2x2s2 = Header + @"
+layout(set=0, binding=0) buffer B0 { float inp[]; };
+layout(set=0, binding=1) buffer B1 { float outp[]; };
+layout(push_constant) uniform PC {
+    int planes; int inHeight; int inWidth; int outHeight; int outWidth;
+};
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    int total = planes * outHeight * outWidth;
+    if (gid >= uint(total)) return;
+    int idx = int(gid);
+    int ow = idx % outWidth; int t = idx / outWidth;
+    int oh = t % outHeight; int plane = t / outHeight;
+    int row0 = (plane * inHeight + (oh << 1)) * inWidth + (ow << 1);
+    int row1 = row0 + inWidth;
+    outp[idx] = (inp[row0] + inp[row0 + 1] + inp[row1] + inp[row1 + 1]) * 0.25;
+}";
+
     // ---- Average pooling 2D (backward, GATHER per input element — race-free) ----
     public const string AvgPool2DBackward = Header + @"
 layout(set=0, binding=0) buffer B0 { float gradOutput[]; };
@@ -123,6 +142,55 @@ void main() {
     indices[outIdx] = maxIdx;
 }";
 
+    // ---- Specialized 2x2 stride-2 unpadded MaxPool2D fast paths ----
+    public const string MaxPool2D_2x2s2 = Header + ExactFloatKernels.Glsl + @"
+layout(set=0, binding=0) buffer B0 { uint inp[]; };
+layout(set=0, binding=1) buffer B1 { uint outp[]; };
+layout(set=0, binding=2) buffer B2 { int indices[]; };
+layout(push_constant) uniform PC {
+    int planes; int inHeight; int inWidth; int outHeight; int outWidth;
+};
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    int total = planes * outHeight * outWidth;
+    if (gid >= uint(total)) return;
+    int idx = int(gid);
+    int ow = idx % outWidth; int t = idx / outWidth;
+    int oh = t % outHeight; int plane = t / outHeight;
+    int ih = oh << 1; int iw = ow << 1;
+    int row0 = (plane * inHeight + ih) * inWidth + iw;
+    int row1 = row0 + inWidth;
+    int top = ih * inWidth + iw; int bot = top + inWidth;
+    uint m = inp[row0]; int mi = top;
+    uint v1 = inp[row0 + 1]; if (xf_gt(v1, m)) { m = v1; mi = top + 1; }
+    uint v2 = inp[row1]; if (xf_gt(v2, m)) { m = v2; mi = bot; }
+    uint v3 = inp[row1 + 1]; if (xf_gt(v3, m)) { m = v3; mi = bot + 1; }
+    outp[idx] = m;
+    indices[idx] = mi;
+}";
+
+    public const string MaxPool2DNoIndices_2x2s2 = Header + ExactFloatKernels.Glsl + @"
+layout(set=0, binding=0) buffer B0 { uint inp[]; };
+layout(set=0, binding=1) buffer B1 { uint outp[]; };
+layout(push_constant) uniform PC {
+    int planes; int inHeight; int inWidth; int outHeight; int outWidth;
+};
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    int total = planes * outHeight * outWidth;
+    if (gid >= uint(total)) return;
+    int idx = int(gid);
+    int ow = idx % outWidth; int t = idx / outWidth;
+    int oh = t % outHeight; int plane = t / outHeight;
+    int row0 = (plane * inHeight + (oh << 1)) * inWidth + (ow << 1);
+    int row1 = row0 + inWidth;
+    uint m = inp[row0];
+    uint v1 = inp[row0 + 1]; if (xf_gt(v1, m)) m = v1;
+    uint v2 = inp[row1]; if (xf_gt(v2, m)) m = v2;
+    uint v3 = inp[row1 + 1]; if (xf_gt(v3, m)) m = v3;
+    outp[idx] = m;
+}";
+
     // ---- Max pooling 2D (backward). One thread per OUTPUT scatters its gradient to its argmax input. Multiple
     // windows can share an argmax, so the scatter-add uses atomicAdd (correct, unlike the OpenCL reference's racy
     // `+=`). Requires GL_EXT_shader_atomic_float; if the device lacks it the pipeline fails to build and the caller
@@ -151,22 +219,29 @@ void main() {
     atomicAdd(gradInput[((b * channels + c) * inHeight + ih) * inWidth + iw], grad);
 }";
 
-    // ---- Global average pooling 2D (forward): one thread per (b,c) ----
+    // ---- Global average pooling 2D (forward): 256-thread workgroup shared-memory parallel reduction per (b,c) ----
     public const string GlobalAvgPool2D = Header + @"
 layout(set=0, binding=0) buffer B0 { float inp[]; };
 layout(set=0, binding=1) buffer B1 { float outp[]; };
 layout(push_constant) uniform PC { int batch; int channels; int height; int width; };
+shared float sdata[256];
 void main() {
-    uint gid = gl_GlobalInvocationID.x;
+    uint plane = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
     int total = batch * channels;
-    if (gid >= uint(total)) return;
-    int idx = int(gid);
-    int c = idx % channels; int b = idx / channels;
-    float sum = 0.0; int spatial = height * width;
-    for (int h = 0; h < height; h++)
-        for (int w = 0; w < width; w++)
-            sum += inp[((b * channels + c) * height + h) * width + w];
-    outp[b * channels + c] = sum / float(spatial);
+    if (plane >= uint(total)) return;
+    int spatial = height * width;
+    int baseOff = int(plane) * spatial;
+    float sum = 0.0;
+    for (int i = int(lid); i < spatial; i += 256)
+        sum += inp[baseOff + i];
+    sdata[lid] = sum;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) sdata[lid] += sdata[lid + stride];
+        barrier();
+    }
+    if (lid == 0u) outp[plane] = spatial > 0 ? (sdata[0] / float(spatial)) : 0.0;
 }";
 
     // ---- Global average pooling 2D (backward, gather): one thread per input element ----
