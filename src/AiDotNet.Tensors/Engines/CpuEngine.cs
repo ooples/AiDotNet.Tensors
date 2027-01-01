@@ -30708,10 +30708,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         long lnWork = (long)batchSize * fs;
 #if NET5_0_OR_GREATER
-        // Minimum feature width for the AVX2 horizontal-reduction LayerNorm path;
-        // also preserves bit-exact parity with the scalar reference for smaller widths (e.g. cols=31).
-        const int LayerNormAvx2MinFeatureSize = 32;
-        if (useSimd && !fusedFs64 && fs >= LayerNormAvx2MinFeatureSize)
+        if (UsesLayerNormRowRangeKernel(fs, useSimd, fusedFs64))
         {
             if (batchSize == 0) return;
             if (lnWork < _lnParallelMinWork && batchSize < _lnParallelMinRows)
@@ -30756,10 +30753,17 @@ public partial class CpuEngine : ITensorLevelEngine
     }
 
 #if NET5_0_OR_GREATER
+    // Minimum feature width for the AVX2 row-range LayerNorm kernel.
+    private const int LayerNormAvx2MinFeatureSize = 32;
+
+    // LayerNorm and its residual fusion both ask here, so they always round alike.
+    private static bool UsesLayerNormRowRangeKernel(int fs, bool useSimd, bool fusedFs64) =>
+        useSimd && !fusedFs64 && fs >= LayerNormAvx2MinFeatureSize;
+
     [MethodImpl(Hot)]
     private static unsafe void ProcessRowsRangeAvx2(
-        [ReadOnlyOperand] float[] fInput, [ReadOnlyOperand] float[] fGamma, [ReadOnlyOperand] float[] fBeta,
-        float[] fOutput, float[] fMean, float[] fVar,
+        ReadOnlySpan<float> fInput, ReadOnlySpan<float> fGamma, ReadOnlySpan<float> fBeta,
+        Span<float> fOutput, Span<float> fMean, Span<float> fVar,
         int startRow, int endRow, int fs, float fEps, int xOff, int gOff, int bOff, int oOff)
     {
         float invFs = 1f / fs;
@@ -30929,12 +30933,27 @@ public partial class CpuEngine : ITensorLevelEngine
         Span<float> means, Span<float> invStds, int rows, int cols, float epsilon)
     {
         SelectLayerNormKernel(rows, cols, out bool useSimd, out bool fusedFs64);
+#if NET5_0_OR_GREATER
+        bool rowRange = UsesLayerNormRowRangeKernel(cols, useSimd, fusedFs64);
+        Span<float> rowMean = stackalloc float[1];
+        Span<float> rowVariance = stackalloc float[1];
+#endif
         for (int r = 0; r < rows; r++)
         {
             int offset = r * cols;
             var row = output.Slice(offset, cols);
             SimdKernels.VectorAdd(input.Slice(offset, cols), residual.Slice(offset, cols), row);
-            ProcessRow(row, gamma, beta, row, out float mean, out float variance,
+            float mean, variance;
+#if NET5_0_OR_GREATER
+            if (rowRange)
+            {
+                ProcessRowsRangeAvx2(row, gamma, beta, row, rowMean, rowVariance, 0, 1, cols, epsilon, 0, 0, 0, 0);
+                mean = rowMean[0];
+                variance = rowVariance[0];
+            }
+            else
+#endif
+            ProcessRow(row, gamma, beta, row, out mean, out variance,
                 0, cols, epsilon, useSimd, fusedFs64, 0, 0, 0, 0);
             if (!means.IsEmpty) means[r] = mean;
             if (!invStds.IsEmpty) invStds[r] = 1f / (float)Math.Sqrt(variance + epsilon);
