@@ -794,6 +794,7 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_warp_vec4
     for (int offset = 16; offset > 0; offset >>= 1)
         localMax = fmaxf(localMax, __shfl_xor_sync(0xffffffff, localMax, offset));
 
+    // A target that is zero or negative adds nothing; a NaN target passes the test and makes the row NaN.
     float sumExp = 0.0f, shifted = 0.0f, targetSum = 0.0f;
     #pragma unroll
     for (int k = 0; k < 8; k++) {
@@ -803,10 +804,10 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_warp_vec4
             float4 t = t4[i];
             float d0 = p.x - localMax, d1 = p.y - localMax, d2 = p.z - localMax, d3 = p.w - localMax;
             sumExp += (expf(d0) + expf(d1)) + (expf(d2) + expf(d3));
-            if (t.x > 0.0f) { shifted += t.x * d0; targetSum += t.x; }
-            if (t.y > 0.0f) { shifted += t.y * d1; targetSum += t.y; }
-            if (t.z > 0.0f) { shifted += t.z * d2; targetSum += t.z; }
-            if (t.w > 0.0f) { shifted += t.w * d3; targetSum += t.w; }
+            if (!(t.x <= 0.0f)) { shifted += t.x * d0; targetSum += t.x; }
+            if (!(t.y <= 0.0f)) { shifted += t.y * d1; targetSum += t.y; }
+            if (!(t.z <= 0.0f)) { shifted += t.z * d2; targetSum += t.z; }
+            if (!(t.w <= 0.0f)) { shifted += t.w * d3; targetSum += t.w; }
         }
     }
     #pragma unroll
@@ -816,7 +817,7 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_warp_vec4
         targetSum += __shfl_xor_sync(0xffffffff, targetSum, offset);
     }
     if (lane == 0)
-        loss[warpId] = (targetSum > 0.0f) ? (logf(sumExp) * targetSum - shifted) : 0.0f;
+        loss[warpId] = (targetSum == 0.0f) ? 0.0f : (logf(sumExp) * targetSum - shifted);
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_clamped_row_reduce(

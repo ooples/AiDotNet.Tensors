@@ -160,6 +160,36 @@ public sealed class CudaShapeRouteTests
         }
     }
 
+    /// <summary>A row without a positive target has no loss, and a NaN target makes its row NaN on every route.</summary>
+    [SkippableTheory]
+    [InlineData(20, 768)]
+    [InlineData(20, 1_000)]
+    [InlineData(5, 50)]
+    [InlineData(5, 2_048)]
+    public void CrossEntropyLoss_MatchesTheReference_AndKeepsNaN(int rows, int width)
+    {
+        var (gpu, cuda) = Cuda();
+        using (gpu)
+        {
+            float[] logits = Values(rows * width, 6), targets = new float[rows * width];
+            for (int r = 0; r < rows; r++) targets[r * width + (r * 7) % width] = 1f;
+            Array.Clear(targets, width, width);
+            targets[2 * width + 3] = float.NaN;
+            using var input = cuda.AllocateBuffer(logits);
+            using var target = cuda.AllocateBuffer(targets);
+            using var output = cuda.AllocateBuffer(rows);
+            cuda.CrossEntropyLoss(input, target, output, rows, width);
+            float[] got = cuda.DownloadBuffer(output);
+            Assert.Equal(0f, got[1]);
+            Assert.True(float.IsNaN(got[2]), $"row 2 has a NaN target but gave {got[2]}");
+            for (int r = 3; r < rows; r++)
+            {
+                double logSum = Math.Log(logits.Skip(r * width).Take(width).Sum(v => Math.Exp(v)));
+                Close(logSum - logits[r * width + (r * 7) % width], got[r], 1e-4, $"row {r}");
+            }
+        }
+    }
+
     [SkippableTheory]
     [InlineData(64, 64)]
     [InlineData(100, 37)]

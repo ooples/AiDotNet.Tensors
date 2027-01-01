@@ -23918,9 +23918,21 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     }
 
     // --- Loss Forward ---
-    // Use 1-block-per-row warp-shuffle reduction for numClasses >= 32; bx_row_loss for tiny numClasses.
-    public void CrossEntropyLoss(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer loss, int batchSize, int numClasses)
+    // One warp per row for rows that fit its registers, one block per row for other rows from 32 classes, and bx_row_loss
+    // for the rest.
+    public unsafe void CrossEntropyLoss(IGpuBuffer predictions, IGpuBuffer targets, IGpuBuffer loss, int batchSize, int numClasses)
     {
+        if (!s_noVec4 && batchSize > 0 && numClasses > 0 && (numClasses & 3) == 0 && numClasses <= WarpVec4MaxNormalizedSize
+            && Vec4Aligned(predictions, targets)
+            && _kernelCache.TryGetValue("cross_entropy_loss_warp_vec4", out var warpKernel))
+        {
+            using var _w = PushContext();
+            IntPtr predsPtr = predictions.Handle, targetsPtr = targets.Handle, lossPtr = loss.Handle;
+            void** args = stackalloc void*[5];
+            args[0] = &predsPtr; args[1] = &targetsPtr; args[2] = &lossPtr; args[3] = &batchSize; args[4] = &numClasses;
+            LaunchKernel(warpKernel, (uint)((batchSize + WarpVec4RowsPerBlock - 1) / WarpVec4RowsPerBlock), WarpVec4BlockSize, args);
+            return;
+        }
         if (batchSize > 0 && numClasses >= 32 && _kernelCache.ContainsKey("cross_entropy_loss_block"))
         {
             using var _ = PushContext();
