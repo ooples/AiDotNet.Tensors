@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.158.3](https://github.com/ooples/AiDotNet.Tensors/compare/v0.158.2...v0.158.3) (2027-01-01)
+
+
+### Performance
+
+* **engines:** optimize CPU and DirectGpu kernels across all backends ([#2020](https://github.com/ooples/AiDotNet.Tensors/issues/2020)) ([1e85750](https://github.com/ooples/AiDotNet.Tensors/commit/1e85750fff2542ca659919402a798747e46e641e))
+* **engines:** wave 4 and 5 CUDA, DirectGpu backend and CPU SIMD optimizations ([#2023](https://github.com/ooples/AiDotNet.Tensors/issues/2023)) ([477fa97](https://github.com/ooples/AiDotNet.Tensors/commit/477fa97209334292729ed11170ca95099aac7552))
+
 ## [0.158.2](https://github.com/ooples/AiDotNet.Tensors/compare/v0.158.1...v0.158.2) (2026-12-30)
 
 
