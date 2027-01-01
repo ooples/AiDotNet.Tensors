@@ -212,34 +212,27 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_backward_warp_
         localMax = fmaxf(localMax, __shfl_xor_sync(0xffffffff, localMax, offset));
 
     float sumExp = 0.0f;
-    double targetSum = 0.0;
     for (int k = 0, i = lane; k < count; k++, i += 32) {
         float4 p = pCache[k];
         float4 e = make_float4(expf(p.x - localMax), expf(p.y - localMax), expf(p.z - localMax), expf(p.w - localMax));
         pCache[k] = e;
         sumExp += (e.x + e.y) + (e.z + e.w);
-        float4 t = t4[i];
-        if (t.x > 0.0f) targetSum += (double)t.x;
-        if (t.y > 0.0f) targetSum += (double)t.y;
-        if (t.z > 0.0f) targetSum += (double)t.z;
-        if (t.w > 0.0f) targetSum += (double)t.w;
     }
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         sumExp += __shfl_xor_sync(0xffffffff, sumExp, offset);
-        targetSum += __shfl_xor_sync(0xffffffff, targetSum, offset);
     }
 
-    double invSumExpTarget = targetSum / (double)sumExp;
-    double invBatch = 1.0 / (double)batchSize;
+    float invSumExp = 1.0f / sumExp;
+    float invBatch = 1.0f / (float)batchSize;
     for (int k = 0, i = lane; k < count; k++, i += 32) {
         float4 e = pCache[k];
         float4 t = t4[i];
         float4 o;
-        o.x = (float)(((double)e.x * invSumExpTarget - (double)fmaxf(t.x, 0.0f)) * invBatch);
-        o.y = (float)(((double)e.y * invSumExpTarget - (double)fmaxf(t.y, 0.0f)) * invBatch);
-        o.z = (float)(((double)e.z * invSumExpTarget - (double)fmaxf(t.z, 0.0f)) * invBatch);
-        o.w = (float)(((double)e.w * invSumExpTarget - (double)fmaxf(t.w, 0.0f)) * invBatch);
+        o.x = (e.x * invSumExp - t.x) * invBatch;
+        o.y = (e.y * invSumExp - t.y) * invBatch;
+        o.z = (e.z * invSumExp - t.z) * invBatch;
+        o.w = (e.w * invSumExp - t.w) * invBatch;
         g4[i] = o;
     }
 }
@@ -258,10 +251,8 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_backward(
     int warpId = tid >> 5;
     int rowOffset = b * numClasses;
     __shared__ float warpBuf[8];
-    __shared__ float warpTarget[8];
     __shared__ float sMax;
     __shared__ float sInvSumExp;
-    __shared__ float sTargetSum;
 
     float localMax = -INFINITY;
     for (int i = tid; i < numClasses; i += blockDim.x)
@@ -280,43 +271,26 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_backward(
     float maxVal = sMax;
 
     float localSum = 0.0f;
-    float localTargetSum = 0.0f;
-    for (int i = tid; i < numClasses; i += blockDim.x) {
+    for (int i = tid; i < numClasses; i += blockDim.x)
         localSum += expf(predictions[rowOffset + i] - maxVal);
-        float t = targets[rowOffset + i];
-        if (t > 0.0f) localTargetSum += t;
-    }
-    for (int offset = 16; offset > 0; offset >>= 1) {
+    for (int offset = 16; offset > 0; offset >>= 1)
         localSum += __shfl_down_sync(0xffffffff, localSum, offset);
-        localTargetSum += __shfl_down_sync(0xffffffff, localTargetSum, offset);
-    }
-    if (lane == 0) {
-        warpBuf[warpId] = localSum;
-        warpTarget[warpId] = localTargetSum;
-    }
+    if (lane == 0) warpBuf[warpId] = localSum;
     __syncthreads();
     if (warpId == 0) {
         float v = (lane < 8) ? warpBuf[lane] : 0.0f;
-        float ts = (lane < 8) ? warpTarget[lane] : 0.0f;
-        for (int offset = 4; offset > 0; offset >>= 1) {
+        for (int offset = 4; offset > 0; offset >>= 1)
             v += __shfl_down_sync(0xffffffff, v, offset);
-            ts += __shfl_down_sync(0xffffffff, ts, offset);
-        }
-        if (lane == 0) {
-            sInvSumExp = 1.0f / v;
-            sTargetSum = ts;
-        }
+        if (lane == 0) sInvSumExp = 1.0f / v;
     }
     __syncthreads();
 
     float invSumExp = sInvSumExp;
-    float targetSum = sTargetSum;
     float invBatch = 1.0f / (float)batchSize;
     for (int i = tid; i < numClasses; i += blockDim.x) {
         int idx = rowOffset + i;
         float softmax = expf(predictions[idx] - maxVal) * invSumExp;
-        float posT = fmaxf(targets[idx], 0.0f);
-        gradInput[idx] = (softmax * targetSum - posT) * invBatch;
+        gradInput[idx] = (softmax - targets[idx]) * invBatch;
     }
 }
 
