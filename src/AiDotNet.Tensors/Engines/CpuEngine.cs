@@ -30519,7 +30519,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
         long lnWork = (long)batchSize * fs;
 #if NET5_0_OR_GREATER
-        if (useSimd && !fusedFs64 && fs >= 8)
+        if (useSimd && !fusedFs64 && fs >= 32)
         {
             if (batchSize == 0) return;
             if (lnWork < _lnParallelMinWork && batchSize < _lnParallelMinRows)
