@@ -44419,19 +44419,38 @@ public partial class CpuEngine : ITensorLevelEngine
             return result;
         }
 
-        // Fp32 contiguous inner-most axis: run the SIMD scan per line.
+        // Fp32 contiguous inner-most axis: run the SIMD scan per line (parallelized across rows for large tensors).
         if (typeof(T) == typeof(float) && innerSize == 1)
         {
             using var srcLease = tensor.LeaseReadMemory();
             var src = (float[])(object)ReadOnlyKernelArray.Of(srcLease.Memory);
             using var dstLease = result.LeaseArray();
             var dst = (float[])(object)dstLease.Array;
-            for (int outer = 0; outer < outerSize; outer++)
+            if (outerSize >= 2 && (long)outerSize * axisSize >= 32768)
             {
-                int start = outer * axisSize;
-                Simd.ScanKernels.PrefixSumFloat(
-                    new ReadOnlySpan<float>(src, start, axisSize),
-                    new Span<float>(dst, start, axisSize));
+                int workers = Math.Min(Environment.ProcessorCount, outerSize);
+                Helpers.PersistentParallelExecutor.Instance.Execute(workers, w =>
+                {
+                    int rStart = (int)((long)w * outerSize / workers);
+                    int rEnd = (int)((long)(w + 1) * outerSize / workers);
+                    for (int outer = rStart; outer < rEnd; outer++)
+                    {
+                        int start = outer * axisSize;
+                        Simd.ScanKernels.PrefixSumFloat(
+                            new ReadOnlySpan<float>(src, start, axisSize),
+                            new Span<float>(dst, start, axisSize));
+                    }
+                });
+            }
+            else
+            {
+                for (int outer = 0; outer < outerSize; outer++)
+                {
+                    int start = outer * axisSize;
+                    Simd.ScanKernels.PrefixSumFloat(
+                        new ReadOnlySpan<float>(src, start, axisSize),
+                        new Span<float>(dst, start, axisSize));
+                }
             }
             DifferentiableOps.RecordUnary("TensorCumSum", result, tensorOrig, BackwardFunctions<T>.CumSumBackward, new object[] { axis });
             // Record the actual op against captured inputs so AutoTracer's
@@ -44550,6 +44569,53 @@ public partial class CpuEngine : ITensorLevelEngine
             var squeezed = new List<int>(tensor.Rank);
             for (int d = 0; d < tensor.Rank; d++) if (d != axis) squeezed.Add(tensor._shape[d]);
             return Reshape(lse, squeezed.ToArray());
+        }
+
+        // Fp32 fused AVX2 + PersistentParallelExecutor fast path: 2-pass max + FastExp256 sum, zero intermediate tensors.
+        if (typeof(T) == typeof(float) && axis >= 0 && axis < tensor.Rank)
+        {
+            var tensorOrig = tensor;
+            var contig = tensor.IsContiguous ? tensor : tensor.Contiguous();
+            int fOuter = 1, fInner = 1;
+            for (int d = 0; d < axis; d++) fOuter *= contig._shape[d];
+            int fAxis = contig._shape[axis];
+            for (int d = axis + 1; d < contig.Rank; d++) fInner *= contig._shape[d];
+
+            bool recordingTape = AiDotNet.Tensors.Engines.Autodiff.GradientTape<T>.Current != null;
+            int[] allocShape;
+            if (keepDims || recordingTape)
+            {
+                allocShape = (int[])contig._shape.Clone();
+                allocShape[axis] = 1;
+            }
+            else
+            {
+                allocShape = new int[contig.Rank - 1];
+                int idx = 0;
+                for (int d = 0; d < contig.Rank; d++)
+                    if (d != axis) allocShape[idx++] = contig._shape[d];
+            }
+
+            var fastResult = AutoTensorCache.RentOrAllocate<T>(allocShape);
+            using var srcLease = contig.LeaseReadMemory();
+            var srcArr = (float[])(object)ReadOnlyKernelArray.Of(srcLease.Memory);
+            using var dstLease = fastResult.LeaseArray();
+            var dstArr = (float[])(object)dstLease.Array;
+            LogSumExpAxisFloatFast(srcArr, contig._storageOffset, dstArr, fOuter, fAxis, fInner);
+
+            if (recordingTape)
+            {
+                DifferentiableOps.RecordUnary("LogSumExp", fastResult, tensorOrig, BackwardFunctions<T>.LogSumExpBackward, new object[] { axis });
+                if (!keepDims)
+                {
+                    var squeezed = new int[contig.Rank - 1];
+                    int idx = 0;
+                    for (int d = 0; d < contig.Rank; d++)
+                        if (d != axis) squeezed[idx++] = contig._shape[d];
+                    return Reshape(fastResult, squeezed);
+                }
+            }
+            return fastResult;
         }
 
         // Compute max along axis for numerical stability
@@ -46333,6 +46399,16 @@ public partial class CpuEngine : ITensorLevelEngine
 
         int innerSize = 1;
         for (int i = axis + 1; i < tensor._shape.Length; i++) innerSize *= tensor._shape[i];
+
+        if (typeof(T) == typeof(float))
+        {
+            var contig = tensor.IsContiguous ? tensor : tensor.Contiguous();
+            using var srcLease = contig.LeaseReadMemory();
+            var srcArr = (float[])(object)ReadOnlyKernelArray.Of(srcLease.Memory);
+            using var dstLease = result.LeaseArray();
+            ArgMaxFloatFast(srcArr, contig._storageOffset, dstLease.Array, outerSize, axisSize, innerSize);
+            return result;
+        }
 
         var tensorData = ReadOnlyKernelArray.Of(tensor.ReadFlattened());
         using var resultDataLease = result.LeaseArray();
@@ -57690,6 +57766,18 @@ public partial class CpuEngine : ITensorLevelEngine
                     (eng, output) => { var r = eng.TensorLogSumExp(captured); DirectGpuTensorEngine.CopyResultInto(eng, r, output); },
                     BackwardFunctions<T>.LogSumExpBackward);
             }
+        }
+
+        if (typeof(T) == typeof(float))
+        {
+            var contig = tensor.IsContiguous ? tensor : tensor.Contiguous();
+            using var srcLease = contig.LeaseReadMemory();
+            var srcArr = (float[])(object)ReadOnlyKernelArray.Of(srcLease.Memory);
+            float fLse = LogSumExpFullFloatFast(srcArr, contig._storageOffset, contig.Length);
+            var fResult = new Tensor<T>(new[] { Unsafe.As<float, T>(ref fLse) }, [1]);
+            DifferentiableOps.RecordUnary("LogSumExp", fResult, tensor, BackwardFunctions<T>.LogSumExpBackward);
+            AutoTracer.RecordOp("LogSumExp", fResult, eng => eng.TensorLogSumExp(tensor));
+            return fResult;
         }
 
         var numOps = MathHelper.GetNumericOperations<T>();
