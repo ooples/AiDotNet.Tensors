@@ -34874,11 +34874,12 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 unsafe
                 {
-                    fixed (float* pK = kf, pKTAll = ktAll)
+                    fixed (float* pK = kf)
                     {
                         for (int bh = 0; bh < bhCount; bh++)
                         {
-                            SdpaTransposeFloat(pK + bh * seqK * d_k, pKTAll + bh * ktPerHead, seqK, d_k);
+                            fixed (float* pKT = &ktAll[bh * ktPerHead])
+                                SdpaTransposeFloat(pK + bh * seqK * d_k, pKT, seqK, d_k);
                         }
                     }
                 }
@@ -35610,57 +35611,59 @@ public partial class CpuEngine : ITensorLevelEngine
                                 if ((uint)rowOff + (uint)seqK > (uint)gradWeights.Length)
                                     throw new InvalidOperationException("Scratch buffer overflow.");
                                 float* pWR = pW + wOff + rowOff;
-                                float* pGWR = pGW + rowOff;
-                                float dotProduct = 0f;
-                                int j = 0;
-#if NET5_0_OR_GREATER
-                                if (System.Runtime.Intrinsics.X86.Avx.IsSupported && seqK >= 8)
+                                fixed (float* pGWR = &gradWeights[rowOff])
                                 {
-                                    var vAcc = System.Runtime.Intrinsics.Vector256<float>.Zero;
-                                    int bulkEnd = seqK - (seqK & 7);
-                                    if (System.Runtime.Intrinsics.X86.Fma.IsSupported)
+                                    float dotProduct = 0f;
+                                    int j = 0;
+#if NET5_0_OR_GREATER
+                                    if (System.Runtime.Intrinsics.X86.Avx.IsSupported && seqK >= 8)
                                     {
-                                        for (; j < bulkEnd; j += 8)
-                                            vAcc = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(
-                                                System.Runtime.Intrinsics.X86.Avx.LoadVector256(pWR + j),
-                                                System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGWR + j), vAcc);
-                                    }
-                                    else
-                                    {
-                                        for (; j < bulkEnd; j += 8)
-                                            vAcc = System.Runtime.Intrinsics.X86.Avx.Add(vAcc,
-                                                System.Runtime.Intrinsics.X86.Avx.Multiply(
+                                        var vAcc = System.Runtime.Intrinsics.Vector256<float>.Zero;
+                                        int bulkEnd = seqK - (seqK & 7);
+                                        if (System.Runtime.Intrinsics.X86.Fma.IsSupported)
+                                        {
+                                            for (; j < bulkEnd; j += 8)
+                                                vAcc = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(
                                                     System.Runtime.Intrinsics.X86.Avx.LoadVector256(pWR + j),
-                                                    System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGWR + j)));
+                                                    System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGWR + j), vAcc);
+                                        }
+                                        else
+                                        {
+                                            for (; j < bulkEnd; j += 8)
+                                                vAcc = System.Runtime.Intrinsics.X86.Avx.Add(vAcc,
+                                                    System.Runtime.Intrinsics.X86.Avx.Multiply(
+                                                        System.Runtime.Intrinsics.X86.Avx.LoadVector256(pWR + j),
+                                                        System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGWR + j)));
+                                        }
+                                        dotProduct = Engines.Simd.SimdKernels.HorizontalSum(vAcc);
                                     }
-                                    dotProduct = Engines.Simd.SimdKernels.HorizontalSum(vAcc);
-                                }
 #endif
-                                for (; j < seqK; j++)
-                                    dotProduct += pWR[j] * pGWR[j];
+                                    for (; j < seqK; j++)
+                                        dotProduct += pWR[j] * pGWR[j];
 
-                                j = 0;
+                                    j = 0;
 #if NET5_0_OR_GREATER
-                                if (System.Runtime.Intrinsics.X86.Avx.IsSupported && seqK >= 8)
-                                {
-                                    var vDot = System.Runtime.Intrinsics.Vector256.Create(dotProduct);
-                                    var vScale = System.Runtime.Intrinsics.Vector256.Create(scaleF);
-                                    int bulkEnd = seqK - (seqK & 7);
-                                    for (; j < bulkEnd; j += 8)
+                                    if (System.Runtime.Intrinsics.X86.Avx.IsSupported && seqK >= 8)
                                     {
-                                        var w = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pWR + j);
-                                        var gw = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGWR + j);
-                                        var ds = System.Runtime.Intrinsics.X86.Avx.Multiply(
-                                            System.Runtime.Intrinsics.X86.Avx.Multiply(vScale, w),
-                                            System.Runtime.Intrinsics.X86.Avx.Subtract(gw, vDot));
-                                        System.Runtime.Intrinsics.X86.Avx.Store(pGWR + j, ds);
+                                        var vDot = System.Runtime.Intrinsics.Vector256.Create(dotProduct);
+                                        var vScale = System.Runtime.Intrinsics.Vector256.Create(scaleF);
+                                        int bulkEnd = seqK - (seqK & 7);
+                                        for (; j < bulkEnd; j += 8)
+                                        {
+                                            var w = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pWR + j);
+                                            var gw = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pGWR + j);
+                                            var ds = System.Runtime.Intrinsics.X86.Avx.Multiply(
+                                                System.Runtime.Intrinsics.X86.Avx.Multiply(vScale, w),
+                                                System.Runtime.Intrinsics.X86.Avx.Subtract(gw, vDot));
+                                            System.Runtime.Intrinsics.X86.Avx.Store(pGWR + j, ds);
+                                        }
                                     }
-                                }
 #endif
-                                for (; j < seqK; j++)
-                                {
-                                    float w = pWR[j];
-                                    pGWR[j] = scaleF * w * (pGWR[j] - dotProduct);
+                                    for (; j < seqK; j++)
+                                    {
+                                        float w = pWR[j];
+                                        pGWR[j] = scaleF * w * (pGWR[j] - dotProduct);
+                                    }
                                 }
                             }
 
