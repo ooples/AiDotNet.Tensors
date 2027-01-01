@@ -5490,25 +5490,6 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     {
         // The declared program first (#890 phase 4a); the kernels below serve any shape it declines.
         if (TryDeclaredSoftmax(A, B, batchSize, features)) return;
-        // Fast warp-per-row register-cached float4 softmax (4 rows per 128-thread block, zero sync)
-        if (features > 0 && features <= 1024 && (features & 3) == 0 && Vec4Aligned(A, B) &&
-            _kernelCache.TryGetValue("softmax_warp_vec4", out var warpKernel))
-        {
-            using var _w = PushContext();
-            uint gridW = (uint)((batchSize + 3) >> 2);
-            IntPtr inPtr = A.Handle, outPtr = B.Handle;
-            int batches = batchSize, feats = features;
-            void** argsW = stackalloc void*[4];
-            argsW[0] = &inPtr; argsW[1] = &outPtr; argsW[2] = &batches; argsW[3] = &feats;
-            LaunchKernel(warpKernel, gridW, 128u, argsW);
-            return;
-        }
-        // Fast block-per-row peeled-float4 online softmax for large rows (> 1024)
-        if (features > 1024)
-        {
-            LaunchSoftmaxReference(A, B, batchSize, features);
-            return;
-        }
         // Fail-closed direct-PTX fast path (issue #840); returns false until GPU-promoted.
         if (TryDirectPtxSoftmax(A, B, batchSize, features)) return;
         LaunchSoftmaxKernel(A, B, batchSize, features);
@@ -7550,7 +7531,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         LaunchKernel(kernel, grid, DefaultBlockSize, args);
     }
 
-    private void LaunchSoftmaxKernel(IGpuBuffer input, IGpuBuffer output, int batchSize, int features)
+    private unsafe void LaunchSoftmaxKernel(IGpuBuffer input, IGpuBuffer output, int batchSize, int features)
     {
         // Tuned-kernel registry seam (#1096 E-1): the established block-per-row kernel is the reference; the
         // generated lanes-per-row variants are chosen per shape class only after the correctness and paired
@@ -7559,6 +7540,19 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             SoftmaxSlot.TryExecute(RowShape(batchSize, features),
                 new CudaSoftmaxArgs(input, output, batchSize, features)))
             return;
+        // Fast warp-per-row register-cached float4 softmax (4 rows per 128-thread block, zero sync)
+        if (batchSize > 0 && features > 0 && features <= 1024 && (features & 3) == 0 && Vec4Aligned(input, output) &&
+            _kernelCache.TryGetValue("softmax_warp_vec4", out var warpKernel))
+        {
+            using var _w = PushContext();
+            uint gridW = (uint)((batchSize + 3) >> 2);
+            IntPtr inPtr = input.Handle, outPtr = output.Handle;
+            int batches = batchSize, feats = features;
+            void** argsW = stackalloc void*[4];
+            argsW[0] = &inPtr; argsW[1] = &outPtr; argsW[2] = &batches; argsW[3] = &feats;
+            LaunchKernel(warpKernel, gridW, 128u, argsW);
+            return;
+        }
         LaunchSoftmaxReference(input, output, batchSize, features);
     }
 
@@ -12854,6 +12848,12 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     {
         // The declared program first (#890 phase 4a); the kernels below serve any shape it declines.
         if (TryDeclaredSoftmaxBackward(gradOutput, output, gradInput, batchSize, features)) return;
+        // Fail-closed direct-PTX fast path (issue #840): dX = S*(dY - sum(dY*S)); S=output, dY=gradOutput.
+        if (TryDirectPtxSoftmaxBackward(output, gradOutput, gradInput, batchSize, features)) return;
+        if (batchSize > 0 && features > 0 &&
+            SoftmaxBackwardSlot.TryExecute(RowShape(batchSize, features),
+                new CudaSoftmaxBackwardArgs(gradOutput, output, gradInput, batchSize, features)))
+            return;
         if (batchSize > 0 && features >= 256 && _kernelCache.TryGetValue("softmax_backward_vec4", out var vec4Kernel))
         {
             using var _ = PushContext();
@@ -12871,12 +12871,6 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             LaunchKernel(vec4Kernel, (uint)batchSize, 256u, args);
             return;
         }
-        // Fail-closed direct-PTX fast path (issue #840): dX = S*(dY - sum(dY*S)); S=output, dY=gradOutput.
-        if (TryDirectPtxSoftmaxBackward(output, gradOutput, gradInput, batchSize, features)) return;
-        if (batchSize > 0 && features > 0 &&
-            SoftmaxBackwardSlot.TryExecute(RowShape(batchSize, features),
-                new CudaSoftmaxBackwardArgs(gradOutput, output, gradInput, batchSize, features)))
-            return;
         LaunchSoftmaxBackwardReference(gradOutput, output, gradInput, batchSize, features);
     }
 
@@ -23571,6 +23565,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     public unsafe void LogSoftmax(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)
     {
         if (outerSize <= 0 || innerSize <= 0) return;
+        // Fail-closed direct-PTX fast path (issue #840); returns false until GPU-promoted.
+        if (TryDirectPtxLogSoftmax(input, output, outerSize, innerSize)) return;
         // Fast warp-per-row register-cached float4 LogSoftmax (4 rows per 128-thread block, zero sync)
         if (innerSize <= 1024 && (innerSize & 3) == 0 && Vec4Aligned(input, output) &&
             _kernelCache.TryGetValue("log_softmax_warp_vec4", out var warpKernel))
@@ -23583,9 +23579,6 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             LaunchKernel(warpKernel, gridW, 128u, argsW);
             return;
         }
-        // Fail-closed direct-PTX fast path (issue #840); returns false until GPU-promoted.
-        if (TryDirectPtxLogSoftmax(input, output, outerSize, innerSize)) return;
-        if (outerSize <= 0 || innerSize <= 0) return;
         if (!_kernelCache.TryGetValue("log_softmax", out var kernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: log_softmax");
         using var _ = PushContext();

@@ -231,13 +231,6 @@ extern ""C"" __global__ __launch_bounds__(256) void adamw_update_vec4(
     float4 mv = m[idx];
     float4 vv = v[idx];
 
-    if (decayFactor != 1.0f) {
-        p.x *= decayFactor;
-        p.y *= decayFactor;
-        p.z *= decayFactor;
-        p.w *= decayFactor;
-    }
-
     mv.x = fmaf(beta1, mv.x, oneMinusBeta1 * g.x);
     mv.y = fmaf(beta1, mv.y, oneMinusBeta1 * g.y);
     mv.z = fmaf(beta1, mv.z, oneMinusBeta1 * g.z);
@@ -251,10 +244,10 @@ extern ""C"" __global__ __launch_bounds__(256) void adamw_update_vec4(
     m[idx] = mv;
     v[idx] = vv;
 
-    p.x -= stepSize * mv.x / (sqrtf(vv.x * invBc2) + epsilon);
-    p.y -= stepSize * mv.y / (sqrtf(vv.y * invBc2) + epsilon);
-    p.z -= stepSize * mv.z / (sqrtf(vv.z * invBc2) + epsilon);
-    p.w -= stepSize * mv.w / (sqrtf(vv.w * invBc2) + epsilon);
+    p.x = p.x * decayFactor - stepSize * mv.x / (sqrtf(vv.x * invBc2) + epsilon);
+    p.y = p.y * decayFactor - stepSize * mv.y / (sqrtf(vv.y * invBc2) + epsilon);
+    p.z = p.z * decayFactor - stepSize * mv.z / (sqrtf(vv.z * invBc2) + epsilon);
+    p.w = p.w * decayFactor - stepSize * mv.w / (sqrtf(vv.w * invBc2) + epsilon);
 
     param[idx] = p;
 }
