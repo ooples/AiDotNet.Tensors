@@ -95,8 +95,10 @@ public sealed partial class CudaBackend : ITrilinearInterpolationKernels, IConvT
             _kernelCache.TryGetValue("depthwise_conv2d_backward_weights_fast", out var fastKernel))
         {
             using var _ = PushContext();
-            int numSplits = GpuDeterminism.IsActive ? 1 : Math.Min(n, (int)MaxGridDimY);
-            int useAtomic = numSplits > 1 ? 1 : 0;
+            // Keep single split per output channel so the entire batch reduces in double before
+            // the single final float cast, preventing intermediate float overflow in atomicAdd.
+            int numSplits = 1;
+            int useAtomic = 0;
             IntPtr dyPtr = gradOutput.Handle, inPtr = input.Handle, dwPtr = gradKernel.Handle;
             if (useAtomic != 0)
             {

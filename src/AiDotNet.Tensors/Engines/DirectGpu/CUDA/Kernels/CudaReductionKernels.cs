@@ -485,6 +485,11 @@ extern ""C"" __global__ __launch_bounds__(256) void logsumexp_axis(
 
 __device__ __forceinline__ void online_lse_add(float& m, float& s, float x)
 {
+    if (isnan(m) || isnan(x)) {
+        m = isnan(x) ? x : m;
+        s = m;
+        return;
+    }
     if (x > m) {
         s = (m == -INFINITY) ? 1.0f : (s * expf(m - x) + 1.0f);
         m = x;
@@ -497,6 +502,8 @@ __device__ __forceinline__ void online_lse_add(float& m, float& s, float x)
 
 __device__ __forceinline__ void online_lse_merge(float& m1, float& s1, float m2, float s2)
 {
+    if (isnan(m1) || isnan(s1)) return;
+    if (isnan(m2) || isnan(s2)) { m1 = m2; s1 = s2; return; }
     if (s2 == 0.0f) return;
     if (s1 == 0.0f) { m1 = m2; s1 = s2; return; }
     if (m2 > m1) {
@@ -694,7 +701,7 @@ extern ""C"" __global__ __launch_bounds__(256) void cumsum_axis_warp(
     unsigned int lane = threadIdx.x & 31;
     const float* in_row = input + (size_t)warpGlobal * (unsigned int)innerSize;
     float* out_row = output + (size_t)warpGlobal * (unsigned int)innerSize;
-    float carry = 0.0f;
+    double carry = 0.0;
 
     if ((((size_t)in_row) & 15ULL) == 0ULL && (((size_t)out_row) & 15ULL) == 0ULL && innerSize >= 4)
     {
@@ -705,25 +712,26 @@ extern ""C"" __global__ __launch_bounds__(256) void cumsum_axis_warp(
         {
             unsigned int idx = base + lane;
             float4 v = (idx < n4) ? __ldg(&in4[idx]) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            v.y += v.x;
-            v.z += v.y;
-            v.w += v.z;
-            float t = v.w;
+            double d0 = (double)v.x;
+            double d1 = d0 + (double)v.y;
+            double d2 = d1 + (double)v.z;
+            double d3 = d2 + (double)v.w;
+            double t = d3;
             #pragma unroll
             for (int offset = 1; offset < 32; offset <<= 1)
             {
-                float up = __shfl_up_sync(0xFFFFFFFF, t, offset);
+                double up = __shfl_up_sync(0xFFFFFFFF, t, offset);
                 if (lane >= (unsigned int)offset) t += up;
             }
-            float prev = __shfl_up_sync(0xFFFFFFFF, t, 1);
-            float prefix = carry + ((lane == 0) ? 0.0f : prev);
+            double prev = __shfl_up_sync(0xFFFFFFFF, t, 1);
+            double prefix = carry + ((lane == 0) ? 0.0 : prev);
             if (idx < n4)
             {
-                v.x += prefix;
-                v.y += prefix;
-                v.z += prefix;
-                v.w += prefix;
-                out4[idx] = v;
+                out4[idx] = make_float4(
+                    (float)(d0 + prefix),
+                    (float)(d1 + prefix),
+                    (float)(d2 + prefix),
+                    (float)(d3 + prefix));
             }
             carry += __shfl_sync(0xFFFFFFFF, t, 31);
         }
@@ -732,8 +740,8 @@ extern ""C"" __global__ __launch_bounds__(256) void cumsum_axis_warp(
         {
             for (unsigned int j = tail; j < (unsigned int)innerSize; ++j)
             {
-                carry += in_row[j];
-                out_row[j] = carry;
+                carry += (double)in_row[j];
+                out_row[j] = (float)carry;
             }
         }
     }
@@ -742,16 +750,16 @@ extern ""C"" __global__ __launch_bounds__(256) void cumsum_axis_warp(
         for (unsigned int base = 0; base < (unsigned int)innerSize; base += 32)
         {
             unsigned int idx = base + lane;
-            float v = (idx < (unsigned int)innerSize) ? __ldg(&in_row[idx]) : 0.0f;
-            float t = v;
+            double v = (idx < (unsigned int)innerSize) ? (double)__ldg(&in_row[idx]) : 0.0;
+            double t = v;
             #pragma unroll
             for (int offset = 1; offset < 32; offset <<= 1)
             {
-                float up = __shfl_up_sync(0xFFFFFFFF, t, offset);
+                double up = __shfl_up_sync(0xFFFFFFFF, t, offset);
                 if (lane >= (unsigned int)offset) t += up;
             }
             if (idx < (unsigned int)innerSize)
-                out_row[idx] = carry + t;
+                out_row[idx] = (float)(carry + t);
             carry += __shfl_sync(0xFFFFFFFF, t, 31);
         }
     }

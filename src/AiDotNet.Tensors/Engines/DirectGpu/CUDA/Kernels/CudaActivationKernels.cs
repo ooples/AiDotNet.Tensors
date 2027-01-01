@@ -1260,13 +1260,13 @@ extern ""C"" __global__ __launch_bounds__(256) void mean_axis_rows(const float* 
 extern ""C"" __global__ __launch_bounds__(256) void sum_axis_rows_split(const float* __restrict__ input, float* __restrict__ partial,
     int reduceSize, int chunks, int chunkLen)
 {
-    __shared__ float warpSums[8];
+    __shared__ double warpSums[8];
     unsigned int chunk = blockIdx.x, row = blockIdx.y;
     size_t start = (size_t)chunk * (unsigned int)chunkLen;
     size_t end = start + (unsigned int)chunkLen;
     if (end > (size_t)(unsigned int)reduceSize) end = (size_t)(unsigned int)reduceSize;
     const float* rowPtr = input + (size_t)row * (unsigned int)reduceSize;
-    float sum = 0.0f;
+    double sum = 0.0;
     if (start < end)
     {
         const float* chunkPtr = rowPtr + start;
@@ -1278,16 +1278,16 @@ extern ""C"" __global__ __launch_bounds__(256) void sum_axis_rows_split(const fl
             for (size_t i = threadIdx.x; i < len4; i += blockDim.x)
             {
                 float4 v = __ldg(&ptr4[i]);
-                sum += (v.x + v.y) + (v.z + v.w);
+                sum += ((double)v.x + (double)v.y) + ((double)v.z + (double)v.w);
             }
             size_t tail = len4 << 2;
             for (size_t i = tail + threadIdx.x; i < len; i += blockDim.x)
-                sum += __ldg(&chunkPtr[i]);
+                sum += (double)__ldg(&chunkPtr[i]);
         }
         else
         {
             for (size_t i = threadIdx.x; i < len; i += blockDim.x)
-                sum += __ldg(&chunkPtr[i]);
+                sum += (double)__ldg(&chunkPtr[i]);
         }
     }
 
@@ -1304,12 +1304,12 @@ extern ""C"" __global__ __launch_bounds__(256) void sum_axis_rows_split(const fl
     if (warpId == 0)
     {
         unsigned int numWarps = (blockDim.x + 31) >> 5;
-        sum = lane < numWarps ? warpSums[lane] : 0.0f;
+        sum = lane < numWarps ? warpSums[lane] : 0.0;
         #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1)
             sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset);
         if (lane == 0)
-            partial[(size_t)row * (unsigned int)chunks + chunk] = sum;
+            partial[(size_t)row * (unsigned int)chunks + chunk] = (float)sum;
     }
 }
 
@@ -1321,7 +1321,7 @@ extern ""C"" __global__ __launch_bounds__(256) void sum_axis_rows_warp(
     if (warpGlobal >= (unsigned int)outerSize) return;
     unsigned int lane = threadIdx.x & 31;
     const float* rowPtr = input + (size_t)warpGlobal * (unsigned int)reduceSize;
-    float sum = 0.0f;
+    double sum = 0.0;
     if ((((size_t)rowPtr) & 15ULL) == 0ULL)
     {
         unsigned int n4 = (unsigned int)reduceSize >> 2;
@@ -1329,22 +1329,22 @@ extern ""C"" __global__ __launch_bounds__(256) void sum_axis_rows_warp(
         for (unsigned int i = lane; i < n4; i += 32)
         {
             float4 v = __ldg(&ptr4[i]);
-            sum += (v.x + v.y) + (v.z + v.w);
+            sum += ((double)v.x + (double)v.y) + ((double)v.z + (double)v.w);
         }
         unsigned int tail = n4 << 2;
         for (unsigned int i = tail + lane; i < (unsigned int)reduceSize; i += 32)
-            sum += __ldg(&rowPtr[i]);
+            sum += (double)__ldg(&rowPtr[i]);
     }
     else
     {
         for (unsigned int i = lane; i < (unsigned int)reduceSize; i += 32)
-            sum += __ldg(&rowPtr[i]);
+            sum += (double)__ldg(&rowPtr[i]);
     }
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
         sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset);
     if (lane == 0)
-        output[warpGlobal] = sum;
+        output[warpGlobal] = (float)sum;
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void mean_axis_rows_warp(
@@ -1354,7 +1354,7 @@ extern ""C"" __global__ __launch_bounds__(256) void mean_axis_rows_warp(
     if (warpGlobal >= (unsigned int)outerSize) return;
     unsigned int lane = threadIdx.x & 31;
     const float* rowPtr = input + (size_t)warpGlobal * (unsigned int)reduceSize;
-    float sum = 0.0f;
+    double sum = 0.0;
     if ((((size_t)rowPtr) & 15ULL) == 0ULL)
     {
         unsigned int n4 = (unsigned int)reduceSize >> 2;
@@ -1362,22 +1362,22 @@ extern ""C"" __global__ __launch_bounds__(256) void mean_axis_rows_warp(
         for (unsigned int i = lane; i < n4; i += 32)
         {
             float4 v = __ldg(&ptr4[i]);
-            sum += (v.x + v.y) + (v.z + v.w);
+            sum += ((double)v.x + (double)v.y) + ((double)v.z + (double)v.w);
         }
         unsigned int tail = n4 << 2;
         for (unsigned int i = tail + lane; i < (unsigned int)reduceSize; i += 32)
-            sum += __ldg(&rowPtr[i]);
+            sum += (double)__ldg(&rowPtr[i]);
     }
     else
     {
         for (unsigned int i = lane; i < (unsigned int)reduceSize; i += 32)
-            sum += __ldg(&rowPtr[i]);
+            sum += (double)__ldg(&rowPtr[i]);
     }
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
         sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset);
     if (lane == 0)
-        output[warpGlobal] = sum * (1.0f / (float)reduceSize);
+        output[warpGlobal] = (float)(sum / (double)reduceSize);
 }
 
 // Final stage for split MeanAxis: reduces partials and multiplies by invReduceSize.

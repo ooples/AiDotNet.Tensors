@@ -22762,7 +22762,8 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         if (outerSize <= 0 || innerSize <= 0) return;
 
         // Single-pass decoupled-lookback float4 scan for large 1D tensors (e.g. 16M).
-        if (outerSize == 1 && innerSize >= 16384
+        if (!GpuDeterminism.IsActive
+            && outerSize == 1 && innerSize >= 16384
             && (((ulong)input.Handle) & 15UL) == 0UL && (((ulong)output.Handle) & 15UL) == 0UL
             && input.Handle != output.Handle
             && _kernelCache.TryGetValue("cumsum_decoupled_lookback_f4", out var scanKernel))

@@ -620,12 +620,12 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_warp_vec4
     float* __restrict__ loss,
     int batchSize, int numClasses)
 {
-    int warpId = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    long long warpId = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
-    if (warpId >= batchSize) return;
+    if (warpId >= (long long)batchSize) return;
 
     int vecN = numClasses >> 2;
-    long long rowOff = (long long)warpId * numClasses;
+    long long rowOff = warpId * numClasses;
     const float4* __restrict__ p4 = reinterpret_cast<const float4*>(predictions + rowOff);
     const float4* __restrict__ t4 = reinterpret_cast<const float4*>(targets + rowOff);
 

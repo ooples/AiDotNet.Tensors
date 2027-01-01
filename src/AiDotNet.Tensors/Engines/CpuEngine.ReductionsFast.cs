@@ -12,6 +12,12 @@ namespace AiDotNet.Tensors.Engines;
 
 public partial class CpuEngine
 {
+    private const int ReductionFastParallelMinElements = 65536;
+    private const int ReductionFastChunkMinElements = 32768;
+    private const int ReductionFastRowParallelMinWork = 32768;
+    private const int LogSumExpFastRowParallelMinWork = 16384;
+    private const int CumSumParallelMinElements = 32768;
+
     internal static unsafe void ArgMaxFloatFast([ReadOnlyOperand] float[] src, int srcOff, int[] dst, int outerSize, int axisSize, int innerSize)
     {
         if (outerSize == 0 || axisSize == 0 || innerSize == 0)
@@ -27,9 +33,9 @@ public partial class CpuEngine
             {
                 if (outerSize == 1)
                 {
-                    if (axisSize >= 65536)
+                    if (axisSize >= ReductionFastParallelMinElements)
                     {
-                        int workers = Math.Min(Environment.ProcessorCount, Math.Max(1, axisSize / 32768));
+                        int workers = Math.Min(Environment.ProcessorCount, Math.Max(1, axisSize / ReductionFastChunkMinElements));
                         if (workers > 1)
                         {
                             float* partialMax = stackalloc float[workers];
@@ -58,15 +64,26 @@ public partial class CpuEngine
 
                             float bestVal = partialMax[0];
                             int bestIdx = partialIdx[0];
+                            if (float.IsNaN(bestVal))
+                            {
+                                pDst[0] = bestIdx;
+                                return;
+                            }
                             for (int w = 1; w < workers; w++)
                             {
                                 if (partialIdx[w] < 0) continue;
                                 float v = partialMax[w];
-                                if (v > bestVal || float.IsNaN(v))
+                                if (float.IsNaN(v))
+                                {
+                                    // A later chunk started with NaN, masking subsequent finite values in that chunk;
+                                    // fall back to single-pass scan to preserve exact scalar ArgMax semantics.
+                                    pDst[0] = ArgMaxRowFloat(pSrc, axisSize, out _);
+                                    return;
+                                }
+                                if (v > bestVal)
                                 {
                                     bestVal = v;
                                     bestIdx = partialIdx[w];
-                                    if (float.IsNaN(v)) break;
                                 }
                             }
                             pDst[0] = bestIdx;
@@ -80,7 +97,7 @@ public partial class CpuEngine
 
                 // outerSize >= 2, innerSize == 1
                 long totalWork = (long)outerSize * axisSize;
-                if (totalWork >= 32768)
+                if (totalWork >= ReductionFastRowParallelMinWork)
                 {
                     int workers = Math.Min(Environment.ProcessorCount, outerSize);
                     nint srcAddr = (nint)pSrc;
@@ -111,7 +128,7 @@ public partial class CpuEngine
             // Tile columns in groups of 32 (4x Vector256<float>) for contiguous SIMD loads.
             long totalCols = (long)outerSize * innerSize;
             long work = totalCols * axisSize;
-            if (work >= 32768 && innerSize >= 32)
+            if (work >= ReductionFastRowParallelMinWork && innerSize >= 32)
             {
                 int colTilesPerOuter = (innerSize + 31) >> 5;
                 int totalTiles = outerSize * colTilesPerOuter;
@@ -163,86 +180,96 @@ public partial class CpuEngine
             var vMax2 = Avx.LoadVector256(row + 16);
             var vMax3 = Avx.LoadVector256(row + 24);
 
-            var vIdx0 = Vector256.Create(0, 1, 2, 3, 4, 5, 6, 7);
-            var vIdx1 = Vector256.Create(8, 9, 10, 11, 12, 13, 14, 15);
-            var vIdx2 = Vector256.Create(16, 17, 18, 19, 20, 21, 22, 23);
-            var vIdx3 = Vector256.Create(24, 25, 26, 27, 28, 29, 30, 31);
-
-            var vStep = Vector256.Create(32);
-            var vCur0 = Avx2.Add(vIdx0, vStep);
-            var vCur1 = Avx2.Add(vIdx1, vStep);
-            var vCur2 = Avx2.Add(vIdx2, vStep);
-            var vCur3 = Avx2.Add(vIdx3, vStep);
-
-            int i = 32;
-            int limit = len - 31;
-            for (; i < limit; i += 32)
+            var initNan = Avx.Or(
+                Avx.Or(
+                    Avx.Compare(vMax0, vMax0, FloatComparisonMode.UnorderedNonSignaling),
+                    Avx.Compare(vMax1, vMax1, FloatComparisonMode.UnorderedNonSignaling)),
+                Avx.Or(
+                    Avx.Compare(vMax2, vMax2, FloatComparisonMode.UnorderedNonSignaling),
+                    Avx.Compare(vMax3, vMax3, FloatComparisonMode.UnorderedNonSignaling)));
+            if (Avx.MoveMask(initNan) == 0)
             {
-                var x0 = Avx.LoadVector256(row + i);
-                var x1 = Avx.LoadVector256(row + i + 8);
-                var x2 = Avx.LoadVector256(row + i + 16);
-                var x3 = Avx.LoadVector256(row + i + 24);
+                var vIdx0 = Vector256.Create(0, 1, 2, 3, 4, 5, 6, 7);
+                var vIdx1 = Vector256.Create(8, 9, 10, 11, 12, 13, 14, 15);
+                var vIdx2 = Vector256.Create(16, 17, 18, 19, 20, 21, 22, 23);
+                var vIdx3 = Vector256.Create(24, 25, 26, 27, 28, 29, 30, 31);
 
-                var m0 = Avx.Compare(x0, vMax0, FloatComparisonMode.OrderedGreaterThanNonSignaling);
-                var m1 = Avx.Compare(x1, vMax1, FloatComparisonMode.OrderedGreaterThanNonSignaling);
-                var m2 = Avx.Compare(x2, vMax2, FloatComparisonMode.OrderedGreaterThanNonSignaling);
-                var m3 = Avx.Compare(x3, vMax3, FloatComparisonMode.OrderedGreaterThanNonSignaling);
+                var vStep = Vector256.Create(32);
+                var vCur0 = Avx2.Add(vIdx0, vStep);
+                var vCur1 = Avx2.Add(vIdx1, vStep);
+                var vCur2 = Avx2.Add(vIdx2, vStep);
+                var vCur3 = Avx2.Add(vIdx3, vStep);
 
-                vMax0 = Avx.BlendVariable(vMax0, x0, m0);
-                vIdx0 = Avx2.BlendVariable(vIdx0, vCur0, m0.AsInt32());
-
-                vMax1 = Avx.BlendVariable(vMax1, x1, m1);
-                vIdx1 = Avx2.BlendVariable(vIdx1, vCur1, m1.AsInt32());
-
-                vMax2 = Avx.BlendVariable(vMax2, x2, m2);
-                vIdx2 = Avx2.BlendVariable(vIdx2, vCur2, m2.AsInt32());
-
-                vMax3 = Avx.BlendVariable(vMax3, x3, m3);
-                vIdx3 = Avx2.BlendVariable(vIdx3, vCur3, m3.AsInt32());
-
-                vCur0 = Avx2.Add(vCur0, vStep);
-                vCur1 = Avx2.Add(vCur1, vStep);
-                vCur2 = Avx2.Add(vCur2, vStep);
-                vCur3 = Avx2.Add(vCur3, vStep);
-            }
-
-            // Merge 4 vectors down to 1 (preserve smaller index on ties)
-            float* vals = stackalloc float[32];
-            int* idxs = stackalloc int[32];
-            Avx.Store(vals, vMax0);
-            Avx.Store(vals + 8, vMax1);
-            Avx.Store(vals + 16, vMax2);
-            Avx.Store(vals + 24, vMax3);
-            Avx.Store(idxs, vIdx0);
-            Avx.Store(idxs + 8, vIdx1);
-            Avx.Store(idxs + 16, vIdx2);
-            Avx.Store(idxs + 24, vIdx3);
-
-            float bVal = vals[0];
-            int bIdx = idxs[0];
-            for (int k = 1; k < 32; k++)
-            {
-                float v = vals[k];
-                int idx = idxs[k];
-                if (v > bVal || (v == bVal && idx < bIdx))
+                int i = 32;
+                int limit = len - 31;
+                for (; i < limit; i += 32)
                 {
-                    bVal = v;
-                    bIdx = idx;
-                }
-            }
+                    var x0 = Avx.LoadVector256(row + i);
+                    var x1 = Avx.LoadVector256(row + i + 8);
+                    var x2 = Avx.LoadVector256(row + i + 16);
+                    var x3 = Avx.LoadVector256(row + i + 24);
 
-            for (; i < len; i++)
-            {
-                float v = row[i];
-                if (v > bVal)
+                    var m0 = Avx.Compare(x0, vMax0, FloatComparisonMode.OrderedGreaterThanNonSignaling);
+                    var m1 = Avx.Compare(x1, vMax1, FloatComparisonMode.OrderedGreaterThanNonSignaling);
+                    var m2 = Avx.Compare(x2, vMax2, FloatComparisonMode.OrderedGreaterThanNonSignaling);
+                    var m3 = Avx.Compare(x3, vMax3, FloatComparisonMode.OrderedGreaterThanNonSignaling);
+
+                    vMax0 = Avx.BlendVariable(vMax0, x0, m0);
+                    vIdx0 = Avx2.BlendVariable(vIdx0, vCur0, m0.AsInt32());
+
+                    vMax1 = Avx.BlendVariable(vMax1, x1, m1);
+                    vIdx1 = Avx2.BlendVariable(vIdx1, vCur1, m1.AsInt32());
+
+                    vMax2 = Avx.BlendVariable(vMax2, x2, m2);
+                    vIdx2 = Avx2.BlendVariable(vIdx2, vCur2, m2.AsInt32());
+
+                    vMax3 = Avx.BlendVariable(vMax3, x3, m3);
+                    vIdx3 = Avx2.BlendVariable(vIdx3, vCur3, m3.AsInt32());
+
+                    vCur0 = Avx2.Add(vCur0, vStep);
+                    vCur1 = Avx2.Add(vCur1, vStep);
+                    vCur2 = Avx2.Add(vCur2, vStep);
+                    vCur3 = Avx2.Add(vCur3, vStep);
+                }
+
+                // Merge 4 vectors down to 1 (preserve smaller index on ties)
+                float* vals = stackalloc float[32];
+                int* idxs = stackalloc int[32];
+                Avx.Store(vals, vMax0);
+                Avx.Store(vals + 8, vMax1);
+                Avx.Store(vals + 16, vMax2);
+                Avx.Store(vals + 24, vMax3);
+                Avx.Store(idxs, vIdx0);
+                Avx.Store(idxs + 8, vIdx1);
+                Avx.Store(idxs + 16, vIdx2);
+                Avx.Store(idxs + 24, vIdx3);
+
+                float bVal = vals[0];
+                int bIdx = idxs[0];
+                for (int k = 1; k < 32; k++)
                 {
-                    bVal = v;
-                    bIdx = i;
+                    float v = vals[k];
+                    int idx = idxs[k];
+                    if (v > bVal || (v == bVal && idx < bIdx))
+                    {
+                        bVal = v;
+                        bIdx = idx;
+                    }
                 }
-            }
 
-            bestVal = bVal;
-            return bIdx;
+                for (; i < len; i++)
+                {
+                    float v = row[i];
+                    if (v > bVal)
+                    {
+                        bVal = v;
+                        bIdx = i;
+                    }
+                }
+
+                bestVal = bVal;
+                return bIdx;
+            }
         }
 #endif
         float maxV = row[0];
@@ -337,6 +364,12 @@ public partial class CpuEngine
         if (outerSize == 0 || innerSize == 0)
             return;
 
+        if (axisSize == 0)
+        {
+            dst.AsSpan(0, outerSize * innerSize).Fill(float.NegativeInfinity);
+            return;
+        }
+
         fixed (float* srcBase = src)
         fixed (float* dstBase = dst)
         {
@@ -352,7 +385,7 @@ public partial class CpuEngine
                 }
 
                 long totalWork = (long)outerSize * axisSize;
-                if (totalWork >= 16384)
+                if (totalWork >= LogSumExpFastRowParallelMinWork)
                 {
                     int workers = Math.Min(Environment.ProcessorCount, outerSize);
                     nint srcAddr = (nint)pSrc;
@@ -382,7 +415,7 @@ public partial class CpuEngine
             // innerSize > 1: tile columns in groups of 32 (4x Vector256<float>)
             long totalCols = (long)outerSize * innerSize;
             long work = totalCols * axisSize;
-            if (work >= 16384 && innerSize >= 32)
+            if (work >= LogSumExpFastRowParallelMinWork && innerSize >= 32)
             {
                 int colTilesPerOuter = (innerSize + 31) >> 5;
                 int totalTiles = outerSize * colTilesPerOuter;
@@ -435,10 +468,10 @@ public partial class CpuEngine
     private static unsafe float LogSumExpFullFloatPtr([ReadOnlyOperand] float* ptr, int length)
     {
         if (length == 0) return float.NegativeInfinity;
-        if (length < 65536)
+        if (length < ReductionFastParallelMinElements)
             return LogSumExpRowFloat(ptr, length);
 
-        int workers = Math.Min(Environment.ProcessorCount, Math.Max(1, length / 32768));
+        int workers = Math.Min(Environment.ProcessorCount, Math.Max(1, length / ReductionFastChunkMinElements));
         if (workers <= 1)
             return LogSumExpRowFloat(ptr, length);
 
@@ -559,13 +592,28 @@ public partial class CpuEngine
             var vMax2 = Avx.LoadVector256(baseRow + 16);
             var vMax3 = Avx.LoadVector256(baseRow + 24);
 
+            var vNan0 = Avx.Compare(vMax0, vMax0, FloatComparisonMode.UnorderedNonSignaling);
+            var vNan1 = Avx.Compare(vMax1, vMax1, FloatComparisonMode.UnorderedNonSignaling);
+            var vNan2 = Avx.Compare(vMax2, vMax2, FloatComparisonMode.UnorderedNonSignaling);
+            var vNan3 = Avx.Compare(vMax3, vMax3, FloatComparisonMode.UnorderedNonSignaling);
+
             float* p = baseRow + stride;
             for (int a = 1; a < axisSize; a++, p += stride)
             {
-                vMax0 = Avx.Max(vMax0, Avx.LoadVector256(p));
-                vMax1 = Avx.Max(vMax1, Avx.LoadVector256(p + 8));
-                vMax2 = Avx.Max(vMax2, Avx.LoadVector256(p + 16));
-                vMax3 = Avx.Max(vMax3, Avx.LoadVector256(p + 24));
+                var x0 = Avx.LoadVector256(p);
+                var x1 = Avx.LoadVector256(p + 8);
+                var x2 = Avx.LoadVector256(p + 16);
+                var x3 = Avx.LoadVector256(p + 24);
+
+                vNan0 = Avx.Or(vNan0, Avx.Compare(x0, x0, FloatComparisonMode.UnorderedNonSignaling));
+                vNan1 = Avx.Or(vNan1, Avx.Compare(x1, x1, FloatComparisonMode.UnorderedNonSignaling));
+                vNan2 = Avx.Or(vNan2, Avx.Compare(x2, x2, FloatComparisonMode.UnorderedNonSignaling));
+                vNan3 = Avx.Or(vNan3, Avx.Compare(x3, x3, FloatComparisonMode.UnorderedNonSignaling));
+
+                vMax0 = Avx.Max(vMax0, x0);
+                vMax1 = Avx.Max(vMax1, x1);
+                vMax2 = Avx.Max(vMax2, x2);
+                vMax3 = Avx.Max(vMax3, x3);
             }
 
             var vSum0 = Vector256<float>.Zero;
@@ -584,6 +632,7 @@ public partial class CpuEngine
 
             float* maxBuf = stackalloc float[32];
             float* sumBuf = stackalloc float[32];
+            int* nanBuf = stackalloc int[32];
             Avx.Store(maxBuf, vMax0);
             Avx.Store(maxBuf + 8, vMax1);
             Avx.Store(maxBuf + 16, vMax2);
@@ -592,12 +641,21 @@ public partial class CpuEngine
             Avx.Store(sumBuf + 8, vSum1);
             Avx.Store(sumBuf + 16, vSum2);
             Avx.Store(sumBuf + 24, vSum3);
+            Avx.Store(nanBuf, vNan0.AsInt32());
+            Avx.Store(nanBuf + 8, vNan1.AsInt32());
+            Avx.Store(nanBuf + 16, vNan2.AsInt32());
+            Avx.Store(nanBuf + 24, vNan3.AsInt32());
 
             for (int k = 0; k < 32; k++)
             {
+                if (nanBuf[k] != 0)
+                {
+                    dstTile[k] = float.NaN;
+                    continue;
+                }
                 float m = maxBuf[k];
                 if (float.IsNegativeInfinity(m)) dstTile[k] = float.NegativeInfinity;
-                else if (float.IsPositiveInfinity(m) || float.IsNaN(m)) dstTile[k] = m;
+                else if (float.IsPositiveInfinity(m)) dstTile[k] = float.PositiveInfinity;
                 else dstTile[k] = m + MathF.Log(sumBuf[k]);
             }
             return;
@@ -606,18 +664,25 @@ public partial class CpuEngine
         for (int c = 0; c < cLen; c++)
         {
             float maxV = baseRow[c];
+            bool hasNaN = float.IsNaN(maxV);
             float* p = baseRow + stride + c;
             for (int a = 1; a < axisSize; a++, p += stride)
             {
                 float v = *p;
-                if (v > maxV) maxV = v;
+                if (float.IsNaN(v)) hasNaN = true;
+                else if (v > maxV) maxV = v;
+            }
+            if (hasNaN)
+            {
+                dstTile[c] = float.NaN;
+                continue;
             }
             if (float.IsNegativeInfinity(maxV))
             {
                 dstTile[c] = float.NegativeInfinity;
                 continue;
             }
-            if (float.IsPositiveInfinity(maxV) || float.IsNaN(maxV))
+            if (float.IsPositiveInfinity(maxV))
             {
                 dstTile[c] = maxV;
                 continue;

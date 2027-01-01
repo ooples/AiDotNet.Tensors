@@ -34422,6 +34422,11 @@ public partial class CpuEngine : ITensorLevelEngine
             ? SdpaDefaultQueryTileRows
             : Math.Max(SdpaQueryTileRowAlignment, (SdpaTileScoresElementBudget / Math.Max(1, seqK) / SdpaQueryTileRowAlignment) * SdpaQueryTileRowAlignment);
         if (br > seqQ) br = seqQ;
+        if (br <= 0)
+        {
+            attentionWeights = weightsTensor;
+            return outputTensor;
+        }
         int tileScoresLen = Math.Max(1, br * seqK);
         bool fastUnmasked = !useSoftcap && maskData is null;
         int numQueryTiles = (seqQ + br - 1) / br;
@@ -44426,7 +44431,7 @@ public partial class CpuEngine : ITensorLevelEngine
             var src = (float[])(object)ReadOnlyKernelArray.Of(srcLease.Memory);
             using var dstLease = result.LeaseArray();
             var dst = (float[])(object)dstLease.Array;
-            if (outerSize >= 2 && (long)outerSize * axisSize >= 32768)
+            if (outerSize >= 2 && (long)outerSize * axisSize >= CumSumParallelMinElements)
             {
                 int workers = Math.Min(Environment.ProcessorCount, outerSize);
                 Helpers.PersistentParallelExecutor.Instance.Execute(workers, w =>
@@ -44601,7 +44606,7 @@ public partial class CpuEngine : ITensorLevelEngine
             var srcArr = (float[])(object)ReadOnlyKernelArray.Of(srcLease.Memory);
             using var dstLease = fastResult.LeaseArray();
             var dstArr = (float[])(object)dstLease.Array;
-            LogSumExpAxisFloatFast(srcArr, contig._storageOffset, dstArr, fOuter, fAxis, fInner);
+            LogSumExpAxisFloatFast(srcArr, 0, dstArr, fOuter, fAxis, fInner);
 
             if (recordingTape)
             {
@@ -46406,7 +46411,7 @@ public partial class CpuEngine : ITensorLevelEngine
             using var srcLease = contig.LeaseReadMemory();
             var srcArr = (float[])(object)ReadOnlyKernelArray.Of(srcLease.Memory);
             using var dstLease = result.LeaseArray();
-            ArgMaxFloatFast(srcArr, contig._storageOffset, dstLease.Array, outerSize, axisSize, innerSize);
+            ArgMaxFloatFast(srcArr, 0, dstLease.Array, outerSize, axisSize, innerSize);
             return result;
         }
 
@@ -57773,7 +57778,7 @@ public partial class CpuEngine : ITensorLevelEngine
             var contig = tensor.IsContiguous ? tensor : tensor.Contiguous();
             using var srcLease = contig.LeaseReadMemory();
             var srcArr = (float[])(object)ReadOnlyKernelArray.Of(srcLease.Memory);
-            float fLse = LogSumExpFullFloatFast(srcArr, contig._storageOffset, contig.Length);
+            float fLse = LogSumExpFullFloatFast(srcArr, 0, contig.Length);
             var fResult = new Tensor<T>(new[] { Unsafe.As<float, T>(ref fLse) }, [1]);
             DifferentiableOps.RecordUnary("LogSumExp", fResult, tensor, BackwardFunctions<T>.LogSumExpBackward);
             AutoTracer.RecordOp("LogSumExp", fResult, eng => eng.TensorLogSumExp(tensor));

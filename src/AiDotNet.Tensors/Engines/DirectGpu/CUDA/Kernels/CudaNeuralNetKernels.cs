@@ -189,12 +189,12 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_backward_warp_
     const float* __restrict__ predictions, const float* __restrict__ targets, float* __restrict__ gradInput,
     int batchSize, int numClasses)
 {
-    int warpId = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    long long warpId = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
-    if (warpId >= batchSize) return;
+    if (warpId >= (long long)batchSize) return;
 
     int vecN = numClasses >> 2;
-    long long rowOff = (long long)warpId * numClasses;
+    long long rowOff = warpId * numClasses;
     const float4* __restrict__ p4 = reinterpret_cast<const float4*>(predictions + rowOff);
     const float4* __restrict__ t4 = reinterpret_cast<const float4*>(targets + rowOff);
     float4* __restrict__ g4 = reinterpret_cast<float4*>(gradInput + rowOff);
@@ -212,17 +212,17 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_backward_warp_
         localMax = fmaxf(localMax, __shfl_xor_sync(0xffffffff, localMax, offset));
 
     float sumExp = 0.0f;
-    float targetSum = 0.0f;
+    double targetSum = 0.0;
     for (int k = 0, i = lane; k < count; k++, i += 32) {
         float4 p = pCache[k];
         float4 e = make_float4(expf(p.x - localMax), expf(p.y - localMax), expf(p.z - localMax), expf(p.w - localMax));
         pCache[k] = e;
         sumExp += (e.x + e.y) + (e.z + e.w);
         float4 t = t4[i];
-        if (t.x > 0.0f) targetSum += t.x;
-        if (t.y > 0.0f) targetSum += t.y;
-        if (t.z > 0.0f) targetSum += t.z;
-        if (t.w > 0.0f) targetSum += t.w;
+        if (t.x > 0.0f) targetSum += (double)t.x;
+        if (t.y > 0.0f) targetSum += (double)t.y;
+        if (t.z > 0.0f) targetSum += (double)t.z;
+        if (t.w > 0.0f) targetSum += (double)t.w;
     }
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -230,16 +230,16 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_backward_warp_
         targetSum += __shfl_xor_sync(0xffffffff, targetSum, offset);
     }
 
-    float invSumExp = 1.0f / sumExp;
-    float invBatch = 1.0f / (float)batchSize;
+    double invSumExpTarget = targetSum / (double)sumExp;
+    double invBatch = 1.0 / (double)batchSize;
     for (int k = 0, i = lane; k < count; k++, i += 32) {
         float4 e = pCache[k];
         float4 t = t4[i];
         float4 o;
-        o.x = (e.x * invSumExp * targetSum - fmaxf(t.x, 0.0f)) * invBatch;
-        o.y = (e.y * invSumExp * targetSum - fmaxf(t.y, 0.0f)) * invBatch;
-        o.z = (e.z * invSumExp * targetSum - fmaxf(t.z, 0.0f)) * invBatch;
-        o.w = (e.w * invSumExp * targetSum - fmaxf(t.w, 0.0f)) * invBatch;
+        o.x = (float)(((double)e.x * invSumExpTarget - (double)fmaxf(t.x, 0.0f)) * invBatch);
+        o.y = (float)(((double)e.y * invSumExpTarget - (double)fmaxf(t.y, 0.0f)) * invBatch);
+        o.z = (float)(((double)e.z * invSumExpTarget - (double)fmaxf(t.z, 0.0f)) * invBatch);
+        o.w = (float)(((double)e.w * invSumExpTarget - (double)fmaxf(t.w, 0.0f)) * invBatch);
         g4[i] = o;
     }
 }
