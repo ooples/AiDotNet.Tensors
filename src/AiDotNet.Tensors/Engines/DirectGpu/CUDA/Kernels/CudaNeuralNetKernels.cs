@@ -1971,38 +1971,131 @@ extern ""C"" __global__ __launch_bounds__(256) void embedding_backward_determini
     gradEmbedding[v * embeddingDim + d] = sum;
 }
 
+extern ""C"" __global__ __launch_bounds__(128) void embedding_backward_rows(
+    const float* __restrict__ gradOutput, const int* __restrict__ indices, float* __restrict__ gradEmbedding,
+    int numIndices, int embeddingDim, int vocabSize)
+{
+    int row = blockIdx.x;
+    if (row >= numIndices) return;
+    int idx = __ldg(&indices[row]);
+    if ((unsigned int)idx >= (unsigned int)vocabSize) return;
+    const float* __restrict__ src = gradOutput + (size_t)row * embeddingDim;
+    float* __restrict__ dst = gradEmbedding + (size_t)idx * embeddingDim;
+    int vecCount = embeddingDim >> 2;
+    const float4* __restrict__ src4 = reinterpret_cast<const float4*>(src);
+    for (int d4 = threadIdx.x; d4 < vecCount; d4 += blockDim.x) {
+        float4 v = __ldg(&src4[d4]);
+        int base = d4 << 2;
+        atomicAdd(&dst[base], v.x);
+        atomicAdd(&dst[base + 1], v.y);
+        atomicAdd(&dst[base + 2], v.z);
+        atomicAdd(&dst[base + 3], v.w);
+    }
+    int tail = (vecCount << 2) + threadIdx.x;
+    if (tail < embeddingDim) {
+        atomicAdd(&dst[tail], __ldg(&src[tail]));
+    }
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void scatter_add_1d(
+    const float* __restrict__ source, const int* __restrict__ indices, float* __restrict__ destination,
+    int sourceSize, int destSize)
+{
+    int tid = (blockIdx.x * blockDim.x + threadIdx.x) << 2;
+    int stride = (gridDim.x * blockDim.x) << 2;
+    for (int i = tid; i < sourceSize; i += stride) {
+        if (i + 3 < sourceSize) {
+            int4 idxs = __ldg(reinterpret_cast<const int4*>(&indices[i]));
+            float4 vals = __ldg(reinterpret_cast<const float4*>(&source[i]));
+            if ((unsigned int)idxs.x < (unsigned int)destSize) atomicAdd(&destination[idxs.x], vals.x);
+            if ((unsigned int)idxs.y < (unsigned int)destSize) atomicAdd(&destination[idxs.y], vals.y);
+            if ((unsigned int)idxs.z < (unsigned int)destSize) atomicAdd(&destination[idxs.z], vals.z);
+            if ((unsigned int)idxs.w < (unsigned int)destSize) atomicAdd(&destination[idxs.w], vals.w);
+        } else {
+            for (int k = i; k < sourceSize; k++) {
+                int idx = __ldg(&indices[k]);
+                if ((unsigned int)idx < (unsigned int)destSize)
+                    atomicAdd(&destination[idx], __ldg(&source[k]));
+            }
+        }
+    }
+}
+
 // ===========================================================================
 // TRANSPOSE KERNELS
 // ===========================================================================
 
 extern ""C"" __global__ __launch_bounds__(256) void transpose_2d(
-    const float* A, float* B, int rows, int cols)
+    const float* __restrict__ A, float* __restrict__ B, int rows, int cols)
 {
-    int row = blockIdx.y * blockDim.y + threadIdx.y;
-    int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= rows || col >= cols) return;
-    B[col * rows + row] = A[row * cols + col];
+    __shared__ float tile[32][33];
+    // Diagonal block swizzling eliminates DRAM partition camping on power-of-2 strides (e.g. 2048x2048)
+    int bIdxX, bIdxY;
+    if (gridDim.x == gridDim.y) {
+        bIdxY = blockIdx.x;
+        bIdxX = (blockIdx.x + blockIdx.y) % gridDim.x;
+    } else {
+        int bid = blockIdx.x + gridDim.x * blockIdx.y;
+        bIdxY = bid % gridDim.y;
+        bIdxX = ((bid / gridDim.y) + bIdxY) % gridDim.x;
+    }
+
+    int x = bIdxX * 32 + threadIdx.x;
+    int y = bIdxY * 32 + threadIdx.y;
+    if (x < cols) {
+        #pragma unroll
+        for (int j = 0; j < 32; j += 8) {
+            int r = y + j;
+            if (r < rows)
+                tile[threadIdx.y + j][threadIdx.x] = __ldg(&A[(size_t)r * cols + x]);
+        }
+    }
+    __syncthreads();
+    int bx = bIdxY * 32 + threadIdx.x;
+    int by = bIdxX * 32 + threadIdx.y;
+    if (bx < rows) {
+        #pragma unroll
+        for (int j = 0; j < 32; j += 8) {
+            int c = by + j;
+            if (c < cols)
+                B[(size_t)c * rows + bx] = tile[threadIdx.x][threadIdx.y + j];
+        }
+    }
 }
 
-__device__ __forceinline__ void batched_transpose_at(
-    const float* A, float* B, int batch, int rows, int cols, int gridStrideZ)
-{
-    int col = blockIdx.x * blockDim.x + threadIdx.x;
-    int row = blockIdx.y * blockDim.y + threadIdx.y;
-    int b = gridStrideZ;
-
-    if (col >= cols || row >= rows || b >= batch) return;
-
-    int inIdx = b * rows * cols + row * cols + col;
-    int outIdx = b * cols * rows + col * rows + row;
-    B[outIdx] = A[inIdx];
-}
 extern ""C"" __global__ __launch_bounds__(256) void batched_transpose(
-    const float* A, float* B, int batch, int rows, int cols)
+    const float* __restrict__ A, float* __restrict__ B, int batch, int rows, int cols)
 {
+    __shared__ float tile[32][33];
+    int x = blockIdx.x * 32 + threadIdx.x;
+    int y = blockIdx.y * 32 + threadIdx.y;
+    int bx = blockIdx.y * 32 + threadIdx.x;
+    int by = blockIdx.x * 32 + threadIdx.y;
+    size_t sliceStride = (size_t)rows * cols;
+
     // gridDim.z is capped at 65535; the host clamps it and this loop covers the rest.
-    for (int gridStrideZ = blockIdx.z; gridStrideZ < batch; gridStrideZ += gridDim.z)
-        batched_transpose_at(A, B, batch, rows, cols, gridStrideZ);
+    for (int b = blockIdx.z; b < batch; b += gridDim.z) {
+        const float* __restrict__ Ab = A + (size_t)b * sliceStride;
+        float* __restrict__ Bb = B + (size_t)b * sliceStride;
+        if (x < cols) {
+            #pragma unroll
+            for (int j = 0; j < 32; j += 8) {
+                int r = y + j;
+                if (r < rows)
+                    tile[threadIdx.y + j][threadIdx.x] = __ldg(&Ab[(size_t)r * cols + x]);
+            }
+        }
+        __syncthreads();
+        if (bx < rows) {
+            #pragma unroll
+            for (int j = 0; j < 32; j += 8) {
+                int c = by + j;
+                if (c < cols)
+                    Bb[(size_t)c * rows + bx] = tile[threadIdx.x][threadIdx.y + j];
+            }
+        }
+        __syncthreads();
+    }
 }
 
 // Rectangular N-d slice (rank <= 8) in ONE launch: each thread maps its index in the slice [outDims] to the
@@ -2072,7 +2165,7 @@ extern ""C"" __global__ __launch_bounds__(256) void permute_4d(
     int c2 = t % outD2; t /= outD2;
     int c1 = t % outD1;
     int c0 = t / outD1;
-    output[outIdx] = input[c0 * inS0 + c1 * inS1 + c2 * inS2 + c3 * inS3];
+    output[outIdx] = __ldg(&input[c0 * inS0 + c1 * inS1 + c2 * inS2 + c3 * inS3]);
 }
 
 // ===========================================================================
@@ -3200,6 +3293,8 @@ extern ""C"" __global__ __launch_bounds__(256) void adaptive_avgpool_backward(
                 "dropout_backward",
                 "embedding_forward",
                 "embedding_backward",
+                "embedding_backward_rows",
+                "scatter_add_1d",
                 "embedding_backward_deterministic",
                 // Transpose
                 "transpose_2d",

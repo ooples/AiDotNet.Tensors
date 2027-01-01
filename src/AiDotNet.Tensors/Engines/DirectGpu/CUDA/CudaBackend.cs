@@ -11326,6 +11326,19 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             return;
         }
 
+        if (embeddingDim >= 32 && (embeddingDim & 3) == 0 && _kernelCache.TryGetValue("embedding_backward_rows", out var rowsKernel))
+        {
+            void** argsRows = stackalloc void*[6];
+            argsRows[0] = &gradOutPtr;
+            argsRows[1] = &idxPtr;
+            argsRows[2] = &gradEmbPtr;
+            argsRows[3] = &numIndices;
+            argsRows[4] = &embeddingDim;
+            argsRows[5] = &vocabSize;
+            LaunchKernel(rowsKernel, (uint)numIndices, 128, argsRows);
+            return;
+        }
+
         if (!_kernelCache.TryGetValue("embedding_backward", out var kernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: embedding_backward");
 
@@ -12203,9 +12216,9 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         // only row 0 ever gets written and rows ≥ 1 of B stay uninitialized
         // (this was the root cause of the prior "GPU Transpose kernel
         // diverges from CpuEngine reference" observation).
-        const uint blockX = 16, blockY = 16;
-        uint gridX = ((uint)cols + blockX - 1) / blockX;
-        uint gridY = ((uint)rows + blockY - 1) / blockY;
+        const uint tileDim = 32, blockRows = 8;
+        uint gridX = ((uint)cols + tileDim - 1) / tileDim;
+        uint gridY = ((uint)rows + tileDim - 1) / tileDim;
         IntPtr aPtr = A.Handle;
         IntPtr bPtr = B.Handle;
         void** args = stackalloc void*[4];
@@ -12213,7 +12226,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         args[1] = &bPtr;
         args[2] = &rows;
         args[3] = &cols;
-        LaunchKernel2D(kernel, gridX, gridY, 1, blockX, blockY, args);
+        LaunchKernel2D(kernel, gridX, gridY, 1, tileDim, blockRows, args);
     }
 
     public unsafe void BatchedTranspose(IGpuBuffer A, IGpuBuffer B, int batch, int rows, int cols)
@@ -12222,12 +12235,9 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: batched_transpose");
 
         using var _ = PushContext();
-        // batched_transpose reads blockIdx.{x,y,z} and threadIdx.{x,y}.
-        // Must be launched 3D so each batch slice's rows are reached;
-        // the prior 1D dispatch only covered the slice-0 first-row corner.
-        const uint blockX = 16, blockY = 16;
-        uint gridX = ((uint)cols + blockX - 1) / blockX;
-        uint gridY = ((uint)rows + blockY - 1) / blockY;
+        const uint tileDim = 32, blockRows = 8;
+        uint gridX = ((uint)cols + tileDim - 1) / tileDim;
+        uint gridY = ((uint)rows + tileDim - 1) / tileDim;
         uint gridZ = (uint)Math.Min((long)batch, MaxGridDimY);
         IntPtr aPtr = A.Handle;
         IntPtr bPtr = B.Handle;
@@ -12237,7 +12247,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         args[2] = &batch;
         args[3] = &rows;
         args[4] = &cols;
-        LaunchKernel3D(kernel, gridX, gridY, gridZ, blockX, blockY, 1, args);
+        LaunchKernel3D(kernel, gridX, gridY, gridZ, tileDim, blockRows, 1, args);
     }
 
     // CUDA-graph capture (#38): the general permute's stride/permutation int arrays are CONSTANT per permute op
@@ -12266,6 +12276,21 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             if (permutation[0] == 0 && permutation[1] == 2 && permutation[2] == 1)
             {
                 BatchedTranspose(input, output, batch, rows, cols);
+                return;
+            }
+        }
+
+        // Fast 4D NCHW <-> NHWC via 32x32+1 shared-memory tiled BatchedTranspose
+        if (shape.Length == 4 && permutation.Length == 4)
+        {
+            if (permutation[0] == 0 && permutation[1] == 2 && permutation[2] == 3 && permutation[3] == 1)
+            {
+                BatchedTranspose(input, output, shape[0], shape[1], shape[2] * shape[3]);
+                return;
+            }
+            if (permutation[0] == 0 && permutation[1] == 3 && permutation[2] == 1 && permutation[3] == 2)
+            {
+                BatchedTranspose(input, output, shape[0], shape[1] * shape[2], shape[3]);
                 return;
             }
         }
@@ -15231,6 +15256,19 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             argsDet[3] = &sourceSize;
             argsDet[4] = &destSize;
             LaunchKernel(kernelDet, gridDet, DefaultBlockSize, argsDet);
+            return;
+        }
+
+        if (_kernelCache.TryGetValue("scatter_add_1d", out var scatter1dKernel))
+        {
+            uint grid1d = (uint)Math.Min((((long)sourceSize + 3) / 4 + DefaultBlockSize - 1) / DefaultBlockSize, 16384L);
+            void** args1d = stackalloc void*[5];
+            args1d[0] = &srcPtr;
+            args1d[1] = &idxPtr;
+            args1d[2] = &dstPtr;
+            args1d[3] = &sourceSize;
+            args1d[4] = &destSize;
+            LaunchKernel(scatter1dKernel, grid1d, DefaultBlockSize, args1d);
             return;
         }
 
@@ -22689,6 +22727,19 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     // --- Shape / Layout ---
     public unsafe void ConcatAxis(IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int outerSize, int aInnerSize, int bInnerSize)
     {
+        if (outerSize <= (int)MaxGridDimY && (aInnerSize & 3) == 0 && (bInnerSize & 3) == 0 && _kernelCache.TryGetValue("concat_axis_vec4", out var vec4Kernel))
+        {
+            using var ctxVec4 = PushContext();
+            int aVec = aInnerSize >> 2;
+            int bVec = bInnerSize >> 2;
+            IntPtr aPtr4 = a.Handle, bPtr4 = b.Handle, outPtr4 = output.Handle;
+            void** args4 = stackalloc void*[6];
+            args4[0] = &aPtr4; args4[1] = &bPtr4; args4[2] = &outPtr4; args4[3] = &outerSize; args4[4] = &aVec; args4[5] = &bVec;
+            uint totalInner4 = (uint)(aVec + bVec);
+            uint gridX4 = (totalInner4 + DefaultBlockSize - 1) / DefaultBlockSize;
+            LaunchKernel2D(vec4Kernel, gridX4, (uint)outerSize, DefaultBlockSize, 1, args4);
+            return;
+        }
         if (!_kernelCache.TryGetValue("concat_axis", out var kernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: concat_axis");
         using var _ = PushContext();
@@ -22701,6 +22752,19 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public unsafe void SliceLastAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int inputInnerSize, int start, int sliceSize)
     {
+        if ((inputInnerSize & 3) == 0 && (start & 3) == 0 && (sliceSize & 3) == 0 && _kernelCache.TryGetValue("slice_last_axis_vec4", out var vec4Kernel))
+        {
+            using var ctxVec4 = PushContext();
+            int inVec = inputInnerSize >> 2;
+            int startVec = start >> 2;
+            int sliceVec = sliceSize >> 2;
+            IntPtr inPtr4 = input.Handle, outPtr4 = output.Handle;
+            void** args4 = stackalloc void*[6];
+            args4[0] = &inPtr4; args4[1] = &outPtr4; args4[2] = &outerSize; args4[3] = &inVec; args4[4] = &startVec; args4[5] = &sliceVec;
+            uint total4 = (uint)(outerSize * sliceVec);
+            LaunchKernel(vec4Kernel, (total4 + DefaultBlockSize - 1) / DefaultBlockSize, DefaultBlockSize, args4);
+            return;
+        }
         if (!_kernelCache.TryGetValue("slice_last_axis", out var kernel))
             throw new GpuCapabilityUnavailableException("CUDA kernel not found: slice_last_axis");
         using var _ = PushContext();
