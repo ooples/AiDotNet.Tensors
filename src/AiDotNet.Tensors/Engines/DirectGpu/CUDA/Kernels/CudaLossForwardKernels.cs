@@ -720,14 +720,18 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_row_reduc
     __syncthreads();
     float maxVal = sMax;
 
-    // Pass 2: sumExp, shifted, targetSum in a single coalesced pass
+    // Pass 2: sumExp, shifted, targetSum in a single coalesced pass.
+    // Skip non-positive targets to match cross_entropy_loss_warp_vec4 / TensorCrossEntropyLoss
+    // and avoid 0 * -INFINITY = NaN for masked logits.
     float sumExp = 0.0f, shifted = 0.0f, targetSum = 0.0f;
     for (int c = tid; c < numClasses; c += blockDim.x) {
         float d = predictions[rowOffset + c] - maxVal;
         float t = targets[rowOffset + c];
         sumExp += expf(d);
-        shifted += t * d;
-        targetSum += t;
+        if (t > 0.0f) {
+            shifted += t * d;
+            targetSum += t;
+        }
     }
     for (int offset = 16; offset > 0; offset >>= 1) {
         sumExp += __shfl_down_sync(0xffffffff, sumExp, offset);
@@ -752,8 +756,67 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_row_reduc
             ts += __shfl_down_sync(0xffffffff, ts, offset);
         }
         if (lane == 0)
-            loss[b] = logf(se) * ts - sh;
+            loss[b] = (ts > 0.0f) ? (logf(se) * ts - sh) : 0.0f;
     }
+}
+
+// Warp-per-row register-cached float4 CrossEntropy loss (numClasses % 4 == 0 && numClasses <= 1024).
+// Note: HIP shares this CUDA kernel source via HipKernelSourceCompatibility; OpenCL, Metal, Vulkan,
+// and WebGPU currently fall back to their existing cross_entropy_loss/backward kernels and can
+// adopt warp/subgroup vec4 variants in a follow-up backend parity pass.
+extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_warp_vec4(
+    const float* __restrict__ predictions,
+    const float* __restrict__ targets,
+    float* __restrict__ loss,
+    int batchSize, int numClasses)
+{
+    long long warpId = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warpId >= (long long)batchSize) return;
+
+    int vecN = numClasses >> 2;
+    long long rowOff = warpId * numClasses;
+    const float4* __restrict__ p4 = reinterpret_cast<const float4*>(predictions + rowOff);
+    const float4* __restrict__ t4 = reinterpret_cast<const float4*>(targets + rowOff);
+
+    float4 pCache[8];
+    float localMax = -INFINITY;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        int i = lane + (k << 5);
+        if (i < vecN) {
+            float4 p = p4[i];
+            pCache[k] = p;
+            localMax = fmaxf(localMax, fmaxf(fmaxf(p.x, p.y), fmaxf(p.z, p.w)));
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        localMax = fmaxf(localMax, __shfl_xor_sync(0xffffffff, localMax, offset));
+
+    float sumExp = 0.0f, shifted = 0.0f, targetSum = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        int i = lane + (k << 5);
+        if (i < vecN) {
+            float4 p = pCache[k];
+            float4 t = t4[i];
+            float d0 = p.x - localMax, d1 = p.y - localMax, d2 = p.z - localMax, d3 = p.w - localMax;
+            sumExp += (expf(d0) + expf(d1)) + (expf(d2) + expf(d3));
+            if (t.x > 0.0f) { shifted += t.x * d0; targetSum += t.x; }
+            if (t.y > 0.0f) { shifted += t.y * d1; targetSum += t.y; }
+            if (t.z > 0.0f) { shifted += t.z * d2; targetSum += t.z; }
+            if (t.w > 0.0f) { shifted += t.w * d3; targetSum += t.w; }
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sumExp += __shfl_xor_sync(0xffffffff, sumExp, offset);
+        shifted += __shfl_xor_sync(0xffffffff, shifted, offset);
+        targetSum += __shfl_xor_sync(0xffffffff, targetSum, offset);
+    }
+    if (lane == 0)
+        loss[warpId] = (targetSum > 0.0f) ? (logf(sumExp) * targetSum - shifted) : 0.0f;
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_clamped_row_reduce(
@@ -821,7 +884,7 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_clamped_r
             ts += __shfl_down_sync(0xffffffff, ts, offset);
         }
         if (lane == 0)
-            loss[b] = logf(se) * ts - sh;
+            loss[b] = (ts > 0.0f) ? (logf(se) * ts - sh) : 0.0f;
     }
 }
 
@@ -884,6 +947,7 @@ extern ""C"" __global__ __launch_bounds__(256) void scalar_mean_from_partials(
             "huber_loss_reduce_sum",
             "bce_with_logits_loss_reduce_sum",
             "cross_entropy_loss_row_reduce",
+            "cross_entropy_loss_warp_vec4",
             "cross_entropy_loss_clamped_row_reduce",
             "scalar_mean_from_partials"
         ];

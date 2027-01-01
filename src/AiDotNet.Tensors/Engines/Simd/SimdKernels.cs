@@ -1470,18 +1470,28 @@ namespace AiDotNet.Tensors.Engines.Simd
             {
                 var threshold = Vector256.Create(20.0f);
                 var one = Vector256.Create(1.0f);
+                int simd32 = length & ~31;
+                for (; i < simd32; i += 32)
+                {
+                    var x0 = Avx.LoadVector256(input + i);
+                    Avx.Store(output + i, Avx.BlendVariable(FastLog256(Avx.Add(one, FastExp256(x0))), x0, Avx.Compare(x0, threshold, FloatComparisonMode.OrderedGreaterThanSignaling)));
+
+                    var x1 = Avx.LoadVector256(input + i + 8);
+                    Avx.Store(output + i + 8, Avx.BlendVariable(FastLog256(Avx.Add(one, FastExp256(x1))), x1, Avx.Compare(x1, threshold, FloatComparisonMode.OrderedGreaterThanSignaling)));
+
+                    var x2 = Avx.LoadVector256(input + i + 16);
+                    Avx.Store(output + i + 16, Avx.BlendVariable(FastLog256(Avx.Add(one, FastExp256(x2))), x2, Avx.Compare(x2, threshold, FloatComparisonMode.OrderedGreaterThanSignaling)));
+
+                    var x3 = Avx.LoadVector256(input + i + 24);
+                    Avx.Store(output + i + 24, Avx.BlendVariable(FastLog256(Avx.Add(one, FastExp256(x3))), x3, Avx.Compare(x3, threshold, FloatComparisonMode.OrderedGreaterThanSignaling)));
+                }
                 int simdLength = length & ~7;
                 for (; i < simdLength; i += 8)
                 {
                     var x = Avx.LoadVector256(input + i);
-                    // exp(x) via fast polynomial
-                    var expX = FastExp256(x);
-                    // log(1 + exp(x)) — use FastLog256 for consistency
-                    var logTerm = FastLog256(Avx.Add(one, expX));
-                    // For x > 20, softplus ≈ x (numerical stability)
+                    var logTerm = FastLog256(Avx.Add(one, FastExp256(x)));
                     var mask = Avx.Compare(x, threshold, FloatComparisonMode.OrderedGreaterThanSignaling);
-                    var result = Avx.BlendVariable(logTerm, x, mask);
-                    Avx.Store(output + i, result);
+                    Avx.Store(output + i, Avx.BlendVariable(logTerm, x, mask));
                 }
             }
 #endif
@@ -1787,6 +1797,14 @@ namespace AiDotNet.Tensors.Engines.Simd
 #if NET5_0_OR_GREATER
             if (Avx2.IsSupported && Fma.IsSupported)
             {
+                int simd32 = length & ~31;
+                for (; i < simd32; i += 32)
+                {
+                    Avx.Store(output + i, AccurateMish256(Avx.LoadVector256(input + i)));
+                    Avx.Store(output + i + 8, AccurateMish256(Avx.LoadVector256(input + i + 8)));
+                    Avx.Store(output + i + 16, AccurateMish256(Avx.LoadVector256(input + i + 16)));
+                    Avx.Store(output + i + 24, AccurateMish256(Avx.LoadVector256(input + i + 24)));
+                }
                 int simdLength = length & ~7;
                 for (; i < simdLength; i += 8)
                     Avx.Store(output + i, AccurateMish256(Avx.LoadVector256(input + i)));
@@ -7825,6 +7843,24 @@ namespace AiDotNet.Tensors.Engines.Simd
                 var vThreeCoeff = Vector256.Create(3f * coeff);
                 var vOne = Vector256.Create(1f);
                 var vTwo = Vector256.Create(2f);
+                int simd32 = length & ~31;
+                for (; i < simd32; i += 32)
+                {
+                    for (int k = 0; k < 32; k += 8)
+                    {
+                        var x = Avx.LoadVector256(input + i + k);
+                        var g = Avx.LoadVector256(grad + i + k);
+                        var x2 = Avx.Multiply(x, x);
+                        var x3 = Avx.Multiply(x2, x);
+                        var inner = Fma.MultiplyAdd(vCoeff, x3, x);
+                        var kVal = Avx.Multiply(vSqrtTwoPi, inner);
+                        var sigma = PadeSigmoid.Sigmoid8(Avx.Multiply(vTwo, kVal));
+                        var sigmaComp = Avx.Subtract(vOne, sigma);
+                        var kPrime = Avx.Multiply(vSqrtTwoPi, Fma.MultiplyAdd(vThreeCoeff, x2, vOne));
+                        var derivative = Fma.MultiplyAdd(vTwo, Avx.Multiply(Avx.Multiply(x, Avx.Multiply(sigma, sigmaComp)), kPrime), sigma);
+                        Avx.Store(output + i + k, Avx.Multiply(g, derivative));
+                    }
+                }
                 int simdLength = length & ~7;
                 for (; i < simdLength; i += 8)
                 {
@@ -7832,21 +7868,12 @@ namespace AiDotNet.Tensors.Engines.Simd
                     var g = Avx.LoadVector256(grad + i);
                     var x2 = Avx.Multiply(x, x);
                     var x3 = Avx.Multiply(x2, x);
-                    // k = sqrt(2/pi) * (x + 0.044715 * x^3)
                     var inner = Fma.MultiplyAdd(vCoeff, x3, x);
                     var k = Avx.Multiply(vSqrtTwoPi, inner);
-                    // #775: the derivative was evaluated with an APPROXIMATE exp (ExpApprox256) for
-                    // tanh(k) = (exp(2k)-1)/(exp(2k)+1), drifting ~0.5% from the accurate GPU builtin
-                    // tanh (op-parity scaffold flagged GeluBackward). Rewrite it via the accurate,
-                    // cancellation-free Padé sigmoid the FORWARD fix already adopted, using the exact
-                    // identities  0.5(1+tanh k) = sigmoid(2k) = σ  and  sech²(k) = 1 − tanh²(k) = 4σ(1−σ):
-                    //   dGELU/dx = σ + 0.5·x·(4σ(1−σ))·k' = σ + 2·x·σ(1−σ)·k'.
-                    var sigma = PadeSigmoid.Sigmoid8(Avx.Multiply(vTwo, k)); // σ = sigmoid(2k)
-                    var sigmaComp = Avx.Subtract(vOne, sigma);              // 1 − σ
-                    // k' = sqrt(2/pi) * (1 + 3*0.044715*x^2)
+                    var sigma = PadeSigmoid.Sigmoid8(Avx.Multiply(vTwo, k));
+                    var sigmaComp = Avx.Subtract(vOne, sigma);
                     var kPrime = Avx.Multiply(vSqrtTwoPi, Fma.MultiplyAdd(vThreeCoeff, x2, vOne));
-                    var term2 = Avx.Multiply(vTwo, Avx.Multiply(Avx.Multiply(x, Avx.Multiply(sigma, sigmaComp)), kPrime));
-                    var derivative = Avx.Add(sigma, term2);
+                    var derivative = Fma.MultiplyAdd(vTwo, Avx.Multiply(Avx.Multiply(x, Avx.Multiply(sigma, sigmaComp)), kPrime), sigma);
                     Avx.Store(output + i, Avx.Multiply(g, derivative));
                 }
             }

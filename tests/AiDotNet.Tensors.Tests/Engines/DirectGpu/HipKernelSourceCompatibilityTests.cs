@@ -40,10 +40,14 @@ public sealed class HipKernelSourceCompatibilityTests
     public void Prepare_PreservesCudaWarpWidthWhenMappingShuffleIntrinsic()
     {
         string prepared = HipKernelSourceCompatibility.Prepare(
-            "value += __shfl_down_sync(0xffffffff, value, offset);");
+            "value += __shfl_down_sync(0xffffffff, value, offset); value += __shfl_xor_sync(0xffffffff, value, mask);");
 
         Assert.Contains(
             "#define __shfl_down_sync(activeMask, value, delta) __shfl_down(value, delta, 32)",
+            prepared,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "#define __shfl_xor_sync(activeMask, value, laneMask) __shfl_xor(value, laneMask, 32)",
             prepared,
             StringComparison.Ordinal);
     }

@@ -166,7 +166,7 @@ internal static class FusedKernels
         }
     }
 
-    /// <summary>GeGLU: a * GELU(b) where GELU(b) = 0.5 * b * (1 + tanh(sqrt(2/pi) * (b + 0.044715 * b^3))) — single pass AVX2/FMA</summary>
+    /// <summary>GeGLU: a * GELU(b), GELU(b) = b * sigmoid(2 * sqrt(2/pi) * (b + 0.044715 * b^3)) — cancellation-free single pass AVX2</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
     internal static unsafe void GeGluUnsafe(
         [AiDotNet.Tensors.Helpers.ReadOnlyOperand] float* a,
@@ -178,93 +178,64 @@ internal static class FusedKernels
 #if NET5_0_OR_GREATER
         if (Avx2.IsSupported && Fma.IsSupported && length >= 8)
         {
-            var half = Vector256.Create(0.5f);
-            var one = Vector256.Create(1f);
-            var sqrt2OverPi = Vector256.Create(0.7978845608028654f);
+            var twoSqrt2OverPi = Vector256.Create(2f * 0.7978845608028654f);
             var coeff = Vector256.Create(0.044715f);
-            int simd32 = length & ~31;
-            for (; i < simd32; i += 32)
+            var absMask = Vector256.Create(0x7FFFFFFF).AsSingle();
+            var limit = Vector256.Create(87.0f);
+            int simdLen = length & ~7;
+            for (; i < simdLen; i += 8)
             {
-                var vb0 = Avx.LoadVector256(b + i);
-                var vb1 = Avx.LoadVector256(b + i + 8);
-                var vb2 = Avx.LoadVector256(b + i + 16);
-                var vb3 = Avx.LoadVector256(b + i + 24);
-
-                var b3_0 = Avx.Multiply(Avx.Multiply(vb0, vb0), vb0);
-                var b3_1 = Avx.Multiply(Avx.Multiply(vb1, vb1), vb1);
-                var b3_2 = Avx.Multiply(Avx.Multiply(vb2, vb2), vb2);
-                var b3_3 = Avx.Multiply(Avx.Multiply(vb3, vb3), vb3);
-
-                var in0 = Avx.Multiply(sqrt2OverPi, Fma.MultiplyAdd(coeff, b3_0, vb0));
-                var in1 = Avx.Multiply(sqrt2OverPi, Fma.MultiplyAdd(coeff, b3_1, vb1));
-                var in2 = Avx.Multiply(sqrt2OverPi, Fma.MultiplyAdd(coeff, b3_2, vb2));
-                var in3 = Avx.Multiply(sqrt2OverPi, Fma.MultiplyAdd(coeff, b3_3, vb3));
-
-                var t0 = SimdKernels.FastTanh256(in0);
-                var t1 = SimdKernels.FastTanh256(in1);
-                var t2 = SimdKernels.FastTanh256(in2);
-                var t3 = SimdKernels.FastTanh256(in3);
-
-                var va0 = Avx.LoadVector256(a + i);
-                var va1 = Avx.LoadVector256(a + i + 8);
-                var va2 = Avx.LoadVector256(a + i + 16);
-                var va3 = Avx.LoadVector256(a + i + 24);
-
-                var g0 = Avx.Multiply(Avx.Multiply(half, vb0), Avx.Add(one, t0));
-                var g1 = Avx.Multiply(Avx.Multiply(half, vb1), Avx.Add(one, t1));
-                var g2 = Avx.Multiply(Avx.Multiply(half, vb2), Avx.Add(one, t2));
-                var g3 = Avx.Multiply(Avx.Multiply(half, vb3), Avx.Add(one, t3));
-
-                Avx.Store(output + i, Avx.Multiply(va0, g0));
-                Avx.Store(output + i + 8, Avx.Multiply(va1, g1));
-                Avx.Store(output + i + 16, Avx.Multiply(va2, g2));
-                Avx.Store(output + i + 24, Avx.Multiply(va3, g3));
-            }
-            int simd8 = i + ((length - i) & ~7);
-            for (; i < simd8; i += 8)
-            {
-                var vb = Avx.LoadVector256(b + i);
-                var b3 = Avx.Multiply(Avx.Multiply(vb, vb), vb);
-                var inner = Avx.Multiply(sqrt2OverPi, Fma.MultiplyAdd(coeff, b3, vb));
-                var tanhVal = SimdKernels.FastTanh256(inner);
                 var va = Avx.LoadVector256(a + i);
-                var gelu = Avx.Multiply(Avx.Multiply(half, vb), Avx.Add(one, tanhVal));
-                Avx.Store(output + i, Avx.Multiply(va, gelu));
+                var vb = Avx.LoadVector256(b + i);
+                var bCubed = Avx.Multiply(Avx.Multiply(vb, vb), vb);
+                var twoInner = Avx.Multiply(twoSqrt2OverPi, Fma.MultiplyAdd(coeff, bCubed, vb));
+                var oob = Avx.Compare(Avx.And(twoInner, absMask), limit, FloatComparisonMode.UnorderedNotLessThanOrEqualNonSignaling);
+                var geluB = Avx.Multiply(vb, PadeSigmoid.Sigmoid8(twoInner));
+                Avx.Store(output + i, Avx.Multiply(va, geluB));
+                int m = Avx.MoveMask(oob);
+                if (m != 0)
+                {
+                    for (int lane = 0; lane < 8; lane++)
+                    {
+                        if ((m & (1 << lane)) != 0)
+                        {
+                            float bv = b[i + lane];
+                            float ti = 2f * 0.7978845608028654f * (bv + 0.044715f * bv * bv * bv);
+                            output[i + lane] = a[i + lane] * (bv / (1f + MathF.Exp(-ti)));
+                        }
+                    }
+                }
             }
         }
 #else
         int lanes = System.Numerics.Vector<float>.Count;
         if (length >= lanes)
         {
-            var vHalf = new System.Numerics.Vector<float>(0.5f);
-            var vOne = new System.Numerics.Vector<float>(1f);
-            var vS2P = new System.Numerics.Vector<float>(0.7978845608028654f);
+            var vTwoS2P = new System.Numerics.Vector<float>(2f * 0.7978845608028654f);
             var vCoeff = new System.Numerics.Vector<float>(0.044715f);
             int simdLen = length - (length % lanes);
             for (; i < simdLen; i += lanes)
             {
                 var va = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>((void*)(a + i));
                 var vb = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>((void*)(b + i));
-                var inner = vS2P * (vb + vCoeff * vb * vb * vb);
-                var t = SystemNumericsVectorBridge.FastTanh(inner);
-                Unsafe.WriteUnaligned((void*)(output + i), va * (vHalf * vb * (vOne + t)));
+                var twoInner = vTwoS2P * (vb + vCoeff * vb * vb * vb);
+                Unsafe.WriteUnaligned((void*)(output + i), va * (vb * SystemNumericsVectorBridge.FastSigmoid(twoInner)));
             }
         }
 #endif
         for (; i < length; i++)
         {
             float bv = b[i];
-            float inner = 0.7978845608028654f * (bv + 0.044715f * bv * bv * bv);
+            float twoInner = 2f * 0.7978845608028654f * (bv + 0.044715f * bv * bv * bv);
 #if NET5_0_OR_GREATER
-            float gelu = 0.5f * bv * (1f + MathF.Tanh(inner));
+            float sig = 1f / (1f + MathF.Exp(-twoInner));
 #else
-            float gelu = 0.5f * bv * (1f + (float)Math.Tanh(inner));
+            float sig = 1f / (1f + (float)Math.Exp(-twoInner));
 #endif
-            output[i] = a[i] * gelu;
+            output[i] = a[i] * (bv * sig);
         }
     }
 
-    /// <summary>GELU: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))) — single pass AVX2</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
     internal static unsafe void GeluUnsafe(float* input, float* output, int length)
     {

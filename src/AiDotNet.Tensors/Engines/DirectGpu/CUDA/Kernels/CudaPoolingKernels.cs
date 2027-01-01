@@ -918,6 +918,28 @@ extern ""C"" __global__ __launch_bounds__(256) void avgpool3d_backward(
 // 2D UPSAMPLING KERNELS
 // ===========================================================================
 
+// Nearest Neighbor Upsample 2D (fast 2x vectorized path: 3D grid over input, float2 stores, zero div/mod)
+extern ""C"" __global__ __launch_bounds__(256) void nearest_neighbor_upsample_2x(
+    const float* __restrict__ input, float* __restrict__ output,
+    int batchChannels, int height, int width)
+{
+    int iw = blockIdx.x * blockDim.x + threadIdx.x;
+    int ih = blockIdx.y * blockDim.y + threadIdx.y;
+    if (iw >= width || ih >= height) return;
+
+    int outWidth = width * 2;
+    long long inPlaneStride = (long long)height * width;
+    long long outPlaneStride = (long long)(height * 2) * outWidth;
+
+    for (int bc = blockIdx.z; bc < batchChannels; bc += gridDim.z) {
+        float v = __ldg(&input[bc * inPlaneStride + ih * width + iw]);
+        float2 v2 = make_float2(v, v);
+        float* outBase = output + bc * outPlaneStride + (long long)(ih * 2) * outWidth;
+        reinterpret_cast<float2*>(outBase)[iw] = v2;
+        reinterpret_cast<float2*>(outBase + outWidth)[iw] = v2;
+    }
+}
+
 // Nearest Neighbor Upsample 2D
 // Each thread handles one output element
 extern ""C"" __global__ __launch_bounds__(256) void nearest_neighbor_upsample(
@@ -1483,6 +1505,7 @@ extern ""C"" __global__ __launch_bounds__(256) void avgpool2d_k2s2_p0(
                 "avgpool3d",
                 "avgpool3d_backward",
                 "nearest_neighbor_upsample",
+                "nearest_neighbor_upsample_2x",
                 "nearest_neighbor_upsample_backward",
                 "nearest_upsample3d",
                 "nearest_upsample3d_backward",

@@ -25,12 +25,12 @@ extern ""C"" __global__ __launch_bounds__(256) void concat_axis(
     if (idx >= total) return;
 
     int outer = idx / totalInner;
-    int inner = idx % totalInner;
+    int inner = idx - outer * totalInner;
 
     if (inner < aInnerSize)
-        output[idx] = a[outer * aInnerSize + inner];
+        output[idx] = __ldg(&a[outer * aInnerSize + inner]);
     else
-        output[idx] = b[outer * bInnerSize + (inner - aInnerSize)];
+        output[idx] = __ldg(&b[outer * bInnerSize + (inner - aInnerSize)]);
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void concat_axis_vec4(
@@ -64,8 +64,21 @@ extern ""C"" __global__ __launch_bounds__(256) void slice_last_axis(
     if (idx >= total) return;
 
     int outer = idx / sliceSize;
-    int inner = idx % sliceSize;
-    output[idx] = input[outer * inputInnerSize + start + inner];
+    int inner = idx - outer * sliceSize;
+    output[idx] = __ldg(&input[outer * inputInnerSize + start + inner]);
+}
+
+extern ""C"" __global__ __launch_bounds__(256) void slice_last_axis_vec4(
+    const float4* __restrict__ input, float4* __restrict__ output,
+    int outerSize, int inputInnerVec, int startVec, int sliceVec)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = outerSize * sliceVec;
+    if (idx >= total) return;
+
+    int outer = idx / sliceVec;
+    int inner = idx - outer * sliceVec;
+    output[idx] = __ldg(&input[outer * inputInnerVec + startVec + inner]);
 }
 
 // Set slice: input[..., start:start+sliceSize] = values
@@ -522,6 +535,7 @@ extern ""C"" __global__ __launch_bounds__(256) void index_select(
             "concat_axis",
             "concat_axis_vec4",
             "slice_last_axis",
+            "slice_last_axis_vec4",
             "set_slice_last_axis",
             "slice_axis",
             "set_slice_axis",
