@@ -19801,6 +19801,12 @@ public partial class CpuEngine : ITensorLevelEngine
 
         int outputHeight = gradOutput._shape[2];
         int outputWidth = gradOutput._shape[3];
+        if (gradOutput._shape[0] != batch || gradOutput._shape[1] != channels)
+        {
+            throw new ArgumentException(
+                $"gradOutput batch/channel dimensions ({gradOutput._shape[0]}, {gradOutput._shape[1]}) must match inputShape ({batch}, {channels}).",
+                nameof(gradOutput));
+        }
 
         var result = AutoTensorCache.RentOrAllocate<T>(inputShape);
         using var gradInputDataLease = result.LeaseArray();
@@ -34408,9 +34414,6 @@ public partial class CpuEngine : ITensorLevelEngine
 
         int maxThreads = CpuParallelSettings.MaxDegreeOfParallelism;
         long totalWork = (long)bhCount * seqQ * seqK * (d_k + d_v);
-        int nChunks = (bhCount >= 2 && totalWork >= SdpaForwardParallelMinWork && maxThreads > 1)
-            ? Math.Min(bhCount, maxThreads)
-            : 1;
 
         // Choose L2/L1-friendly query row tile Br (multiple of 6 for 6x16 AVX2+FMA microkernel).
         // Br=48 keeps S_tile (48 KB for seqK=256) + K^T (64 KB) + V (64 KB) well inside 512 KB L2
@@ -34421,6 +34424,170 @@ public partial class CpuEngine : ITensorLevelEngine
         if (br > seqQ) br = seqQ;
         int tileScoresLen = Math.Max(1, br * seqK);
         bool fastUnmasked = !useSoftcap && maskData is null;
+        int numQueryTiles = (seqQ + br - 1) / br;
+        bool parallelizeQueryTiles = bhCount < maxThreads && numQueryTiles > 1 && totalWork >= SdpaForwardParallelMinWork && maxThreads > 1;
+        int nChunks = (!parallelizeQueryTiles && bhCount >= 2 && totalWork >= SdpaForwardParallelMinWork && maxThreads > 1)
+            ? Math.Min(bhCount, maxThreads)
+            : 1;
+
+        unsafe void ProcessQueryTile(int bh, int i0, [ReadOnlyOperand] float* pQ, [ReadOnlyOperand] float* pV, float* pW, float* pO, float* pKT, float* pS, float[] scoresScratch)
+        {
+            int b = bh / heads;
+            int h = bh % heads;
+            int maskBhOff = b * mskStrideB + h * mskStrideH;
+
+            int qOff = bh * seqQ * d_k;
+            int vOff = bh * seqK * d_v;
+            int wOff = bh * scoresPerHead;
+            int oOff = bh * seqQ * d_v;
+            int rows = Math.Min(br, seqQ - i0);
+
+            // Step 1: S_tile[rows, seqK] = (Q_tile[rows, d_k] @ K^T[d_k, seqK]) * scale (fused when unmasked)
+            SdpaSgemm4x16Float(pQ + qOff + i0 * d_k, pKT, pS, rows, seqK, d_k, fastUnmasked ? scaleF : 1f);
+
+            // Step 2: row-wise softmax in L1-resident S_tile, writing P to both S_tile (L1) and pW (output)
+            for (int r = 0; r < rows; r++)
+            {
+                int i = i0 + r;
+                int sRowOff = r * seqK;
+                int wRowOff = wOff + i * seqK;
+                if ((uint)sRowOff + (uint)seqK > (uint)scoresScratch.Length)
+                    throw new InvalidOperationException("Scratch buffer overflow.");
+                float* pSR = pS + sRowOff;
+                float* pWR = pW + wRowOff;
+                float maxVal = negInfF;
+
+                if (fastUnmasked)
+                {
+                    int j = 0;
+#if NET5_0_OR_GREATER
+                    if (System.Runtime.Intrinsics.X86.Avx.IsSupported && seqK >= 8)
+                    {
+                        var vMax = System.Runtime.Intrinsics.Vector256.Create(negInfF);
+                        int bulkEnd = seqK - (seqK & 7);
+                        for (; j < bulkEnd; j += 8)
+                        {
+                            var v = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pSR + j);
+                            vMax = System.Runtime.Intrinsics.X86.Avx.Max(vMax, v);
+                        }
+                        maxVal = Engines.Simd.SimdKernels.HorizontalMax(vMax);
+                    }
+#endif
+                    for (; j < seqK; j++)
+                    {
+                        float v = pSR[j];
+                        if (v > maxVal) maxVal = v;
+                    }
+                }
+                else if (useSoftcap)
+                {
+                    int maskRowOff = maskBhOff + i * mskStrideQ;
+                    for (int j = 0; j < seqK; j++)
+                    {
+                        float v = capF * MathF.Tanh(pSR[j] * scaleF * invCapF);
+                        if (maskData != null && !maskData[maskRowOff + j * mskStrideK]) v = negInfF;
+                        if (v > maxVal) maxVal = v;
+                        pSR[j] = v;
+                    }
+                }
+                else
+                {
+                    int maskRowOff = maskBhOff + i * mskStrideQ;
+                    if (mskStrideK == 1)
+                    {
+                        for (int j = 0; j < seqK; j++)
+                        {
+                            float v = maskData![maskRowOff + j] ? pSR[j] * scaleF : negInfF;
+                            if (v > maxVal) maxVal = v;
+                            pSR[j] = v;
+                        }
+                    }
+                    else
+                    {
+                        bool keepRow = maskData![maskRowOff];
+                        if (!keepRow)
+                        {
+                            scoresScratch.AsSpan(sRowOff, seqK).Fill(negInfF);
+                            maxVal = negInfF;
+                        }
+                        else
+                        {
+                            for (int j = 0; j < seqK; j++)
+                            {
+                                float v = pSR[j] * scaleF;
+                                if (v > maxVal) maxVal = v;
+                                pSR[j] = v;
+                            }
+                        }
+                    }
+                }
+
+                if (float.IsNegativeInfinity(maxVal))
+                {
+                    scoresScratch.AsSpan(sRowOff, seqK).Clear();
+                    weightsData.AsSpan(wRowOff, seqK).Clear();
+                    continue;
+                }
+
+                float sumExp = 0f;
+                int je = 0;
+#if NET5_0_OR_GREATER
+                if (System.Runtime.Intrinsics.X86.Avx2.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported && seqK >= 8)
+                {
+                    var vMax = System.Runtime.Intrinsics.Vector256.Create(maxVal);
+                    var vNegInf = System.Runtime.Intrinsics.Vector256.Create(negInfF);
+                    var vAcc = System.Runtime.Intrinsics.Vector256<float>.Zero;
+                    int bulkEnd = seqK - (seqK & 7);
+                    for (; je < bulkEnd; je += 8)
+                    {
+                        var s = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pSR + je);
+                        var ex = Engines.Simd.SimdKernels.FastExp256(
+                            System.Runtime.Intrinsics.X86.Avx.Subtract(s, vMax));
+                        if (!fastUnmasked)
+                        {
+                            ex = System.Runtime.Intrinsics.X86.Avx.AndNot(
+                                System.Runtime.Intrinsics.X86.Avx.CompareEqual(s, vNegInf), ex);
+                        }
+                        System.Runtime.Intrinsics.X86.Avx.Store(pSR + je, ex);
+                        vAcc = System.Runtime.Intrinsics.X86.Avx.Add(vAcc, ex);
+                    }
+                    sumExp = Engines.Simd.SimdKernels.HorizontalSum(vAcc);
+                }
+#endif
+                for (; je < seqK; je++)
+                {
+                    float ex = MathF.Exp(pSR[je] - maxVal);
+                    pSR[je] = ex;
+                    sumExp += ex;
+                }
+
+                float inv = sumExp != 0f ? 1f / sumExp : 0f;
+                int jn = 0;
+#if NET5_0_OR_GREATER
+                if (System.Runtime.Intrinsics.X86.Avx.IsSupported && seqK >= 8)
+                {
+                    var vInv = System.Runtime.Intrinsics.Vector256.Create(inv);
+                    int bulkEnd = seqK - (seqK & 7);
+                    for (; jn < bulkEnd; jn += 8)
+                    {
+                        var w = System.Runtime.Intrinsics.X86.Avx.Multiply(
+                            System.Runtime.Intrinsics.X86.Avx.LoadVector256(pSR + jn), vInv);
+                        System.Runtime.Intrinsics.X86.Avx.Store(pSR + jn, w);
+                        System.Runtime.Intrinsics.X86.Avx.Store(pWR + jn, w);
+                    }
+                }
+#endif
+                for (; jn < seqK; jn++)
+                {
+                    float w = pSR[jn] * inv;
+                    pSR[jn] = w;
+                    pWR[jn] = w;
+                }
+            }
+
+            // Step 3: O_tile[rows, d_v] = S_tile[rows, seqK] @ V[seqK, d_v] while S_tile is hot in L1
+            SdpaSgemm4x16Float(pS, pV + vOff, pO + oOff + i0 * d_v, rows, d_v, seqK);
+        }
 
         void ProcessHeadRange(int startBh, int endBh)
         {
@@ -34437,169 +34604,14 @@ public partial class CpuEngine : ITensorLevelEngine
                     {
                         for (int bh = startBh; bh < endBh; bh++)
                         {
-                            int b = bh / heads;
-                            int h = bh % heads;
-                            int maskBhOff = b * mskStrideB + h * mskStrideH;
-
-                            int qOff = bh * seqQ * d_k;
                             int kOff = bh * seqK * d_k;
-                            int vOff = bh * seqK * d_v;
-                            int wOff = bh * scoresPerHead;
-                            int oOff = bh * seqQ * d_v;
-
                             // Transpose K[seqK, d_k] -> K^T[d_k, seqK] once per head via 8x8 AVX2 SIMD
                             SdpaTransposeFloat(pK + kOff, pKT, seqK, d_k);
 
                             // L1-tiled FlashAttention-style loop over query row tiles [i0 .. i0 + rows)
                             for (int i0 = 0; i0 < seqQ; i0 += br)
                             {
-                                int rows = Math.Min(br, seqQ - i0);
-
-                                // Step 1: S_tile[rows, seqK] = (Q_tile[rows, d_k] @ K^T[d_k, seqK]) * scale (fused when unmasked)
-                                SdpaSgemm4x16Float(pQ + qOff + i0 * d_k, pKT, pS, rows, seqK, d_k, fastUnmasked ? scaleF : 1f);
-
-                                // Step 2: row-wise softmax in L1-resident S_tile, writing P to both S_tile (L1) and pW (output)
-                                for (int r = 0; r < rows; r++)
-                                {
-                                    int i = i0 + r;
-                                    int sRowOff = r * seqK;
-                                    int wRowOff = wOff + i * seqK;
-                                    if ((uint)sRowOff + (uint)seqK > (uint)scoresScratch.Length)
-                                        throw new InvalidOperationException("Scratch buffer overflow.");
-                                    float* pSR = pS + sRowOff;
-                                    float* pWR = pW + wRowOff;
-                                    float maxVal = negInfF;
-
-                                    if (fastUnmasked)
-                                    {
-                                        int j = 0;
-#if NET5_0_OR_GREATER
-                                        if (System.Runtime.Intrinsics.X86.Avx.IsSupported && seqK >= 8)
-                                        {
-                                            var vMax = System.Runtime.Intrinsics.Vector256.Create(negInfF);
-                                            int bulkEnd = seqK - (seqK & 7);
-                                            for (; j < bulkEnd; j += 8)
-                                            {
-                                                var v = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pSR + j);
-                                                vMax = System.Runtime.Intrinsics.X86.Avx.Max(vMax, v);
-                                            }
-                                            maxVal = Engines.Simd.SimdKernels.HorizontalMax(vMax);
-                                        }
-#endif
-                                        for (; j < seqK; j++)
-                                        {
-                                            float v = pSR[j];
-                                            if (v > maxVal) maxVal = v;
-                                        }
-                                    }
-                                    else if (useSoftcap)
-                                    {
-                                        int maskRowOff = maskBhOff + i * mskStrideQ;
-                                        for (int j = 0; j < seqK; j++)
-                                        {
-                                            float v = capF * MathF.Tanh(pSR[j] * scaleF * invCapF);
-                                            if (maskData != null && !maskData[maskRowOff + j * mskStrideK]) v = negInfF;
-                                            if (v > maxVal) maxVal = v;
-                                            pSR[j] = v;
-                                        }
-                                    }
-                                    else
-                                    {
-                                        int maskRowOff = maskBhOff + i * mskStrideQ;
-                                        if (mskStrideK == 1)
-                                        {
-                                            for (int j = 0; j < seqK; j++)
-                                            {
-                                                float v = maskData![maskRowOff + j] ? pSR[j] * scaleF : negInfF;
-                                                if (v > maxVal) maxVal = v;
-                                                pSR[j] = v;
-                                            }
-                                        }
-                                        else
-                                        {
-                                            bool keepRow = maskData![maskRowOff];
-                                            if (!keepRow)
-                                            {
-                                                scoresScratch.AsSpan(sRowOff, seqK).Fill(negInfF);
-                                                maxVal = negInfF;
-                                            }
-                                            else
-                                            {
-                                                for (int j = 0; j < seqK; j++)
-                                                {
-                                                    float v = pSR[j] * scaleF;
-                                                    if (v > maxVal) maxVal = v;
-                                                    pSR[j] = v;
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    if (float.IsNegativeInfinity(maxVal))
-                                    {
-                                        scoresScratch.AsSpan(sRowOff, seqK).Clear();
-                                        weightsData.AsSpan(wRowOff, seqK).Clear();
-                                        continue;
-                                    }
-
-                                    float sumExp = 0f;
-                                    int je = 0;
-#if NET5_0_OR_GREATER
-                                    if (System.Runtime.Intrinsics.X86.Avx2.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported && seqK >= 8)
-                                    {
-                                        var vMax = System.Runtime.Intrinsics.Vector256.Create(maxVal);
-                                        var vNegInf = System.Runtime.Intrinsics.Vector256.Create(negInfF);
-                                        var vAcc = System.Runtime.Intrinsics.Vector256<float>.Zero;
-                                        int bulkEnd = seqK - (seqK & 7);
-                                        for (; je < bulkEnd; je += 8)
-                                        {
-                                            var s = System.Runtime.Intrinsics.X86.Avx.LoadVector256(pSR + je);
-                                            var ex = Engines.Simd.SimdKernels.FastExp256(
-                                                System.Runtime.Intrinsics.X86.Avx.Subtract(s, vMax));
-                                            if (!fastUnmasked)
-                                            {
-                                                ex = System.Runtime.Intrinsics.X86.Avx.AndNot(
-                                                    System.Runtime.Intrinsics.X86.Avx.CompareEqual(s, vNegInf), ex);
-                                            }
-                                            System.Runtime.Intrinsics.X86.Avx.Store(pSR + je, ex);
-                                            vAcc = System.Runtime.Intrinsics.X86.Avx.Add(vAcc, ex);
-                                        }
-                                        sumExp = Engines.Simd.SimdKernels.HorizontalSum(vAcc);
-                                    }
-#endif
-                                    for (; je < seqK; je++)
-                                    {
-                                        float ex = MathF.Exp(pSR[je] - maxVal);
-                                        pSR[je] = ex;
-                                        sumExp += ex;
-                                    }
-
-                                    float inv = sumExp != 0f ? 1f / sumExp : 0f;
-                                    int jn = 0;
-#if NET5_0_OR_GREATER
-                                    if (System.Runtime.Intrinsics.X86.Avx.IsSupported && seqK >= 8)
-                                    {
-                                        var vInv = System.Runtime.Intrinsics.Vector256.Create(inv);
-                                        int bulkEnd = seqK - (seqK & 7);
-                                        for (; jn < bulkEnd; jn += 8)
-                                        {
-                                            var w = System.Runtime.Intrinsics.X86.Avx.Multiply(
-                                                System.Runtime.Intrinsics.X86.Avx.LoadVector256(pSR + jn), vInv);
-                                            System.Runtime.Intrinsics.X86.Avx.Store(pSR + jn, w);
-                                            System.Runtime.Intrinsics.X86.Avx.Store(pWR + jn, w);
-                                        }
-                                    }
-#endif
-                                    for (; jn < seqK; jn++)
-                                    {
-                                        float w = pSR[jn] * inv;
-                                        pSR[jn] = w;
-                                        pWR[jn] = w;
-                                    }
-                                }
-
-                                // Step 3: O_tile[rows, d_v] = S_tile[rows, seqK] @ V[seqK, d_v] while S_tile is hot in L1
-                                SdpaSgemm4x16Float(pS, pV + vOff, pO + oOff + i0 * d_v, rows, d_v, seqK);
+                                ProcessQueryTile(bh, i0, pQ, pV, pW, pO, pKT, pS, scoresScratch);
                             }
                         }
                     }
@@ -34612,7 +34624,61 @@ public partial class CpuEngine : ITensorLevelEngine
             }
         }
 
-        if (nChunks >= 2)
+        if (parallelizeQueryTiles)
+        {
+            int ktPerHead = Math.Max(1, d_k * seqK);
+            int ktTotal = checked(bhCount * ktPerHead);
+            var ktAll = System.Buffers.ArrayPool<float>.Shared.Rent(ktTotal);
+            try
+            {
+                unsafe
+                {
+                    fixed (float* pK = kf, pKTAll = ktAll)
+                    {
+                        for (int bh = 0; bh < bhCount; bh++)
+                        {
+                            SdpaTransposeFloat(pK + bh * seqK * d_k, pKTAll + bh * ktPerHead, seqK, d_k);
+                        }
+                    }
+                }
+                int totalTiles = bhCount * numQueryTiles;
+                int nWorkers = Math.Min(totalTiles, maxThreads);
+                int tilesPerWorker = (totalTiles + nWorkers - 1) / nWorkers;
+                Helpers.PersistentParallelExecutor.Instance.Execute(nWorkers, worker =>
+                {
+                    int startTile = worker * tilesPerWorker;
+                    int endTile = Math.Min(startTile + tilesPerWorker, totalTiles);
+                    if (startTile >= endTile) return;
+                    var scoresScratch = System.Buffers.ArrayPool<float>.Shared.Rent(tileScoresLen);
+                    try
+                    {
+                        if (scoresScratch.Length < tileScoresLen)
+                            throw new InvalidOperationException("Rented scratch buffer is smaller than requested.");
+                        unsafe
+                        {
+                            fixed (float* pQ = qf, pV = vf, pW = weightsData, pO = outputData, pKTAll = ktAll, pS = scoresScratch)
+                            {
+                                for (int t = startTile; t < endTile; t++)
+                                {
+                                    int bh = t / numQueryTiles;
+                                    int tileIdx = t - bh * numQueryTiles;
+                                    ProcessQueryTile(bh, tileIdx * br, pQ, pV, pW, pO, pKTAll + bh * ktPerHead, pS, scoresScratch);
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        System.Buffers.ArrayPool<float>.Shared.Return(scoresScratch, clearArray: false);
+                    }
+                });
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<float>.Shared.Return(ktAll, clearArray: false);
+            }
+        }
+        else if (nChunks >= 2)
         {
             int headsPerChunk = (bhCount + nChunks - 1) / nChunks;
             Helpers.PersistentParallelExecutor.Instance.Execute(nChunks, chunk =>

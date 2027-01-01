@@ -32,40 +32,6 @@ layout(push_constant) uniform Params { uint size; uint operation; uint step; flo
 void main(){uint i=gl_GlobalInvocationID.x;if(i>=size)return;float g=gradient[i];if(operation<=1u){float beta1=p0,beta2=p1,epsilon=p2,decay=p3;if(operation==0u)g+=decay*param[i];else param[i]*=1.0-learningRate*decay;state1[i]=beta1*state1[i]+(1.0-beta1)*g;state2[i]=beta2*state2[i]+(1.0-beta2)*g*g;float mh=state1[i]/(vk_bias_correction(beta1,float(step))),vh=state2[i]/(vk_bias_correction(beta2,float(step)));param[i]-=learningRate*mh/(sqrt(vh)+epsilon);}else if(operation==2u){float rho=p0,epsilon=p1,decay=p2;g+=decay*param[i];state1[i]=rho*state1[i]+(1.0-rho)*g*g;float update=sqrt(state2[i]+epsilon)/sqrt(state1[i]+epsilon)*g;state2[i]=rho*state2[i]+(1.0-rho)*update*update;param[i]-=update;}else if(operation==3u){float beta1=p0,beta2=p1,epsilon=p2,decay=p3;g+=decay*param[i];state1[i]=beta1*state1[i]+(1.0-beta1)*g;state2[i]=max(beta2*state2[i],abs(g));param[i]-=learningRate/(vk_bias_correction(beta1,float(step)))*state1[i]/(state2[i]+epsilon);}else if(operation==4u){float beta1=p0,beta2=p1,epsilon=p2,decay=p3;g+=decay*param[i];state1[i]=beta1*state1[i]+(1.0-beta1)*g;state2[i]=beta2*state2[i]+(1.0-beta2)*g*g;float vh=state2[i]/(vk_bias_correction(beta2,float(step)));float nesterov=beta1*state1[i]/(vk_bias_correction(beta1,float(step+1u)))+(1.0-beta1)*g/(vk_bias_correction(beta1,float(step)));param[i]-=learningRate*nesterov/(sqrt(vh)+epsilon);}else{float l1=p0,l2=p1,beta=p2;float sigma=(sqrt(state2[i]+g*g)-sqrt(state2[i]))/learningRate;state1[i]+=g-sigma*param[i];state2[i]+=g*g;param[i]=abs(state1[i])<=l1?0.0:-(state1[i]-l1*sign(state1[i]))/(l2+(beta+sqrt(state2[i]))/learningRate);}}
 ";
 
-    public static string AdamWVec4 => Header + @"
-layout(set=0,binding=0) buffer Param { float param[]; };
-layout(set=0,binding=1) readonly buffer Gradient { float gradient[]; };
-layout(set=0,binding=2) buffer State1 { float state1[]; };
-layout(set=0,binding=3) buffer State2 { float state2[]; };
-layout(push_constant) uniform Params { uint size; uint step; float learningRate; float beta1; float beta2; float epsilon; float decay; };
-void main(){
-    uint base=gl_GlobalInvocationID.x*4u;
-    float invBc1=1.0/vk_bias_correction(beta1,float(step));
-    float invBc2=1.0/vk_bias_correction(beta2,float(step));
-    if(base+3u<size){
-        vec4 p=vec4(param[base],param[base+1u],param[base+2u],param[base+3u]);
-        vec4 g=vec4(gradient[base],gradient[base+1u],gradient[base+2u],gradient[base+3u]);
-        vec4 m=vec4(state1[base],state1[base+1u],state1[base+2u],state1[base+3u]);
-        vec4 v=vec4(state2[base],state2[base+1u],state2[base+2u],state2[base+3u]);
-        p*=(1.0-learningRate*decay);
-        m=beta1*m+(1.0-beta1)*g;
-        v=beta2*v+(1.0-beta2)*(g*g);
-        state1[base]=m.x;state1[base+1u]=m.y;state1[base+2u]=m.z;state1[base+3u]=m.w;
-        state2[base]=v.x;state2[base+1u]=v.y;state2[base+2u]=v.z;state2[base+3u]=v.w;
-        vec4 upd=p-learningRate*(m*invBc1)/(sqrt(v*invBc2)+epsilon);
-        param[base]=upd.x;param[base+1u]=upd.y;param[base+2u]=upd.z;param[base+3u]=upd.w;
-    }else{
-        for(uint i=base;i<size;++i){
-            float g=gradient[i];
-            param[i]*=1.0-learningRate*decay;
-            state1[i]=beta1*state1[i]+(1.0-beta1)*g;
-            state2[i]=beta2*state2[i]+(1.0-beta2)*g*g;
-            param[i]-=learningRate*(state1[i]*invBc1)/(sqrt(state2[i]*invBc2)+epsilon);
-        }
-    }
-}
-";
-
     public static string Amsgrad => Header + @"
 layout(set=0,binding=0) buffer Param { float param[]; };layout(set=0,binding=1) readonly buffer Gradient { float gradient[]; };layout(set=0,binding=2) buffer M { float m[]; };layout(set=0,binding=3) buffer V { float v[]; };layout(set=0,binding=4) buffer VMax { float vmax[]; };
 layout(push_constant) uniform Params { uint size; uint step; float learningRate; float beta1; float beta2; float epsilon; float weightDecay; };

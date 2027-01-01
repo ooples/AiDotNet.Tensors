@@ -11326,7 +11326,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             return;
         }
 
-        if (embeddingDim >= 32 && (embeddingDim & 3) == 0 && _kernelCache.TryGetValue("embedding_backward_rows", out var rowsKernel))
+        if (embeddingDim >= 32 && (embeddingDim & 3) == 0 && Vec4Aligned(gradOutput, gradOutput) && _kernelCache.TryGetValue("embedding_backward_rows", out var rowsKernel))
         {
             void** argsRows = stackalloc void*[6];
             argsRows[0] = &gradOutPtr;
@@ -12283,12 +12283,15 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
         // Fast 4D NCHW <-> NHWC via 32x32+1 shared-memory tiled BatchedTranspose
         if (shape.Length == 4 && permutation.Length == 4)
         {
-            if (permutation[0] == 0 && permutation[1] == 2 && permutation[2] == 3 && permutation[3] == 1)
+            long maxTransposeRows = (long)MaxGridDimY * 32L;
+            if (permutation[0] == 0 && permutation[1] == 2 && permutation[2] == 3 && permutation[3] == 1 &&
+                shape[1] <= maxTransposeRows)
             {
                 BatchedTranspose(input, output, shape[0], shape[1], shape[2] * shape[3]);
                 return;
             }
-            if (permutation[0] == 0 && permutation[1] == 3 && permutation[2] == 1 && permutation[3] == 2)
+            if (permutation[0] == 0 && permutation[1] == 3 && permutation[2] == 1 && permutation[3] == 2 &&
+                (long)shape[1] * shape[2] <= maxTransposeRows)
             {
                 BatchedTranspose(input, output, shape[0], shape[1] * shape[2], shape[3]);
                 return;
@@ -15259,7 +15262,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             return;
         }
 
-        if (_kernelCache.TryGetValue("scatter_add_1d", out var scatter1dKernel))
+        if (Vec4Aligned(source, indices) && _kernelCache.TryGetValue("scatter_add_1d", out var scatter1dKernel))
         {
             uint grid1d = (uint)Math.Min((((long)sourceSize + 3) / 4 + DefaultBlockSize - 1) / DefaultBlockSize, 16384L);
             void** args1d = stackalloc void*[5];
@@ -22727,7 +22730,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     // --- Shape / Layout ---
     public unsafe void ConcatAxis(IGpuBuffer a, IGpuBuffer b, IGpuBuffer output, int outerSize, int aInnerSize, int bInnerSize)
     {
-        if (outerSize <= (int)MaxGridDimY && (aInnerSize & 3) == 0 && (bInnerSize & 3) == 0 && _kernelCache.TryGetValue("concat_axis_vec4", out var vec4Kernel))
+        if (outerSize <= (int)MaxGridDimY && (aInnerSize & 3) == 0 && (bInnerSize & 3) == 0 && Vec4Aligned(a, b, output) && _kernelCache.TryGetValue("concat_axis_vec4", out var vec4Kernel))
         {
             using var ctxVec4 = PushContext();
             int aVec = aInnerSize >> 2;
@@ -22752,7 +22755,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public unsafe void SliceLastAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int inputInnerSize, int start, int sliceSize)
     {
-        if ((inputInnerSize & 3) == 0 && (start & 3) == 0 && (sliceSize & 3) == 0 && _kernelCache.TryGetValue("slice_last_axis_vec4", out var vec4Kernel))
+        if ((inputInnerSize & 3) == 0 && (start & 3) == 0 && (sliceSize & 3) == 0 && Vec4Aligned(input, output) && _kernelCache.TryGetValue("slice_last_axis_vec4", out var vec4Kernel))
         {
             using var ctxVec4 = PushContext();
             int inVec = inputInnerSize >> 2;

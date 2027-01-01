@@ -1105,7 +1105,7 @@ extern "C" __global__ __launch_bounds__(DW3X3_BLOCK_THREADS) void depthwise_conv
     int strideH, int strideW, int padH, int padW,
     int useAtomic)
 {
-    __shared__ float smem[DW3X3_WARPS_PER_BLOCK][DW3X3_KERNEL_ELEMS];
+    __shared__ double smem[DW3X3_WARPS_PER_BLOCK][DW3X3_KERNEL_ELEMS];
     const int oc = blockIdx.x;
     const int ic = oc / M;
     const int outC = inC * M;
@@ -1118,9 +1118,9 @@ extern "C" __global__ __launch_bounds__(DW3X3_BLOCK_THREADS) void depthwise_conv
     const int bStep = gridDim.y;
 
     if (kH == 3 && kW == 3) {
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-        float a3 = 0.0f, a4 = 0.0f, a5 = 0.0f;
-        float a6 = 0.0f, a7 = 0.0f, a8 = 0.0f;
+        double a0 = 0.0, a1 = 0.0, a2 = 0.0;
+        double a3 = 0.0, a4 = 0.0, a5 = 0.0;
+        double a6 = 0.0, a7 = 0.0, a8 = 0.0;
 
         for (int b = bStart; b < N; b += bStep) {
             const float* dyPlane = gradOutput + (long long)(b * outC + oc) * spatialOut;
@@ -1128,29 +1128,29 @@ extern "C" __global__ __launch_bounds__(DW3X3_BLOCK_THREADS) void depthwise_conv
             for (int pos = tid; pos < spatialOut; pos += DW3X3_BLOCK_THREADS) {
                 int oh = pos / outW;
                 int ow = pos - oh * outW;
-                float dy = __ldg(&dyPlane[pos]);
+                double dy = (double)__ldg(&dyPlane[pos]);
                 int ih0 = oh * strideH - padH;
                 int iw0 = ow * strideW - padW;
 
                 if (ih0 >= 0 && ih0 < H) {
                     const float* r0 = inPlane + ih0 * W;
-                    if (iw0 >= 0 && iw0 < W) a0 = fmaf(dy, __ldg(&r0[iw0]), a0);
-                    if (iw0 + 1 >= 0 && iw0 + 1 < W) a1 = fmaf(dy, __ldg(&r0[iw0 + 1]), a1);
-                    if (iw0 + 2 >= 0 && iw0 + 2 < W) a2 = fmaf(dy, __ldg(&r0[iw0 + 2]), a2);
+                    if (iw0 >= 0 && iw0 < W) a0 = fma(dy, (double)__ldg(&r0[iw0]), a0);
+                    if (iw0 + 1 >= 0 && iw0 + 1 < W) a1 = fma(dy, (double)__ldg(&r0[iw0 + 1]), a1);
+                    if (iw0 + 2 >= 0 && iw0 + 2 < W) a2 = fma(dy, (double)__ldg(&r0[iw0 + 2]), a2);
                 }
                 int ih1 = ih0 + 1;
                 if (ih1 >= 0 && ih1 < H) {
                     const float* r1 = inPlane + ih1 * W;
-                    if (iw0 >= 0 && iw0 < W) a3 = fmaf(dy, __ldg(&r1[iw0]), a3);
-                    if (iw0 + 1 >= 0 && iw0 + 1 < W) a4 = fmaf(dy, __ldg(&r1[iw0 + 1]), a4);
-                    if (iw0 + 2 >= 0 && iw0 + 2 < W) a5 = fmaf(dy, __ldg(&r1[iw0 + 2]), a5);
+                    if (iw0 >= 0 && iw0 < W) a3 = fma(dy, (double)__ldg(&r1[iw0]), a3);
+                    if (iw0 + 1 >= 0 && iw0 + 1 < W) a4 = fma(dy, (double)__ldg(&r1[iw0 + 1]), a4);
+                    if (iw0 + 2 >= 0 && iw0 + 2 < W) a5 = fma(dy, (double)__ldg(&r1[iw0 + 2]), a5);
                 }
                 int ih2 = ih0 + 2;
                 if (ih2 >= 0 && ih2 < H) {
                     const float* r2 = inPlane + ih2 * W;
-                    if (iw0 >= 0 && iw0 < W) a6 = fmaf(dy, __ldg(&r2[iw0]), a6);
-                    if (iw0 + 1 >= 0 && iw0 + 1 < W) a7 = fmaf(dy, __ldg(&r2[iw0 + 1]), a7);
-                    if (iw0 + 2 >= 0 && iw0 + 2 < W) a8 = fmaf(dy, __ldg(&r2[iw0 + 2]), a8);
+                    if (iw0 >= 0 && iw0 < W) a6 = fma(dy, (double)__ldg(&r2[iw0]), a6);
+                    if (iw0 + 1 >= 0 && iw0 + 1 < W) a7 = fma(dy, (double)__ldg(&r2[iw0 + 1]), a7);
+                    if (iw0 + 2 >= 0 && iw0 + 2 < W) a8 = fma(dy, (double)__ldg(&r2[iw0 + 2]), a8);
                 }
             }
         }
@@ -1176,13 +1176,14 @@ extern "C" __global__ __launch_bounds__(DW3X3_BLOCK_THREADS) void depthwise_conv
         __syncthreads();
 
         if (tid < DW3X3_KERNEL_ELEMS) {
-            float total = 0.0f;
+            double total = 0.0;
             #pragma unroll
             for (int w = 0; w < DW3X3_WARPS_PER_BLOCK; w++) total += smem[w][tid];
+            float fTotal = (float)total;
             if (useAtomic) {
-                atomicAdd(&gradKernel[oc * DW3X3_KERNEL_ELEMS + tid], total);
+                atomicAdd(&gradKernel[oc * DW3X3_KERNEL_ELEMS + tid], fTotal);
             } else {
-                gradKernel[oc * DW3X3_KERNEL_ELEMS + tid] = total;
+                gradKernel[oc * DW3X3_KERNEL_ELEMS + tid] = fTotal;
             }
         }
         return;
@@ -1191,7 +1192,7 @@ extern "C" __global__ __launch_bounds__(DW3X3_BLOCK_THREADS) void depthwise_conv
     // General kH x kW fallback
     for (int kh = 0; kh < kH; kh++) {
         for (int kw = 0; kw < kW; kw++) {
-            float sum = 0.0f;
+            double sum = 0.0;
             for (int b = bStart; b < N; b += bStep) {
                 const float* dyPlane = gradOutput + (long long)(b * outC + oc) * spatialOut;
                 const float* inPlane = input + (long long)(b * inC + ic) * H * W;
@@ -1201,7 +1202,7 @@ extern "C" __global__ __launch_bounds__(DW3X3_BLOCK_THREADS) void depthwise_conv
                     int ih = oh * strideH - padH + kh;
                     int iw = ow * strideW - padW + kw;
                     if (ih >= 0 && ih < H && iw >= 0 && iw < W) {
-                        sum = fmaf(__ldg(&dyPlane[pos]), __ldg(&inPlane[ih * W + iw]), sum);
+                        sum = fma((double)__ldg(&dyPlane[pos]), (double)__ldg(&inPlane[ih * W + iw]), sum);
                     }
                 }
             }
@@ -1211,11 +1212,12 @@ extern "C" __global__ __launch_bounds__(DW3X3_BLOCK_THREADS) void depthwise_conv
             if (laneId == 0) smem[warpId][0] = sum;
             __syncthreads();
             if (tid == 0) {
-                float total = smem[0][0] + smem[1][0] + smem[2][0] + smem[3][0]
-                            + smem[4][0] + smem[5][0] + smem[6][0] + smem[7][0];
+                double total = smem[0][0] + smem[1][0] + smem[2][0] + smem[3][0]
+                             + smem[4][0] + smem[5][0] + smem[6][0] + smem[7][0];
+                float fTotal = (float)total;
                 int kIdx = (oc * kH + kh) * kW + kw;
-                if (useAtomic) atomicAdd(&gradKernel[kIdx], total);
-                else gradKernel[kIdx] = total;
+                if (useAtomic) atomicAdd(&gradKernel[kIdx], fTotal);
+                else gradKernel[kIdx] = fTotal;
             }
             __syncthreads();
         }

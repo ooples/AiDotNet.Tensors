@@ -609,7 +609,7 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_row_reduc
             ts += __shfl_down_sync(0xffffffff, ts, offset);
         }
         if (lane == 0)
-            loss[b] = logf(se) * ts - sh;
+            loss[b] = (ts > 0.0f) ? (logf(se) * ts - sh) : 0.0f;
     }
 }
 
@@ -666,7 +666,7 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_warp_vec4
         targetSum += __shfl_xor_sync(0xffffffff, targetSum, offset);
     }
     if (lane == 0)
-        loss[warpId] = logf(sumExp) * targetSum - shifted;
+        loss[warpId] = (targetSum > 0.0f) ? (logf(sumExp) * targetSum - shifted) : 0.0f;
 }
 
 extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_clamped_row_reduce(
@@ -734,7 +734,7 @@ extern ""C"" __global__ __launch_bounds__(256) void cross_entropy_loss_clamped_r
             ts += __shfl_down_sync(0xffffffff, ts, offset);
         }
         if (lane == 0)
-            loss[b] = logf(se) * ts - sh;
+            loss[b] = (ts > 0.0f) ? (logf(se) * ts - sh) : 0.0f;
     }
 }
 

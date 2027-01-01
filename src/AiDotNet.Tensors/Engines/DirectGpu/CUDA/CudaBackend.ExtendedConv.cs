@@ -65,7 +65,8 @@ public sealed partial class CudaBackend : ITrilinearInterpolationKernels, IConvT
         int n, int inC, int h, int w, int m, int outH, int outW, int kH, int kW,
         int strideH, int strideW, int padH, int padW)
     {
-        if (kH == 3 && kW == 3 && strideH == 1 && strideW == 1 && m == 1 &&
+        if (n > 0 && inC > 0 && h > 0 && w > 0 &&
+            kH == 3 && kW == 3 && strideH == 1 && strideW == 1 && m == 1 &&
             h <= MaxGridDimY * DepthwiseTileHeight &&
             _kernelCache.TryGetValue("depthwise_conv2d_backward_input_3x3s1", out var fastKernel))
         {
