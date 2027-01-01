@@ -6579,12 +6579,76 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     public float Max(IGpuBuffer A, int size)
     {
+        if (!IsAvailable)
+            throw new GpuCapabilityUnavailableException("CUDA backend is not available.");
+        if (size <= 0)
+            return float.MinValue;
+
+        if (_kernelCache.ContainsKey("extreme_axis_rows_split") && _kernelCache.ContainsKey("extreme_axis_rows_merge"))
+        {
+            using var scalarResult = AllocateStreamOrderedScratchBufferUninitialized(1);
+            LaunchExtremeSplitMerge(A, scalarResult, 1, size, findMin: 0);
+            return CanonicalNaN(ReadScalarSync(scalarResult));
+        }
+
         return CanonicalNaN(ReduceGpuScalar("reduce_max", A, size, float.MinValue));
     }
 
     public float Min(IGpuBuffer A, int size)
     {
+        if (!IsAvailable)
+            throw new GpuCapabilityUnavailableException("CUDA backend is not available.");
+        if (size <= 0)
+            return float.MaxValue;
+
+        if (_kernelCache.ContainsKey("extreme_axis_rows_split") && _kernelCache.ContainsKey("extreme_axis_rows_merge"))
+        {
+            using var scalarResult = AllocateStreamOrderedScratchBufferUninitialized(1);
+            LaunchExtremeSplitMerge(A, scalarResult, 1, size, findMin: 1);
+            return CanonicalNaN(ReadScalarSync(scalarResult));
+        }
+
         return CanonicalNaN(ReduceGpuScalar("reduce_min", A, size, float.MaxValue));
+    }
+
+    private unsafe float ReadScalarSync(IGpuBuffer scalarResult)
+    {
+        float value = 0.0f;
+        using var _ = PushContext();
+        var syncErr = CudaNativeBindings.cuStreamSynchronize(_stream);
+        if (syncErr != CudaResult.Success)
+            throw new InvalidOperationException($"cuStreamSynchronize failed: {syncErr}");
+        var copyErr = CudaNativeBindings.cuMemcpyDtoH((IntPtr)(&value), scalarResult.Handle, sizeof(float));
+        if (copyErr != CudaResult.Success)
+            throw new InvalidOperationException($"cuMemcpyDtoH failed: {copyErr}");
+        return value;
+    }
+
+    private unsafe void LaunchExtremeSplitMerge(IGpuBuffer A, IGpuBuffer B, int outerSize, int reduceSize, int findMin)
+    {
+        var splitKernel = _kernelCache["extreme_axis_rows_split"];
+        var mergeKernel = _kernelCache["extreme_axis_rows_merge"];
+        int chunks = (int)Math.Max(1, Math.Min(((long)reduceSize + SplitRowChunkMin - 1) / SplitRowChunkMin,
+            4L * Math.Max(1, ComputeUnits) / outerSize));
+        int chunkLen = (int)(((long)reduceSize + chunks - 1) / chunks);
+        chunkLen = (chunkLen + 3) & ~3; // 16-byte align chunk starts for uint4 loads
+        chunks = (int)(((long)reduceSize + chunkLen - 1) / chunkLen);
+
+        using var partial = AllocateStreamOrderedScratchBufferUninitialized(outerSize * chunks);
+        using (PushContext())
+        {
+            IntPtr inPtr = A.Handle, partialPtr = partial.Handle, outPtr = B.Handle;
+            int reduceArg = reduceSize, chunksArg = chunks, lenArg = chunkLen, findMinArg = findMin, outerArg = outerSize;
+            void** splitArgs = stackalloc void*[6];
+            splitArgs[0] = &inPtr; splitArgs[1] = &partialPtr; splitArgs[2] = &reduceArg;
+            splitArgs[3] = &chunksArg; splitArgs[4] = &lenArg; splitArgs[5] = &findMinArg;
+            LaunchKernel2D(splitKernel, (uint)chunks, (uint)outerSize, DefaultBlockSize, 1, splitArgs);
+
+            void** mergeArgs = stackalloc void*[5];
+            mergeArgs[0] = &partialPtr; mergeArgs[1] = &outPtr; mergeArgs[2] = &outerArg;
+            mergeArgs[3] = &chunksArg; mergeArgs[4] = &findMinArg;
+            LaunchKernel(mergeKernel, (uint)outerSize, DefaultBlockSize, mergeArgs);
+        }
     }
 
     public void SumAxis(IGpuBuffer A, IGpuBuffer B, int outerSize, int reduceSize)
@@ -6620,6 +6684,7 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             int chunks = (int)Math.Max(2, Math.Min(((long)reduceSize + SplitRowChunkMin - 1) / SplitRowChunkMin,
                 4L * Math.Max(1, ComputeUnits) / outerSize));
             int chunkLen = (int)(((long)reduceSize + chunks - 1) / chunks);
+            chunkLen = (chunkLen + 3) & ~3; // 16-byte align chunk starts for float4 loads
             chunks = (int)(((long)reduceSize + chunkLen - 1) / chunkLen);
             // sum_axis_rows_split writes one partial per (row, chunk) block: the whole buffer.
             using var partial = AllocateStreamOrderedScratchBufferUninitialized(outerSize * chunks);
@@ -6637,6 +6702,29 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             }
             System.Threading.Interlocked.Increment(ref _splitRowSumLaunches);
             SumAxis(partial, B, outerSize, chunks);
+            return;
+        }
+
+        if (reduceSize >= 64 && reduceSize <= 4096 && outerSize >= 64
+            && _kernelCache.TryGetValue("sum_axis_rows_warp", out var warpKernel))
+        {
+            using (PushContext())
+            {
+                uint warpGrid = (uint)((outerSize + 7) / 8); // 8 warps (rows) per 256-thread block
+                IntPtr inWarpPtr = A.Handle;
+                IntPtr outWarpPtr = B.Handle;
+                int outerWarp = outerSize;
+                int reduceWarp = reduceSize;
+                unsafe
+                {
+                    void** warpArgs = stackalloc void*[4];
+                    warpArgs[0] = &inWarpPtr;
+                    warpArgs[1] = &outWarpPtr;
+                    warpArgs[2] = &outerWarp;
+                    warpArgs[3] = &reduceWarp;
+                    LaunchKernel(warpKernel, warpGrid, DefaultBlockSize, warpArgs);
+                }
+            }
             return;
         }
 
@@ -15927,6 +16015,53 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     {
         if (TryDirectPtxRowReduceOp(DirectPtxRowReduceOp.Mean, A, B, outerSize, reduceSize))
             return;
+
+        if (reduceSize >= SplitRowMinReduce && outerSize < 2 * Math.Max(1, ComputeUnits)
+            && _kernelCache.TryGetValue("sum_axis_rows_split", out var splitKernel)
+            && _kernelCache.TryGetValue("sum_axis_rows_scale", out var scaleKernel))
+        {
+            int chunks = (int)Math.Max(2, Math.Min(((long)reduceSize + SplitRowChunkMin - 1) / SplitRowChunkMin,
+                4L * Math.Max(1, ComputeUnits) / outerSize));
+            int chunkLen = (int)(((long)reduceSize + chunks - 1) / chunks);
+            chunkLen = (chunkLen + 3) & ~3;
+            chunks = (int)(((long)reduceSize + chunkLen - 1) / chunkLen);
+            using var partial = AllocateStreamOrderedScratchBufferUninitialized(outerSize * chunks);
+            using (PushContext())
+            {
+                IntPtr inPtr = A.Handle, partialPtr = partial.Handle, outPtr = B.Handle;
+                int reduceArg = reduceSize, chunksArg = chunks, lenArg = chunkLen, outerArg = outerSize;
+                float scale = 1.0f / reduceSize;
+                void** splitArgs = stackalloc void*[5];
+                splitArgs[0] = &inPtr; splitArgs[1] = &partialPtr; splitArgs[2] = &reduceArg;
+                splitArgs[3] = &chunksArg; splitArgs[4] = &lenArg;
+                LaunchKernel2D(splitKernel, (uint)chunks, (uint)outerSize, DefaultBlockSize, 1, splitArgs);
+
+                void** scaleArgs = stackalloc void*[5];
+                scaleArgs[0] = &partialPtr; scaleArgs[1] = &outPtr; scaleArgs[2] = &outerArg;
+                scaleArgs[3] = &chunksArg; scaleArgs[4] = &scale;
+                LaunchKernel(scaleKernel, (uint)outerSize, DefaultBlockSize, scaleArgs);
+            }
+            return;
+        }
+
+        if (reduceSize >= 64 && reduceSize <= 4096 && outerSize >= 64
+            && _kernelCache.TryGetValue("mean_axis_rows_warp", out var warpKernel))
+        {
+            using (PushContext())
+            {
+                uint warpGrid = (uint)((outerSize + 7) / 8);
+                IntPtr aWarpPtr = A.Handle;
+                IntPtr bWarpPtr = B.Handle;
+                void** warpArgs = stackalloc void*[4];
+                warpArgs[0] = &aWarpPtr;
+                warpArgs[1] = &bWarpPtr;
+                warpArgs[2] = &outerSize;
+                warpArgs[3] = &reduceSize;
+                LaunchKernel(warpKernel, warpGrid, DefaultBlockSize, warpArgs);
+            }
+            return;
+        }
+
         // Long rows: one block per row (mean_axis_rows), as SumAxis does; mean_axis's one thread per row walks a row
         // serially (a full reduction is one row) and uncoalesced.
         bool blockPerRow = reduceSize >= SumAxisRowsMinReduce;
@@ -15972,20 +16107,71 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
 
     private unsafe bool TryLaunchArgExtremeRows(IGpuBuffer A, IGpuBuffer indices, int outerSize, int reduceSize, int findMin)
     {
-        if (reduceSize < ArgExtremeRows.MinWidth || outerSize <= 0
-            || !_kernelCache.TryGetValue("arg_extreme_axis_rows", out var kernel))
+        if (reduceSize < ArgExtremeRows.MinWidth || outerSize <= 0)
             return false;
-        using var _ = PushContext();
-        IntPtr inputPtr = A.Handle;
-        IntPtr indicesPtr = indices.Handle;
-        int outerSizeVal = outerSize, reduceSizeVal = reduceSize, findMinVal = findMin;
-        void** args = stackalloc void*[5];
-        args[0] = &inputPtr;
-        args[1] = &indicesPtr;
-        args[2] = &outerSizeVal;
-        args[3] = &reduceSizeVal;
-        args[4] = &findMinVal;
-        LaunchKernel(kernel, (uint)outerSize, DefaultBlockSize, args);
+
+        if (reduceSize >= SplitRowMinReduce && outerSize < 2 * Math.Max(1, ComputeUnits)
+            && _kernelCache.TryGetValue("arg_extreme_axis_rows_split", out var splitKernel)
+            && _kernelCache.TryGetValue("arg_extreme_axis_rows_merge", out var mergeKernel))
+        {
+            int chunks = (int)Math.Max(2, Math.Min(((long)reduceSize + SplitRowChunkMin - 1) / SplitRowChunkMin,
+                4L * Math.Max(1, ComputeUnits) / outerSize));
+            int chunkLen = (int)(((long)reduceSize + chunks - 1) / chunks);
+            chunkLen = (chunkLen + 3) & ~3;
+            chunks = (int)(((long)reduceSize + chunkLen - 1) / chunkLen);
+            using var partialKeys = AllocateStreamOrderedScratchBufferUninitialized(outerSize * chunks);
+            using var partialIndices = AllocateStreamOrderedScratchBufferUninitialized(outerSize * chunks);
+            using (PushContext())
+            {
+                IntPtr inPtr = A.Handle, pkPtr = partialKeys.Handle, piPtr = partialIndices.Handle, idxPtr = indices.Handle;
+                int reduceArg = reduceSize, chunksArg = chunks, lenArg = chunkLen, findMinArg = findMin, outerArg = outerSize;
+                void** splitArgs = stackalloc void*[7];
+                splitArgs[0] = &inPtr; splitArgs[1] = &pkPtr; splitArgs[2] = &piPtr;
+                splitArgs[3] = &reduceArg; splitArgs[4] = &chunksArg; splitArgs[5] = &lenArg; splitArgs[6] = &findMinArg;
+                LaunchKernel2D(splitKernel, (uint)chunks, (uint)outerSize, DefaultBlockSize, 1, splitArgs);
+
+                void** mergeArgs = stackalloc void*[7];
+                mergeArgs[0] = &inPtr; mergeArgs[1] = &pkPtr; mergeArgs[2] = &piPtr; mergeArgs[3] = &idxPtr;
+                mergeArgs[4] = &outerArg; mergeArgs[5] = &reduceArg; mergeArgs[6] = &chunksArg;
+                LaunchKernel(mergeKernel, (uint)outerSize, DefaultBlockSize, mergeArgs);
+            }
+            System.Threading.Interlocked.Increment(ref _argExtremeRowLaunches);
+            return true;
+        }
+
+        if (reduceSize >= 64 && reduceSize <= 4096 && outerSize >= 64
+            && _kernelCache.TryGetValue("arg_extreme_axis_rows_warp", out var warpKernel))
+        {
+            using var _ = PushContext();
+            IntPtr inputPtr = A.Handle;
+            IntPtr indicesPtr = indices.Handle;
+            int outerSizeVal = outerSize, reduceSizeVal = reduceSize, findMinVal = findMin;
+            void** args = stackalloc void*[5];
+            args[0] = &inputPtr;
+            args[1] = &indicesPtr;
+            args[2] = &outerSizeVal;
+            args[3] = &reduceSizeVal;
+            args[4] = &findMinVal;
+            LaunchKernel(warpKernel, (uint)((outerSize + 7) / 8), DefaultBlockSize, args);
+            System.Threading.Interlocked.Increment(ref _argExtremeRowLaunches);
+            return true;
+        }
+
+        if (!_kernelCache.TryGetValue("arg_extreme_axis_rows", out var kernel))
+            return false;
+        using (PushContext())
+        {
+            IntPtr inputPtr = A.Handle;
+            IntPtr indicesPtr = indices.Handle;
+            int outerSizeVal = outerSize, reduceSizeVal = reduceSize, findMinVal = findMin;
+            void** args = stackalloc void*[5];
+            args[0] = &inputPtr;
+            args[1] = &indicesPtr;
+            args[2] = &outerSizeVal;
+            args[3] = &reduceSizeVal;
+            args[4] = &findMinVal;
+            LaunchKernel(kernel, (uint)outerSize, DefaultBlockSize, args);
+        }
         System.Threading.Interlocked.Increment(ref _argExtremeRowLaunches);
         return true;
     }
@@ -16029,6 +16215,32 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     public unsafe void MaxAxis(IGpuBuffer A, IGpuBuffer B, int outerSize, int reduceSize)
     {
         if (outerSize <= 0) return;
+
+        if (reduceSize >= SplitRowMinReduce && outerSize < 2 * Math.Max(1, ComputeUnits)
+            && _kernelCache.ContainsKey("extreme_axis_rows_split")
+            && _kernelCache.ContainsKey("extreme_axis_rows_merge"))
+        {
+            LaunchExtremeSplitMerge(A, B, outerSize, reduceSize, findMin: 0);
+            return;
+        }
+
+        if (reduceSize >= 64 && reduceSize <= 4096 && outerSize >= 64
+            && _kernelCache.TryGetValue("max_axis_rows_warp", out var warpKernel))
+        {
+            using (PushContext())
+            {
+                IntPtr aWarpPtr = A.Handle;
+                IntPtr bWarpPtr = B.Handle;
+                void** warpArgs = stackalloc void*[4];
+                warpArgs[0] = &aWarpPtr;
+                warpArgs[1] = &bWarpPtr;
+                warpArgs[2] = &outerSize;
+                warpArgs[3] = &reduceSize;
+                LaunchKernel(warpKernel, (uint)((outerSize + 7) / 8), DefaultBlockSize, warpArgs);
+            }
+            return;
+        }
+
         // The opt-in direct-PTX row maximum is not taken here: its fold is max.f32, which drops a NaN operand, and a
         // row that holds a NaN must reduce to NaN. Its modules are precompiled (the embedded SM86 cubins are keyed by
         // the PTX text), so the fold can only change together with regenerated cubins. The kernels below run on the
@@ -22403,9 +22615,17 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
     // Issue #382: when GpuDeterminism.IsActive, route to single-block strided
     // deterministic variants (no inter-block atomic combine).
     public unsafe void ReduceMean(IGpuBuffer input, IGpuBuffer output, int size)
-        => LaunchFusedUnaryReduce(
+    {
+        if (size > 0)
+        {
+            // MeanAxis uses fixed-partition split/warp reductions (zero atomics), so it is both deterministic and fast.
+            MeanAxis(input, output, 1, size);
+            return;
+        }
+        LaunchFusedUnaryReduce(
             GpuDeterminism.IsActive ? "reduce_mean_deterministic" : "reduce_mean",
             input, output, size, GpuDeterminism.IsActive);
+    }
     public void ReduceProduct(IGpuBuffer input, IGpuBuffer output, int size) => BatchFullReduce(input, output, size, BatchExecutionCudaKernels.FullProduct, 0f);
     public void ReduceNormL2(IGpuBuffer input, IGpuBuffer output, int size)
     {
@@ -22490,13 +22710,99 @@ public sealed partial class CudaBackend : IMaxPoolBackwardOverwriteBackend, ICha
             return;
         LaunchFusedAxis("norm_axis", input, output, outerSize, reduceSize);
     }
-    public void LogSumExpAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize)
+    public unsafe void LogSumExpAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int reduceSize)
     {
         // Fail-closed direct-PTX fast path (issue #840); returns false until GPU-promoted.
         if (TryDirectPtxLogSumExp(input, output, outerSize, reduceSize)) return;
+
+        if (reduceSize >= SplitRowMinReduce && outerSize > 0 && outerSize < 2 * Math.Max(1, ComputeUnits)
+            && _kernelCache.TryGetValue("logsumexp_axis_split", out var splitKernel)
+            && _kernelCache.TryGetValue("logsumexp_axis_merge", out var mergeKernel))
+        {
+            int chunks = (int)Math.Max(2, Math.Min(((long)reduceSize + SplitRowChunkMin - 1) / SplitRowChunkMin,
+                4L * Math.Max(1, ComputeUnits) / outerSize));
+            int chunkLen = (int)(((long)reduceSize + chunks - 1) / chunks);
+            chunkLen = (chunkLen + 3) & ~3;
+            chunks = (int)(((long)reduceSize + chunkLen - 1) / chunkLen);
+            using var partialMax = AllocateStreamOrderedScratchBufferUninitialized(outerSize * chunks);
+            using var partialSum = AllocateStreamOrderedScratchBufferUninitialized(outerSize * chunks);
+            using (PushContext())
+            {
+                IntPtr inPtr = input.Handle, pmPtr = partialMax.Handle, psPtr = partialSum.Handle, outPtr = output.Handle;
+                int reduceArg = reduceSize, chunksArg = chunks, lenArg = chunkLen, outerArg = outerSize;
+                void** splitArgs = stackalloc void*[6];
+                splitArgs[0] = &inPtr; splitArgs[1] = &pmPtr; splitArgs[2] = &psPtr;
+                splitArgs[3] = &reduceArg; splitArgs[4] = &chunksArg; splitArgs[5] = &lenArg;
+                LaunchKernel2D(splitKernel, (uint)chunks, (uint)outerSize, DefaultBlockSize, 1, splitArgs);
+
+                void** mergeArgs = stackalloc void*[5];
+                mergeArgs[0] = &pmPtr; mergeArgs[1] = &psPtr; mergeArgs[2] = &outPtr;
+                mergeArgs[3] = &outerArg; mergeArgs[4] = &chunksArg;
+                LaunchKernel(mergeKernel, (uint)outerSize, DefaultBlockSize, mergeArgs);
+            }
+            return;
+        }
+
+        if (reduceSize >= 64 && outerSize > 0
+            && _kernelCache.TryGetValue("logsumexp_axis_warp", out var warpKernel))
+        {
+            using var _ = PushContext();
+            IntPtr inPtr = input.Handle, outPtr = output.Handle;
+            void** args = stackalloc void*[4];
+            args[0] = &inPtr; args[1] = &outPtr; args[2] = &outerSize; args[3] = &reduceSize;
+            LaunchKernel(warpKernel, (uint)((outerSize + 7) / 8), DefaultBlockSize, args);
+            return;
+        }
+
         LaunchFusedAxis("logsumexp_axis", input, output, outerSize, reduceSize);
     }
-    public void CumSumAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize) => LaunchFusedAxis("cumsum_axis", input, output, outerSize, innerSize);
+
+    public unsafe void CumSumAxis(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)
+    {
+        if (outerSize <= 0 || innerSize <= 0) return;
+
+        // Single-pass decoupled-lookback float4 scan for large 1D tensors (e.g. 16M).
+        if (outerSize == 1 && innerSize >= 16384
+            && (((ulong)input.Handle) & 15UL) == 0UL && (((ulong)output.Handle) & 15UL) == 0UL
+            && input.Handle != output.Handle
+            && _kernelCache.TryGetValue("cumsum_decoupled_lookback_f4", out var scanKernel))
+        {
+            int n4 = innerSize >> 2;
+            int numTiles = (n4 + 1023) / 1024;
+            using var tileCounter = AllocateStreamOrderedScratchBufferUninitialized(1);
+            using var tileStatus = AllocateStreamOrderedScratchBufferUninitialized(numTiles);
+            using var tileAgg = AllocateStreamOrderedScratchBufferUninitialized(numTiles);
+            using var tilePrefix = AllocateStreamOrderedScratchBufferUninitialized(numTiles);
+            using (PushContext())
+            {
+                CudaNativeBindings.cuMemsetD32Async(tileCounter.Handle, 0, 1, _stream);
+                CudaNativeBindings.cuMemsetD32Async(tileStatus.Handle, 0, (ulong)numTiles, _stream);
+                IntPtr inPtr = input.Handle, outPtr = output.Handle;
+                IntPtr tcPtr = tileCounter.Handle, tsPtr = tileStatus.Handle;
+                IntPtr taPtr = tileAgg.Handle, tpPtr = tilePrefix.Handle;
+                int totalArg = innerSize;
+                void** args = stackalloc void*[7];
+                args[0] = &inPtr; args[1] = &outPtr;
+                args[2] = &tcPtr; args[3] = &tsPtr;
+                args[4] = &taPtr; args[5] = &tpPtr;
+                args[6] = &totalArg;
+                LaunchKernel(scanKernel, (uint)numTiles, 256, args);
+            }
+            return;
+        }
+
+        if (innerSize >= 32 && _kernelCache.TryGetValue("cumsum_axis_warp", out var warpKernel))
+        {
+            using var _ = PushContext();
+            IntPtr inPtr = input.Handle, outPtr = output.Handle;
+            void** args = stackalloc void*[4];
+            args[0] = &inPtr; args[1] = &outPtr; args[2] = &outerSize; args[3] = &innerSize;
+            LaunchKernel(warpKernel, (uint)((outerSize + 7) / 8), DefaultBlockSize, args);
+            return;
+        }
+
+        LaunchFusedAxis("cumsum_axis", input, output, outerSize, innerSize);
+    }
     public void ScalarMinusTensor(IGpuBuffer input, IGpuBuffer output, float scalar, int size) => LaunchFusedScalar("scalar_minus_tensor", input, output, scalar, size);
     public void NormalizeL2(IGpuBuffer input, IGpuBuffer output, int outerSize, int innerSize)
     {
