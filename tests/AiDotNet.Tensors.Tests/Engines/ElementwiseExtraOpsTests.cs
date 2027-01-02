@@ -92,4 +92,208 @@ public class ElementwiseExtraOpsTests
             Assert.Equal(numeric, g[i], 6);
         }
     }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(7)]
+    [InlineData(8)]
+    [InlineData(9)]
+    [InlineData(15)]
+    [InlineData(16)]
+    [InlineData(17)]
+    [InlineData(31)]
+    [InlineData(33)]
+    [InlineData(65537)]
+    public void Exp2Log2Log10_Float_RaggedLengths_MatchScalarReference(int length)
+    {
+        var expData = new float[length];
+        var logData = new float[length];
+        for (int i = 0; i < length; i++)
+        {
+            expData[i] = -20.0f + (i % 41) * 1.0f + 0.137f;
+            logData[i] = 0.01f + (i % 1024) * 0.75f;
+        }
+
+        var expOut = _engine.TensorExp2(new Tensor<float>(expData, new[] { length })).ToArray();
+        var log2Out = _engine.TensorLog2(new Tensor<float>(logData, new[] { length })).ToArray();
+        var log10Out = _engine.TensorLog10(new Tensor<float>(logData, new[] { length })).ToArray();
+
+        for (int i = 0; i < length; i++)
+        {
+            float expRef = (float)Math.Pow(2.0, expData[i]);
+            float log2Ref = (float)(Math.Log(logData[i]) / Math.Log(2.0));
+            float log10Ref = (float)Math.Log10(logData[i]);
+
+            Assert.True(Math.Abs(expOut[i] - expRef) <= 1e-5f * Math.Max(1.0f, Math.Abs(expRef)),
+                $"exp2 float mismatch at {i} (len={length}): expected {expRef:R}, got {expOut[i]:R}");
+            Assert.True(Math.Abs(log2Out[i] - log2Ref) <= 1e-5f * Math.Max(1.0f, Math.Abs(log2Ref)),
+                $"log2 float mismatch at {i} (len={length}): expected {log2Ref:R}, got {log2Out[i]:R}");
+            Assert.True(Math.Abs(log10Out[i] - log10Ref) <= 1e-5f * Math.Max(1.0f, Math.Abs(log10Ref)),
+                $"log10 float mismatch at {i} (len={length}): expected {log10Ref:R}, got {log10Out[i]:R}");
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(7)]
+    [InlineData(8)]
+    [InlineData(9)]
+    [InlineData(15)]
+    [InlineData(16)]
+    [InlineData(17)]
+    [InlineData(31)]
+    [InlineData(33)]
+    [InlineData(65537)]
+    public void Exp2Log2Log10_Double_RaggedLengths_MatchScalarReference(int length)
+    {
+        var expData = new double[length];
+        var logData = new double[length];
+        for (int i = 0; i < length; i++)
+        {
+            expData[i] = -50.0 + (i % 101) * 1.0 + 0.137;
+            logData[i] = 0.01 + (i % 1024) * 0.75;
+        }
+
+        var expOut = _engine.TensorExp2(new Tensor<double>(expData, new[] { length })).ToArray();
+        var log2Out = _engine.TensorLog2(new Tensor<double>(logData, new[] { length })).ToArray();
+        var log10Out = _engine.TensorLog10(new Tensor<double>(logData, new[] { length })).ToArray();
+
+        for (int i = 0; i < length; i++)
+        {
+            double expRef = Math.Pow(2.0, expData[i]);
+            double log2Ref = Math.Log(logData[i]) / Math.Log(2.0);
+            double log10Ref = Math.Log10(logData[i]);
+
+            Assert.True(Math.Abs(expOut[i] - expRef) <= 1e-12 * Math.Max(1.0, Math.Abs(expRef)),
+                $"exp2 double mismatch at {i} (len={length}): expected {expRef:R}, got {expOut[i]:R}");
+            Assert.True(Math.Abs(log2Out[i] - log2Ref) <= 1e-12 * Math.Max(1.0, Math.Abs(log2Ref)),
+                $"log2 double mismatch at {i} (len={length}): expected {log2Ref:R}, got {log2Out[i]:R}");
+            Assert.True(Math.Abs(log10Out[i] - log10Ref) <= 1e-12 * Math.Max(1.0, Math.Abs(log10Ref)),
+                $"log10 double mismatch at {i} (len={length}): expected {log10Ref:R}, got {log10Out[i]:R}");
+        }
+    }
+
+    [Fact]
+    public void Exp2Log2Log10_Float_Ieee754Edges_MatchScalarReference()
+    {
+        float[] expEdges =
+        {
+            float.NaN, float.PositiveInfinity, float.NegativeInfinity,
+            0.0f, -0.0f, 1.0f, -1.0f, 126.0f, 127.0f, 128.0f, 1000.0f,
+            -126.0f, -127.0f, -149.0f, -200.0f, float.Epsilon, -float.Epsilon,
+            0.5f, -0.5f, 3.25f, -3.25f
+        };
+        float[] logEdges =
+        {
+            float.NaN, float.PositiveInfinity, float.NegativeInfinity,
+            0.0f, -0.0f, -1.0f, -100.0f, float.Epsilon, 1e-40f,
+            1.1754944e-38f, 0.5f, 1.0f, 2.0f, 10.0f, 100.0f, float.MaxValue,
+            0.70710678f, 1.41421356f, 3.1415927f
+        };
+
+        var expOut = _engine.TensorExp2(new Tensor<float>(expEdges, new[] { expEdges.Length })).ToArray();
+        for (int i = 0; i < expEdges.Length; i++)
+        {
+            float expected = (float)Math.Pow(2.0, expEdges[i]);
+            AssertFloatParity(expected, expOut[i], $"exp2({expEdges[i]:R})");
+        }
+
+        var log2Out = _engine.TensorLog2(new Tensor<float>(logEdges, new[] { logEdges.Length })).ToArray();
+        var log10Out = _engine.TensorLog10(new Tensor<float>(logEdges, new[] { logEdges.Length })).ToArray();
+        for (int i = 0; i < logEdges.Length; i++)
+        {
+            float expectedLog2 = (float)(Math.Log(logEdges[i]) / Math.Log(2.0));
+            float expectedLog10 = (float)Math.Log10(logEdges[i]);
+            AssertFloatParity(expectedLog2, log2Out[i], $"log2({logEdges[i]:R})");
+            AssertFloatParity(expectedLog10, log10Out[i], $"log10({logEdges[i]:R})");
+        }
+    }
+
+    [Fact]
+    public void Exp2Log2Log10_Double_Ieee754Edges_MatchScalarReference()
+    {
+        double[] expEdges =
+        {
+            double.NaN, double.PositiveInfinity, double.NegativeInfinity,
+            0.0, -0.0, 1.0, -1.0, 1022.0, 1023.0, 1024.0, 5000.0,
+            -1022.0, -1023.0, -1074.0, -2000.0, double.Epsilon, -double.Epsilon,
+            0.5, -0.5, 3.25, -3.25
+        };
+        double[] logEdges =
+        {
+            double.NaN, double.PositiveInfinity, double.NegativeInfinity,
+            0.0, -0.0, -1.0, -100.0, double.Epsilon, 1e-315,
+            2.2250738585072014e-308, 0.5, 1.0, 2.0, 10.0, 100.0, double.MaxValue,
+            0.7071067811865476, 1.4142135623730951, Math.PI
+        };
+
+        var expOut = _engine.TensorExp2(new Tensor<double>(expEdges, new[] { expEdges.Length })).ToArray();
+        for (int i = 0; i < expEdges.Length; i++)
+        {
+            double expected = Math.Pow(2.0, expEdges[i]);
+            AssertDoubleParity(expected, expOut[i], $"exp2({expEdges[i]:R})");
+        }
+
+        var log2Out = _engine.TensorLog2(new Tensor<double>(logEdges, new[] { logEdges.Length })).ToArray();
+        var log10Out = _engine.TensorLog10(new Tensor<double>(logEdges, new[] { logEdges.Length })).ToArray();
+        for (int i = 0; i < logEdges.Length; i++)
+        {
+            double expectedLog2 = Math.Log(logEdges[i]) / Math.Log(2.0);
+            double expectedLog10 = Math.Log10(logEdges[i]);
+            AssertDoubleParity(expectedLog2, log2Out[i], $"log2({logEdges[i]:R})");
+            AssertDoubleParity(expectedLog10, log10Out[i], $"log10({logEdges[i]:R})");
+        }
+    }
+
+    private static void AssertFloatParity(float expected, float actual, string label)
+    {
+        if (float.IsNaN(expected))
+        {
+            Assert.True(float.IsNaN(actual), $"{label}: expected NaN, got {actual:R}");
+            return;
+        }
+        if (float.IsPositiveInfinity(expected))
+        {
+            Assert.True(float.IsPositiveInfinity(actual), $"{label}: expected +Inf, got {actual:R}");
+            return;
+        }
+        if (float.IsNegativeInfinity(expected))
+        {
+            Assert.True(float.IsNegativeInfinity(actual), $"{label}: expected -Inf, got {actual:R}");
+            return;
+        }
+        Assert.True(Math.Abs(actual - expected) <= 1e-5f * Math.Max(1.0f, Math.Abs(expected)),
+            $"{label}: expected {expected:R}, got {actual:R}");
+    }
+
+    private static void AssertDoubleParity(double expected, double actual, string label)
+    {
+        if (double.IsNaN(expected))
+        {
+            Assert.True(double.IsNaN(actual), $"{label}: expected NaN, got {actual:R}");
+            return;
+        }
+        if (double.IsPositiveInfinity(expected))
+        {
+            Assert.True(double.IsPositiveInfinity(actual), $"{label}: expected +Inf, got {actual:R}");
+            return;
+        }
+        if (double.IsNegativeInfinity(expected))
+        {
+            Assert.True(double.IsNegativeInfinity(actual), $"{label}: expected -Inf, got {actual:R}");
+            return;
+        }
+        Assert.True(Math.Abs(actual - expected) <= 1e-12 * Math.Max(1.0, Math.Abs(expected)),
+            $"{label}: expected {expected:R}, got {actual:R}");
+    }
 }
