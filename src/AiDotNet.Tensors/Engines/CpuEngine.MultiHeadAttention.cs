@@ -1025,7 +1025,13 @@ public partial class CpuEngine
             mask._shape[2] == seqQ && mask._shape[3] == seqK)
             return mask;
 
-        var expanded = new bool[batch * heads * seqQ * seqK];
+        int expandedLen = CheckedSdpaBufferLength(
+            (long)batch * heads * seqQ * seqK,
+            sizeof(bool),
+            "expanded mask",
+            batch, heads, seqQ, seqK,
+            nameof(mask));
+        var expanded = new bool[expandedLen];
         int dst = 0;
         for (int b = 0; b < batch; b++)
             for (int h = 0; h < heads; h++)

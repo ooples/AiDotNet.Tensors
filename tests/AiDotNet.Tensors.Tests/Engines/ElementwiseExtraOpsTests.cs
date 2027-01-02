@@ -613,6 +613,120 @@ public class ElementwiseExtraOpsTests
             Assert.Equal(1.0, dRe[i]);
         }
     }
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(7)]
+    [InlineData(8)]
+    [InlineData(31)]
+    [InlineData(32)]
+    [InlineData(33)]
+    [InlineData(1025)]
+    [InlineData(65537)]
+    public void ParityBinaryMathOps_FloatAndDouble_MatchScalarReferenceAcrossRaggedLengths(int length)
+    {
+        var rng = new Random(109606 + length);
+        var fa = new float[length];
+        var fb = new float[length];
+        var da = new double[length];
+        var db = new double[length];
+        var fy = new float[length];
+        var dy = new double[length];
+
+        for (int i = 0; i < length; i++)
+        {
+            double aVal = (i % 13) switch
+            {
+                0 => 0.0,
+                1 => -0.0,
+                2 => -3.5,
+                3 => 3.5,
+                4 => double.NaN,
+                _ => rng.NextDouble() * 10.0 - 5.0
+            };
+            double bVal = (i % 11) switch
+            {
+                0 => 0.0,
+                1 => -0.0,
+                2 => -2.25,
+                3 => 2.25,
+                4 => double.NaN,
+                _ => rng.NextDouble() * 8.0 - 4.0
+            };
+            double yVal = (i % 7 == 0 && aVal == 0.0) ? -1.0 : (rng.NextDouble() * 9.0 + 0.1);
+            fa[i] = (float)aVal;
+            fb[i] = (float)bVal;
+            da[i] = aVal;
+            db[i] = bVal;
+            fy[i] = (float)yVal;
+            dy[i] = yVal;
+        }
+
+        var taF = new Tensor<float>(fa, new[] { length });
+        var tbF = new Tensor<float>(fb, new[] { length });
+        var tyF = new Tensor<float>(fy, new[] { length });
+        var taD = new Tensor<double>(da, new[] { length });
+        var tbD = new Tensor<double>(db, new[] { length });
+        var tyD = new Tensor<double>(dy, new[] { length });
+
+        var fHypot = _engine.TensorHypot(taF, tbF).ToArray();
+        var dHypot = _engine.TensorHypot(taD, tbD).ToArray();
+        var fCopy = _engine.TensorCopysign(taF, tbF).ToArray();
+        var dCopy = _engine.TensorCopysign(taD, tbD).ToArray();
+        var fFmod = _engine.TensorFmod(taF, tbF).ToArray();
+        var dFmod = _engine.TensorFmod(taD, tbD).ToArray();
+        var fRem = _engine.TensorRemainder(taF, tbF).ToArray();
+        var dRem = _engine.TensorRemainder(taD, tbD).ToArray();
+        var fLae = _engine.TensorLogAddExp(taF, tbF).ToArray();
+        var dLae = _engine.TensorLogAddExp(taD, tbD).ToArray();
+        var fLae2 = _engine.TensorLogAddExp2(taF, tbF).ToArray();
+        var dLae2 = _engine.TensorLogAddExp2(taD, tbD).ToArray();
+        var fXlogy = _engine.TensorXlogy(taF, tyF).ToArray();
+        var dXlogy = _engine.TensorXlogy(taD, tyD).ToArray();
+        var fXlog1py = _engine.TensorXlog1py(taF, tyF).ToArray();
+        var dXlog1py = _engine.TensorXlog1py(taD, tyD).ToArray();
+
+        double ln2 = Math.Log(2.0);
+        for (int i = 0; i < length; i++)
+        {
+            AssertFloatParity((float)Math.Sqrt((double)fa[i] * fa[i] + (double)fb[i] * fb[i]), fHypot[i], $"HypotF[{i}]");
+            AssertDoubleParity(Math.Sqrt(da[i] * da[i] + db[i] * db[i]), dHypot[i], $"HypotD[{i}]");
+
+            float expCopyF = BitConverter.DoubleToInt64Bits(fb[i]) < 0 ? -Math.Abs(fa[i]) : Math.Abs(fa[i]);
+            double expCopyD = BitConverter.DoubleToInt64Bits(db[i]) < 0 ? -Math.Abs(da[i]) : Math.Abs(da[i]);
+            if (float.IsNaN(fa[i])) Assert.True(float.IsNaN(fCopy[i]));
+            else Assert.Equal(BitConverter.DoubleToInt64Bits(expCopyF), BitConverter.DoubleToInt64Bits(fCopy[i]));
+            if (double.IsNaN(da[i])) Assert.True(double.IsNaN(dCopy[i]));
+            else Assert.Equal(BitConverter.DoubleToInt64Bits(expCopyD), BitConverter.DoubleToInt64Bits(dCopy[i]));
+
+            float expFmodF = fb[i] == 0.0f ? 0.0f : fa[i] - (float)Math.Truncate(fa[i] / fb[i]) * fb[i];
+            double expFmodD = db[i] == 0.0 ? 0.0 : da[i] - Math.Truncate(da[i] / db[i]) * db[i];
+            AssertFloatParity(expFmodF, fFmod[i], $"FmodF[{i}]");
+            AssertDoubleParity(expFmodD, dFmod[i], $"FmodD[{i}]");
+
+            float expRemF = fb[i] == 0.0f ? 0.0f : fa[i] - (float)Math.Floor(fa[i] / fb[i]) * fb[i];
+            double expRemD = db[i] == 0.0 ? 0.0 : da[i] - Math.Floor(da[i] / db[i]) * db[i];
+            AssertFloatParity(expRemF, fRem[i], $"RemF[{i}]");
+            AssertDoubleParity(expRemD, dRem[i], $"RemD[{i}]");
+
+            float laF = fa[i] > fb[i] ? fa[i] : fb[i];
+            float smF = fa[i] > fb[i] ? fb[i] : fa[i];
+            AssertFloatParity(laF + (float)Math.Log(1.0 + Math.Exp(smF - laF)), fLae[i], $"LogAddExpF[{i}]");
+            AssertFloatParity(laF + (float)(Math.Log(1.0 + Math.Exp((smF - laF) * ln2)) / ln2), fLae2[i], $"LogAddExp2F[{i}]");
+
+            double laD = da[i] > db[i] ? da[i] : db[i];
+            double smD = da[i] > db[i] ? db[i] : da[i];
+            AssertDoubleParity(laD + Math.Log(1.0 + Math.Exp(smD - laD)), dLae[i], $"LogAddExpD[{i}]");
+            AssertDoubleParity(laD + Math.Log(1.0 + Math.Exp((smD - laD) * ln2)) / ln2, dLae2[i], $"LogAddExp2D[{i}]");
+
+            AssertFloatParity(fa[i] == 0.0f ? 0.0f : fa[i] * (float)Math.Log(fy[i]), fXlogy[i], $"XlogyF[{i}]");
+            AssertDoubleParity(da[i] == 0.0 ? 0.0 : da[i] * Math.Log(dy[i]), dXlogy[i], $"XlogyD[{i}]");
+            AssertFloatParity(fa[i] == 0.0f ? 0.0f : fa[i] * (float)Math.Log(1.0 + fy[i]), fXlog1py[i], $"Xlog1pyF[{i}]");
+            AssertDoubleParity(da[i] == 0.0 ? 0.0 : da[i] * Math.Log(1.0 + dy[i]), dXlog1py[i], $"Xlog1pyD[{i}]");
+        }
+    }
 
     private static void AssertFloatParity(float expected, float actual, string label)
     {
