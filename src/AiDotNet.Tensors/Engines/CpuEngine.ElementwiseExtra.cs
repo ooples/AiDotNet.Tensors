@@ -28,61 +28,115 @@ public partial class CpuEngine
     private const double Ln2 = 0.69314718055994530942;
     private const double Ln10 = 2.30258509299404568402;
 
+    private enum ExtraUnaryOp : byte
+    {
+        Rsqrt,
+        Trunc,
+        Acosh,
+        Asinh,
+        Exp2,
+        Expm1,
+        Log10,
+        Log1p,
+        Log2,
+        Tan
+    }
+
     /// <inheritdoc/>
-    public virtual Tensor<T> TensorAcosh<T>(Tensor<T> tensor) =>
-        InverseTrigUnary(tensor, "TensorAcosh", AcoshScalar,
+    public virtual Tensor<T> TensorAcosh<T>(Tensor<T> tensor)
+    {
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            return FastElementwiseExtraUnary(tensor, "TensorAcosh", ExtraUnaryOp.Acosh,
+                static (eng, t) => eng.TensorAcosh(t), BackwardFunctions<T>.AcoshBackward);
+        return InverseTrigUnary(tensor, "TensorAcosh", AcoshScalar,
             static (eng, t) => eng.TensorAcosh(t), BackwardFunctions<T>.AcoshBackward);
+    }
 
     /// <inheritdoc/>
-    public virtual Tensor<T> TensorAsinh<T>(Tensor<T> tensor) =>
-        InverseTrigUnary(tensor, "TensorAsinh", AsinhScalar,
+    public virtual Tensor<T> TensorAsinh<T>(Tensor<T> tensor)
+    {
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            return FastElementwiseExtraUnary(tensor, "TensorAsinh", ExtraUnaryOp.Asinh,
+                static (eng, t) => eng.TensorAsinh(t), BackwardFunctions<T>.AsinhBackward);
+        return InverseTrigUnary(tensor, "TensorAsinh", AsinhScalar,
             static (eng, t) => eng.TensorAsinh(t), BackwardFunctions<T>.AsinhBackward);
+    }
 
     /// <inheritdoc/>
-    public virtual Tensor<T> TensorExp2<T>(Tensor<T> tensor) =>
-        InverseTrigUnary(tensor, "TensorExp2", static x => Math.Pow(2.0, x),
+    public virtual Tensor<T> TensorExp2<T>(Tensor<T> tensor)
+    {
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            return FastElementwiseExtraUnary(tensor, "TensorExp2", ExtraUnaryOp.Exp2,
+                static (eng, t) => eng.TensorExp2(t), BackwardFunctions<T>.Exp2Backward);
+        return InverseTrigUnary(tensor, "TensorExp2", static x => Math.Pow(2.0, x),
             static (eng, t) => eng.TensorExp2(t), BackwardFunctions<T>.Exp2Backward);
+    }
 
     /// <inheritdoc/>
-    public virtual Tensor<T> TensorExpm1<T>(Tensor<T> tensor) =>
-        InverseTrigUnary(tensor, "TensorExpm1", Expm1Scalar,
+    public virtual Tensor<T> TensorExpm1<T>(Tensor<T> tensor)
+    {
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            return FastElementwiseExtraUnary(tensor, "TensorExpm1", ExtraUnaryOp.Expm1,
+                static (eng, t) => eng.TensorExpm1(t), BackwardFunctions<T>.Expm1Backward);
+        return InverseTrigUnary(tensor, "TensorExpm1", Expm1Scalar,
             static (eng, t) => eng.TensorExpm1(t), BackwardFunctions<T>.Expm1Backward);
+    }
 
     /// <inheritdoc/>
-    public virtual Tensor<T> TensorLog10<T>(Tensor<T> tensor) =>
-        InverseTrigUnary(tensor, "TensorLog10", Math.Log10,
+    public virtual Tensor<T> TensorLog10<T>(Tensor<T> tensor)
+    {
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            return FastElementwiseExtraUnary(tensor, "TensorLog10", ExtraUnaryOp.Log10,
+                static (eng, t) => eng.TensorLog10(t), BackwardFunctions<T>.Log10Backward);
+        return InverseTrigUnary(tensor, "TensorLog10", Math.Log10,
             static (eng, t) => eng.TensorLog10(t), BackwardFunctions<T>.Log10Backward);
+    }
 
     /// <inheritdoc/>
-    public virtual Tensor<T> TensorLog1p<T>(Tensor<T> tensor) =>
-        InverseTrigUnary(tensor, "TensorLog1p", Log1pScalar,
+    public virtual Tensor<T> TensorLog1p<T>(Tensor<T> tensor)
+    {
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            return FastElementwiseExtraUnary(tensor, "TensorLog1p", ExtraUnaryOp.Log1p,
+                static (eng, t) => eng.TensorLog1p(t), BackwardFunctions<T>.Log1pBackward);
+        return InverseTrigUnary(tensor, "TensorLog1p", Log1pScalar,
             static (eng, t) => eng.TensorLog1p(t), BackwardFunctions<T>.Log1pBackward);
+    }
 
     /// <inheritdoc/>
-    public virtual Tensor<T> TensorLog2<T>(Tensor<T> tensor) =>
-        InverseTrigUnary(tensor, "TensorLog2", Log2Scalar,
+    public virtual Tensor<T> TensorLog2<T>(Tensor<T> tensor)
+    {
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            return FastElementwiseExtraUnary(tensor, "TensorLog2", ExtraUnaryOp.Log2,
+                static (eng, t) => eng.TensorLog2(t), BackwardFunctions<T>.Log2Backward);
+        return InverseTrigUnary(tensor, "TensorLog2", Log2Scalar,
             static (eng, t) => eng.TensorLog2(t), BackwardFunctions<T>.Log2Backward);
+    }
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorRsqrt<T>(Tensor<T> tensor)
     {
         if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
-            return FastElementwiseExtraUnary(tensor, "TensorRsqrt", isRsqrt: true,
+            return FastElementwiseExtraUnary(tensor, "TensorRsqrt", ExtraUnaryOp.Rsqrt,
                 static (eng, t) => eng.TensorRsqrt(t), BackwardFunctions<T>.RsqrtBackward);
         return InverseTrigUnary(tensor, "TensorRsqrt", static x => 1.0 / Math.Sqrt(x),
             static (eng, t) => eng.TensorRsqrt(t), BackwardFunctions<T>.RsqrtBackward);
     }
 
     /// <inheritdoc/>
-    public virtual Tensor<T> TensorTan<T>(Tensor<T> tensor) =>
-        InverseTrigUnary(tensor, "TensorTan", Math.Tan,
+    public virtual Tensor<T> TensorTan<T>(Tensor<T> tensor)
+    {
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            return FastElementwiseExtraUnary(tensor, "TensorTan", ExtraUnaryOp.Tan,
+                static (eng, t) => eng.TensorTan(t), BackwardFunctions<T>.TanBackward);
+        return InverseTrigUnary(tensor, "TensorTan", Math.Tan,
             static (eng, t) => eng.TensorTan(t), BackwardFunctions<T>.TanBackward);
+    }
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorTrunc<T>(Tensor<T> tensor)
     {
         if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
-            return FastElementwiseExtraUnary(tensor, "TensorTrunc", isRsqrt: false,
+            return FastElementwiseExtraUnary(tensor, "TensorTrunc", ExtraUnaryOp.Trunc,
                 static (eng, t) => eng.TensorTrunc(t), BackwardFunctions<T>.TruncBackward);
         return InverseTrigUnary(tensor, "TensorTrunc", Math.Truncate,
             static (eng, t) => eng.TensorTrunc(t), BackwardFunctions<T>.TruncBackward);
@@ -93,7 +147,7 @@ public partial class CpuEngine
     private unsafe Tensor<T> FastElementwiseExtraUnary<T>(
         Tensor<T> tensor,
         string opName,
-        bool isRsqrt,
+        ExtraUnaryOp op,
         Func<IEngine, Tensor<T>, Tensor<T>> reapply,
         BackwardFunction<T> backward)
     {
@@ -147,10 +201,7 @@ public partial class CpuEngine
                         int start = chunk * chunkSize;
                         int count = Math.Min(chunkSize, length - start);
                         if (count <= 0) return;
-                        if (isRsqrt)
-                            RsqrtFloatSpan((float*)ipSrc + start, (float*)ipDst + start, count);
-                        else
-                            TruncFloatSpan((float*)ipSrc + start, (float*)ipDst + start, count);
+                        DispatchExtraUnaryFloat(op, (float*)ipSrc + start, (float*)ipDst + start, count);
                     }, deterministicSafe: true);
                 }
             }
@@ -168,10 +219,7 @@ public partial class CpuEngine
                         int start = chunk * chunkSize;
                         int count = Math.Min(chunkSize, length - start);
                         if (count <= 0) return;
-                        if (isRsqrt)
-                            RsqrtDoubleSpan((double*)ipSrc + start, (double*)ipDst + start, count);
-                        else
-                            TruncDoubleSpan((double*)ipSrc + start, (double*)ipDst + start, count);
+                        DispatchExtraUnaryDouble(op, (double*)ipSrc + start, (double*)ipDst + start, count);
                     }, deterministicSafe: true);
                 }
             }
@@ -181,6 +229,246 @@ public partial class CpuEngine
         { var c = tensor; var a = reapply; AutoTracer.RecordOp(opName, result, eng => a(eng, c)); }
 
         return result;
+    }
+
+    [MethodImpl(Compatibility.MethodImplHelper.Hot)]
+    private static unsafe void DispatchExtraUnaryFloat(ExtraUnaryOp op, [ReadOnlyOperand] float* src, float* dst, int count)
+    {
+        switch (op)
+        {
+            case ExtraUnaryOp.Rsqrt:
+                RsqrtFloatSpan(src, dst, count);
+                return;
+            case ExtraUnaryOp.Trunc:
+                TruncFloatSpan(src, dst, count);
+                return;
+            case ExtraUnaryOp.Log2:
+            {
+                int i = 0;
+#if NET5_0_OR_GREATER
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    dst[i] = MathF.Log2(src[i]);
+                    dst[i + 1] = MathF.Log2(src[i + 1]);
+                    dst[i + 2] = MathF.Log2(src[i + 2]);
+                    dst[i + 3] = MathF.Log2(src[i + 3]);
+                }
+                for (; i < count; i++) dst[i] = MathF.Log2(src[i]);
+#else
+                for (; i < count; i++) dst[i] = (float)Log2Scalar(src[i]);
+#endif
+                return;
+            }
+            case ExtraUnaryOp.Log10:
+            {
+                int i = 0;
+#if NET5_0_OR_GREATER
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    dst[i] = MathF.Log10(src[i]);
+                    dst[i + 1] = MathF.Log10(src[i + 1]);
+                    dst[i + 2] = MathF.Log10(src[i + 2]);
+                    dst[i + 3] = MathF.Log10(src[i + 3]);
+                }
+                for (; i < count; i++) dst[i] = MathF.Log10(src[i]);
+#else
+                for (; i < count; i++) dst[i] = (float)Math.Log10(src[i]);
+#endif
+                return;
+            }
+            case ExtraUnaryOp.Log1p:
+            {
+                for (int i = 0; i < count; i++) dst[i] = (float)Log1pScalar(src[i]);
+                return;
+            }
+            case ExtraUnaryOp.Exp2:
+            {
+                int i = 0;
+#if NET5_0_OR_GREATER
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    dst[i] = MathF.Pow(2.0f, src[i]);
+                    dst[i + 1] = MathF.Pow(2.0f, src[i + 1]);
+                    dst[i + 2] = MathF.Pow(2.0f, src[i + 2]);
+                    dst[i + 3] = MathF.Pow(2.0f, src[i + 3]);
+                }
+                for (; i < count; i++) dst[i] = MathF.Pow(2.0f, src[i]);
+#else
+                for (; i < count; i++) dst[i] = (float)Math.Pow(2.0, src[i]);
+#endif
+                return;
+            }
+            case ExtraUnaryOp.Expm1:
+            {
+                for (int i = 0; i < count; i++) dst[i] = (float)Expm1Scalar(src[i]);
+                return;
+            }
+            case ExtraUnaryOp.Acosh:
+            {
+                int i = 0;
+#if NET5_0_OR_GREATER
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    dst[i] = MathF.Acosh(src[i]);
+                    dst[i + 1] = MathF.Acosh(src[i + 1]);
+                    dst[i + 2] = MathF.Acosh(src[i + 2]);
+                    dst[i + 3] = MathF.Acosh(src[i + 3]);
+                }
+                for (; i < count; i++) dst[i] = MathF.Acosh(src[i]);
+#else
+                for (; i < count; i++) dst[i] = (float)AcoshScalar(src[i]);
+#endif
+                return;
+            }
+            case ExtraUnaryOp.Asinh:
+            {
+                int i = 0;
+#if NET5_0_OR_GREATER
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    dst[i] = MathF.Asinh(src[i]);
+                    dst[i + 1] = MathF.Asinh(src[i + 1]);
+                    dst[i + 2] = MathF.Asinh(src[i + 2]);
+                    dst[i + 3] = MathF.Asinh(src[i + 3]);
+                }
+                for (; i < count; i++) dst[i] = MathF.Asinh(src[i]);
+#else
+                for (; i < count; i++) dst[i] = (float)AsinhScalar(src[i]);
+#endif
+                return;
+            }
+            case ExtraUnaryOp.Tan:
+            {
+                int i = 0;
+#if NET5_0_OR_GREATER
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    dst[i] = MathF.Tan(src[i]);
+                    dst[i + 1] = MathF.Tan(src[i + 1]);
+                    dst[i + 2] = MathF.Tan(src[i + 2]);
+                    dst[i + 3] = MathF.Tan(src[i + 3]);
+                }
+                for (; i < count; i++) dst[i] = MathF.Tan(src[i]);
+#else
+                for (; i < count; i++) dst[i] = (float)Math.Tan(src[i]);
+#endif
+                return;
+            }
+        }
+    }
+
+    [MethodImpl(Compatibility.MethodImplHelper.Hot)]
+    private static unsafe void DispatchExtraUnaryDouble(ExtraUnaryOp op, [ReadOnlyOperand] double* src, double* dst, int count)
+    {
+        switch (op)
+        {
+            case ExtraUnaryOp.Rsqrt:
+                RsqrtDoubleSpan(src, dst, count);
+                return;
+            case ExtraUnaryOp.Trunc:
+                TruncDoubleSpan(src, dst, count);
+                return;
+            case ExtraUnaryOp.Log2:
+            {
+                int i = 0;
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    dst[i] = Log2Scalar(src[i]);
+                    dst[i + 1] = Log2Scalar(src[i + 1]);
+                    dst[i + 2] = Log2Scalar(src[i + 2]);
+                    dst[i + 3] = Log2Scalar(src[i + 3]);
+                }
+                for (; i < count; i++) dst[i] = Log2Scalar(src[i]);
+                return;
+            }
+            case ExtraUnaryOp.Log10:
+            {
+                int i = 0;
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    dst[i] = Math.Log10(src[i]);
+                    dst[i + 1] = Math.Log10(src[i + 1]);
+                    dst[i + 2] = Math.Log10(src[i + 2]);
+                    dst[i + 3] = Math.Log10(src[i + 3]);
+                }
+                for (; i < count; i++) dst[i] = Math.Log10(src[i]);
+                return;
+            }
+            case ExtraUnaryOp.Log1p:
+            {
+                for (int i = 0; i < count; i++) dst[i] = Log1pScalar(src[i]);
+                return;
+            }
+            case ExtraUnaryOp.Exp2:
+            {
+                int i = 0;
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    dst[i] = Math.Pow(2.0, src[i]);
+                    dst[i + 1] = Math.Pow(2.0, src[i + 1]);
+                    dst[i + 2] = Math.Pow(2.0, src[i + 2]);
+                    dst[i + 3] = Math.Pow(2.0, src[i + 3]);
+                }
+                for (; i < count; i++) dst[i] = Math.Pow(2.0, src[i]);
+                return;
+            }
+            case ExtraUnaryOp.Expm1:
+            {
+                for (int i = 0; i < count; i++) dst[i] = Expm1Scalar(src[i]);
+                return;
+            }
+            case ExtraUnaryOp.Acosh:
+            {
+                int i = 0;
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    dst[i] = AcoshScalar(src[i]);
+                    dst[i + 1] = AcoshScalar(src[i + 1]);
+                    dst[i + 2] = AcoshScalar(src[i + 2]);
+                    dst[i + 3] = AcoshScalar(src[i + 3]);
+                }
+                for (; i < count; i++) dst[i] = AcoshScalar(src[i]);
+                return;
+            }
+            case ExtraUnaryOp.Asinh:
+            {
+                int i = 0;
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    dst[i] = AsinhScalar(src[i]);
+                    dst[i + 1] = AsinhScalar(src[i + 1]);
+                    dst[i + 2] = AsinhScalar(src[i + 2]);
+                    dst[i + 3] = AsinhScalar(src[i + 3]);
+                }
+                for (; i < count; i++) dst[i] = AsinhScalar(src[i]);
+                return;
+            }
+            case ExtraUnaryOp.Tan:
+            {
+                int i = 0;
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    dst[i] = Math.Tan(src[i]);
+                    dst[i + 1] = Math.Tan(src[i + 1]);
+                    dst[i + 2] = Math.Tan(src[i + 2]);
+                    dst[i + 3] = Math.Tan(src[i + 3]);
+                }
+                for (; i < count; i++) dst[i] = Math.Tan(src[i]);
+                return;
+            }
+        }
     }
 
     [MethodImpl(Compatibility.MethodImplHelper.Hot)]

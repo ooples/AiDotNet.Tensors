@@ -167,4 +167,82 @@ public class ElementwiseExtraOpsTests
         Assert.Equal(double.NegativeInfinity, dTruncOut[7]);
         Assert.True(double.IsNaN(dTruncOut[8]));
     }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(7)]
+    [InlineData(31)]
+    [InlineData(32)]
+    [InlineData(33)]
+    [InlineData(1025)]
+    [InlineData(65537)]
+    public void AllExtraUnaryOps_FloatAndDouble_MatchScalarReferenceAcrossRaggedLengths(int length)
+    {
+        var rng = new Random(10960 + length);
+        var fAcoshIn = new float[length];
+        var dAcoshIn = new double[length];
+        var fPosIn = new float[length];
+        var dPosIn = new double[length];
+        var fSmallIn = new float[length];
+        var dSmallIn = new double[length];
+        for (int i = 0; i < length; i++)
+        {
+            double a = 1.05 + rng.NextDouble() * 50.0;
+            fAcoshIn[i] = (float)a;
+            dAcoshIn[i] = a;
+            double p = 0.05 + rng.NextDouble() * 100.0;
+            fPosIn[i] = (float)p;
+            dPosIn[i] = p;
+            double s = (rng.NextDouble() - 0.5) * 2.0; // [-1, 1], safe for exp2/expm1/log1p/tan/asinh
+            fSmallIn[i] = (float)s;
+            dSmallIn[i] = s;
+        }
+
+        var fAcosh = _engine.TensorAcosh(new Tensor<float>(fAcoshIn, new[] { length })).ToArray();
+        var dAcosh = _engine.TensorAcosh(new Tensor<double>(dAcoshIn, new[] { length })).ToArray();
+        var fAsinh = _engine.TensorAsinh(new Tensor<float>(fSmallIn, new[] { length })).ToArray();
+        var dAsinh = _engine.TensorAsinh(new Tensor<double>(dSmallIn, new[] { length })).ToArray();
+        var fExp2 = _engine.TensorExp2(new Tensor<float>(fSmallIn, new[] { length })).ToArray();
+        var dExp2 = _engine.TensorExp2(new Tensor<double>(dSmallIn, new[] { length })).ToArray();
+        var fExpm1 = _engine.TensorExpm1(new Tensor<float>(fSmallIn, new[] { length })).ToArray();
+        var dExpm1 = _engine.TensorExpm1(new Tensor<double>(dSmallIn, new[] { length })).ToArray();
+        var fLog10 = _engine.TensorLog10(new Tensor<float>(fPosIn, new[] { length })).ToArray();
+        var dLog10 = _engine.TensorLog10(new Tensor<double>(dPosIn, new[] { length })).ToArray();
+        var fLog1p = _engine.TensorLog1p(new Tensor<float>(fPosIn, new[] { length })).ToArray();
+        var dLog1p = _engine.TensorLog1p(new Tensor<double>(dPosIn, new[] { length })).ToArray();
+        var fLog2 = _engine.TensorLog2(new Tensor<float>(fPosIn, new[] { length })).ToArray();
+        var dLog2 = _engine.TensorLog2(new Tensor<double>(dPosIn, new[] { length })).ToArray();
+        var fTan = _engine.TensorTan(new Tensor<float>(fSmallIn, new[] { length })).ToArray();
+        var dTan = _engine.TensorTan(new Tensor<double>(dSmallIn, new[] { length })).ToArray();
+
+        static void CheckF(float expected, float actual, string name, int idx) =>
+            Assert.True(Math.Abs(actual - expected) <= 1e-5f * Math.Max(1.0f, Math.Abs(expected)),
+                $"{name}<float> mismatch at {idx}: expected {expected:R}, got {actual:R}");
+        static void CheckD(double expected, double actual, string name, int idx) =>
+            Assert.True(Math.Abs(actual - expected) <= 1e-12 * Math.Max(1.0, Math.Abs(expected)),
+                $"{name}<double> mismatch at {idx}: expected {expected:R}, got {actual:R}");
+
+        for (int i = 0; i < length; i++)
+        {
+            CheckF((float)Reference("acosh", fAcoshIn[i]), fAcosh[i], "acosh", i);
+            CheckD(Reference("acosh", dAcoshIn[i]), dAcosh[i], "acosh", i);
+            CheckF((float)Reference("asinh", fSmallIn[i]), fAsinh[i], "asinh", i);
+            CheckD(Reference("asinh", dSmallIn[i]), dAsinh[i], "asinh", i);
+            CheckF((float)Reference("exp2", fSmallIn[i]), fExp2[i], "exp2", i);
+            CheckD(Reference("exp2", dSmallIn[i]), dExp2[i], "exp2", i);
+            CheckF((float)Reference("expm1", fSmallIn[i]), fExpm1[i], "expm1", i);
+            CheckD(Reference("expm1", dSmallIn[i]), dExpm1[i], "expm1", i);
+            CheckF((float)Reference("log10", fPosIn[i]), fLog10[i], "log10", i);
+            CheckD(Reference("log10", dPosIn[i]), dLog10[i], "log10", i);
+            CheckF((float)Reference("log1p", fPosIn[i]), fLog1p[i], "log1p", i);
+            CheckD(Reference("log1p", dPosIn[i]), dLog1p[i], "log1p", i);
+            CheckF((float)Reference("log2", fPosIn[i]), fLog2[i], "log2", i);
+            CheckD(Reference("log2", dPosIn[i]), dLog2[i], "log2", i);
+            CheckF((float)Reference("tan", fSmallIn[i]), fTan[i], "tan", i);
+            CheckD(Reference("tan", dSmallIn[i]), dTan[i], "tan", i);
+        }
+    }
 }
