@@ -264,6 +264,8 @@ public class SdpaOverflowAndTilingTests
         float maxGqaErr = 0f;
         for (int i = 0; i < expArr.Length; i++)
         {
+            Assert.False(float.IsNaN(expArr[i]) || float.IsNaN(intoArr[i]) || float.IsNaN(gqaArr[i]),
+                $"Unexpected NaN at index {i}");
             float e1 = Math.Abs(expArr[i] - intoArr[i]);
             if (e1 > maxIntoErr) maxIntoErr = e1;
             float e2 = Math.Abs(expArr[i] - gqaArr[i]);
@@ -304,6 +306,7 @@ public class SdpaOverflowAndTilingTests
         double maxErr = 0.0;
         for (int i = 0; i < expected.Length; i++)
         {
+            Assert.False(double.IsNaN(expected[i]) || double.IsNaN(actualArr[i]), $"Unexpected NaN at index {i}");
             double err = Math.Abs(expected[i] - actualArr[i]);
             if (err > maxErr) maxErr = err;
         }
@@ -318,6 +321,7 @@ public class SdpaOverflowAndTilingTests
             double maxIntoErr = 0.0;
             for (int i = 0; i < expected.Length; i++)
             {
+                Assert.False(double.IsNaN(expected[i]) || double.IsNaN(dstArr[i]), $"Unexpected NaN in Into at index {i}");
                 double err = Math.Abs(expected[i] - dstArr[i]);
                 if (err > maxIntoErr) maxIntoErr = err;
             }
@@ -332,6 +336,7 @@ public class SdpaOverflowAndTilingTests
             double maxGqaErr = 0.0;
             for (int i = 0; i < expected.Length; i++)
             {
+                Assert.False(double.IsNaN(expected[i]) || double.IsNaN(gqaArr[i]), $"Unexpected NaN in GQA at index {i}");
                 double err = Math.Abs(expected[i] - gqaArr[i]);
                 if (err > maxGqaErr) maxGqaErr = err;
             }
@@ -349,7 +354,8 @@ public class SdpaOverflowAndTilingTests
 
         // Broadcast mask [batch, 1, seqQ, 1]: row 3 and row 67 are fully masked out for batch 1.
         var maskData = new bool[batch * 1 * seqQ * 1];
-        Array.Fill(maskData, true);
+        for (int i = 0; i < maskData.Length; i++)
+            maskData[i] = true;
         maskData[1 * seqQ + 3] = false;
         maskData[1 * seqQ + 67] = false;
         var mask = new Tensor<bool>(maskData, new[] { batch, 1, seqQ, 1 });
@@ -393,4 +399,30 @@ public class SdpaOverflowAndTilingTests
             }
         }
     }
+
+#if NET5_0_OR_GREATER
+    [Fact]
+    public void ScaledDotProductAttention_Half_TinyPositiveSoftcap_DoesNotProduceNaN()
+    {
+        // For Half, 1.0 / 1e-5 = 100000 overflows Half.MaxValue (65504) to Infinity.
+        // With zero logits (Q = 0), softcap must evaluate in double so 0 / softcap does not become 0 * Infinity = NaN.
+        const int batch = 1, heads = 2, seq = 4, dim = 4;
+        var q = new Tensor<Half>(new[] { batch, heads, seq, dim });
+        var k = new Tensor<Half>(new[] { batch, heads, seq, dim });
+        var vData = new Half[batch * heads * seq * dim];
+        for (int i = 0; i < vData.Length; i++)
+            vData[i] = (Half)1.0f;
+        var v = new Tensor<Half>(vData, new[] { batch, heads, seq, dim });
+
+        var output = _engine.ScaledDotProductAttention(q, k, v, mask: null, scale: 1.0, out var weights, softcap: 1e-5);
+        Assert.NotNull(weights);
+
+        var outArr = output.GetDataArray();
+        for (int i = 0; i < outArr.Length; i++)
+        {
+            Assert.False(Half.IsNaN(outArr[i]), $"Half output produced NaN at index {i}");
+            Assert.InRange(Math.Abs((double)outArr[i] - 1.0), 0.0, 1e-2);
+        }
+    }
+#endif
 }

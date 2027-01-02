@@ -34338,8 +34338,7 @@ public partial class CpuEngine : ITensorLevelEngine
         }
 
         T scaleFactor = numOps.FromDouble(scaleVal);
-        T genCapT = softcap > 0.0 ? numOps.FromDouble(softcap) : numOps.Zero;
-        T genInvCapT = softcap > 0.0 ? numOps.FromDouble(1.0 / softcap) : numOps.Zero;
+        var doubleOps = MathHelper.GetNumericOperations<double>();
         T zeroVal = numOps.Zero;
         var eqComparer = System.Collections.Generic.EqualityComparer<T>.Default;
         int genericElemBytes = System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
@@ -34427,17 +34426,27 @@ public partial class CpuEngine : ITensorLevelEngine
                         d_k, seqK, seqK,
                         allowParallel: false);
 
+                    var tileSpan = tileScores.AsSpan(0, tileElemCount);
+                    numOps.MultiplyScalar(tileSpan, scaleFactor, tileSpan);
+                    if (softcap > 0.0)
+                    {
+                        // Evaluate softcap in double so narrow types (e.g. Half) never overflow 1.0 / softcap
+                        // to Infinity and turn zero logits into 0 * Infinity = NaN.
+                        var tileCopy = tileSpan.ToArray();
+                        var doubleBuf = new double[tileElemCount];
+                        ConvertNonIntegral(tileCopy, doubleBuf);
+                        var doubleSpan = doubleBuf.AsSpan();
+                        doubleOps.DivideScalar(doubleSpan, softcap, doubleSpan);
+                        doubleOps.Tanh(doubleSpan, doubleSpan);
+                        doubleOps.MultiplyScalar(doubleSpan, softcap, doubleSpan);
+                        ConvertNonIntegral(doubleBuf, tileCopy);
+                        tileCopy.AsSpan().CopyTo(tileSpan);
+                    }
+
                     for (int r = 0; r < rows; r++)
                     {
                         int i = i0 + r;
                         var rowSpan = tileScores.AsSpan(r * seqK, seqK);
-                        numOps.MultiplyScalar(rowSpan, scaleFactor, rowSpan);
-                        if (softcap > 0.0)
-                        {
-                            numOps.MultiplyScalar(rowSpan, genInvCapT, rowSpan);
-                            numOps.Tanh(rowSpan, rowSpan);
-                            numOps.MultiplyScalar(rowSpan, genCapT, rowSpan);
-                        }
                         if (genMaskData is not null)
                         {
                             long maskRowOff = maskBhOff + i * genMskStrideQ;
