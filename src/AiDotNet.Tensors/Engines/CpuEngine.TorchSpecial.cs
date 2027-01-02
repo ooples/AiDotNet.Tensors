@@ -28,7 +28,11 @@ public partial class CpuEngine
         Hardtanh,
         Softsign,
         LogSigmoid,
-        Celu
+        Celu,
+        Signbit,
+        IsPosInf,
+        IsNegInf,
+        IsReal
     }
 
     // y = f(x) element-wise; dy/dx = derivative(x, y) when the op is differentiable. recordedDerivative(engine, x, y)
@@ -293,6 +297,95 @@ public partial class CpuEngine
 #endif
                 return;
             }
+            case SpecialUnaryFastKind.Signbit:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vZero = Vector256<float>.Zero;
+                    var vOne = Vector256.Create(1.0f);
+                    for (; i + 32 <= count; i += 32)
+                    {
+                        Avx.Store(dst + i, Avx.BlendVariable(vZero, vOne, Avx.LoadVector256(src + i)));
+                        Avx.Store(dst + i + 8, Avx.BlendVariable(vZero, vOne, Avx.LoadVector256(src + i + 8)));
+                        Avx.Store(dst + i + 16, Avx.BlendVariable(vZero, vOne, Avx.LoadVector256(src + i + 16)));
+                        Avx.Store(dst + i + 24, Avx.BlendVariable(vZero, vOne, Avx.LoadVector256(src + i + 24)));
+                    }
+                    for (; i + 8 <= count; i += 8)
+                        Avx.Store(dst + i, Avx.BlendVariable(vZero, vOne, Avx.LoadVector256(src + i)));
+                }
+                if (Sse41.IsSupported)
+                {
+                    var vZero128 = Vector128<float>.Zero;
+                    var vOne128 = Vector128.Create(1.0f);
+                    for (; i + 4 <= count; i += 4)
+                        Sse.Store(dst + i, Sse41.BlendVariable(vZero128, vOne128, Sse.LoadVector128(src + i)));
+                }
+#endif
+                for (; i < count; i++) dst[i] = BitConverter.DoubleToInt64Bits(src[i]) < 0 ? 1.0f : 0.0f;
+                return;
+            }
+            case SpecialUnaryFastKind.IsPosInf:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vPosInf = Vector256.Create(float.PositiveInfinity);
+                    var vOne = Vector256.Create(1.0f);
+                    for (; i + 32 <= count; i += 32)
+                    {
+                        Avx.Store(dst + i, Avx.And(Avx.CompareEqual(Avx.LoadVector256(src + i), vPosInf), vOne));
+                        Avx.Store(dst + i + 8, Avx.And(Avx.CompareEqual(Avx.LoadVector256(src + i + 8), vPosInf), vOne));
+                        Avx.Store(dst + i + 16, Avx.And(Avx.CompareEqual(Avx.LoadVector256(src + i + 16), vPosInf), vOne));
+                        Avx.Store(dst + i + 24, Avx.And(Avx.CompareEqual(Avx.LoadVector256(src + i + 24), vPosInf), vOne));
+                    }
+                    for (; i + 8 <= count; i += 8)
+                        Avx.Store(dst + i, Avx.And(Avx.CompareEqual(Avx.LoadVector256(src + i), vPosInf), vOne));
+                }
+                if (Sse.IsSupported)
+                {
+                    var vPosInf128 = Vector128.Create(float.PositiveInfinity);
+                    var vOne128 = Vector128.Create(1.0f);
+                    for (; i + 4 <= count; i += 4)
+                        Sse.Store(dst + i, Sse.And(Sse.CompareEqual(Sse.LoadVector128(src + i), vPosInf128), vOne128));
+                }
+#endif
+                for (; i < count; i++) dst[i] = float.IsPositiveInfinity(src[i]) ? 1.0f : 0.0f;
+                return;
+            }
+            case SpecialUnaryFastKind.IsNegInf:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vNegInf = Vector256.Create(float.NegativeInfinity);
+                    var vOne = Vector256.Create(1.0f);
+                    for (; i + 32 <= count; i += 32)
+                    {
+                        Avx.Store(dst + i, Avx.And(Avx.CompareEqual(Avx.LoadVector256(src + i), vNegInf), vOne));
+                        Avx.Store(dst + i + 8, Avx.And(Avx.CompareEqual(Avx.LoadVector256(src + i + 8), vNegInf), vOne));
+                        Avx.Store(dst + i + 16, Avx.And(Avx.CompareEqual(Avx.LoadVector256(src + i + 16), vNegInf), vOne));
+                        Avx.Store(dst + i + 24, Avx.And(Avx.CompareEqual(Avx.LoadVector256(src + i + 24), vNegInf), vOne));
+                    }
+                    for (; i + 8 <= count; i += 8)
+                        Avx.Store(dst + i, Avx.And(Avx.CompareEqual(Avx.LoadVector256(src + i), vNegInf), vOne));
+                }
+                if (Sse.IsSupported)
+                {
+                    var vNegInf128 = Vector128.Create(float.NegativeInfinity);
+                    var vOne128 = Vector128.Create(1.0f);
+                    for (; i + 4 <= count; i += 4)
+                        Sse.Store(dst + i, Sse.And(Sse.CompareEqual(Sse.LoadVector128(src + i), vNegInf128), vOne128));
+                }
+#endif
+                for (; i < count; i++) dst[i] = float.IsNegativeInfinity(src[i]) ? 1.0f : 0.0f;
+                return;
+            }
+            case SpecialUnaryFastKind.IsReal:
+            {
+                new Span<float>(dst, count).Fill(1.0f);
+                return;
+            }
             default:
                 for (; i < count; i++) dst[i] = (float)f(src[i]);
                 return;
@@ -441,6 +534,95 @@ public partial class CpuEngine
                     double x = src[i];
                     dst[i] = x > 0.0 ? x : param1 * (Math.Exp(x * invAlpha) - 1.0);
                 }
+                return;
+            }
+            case SpecialUnaryFastKind.Signbit:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vZero = Vector256<double>.Zero;
+                    var vOne = Vector256.Create(1.0);
+                    for (; i + 16 <= count; i += 16)
+                    {
+                        Avx.Store(dst + i, Avx.BlendVariable(vZero, vOne, Avx.LoadVector256(src + i)));
+                        Avx.Store(dst + i + 4, Avx.BlendVariable(vZero, vOne, Avx.LoadVector256(src + i + 4)));
+                        Avx.Store(dst + i + 8, Avx.BlendVariable(vZero, vOne, Avx.LoadVector256(src + i + 8)));
+                        Avx.Store(dst + i + 12, Avx.BlendVariable(vZero, vOne, Avx.LoadVector256(src + i + 12)));
+                    }
+                    for (; i + 4 <= count; i += 4)
+                        Avx.Store(dst + i, Avx.BlendVariable(vZero, vOne, Avx.LoadVector256(src + i)));
+                }
+                if (Sse41.IsSupported)
+                {
+                    var vZero128 = Vector128<double>.Zero;
+                    var vOne128 = Vector128.Create(1.0);
+                    for (; i + 2 <= count; i += 2)
+                        Sse2.Store(dst + i, Sse41.BlendVariable(vZero128, vOne128, Sse2.LoadVector128(src + i)));
+                }
+#endif
+                for (; i < count; i++) dst[i] = BitConverter.DoubleToInt64Bits(src[i]) < 0 ? 1.0 : 0.0;
+                return;
+            }
+            case SpecialUnaryFastKind.IsPosInf:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vPosInf = Vector256.Create(double.PositiveInfinity);
+                    var vOne = Vector256.Create(1.0);
+                    for (; i + 16 <= count; i += 16)
+                    {
+                        Avx.Store(dst + i, Avx.And(Avx.CompareEqual(Avx.LoadVector256(src + i), vPosInf), vOne));
+                        Avx.Store(dst + i + 4, Avx.And(Avx.CompareEqual(Avx.LoadVector256(src + i + 4), vPosInf), vOne));
+                        Avx.Store(dst + i + 8, Avx.And(Avx.CompareEqual(Avx.LoadVector256(src + i + 8), vPosInf), vOne));
+                        Avx.Store(dst + i + 12, Avx.And(Avx.CompareEqual(Avx.LoadVector256(src + i + 12), vPosInf), vOne));
+                    }
+                    for (; i + 4 <= count; i += 4)
+                        Avx.Store(dst + i, Avx.And(Avx.CompareEqual(Avx.LoadVector256(src + i), vPosInf), vOne));
+                }
+                if (Sse2.IsSupported)
+                {
+                    var vPosInf128 = Vector128.Create(double.PositiveInfinity);
+                    var vOne128 = Vector128.Create(1.0);
+                    for (; i + 2 <= count; i += 2)
+                        Sse2.Store(dst + i, Sse2.And(Sse2.CompareEqual(Sse2.LoadVector128(src + i), vPosInf128), vOne128));
+                }
+#endif
+                for (; i < count; i++) dst[i] = double.IsPositiveInfinity(src[i]) ? 1.0 : 0.0;
+                return;
+            }
+            case SpecialUnaryFastKind.IsNegInf:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vNegInf = Vector256.Create(double.NegativeInfinity);
+                    var vOne = Vector256.Create(1.0);
+                    for (; i + 16 <= count; i += 16)
+                    {
+                        Avx.Store(dst + i, Avx.And(Avx.CompareEqual(Avx.LoadVector256(src + i), vNegInf), vOne));
+                        Avx.Store(dst + i + 4, Avx.And(Avx.CompareEqual(Avx.LoadVector256(src + i + 4), vNegInf), vOne));
+                        Avx.Store(dst + i + 8, Avx.And(Avx.CompareEqual(Avx.LoadVector256(src + i + 8), vNegInf), vOne));
+                        Avx.Store(dst + i + 12, Avx.And(Avx.CompareEqual(Avx.LoadVector256(src + i + 12), vNegInf), vOne));
+                    }
+                    for (; i + 4 <= count; i += 4)
+                        Avx.Store(dst + i, Avx.And(Avx.CompareEqual(Avx.LoadVector256(src + i), vNegInf), vOne));
+                }
+                if (Sse2.IsSupported)
+                {
+                    var vNegInf128 = Vector128.Create(double.NegativeInfinity);
+                    var vOne128 = Vector128.Create(1.0);
+                    for (; i + 2 <= count; i += 2)
+                        Sse2.Store(dst + i, Sse2.And(Sse2.CompareEqual(Sse2.LoadVector128(src + i), vNegInf128), vOne128));
+                }
+#endif
+                for (; i < count; i++) dst[i] = double.IsNegativeInfinity(src[i]) ? 1.0 : 0.0;
+                return;
+            }
+            case SpecialUnaryFastKind.IsReal:
+            {
+                new Span<double>(dst, count).Fill(1.0);
                 return;
             }
             default:
@@ -740,19 +922,23 @@ public partial class CpuEngine
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorSignbit<T>(Tensor<T> tensor)
-        => Indicator("TensorSignbit", tensor, x => BitConverter.DoubleToInt64Bits(x) < 0, e => e.TensorSignbit(tensor));
+        => SpecialUnaryCore("TensorSignbit", tensor, SpecialUnaryFastKind.Signbit, 0.0, 0.0,
+            x => BitConverter.DoubleToInt64Bits(x) < 0 ? 1.0 : 0.0, null, e => e.TensorSignbit(tensor));
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorIsPosInf<T>(Tensor<T> tensor)
-        => Indicator("TensorIsPosInf", tensor, double.IsPositiveInfinity, e => e.TensorIsPosInf(tensor));
+        => SpecialUnaryCore("TensorIsPosInf", tensor, SpecialUnaryFastKind.IsPosInf, 0.0, 0.0,
+            x => double.IsPositiveInfinity(x) ? 1.0 : 0.0, null, e => e.TensorIsPosInf(tensor));
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorIsNegInf<T>(Tensor<T> tensor)
-        => Indicator("TensorIsNegInf", tensor, double.IsNegativeInfinity, e => e.TensorIsNegInf(tensor));
+        => SpecialUnaryCore("TensorIsNegInf", tensor, SpecialUnaryFastKind.IsNegInf, 0.0, 0.0,
+            x => double.IsNegativeInfinity(x) ? 1.0 : 0.0, null, e => e.TensorIsNegInf(tensor));
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorIsReal<T>(Tensor<T> tensor)
-        => Indicator("TensorIsReal", tensor, _ => true, e => e.TensorIsReal(tensor));
+        => SpecialUnaryCore("TensorIsReal", tensor, SpecialUnaryFastKind.IsReal, 0.0, 0.0,
+            _ => 1.0, null, e => e.TensorIsReal(tensor));
 
     [MethodImpl(Compatibility.MethodImplHelper.Hot)]
     private static unsafe void DispatchSpecialBinaryFloat(

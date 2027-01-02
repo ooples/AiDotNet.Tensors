@@ -502,4 +502,131 @@ public class ElementwiseExtraOpsTests
         Assert.Equal(1f, fHv[7]);
         Assert.True(float.IsNaN(fHv[8]));
     }
+
+    [Fact]
+    public void Exp2Log2Log10_FloatAndDouble_Ieee754Edges_MatchScalarReference()
+    {
+        float[] expEdgesF =
+        {
+            float.NaN, float.PositiveInfinity, float.NegativeInfinity,
+            0.0f, -0.0f, 1.0f, -1.0f, 126.0f, 127.0f, 128.0f, 1000.0f,
+            -126.0f, -127.0f, -149.0f, -200.0f, float.Epsilon, -float.Epsilon,
+            0.5f, -0.5f, 3.25f, -3.25f
+        };
+        float[] logEdgesF =
+        {
+            float.NaN, float.PositiveInfinity, float.NegativeInfinity,
+            0.0f, -0.0f, -1.0f, -100.0f, float.Epsilon, 1e-40f,
+            1.1754944e-38f, 0.5f, 1.0f, 2.0f, 10.0f, 100.0f, float.MaxValue,
+            0.70710678f, 1.41421356f, 3.1415927f
+        };
+        var expOutF = _engine.TensorExp2(new Tensor<float>(expEdgesF, new[] { expEdgesF.Length })).ToArray();
+        for (int i = 0; i < expEdgesF.Length; i++)
+            AssertFloatParity((float)Math.Pow(2.0, expEdgesF[i]), expOutF[i], $"exp2({expEdgesF[i]:R})");
+
+        var log2OutF = _engine.TensorLog2(new Tensor<float>(logEdgesF, new[] { logEdgesF.Length })).ToArray();
+        var log10OutF = _engine.TensorLog10(new Tensor<float>(logEdgesF, new[] { logEdgesF.Length })).ToArray();
+        for (int i = 0; i < logEdgesF.Length; i++)
+        {
+            AssertFloatParity((float)(Math.Log(logEdgesF[i]) / Math.Log(2.0)), log2OutF[i], $"log2({logEdgesF[i]:R})");
+            AssertFloatParity((float)Math.Log10(logEdgesF[i]), log10OutF[i], $"log10({logEdgesF[i]:R})");
+        }
+
+        double[] expEdgesD =
+        {
+            double.NaN, double.PositiveInfinity, double.NegativeInfinity,
+            0.0, -0.0, 1.0, -1.0, 1022.0, 1023.0, 1024.0, 5000.0,
+            -1022.0, -1023.0, -1074.0, -2000.0, double.Epsilon, -double.Epsilon,
+            0.5, -0.5, 3.25, -3.25
+        };
+        double[] logEdgesD =
+        {
+            double.NaN, double.PositiveInfinity, double.NegativeInfinity,
+            0.0, -0.0, -1.0, -100.0, double.Epsilon, 1e-315,
+            2.2250738585072014e-308, 0.5, 1.0, 2.0, 10.0, 100.0, double.MaxValue,
+            0.7071067811865476, 1.4142135623730951, Math.PI
+        };
+        var expOutD = _engine.TensorExp2(new Tensor<double>(expEdgesD, new[] { expEdgesD.Length })).ToArray();
+        for (int i = 0; i < expEdgesD.Length; i++)
+            AssertDoubleParity(Math.Pow(2.0, expEdgesD[i]), expOutD[i], $"exp2({expEdgesD[i]:R})");
+
+        var log2OutD = _engine.TensorLog2(new Tensor<double>(logEdgesD, new[] { logEdgesD.Length })).ToArray();
+        var log10OutD = _engine.TensorLog10(new Tensor<double>(logEdgesD, new[] { logEdgesD.Length })).ToArray();
+        for (int i = 0; i < logEdgesD.Length; i++)
+        {
+            AssertDoubleParity(Math.Log(logEdgesD[i]) / Math.Log(2.0), log2OutD[i], $"log2({logEdgesD[i]:R})");
+            AssertDoubleParity(Math.Log10(logEdgesD[i]), log10OutD[i], $"log10({logEdgesD[i]:R})");
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(7)]
+    [InlineData(8)]
+    [InlineData(31)]
+    [InlineData(32)]
+    [InlineData(33)]
+    [InlineData(1025)]
+    [InlineData(65537)]
+    public void IndicatorOps_FloatAndDouble_MatchScalarReferenceAcrossRaggedLengths(int length)
+    {
+        var fIn = new float[length];
+        var dIn = new double[length];
+        for (int i = 0; i < length; i++)
+        {
+            switch (i % 7)
+            {
+                case 0: fIn[i] = 0.0f; dIn[i] = 0.0; break;
+                case 1: fIn[i] = -0.0f; dIn[i] = -0.0; break;
+                case 2: fIn[i] = float.PositiveInfinity; dIn[i] = double.PositiveInfinity; break;
+                case 3: fIn[i] = float.NegativeInfinity; dIn[i] = double.NegativeInfinity; break;
+                case 4: fIn[i] = float.NaN; dIn[i] = double.NaN; break;
+                case 5: fIn[i] = -3.5f; dIn[i] = -3.5; break;
+                default: fIn[i] = 3.5f; dIn[i] = 3.5; break;
+            }
+        }
+
+        var tF = new Tensor<float>(fIn, new[] { length });
+        var tD = new Tensor<double>(dIn, new[] { length });
+
+        var fSb = _engine.TensorSignbit(tF).ToArray();
+        var dSb = _engine.TensorSignbit(tD).ToArray();
+        var fPi = _engine.TensorIsPosInf(tF).ToArray();
+        var dPi = _engine.TensorIsPosInf(tD).ToArray();
+        var fNi = _engine.TensorIsNegInf(tF).ToArray();
+        var dNi = _engine.TensorIsNegInf(tD).ToArray();
+        var fRe = _engine.TensorIsReal(tF).ToArray();
+        var dRe = _engine.TensorIsReal(tD).ToArray();
+
+        for (int i = 0; i < length; i++)
+        {
+            Assert.Equal(BitConverter.DoubleToInt64Bits(fIn[i]) < 0 ? 1f : 0f, fSb[i]);
+            Assert.Equal(BitConverter.DoubleToInt64Bits(dIn[i]) < 0 ? 1.0 : 0.0, dSb[i]);
+            Assert.Equal(float.IsPositiveInfinity(fIn[i]) ? 1f : 0f, fPi[i]);
+            Assert.Equal(double.IsPositiveInfinity(dIn[i]) ? 1.0 : 0.0, dPi[i]);
+            Assert.Equal(float.IsNegativeInfinity(fIn[i]) ? 1f : 0f, fNi[i]);
+            Assert.Equal(double.IsNegativeInfinity(dIn[i]) ? 1.0 : 0.0, dNi[i]);
+            Assert.Equal(1f, fRe[i]);
+            Assert.Equal(1.0, dRe[i]);
+        }
+    }
+
+    private static void AssertFloatParity(float expected, float actual, string label)
+    {
+        if (float.IsNaN(expected)) { Assert.True(float.IsNaN(actual), $"{label}: expected NaN, got {actual:R}"); return; }
+        if (float.IsPositiveInfinity(expected)) { Assert.True(float.IsPositiveInfinity(actual), $"{label}: expected +Inf, got {actual:R}"); return; }
+        if (float.IsNegativeInfinity(expected)) { Assert.True(float.IsNegativeInfinity(actual), $"{label}: expected -Inf, got {actual:R}"); return; }
+        Assert.True(Math.Abs(actual - expected) <= 1e-5f * Math.Max(1.0f, Math.Abs(expected)), $"{label}: expected {expected:R}, got {actual:R}");
+    }
+
+    private static void AssertDoubleParity(double expected, double actual, string label)
+    {
+        if (double.IsNaN(expected)) { Assert.True(double.IsNaN(actual), $"{label}: expected NaN, got {actual:R}"); return; }
+        if (double.IsPositiveInfinity(expected)) { Assert.True(double.IsPositiveInfinity(actual), $"{label}: expected +Inf, got {actual:R}"); return; }
+        if (double.IsNegativeInfinity(expected)) { Assert.True(double.IsNegativeInfinity(actual), $"{label}: expected -Inf, got {actual:R}"); return; }
+        Assert.True(Math.Abs(actual - expected) <= 1e-12 * Math.Max(1.0, Math.Abs(expected)), $"{label}: expected {expected:R}, got {actual:R}");
+    }
 }
