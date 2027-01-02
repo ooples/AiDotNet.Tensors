@@ -449,9 +449,26 @@ public partial class CpuEngine
         }
     }
 
+    private enum SpecialBinaryFastKind : byte
+    {
+        None = 0,
+        GreaterEqual,
+        LessEqual,
+        FloorDivide,
+        Heaviside,
+        Fmax,
+        Fmin
+    }
+
     // y = f(a, b) element-wise over equal shapes; ∂y/∂a and ∂y/∂b = da/db(a, b, y) when given.
     // recorded: the same partials as recorded engine ops of (engine, a, b, y), used under create-graph.
     private static Tensor<T> SpecialBinary<T>(string opName, Tensor<T> a, Tensor<T> b, Func<double, double, double> f,
+        Func<double, double, double, double>? da, Func<double, double, double, double>? db, Func<IEngine, Tensor<T>> replay,
+        RecordedBinaryDerivatives<T>? recorded = null)
+        => SpecialBinaryCore(opName, a, b, SpecialBinaryFastKind.None, f, da, db, replay, recorded);
+
+    private static Tensor<T> SpecialBinaryCore<T>(string opName, Tensor<T> a, Tensor<T> b,
+        SpecialBinaryFastKind fastKind, Func<double, double, double> f,
         Func<double, double, double, double>? da, Func<double, double, double, double>? db, Func<IEngine, Tensor<T>> replay,
         RecordedBinaryDerivatives<T>? recorded = null)
     {
@@ -494,11 +511,9 @@ public partial class CpuEngine
                             CpuParallelSettings.ParallelForOrSerial(0, chunks, len, (int chunk) =>
                             {
                                 int start = chunk * chunkSize;
-                                int end = Math.Min(start + chunkSize, len);
-                                float* sa = (float*)ipA;
-                                float* sb = (float*)ipB;
-                                float* sd = (float*)ipD;
-                                for (int i = start; i < end; i++) sd[i] = (float)f(sa[i], sb[i]);
+                                int count = Math.Min(chunkSize, len - start);
+                                if (count <= 0) return;
+                                DispatchSpecialBinaryFloat(fastKind, f, (float*)ipA + start, (float*)ipB + start, (float*)ipD + start, count);
                             }, deterministicSafe: true);
                         }
                     }
@@ -516,11 +531,9 @@ public partial class CpuEngine
                             CpuParallelSettings.ParallelForOrSerial(0, chunks, len, (int chunk) =>
                             {
                                 int start = chunk * chunkSize;
-                                int end = Math.Min(start + chunkSize, len);
-                                double* sa = (double*)ipA;
-                                double* sb = (double*)ipB;
-                                double* sd = (double*)ipD;
-                                for (int i = start; i < end; i++) sd[i] = f(sa[i], sb[i]);
+                                int count = Math.Min(chunkSize, len - start);
+                                if (count <= 0) return;
+                                DispatchSpecialBinaryDouble(fastKind, f, (double*)ipA + start, (double*)ipB + start, (double*)ipD + start, count);
                             }, deterministicSafe: true);
                         }
                     }
@@ -741,28 +754,346 @@ public partial class CpuEngine
     public virtual Tensor<T> TensorIsReal<T>(Tensor<T> tensor)
         => Indicator("TensorIsReal", tensor, _ => true, e => e.TensorIsReal(tensor));
 
+    [MethodImpl(Compatibility.MethodImplHelper.Hot)]
+    private static unsafe void DispatchSpecialBinaryFloat(
+        SpecialBinaryFastKind fastKind, Func<double, double, double> f,
+        [ReadOnlyOperand] float* a, [ReadOnlyOperand] float* b, float* dst, int count)
+    {
+        int i = 0;
+        switch (fastKind)
+        {
+            case SpecialBinaryFastKind.GreaterEqual:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vOne = Vector256.Create(1.0f);
+                    for (; i + 32 <= count; i += 32)
+                    {
+                        Avx.Store(dst + i, Avx.And(Avx.CompareGreaterThanOrEqual(Avx.LoadVector256(a + i), Avx.LoadVector256(b + i)), vOne));
+                        Avx.Store(dst + i + 8, Avx.And(Avx.CompareGreaterThanOrEqual(Avx.LoadVector256(a + i + 8), Avx.LoadVector256(b + i + 8)), vOne));
+                        Avx.Store(dst + i + 16, Avx.And(Avx.CompareGreaterThanOrEqual(Avx.LoadVector256(a + i + 16), Avx.LoadVector256(b + i + 16)), vOne));
+                        Avx.Store(dst + i + 24, Avx.And(Avx.CompareGreaterThanOrEqual(Avx.LoadVector256(a + i + 24), Avx.LoadVector256(b + i + 24)), vOne));
+                    }
+                    for (; i + 8 <= count; i += 8)
+                        Avx.Store(dst + i, Avx.And(Avx.CompareGreaterThanOrEqual(Avx.LoadVector256(a + i), Avx.LoadVector256(b + i)), vOne));
+                }
+                if (Sse.IsSupported)
+                {
+                    var vOne128 = Vector128.Create(1.0f);
+                    for (; i + 4 <= count; i += 4)
+                        Sse.Store(dst + i, Sse.And(Sse.CompareGreaterThanOrEqual(Sse.LoadVector128(a + i), Sse.LoadVector128(b + i)), vOne128));
+                }
+#endif
+                for (; i < count; i++) dst[i] = a[i] >= b[i] ? 1.0f : 0.0f;
+                return;
+            }
+            case SpecialBinaryFastKind.LessEqual:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vOne = Vector256.Create(1.0f);
+                    for (; i + 32 <= count; i += 32)
+                    {
+                        Avx.Store(dst + i, Avx.And(Avx.CompareLessThanOrEqual(Avx.LoadVector256(a + i), Avx.LoadVector256(b + i)), vOne));
+                        Avx.Store(dst + i + 8, Avx.And(Avx.CompareLessThanOrEqual(Avx.LoadVector256(a + i + 8), Avx.LoadVector256(b + i + 8)), vOne));
+                        Avx.Store(dst + i + 16, Avx.And(Avx.CompareLessThanOrEqual(Avx.LoadVector256(a + i + 16), Avx.LoadVector256(b + i + 16)), vOne));
+                        Avx.Store(dst + i + 24, Avx.And(Avx.CompareLessThanOrEqual(Avx.LoadVector256(a + i + 24), Avx.LoadVector256(b + i + 24)), vOne));
+                    }
+                    for (; i + 8 <= count; i += 8)
+                        Avx.Store(dst + i, Avx.And(Avx.CompareLessThanOrEqual(Avx.LoadVector256(a + i), Avx.LoadVector256(b + i)), vOne));
+                }
+                if (Sse.IsSupported)
+                {
+                    var vOne128 = Vector128.Create(1.0f);
+                    for (; i + 4 <= count; i += 4)
+                        Sse.Store(dst + i, Sse.And(Sse.CompareLessThanOrEqual(Sse.LoadVector128(a + i), Sse.LoadVector128(b + i)), vOne128));
+                }
+#endif
+                for (; i < count; i++) dst[i] = a[i] <= b[i] ? 1.0f : 0.0f;
+                return;
+            }
+            case SpecialBinaryFastKind.FloorDivide:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    for (; i + 32 <= count; i += 32)
+                    {
+                        Avx.Store(dst + i, Avx.Floor(Avx.Divide(Avx.LoadVector256(a + i), Avx.LoadVector256(b + i))));
+                        Avx.Store(dst + i + 8, Avx.Floor(Avx.Divide(Avx.LoadVector256(a + i + 8), Avx.LoadVector256(b + i + 8))));
+                        Avx.Store(dst + i + 16, Avx.Floor(Avx.Divide(Avx.LoadVector256(a + i + 16), Avx.LoadVector256(b + i + 16))));
+                        Avx.Store(dst + i + 24, Avx.Floor(Avx.Divide(Avx.LoadVector256(a + i + 24), Avx.LoadVector256(b + i + 24))));
+                    }
+                    for (; i + 8 <= count; i += 8)
+                        Avx.Store(dst + i, Avx.Floor(Avx.Divide(Avx.LoadVector256(a + i), Avx.LoadVector256(b + i))));
+                }
+                if (Sse41.IsSupported)
+                {
+                    for (; i + 4 <= count; i += 4)
+                        Sse.Store(dst + i, Sse41.Floor(Sse.Divide(Sse.LoadVector128(a + i), Sse.LoadVector128(b + i))));
+                }
+                for (; i < count; i++) dst[i] = MathF.Floor(a[i] / b[i]);
+#else
+                for (; i < count; i++) dst[i] = (float)Math.Floor(a[i] / (double)b[i]);
+#endif
+                return;
+            }
+            case SpecialBinaryFastKind.Heaviside:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vZero = Vector256<float>.Zero;
+                    var vOne = Vector256.Create(1.0f);
+                    for (; i + 8 <= count; i += 8)
+                    {
+                        var vx = Avx.LoadVector256(a + i);
+                        var vv = Avx.LoadVector256(b + i);
+                        var res = Avx.And(Avx.CompareGreaterThan(vx, vZero), vOne);
+                        res = Avx.BlendVariable(res, vv, Avx.CompareEqual(vx, vZero));
+                        res = Avx.BlendVariable(res, vx, Avx.CompareUnordered(vx, vx));
+                        Avx.Store(dst + i, res);
+                    }
+                }
+#endif
+                for (; i < count; i++)
+                {
+                    float x = a[i];
+                    dst[i] = float.IsNaN(x) ? x : x < 0f ? 0f : x > 0f ? 1f : b[i];
+                }
+                return;
+            }
+            case SpecialBinaryFastKind.Fmax:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vZero = Vector256<float>.Zero;
+                    for (; i + 8 <= count; i += 8)
+                    {
+                        var va = Avx.LoadVector256(a + i);
+                        var vb = Avx.LoadVector256(b + i);
+                        // VMAXPS(vb, va) returns va when vb is NaN; if va is NaN, blend picks vb.
+                        var res = Avx.BlendVariable(Avx.Max(vb, va), vb, Avx.CompareUnordered(va, va));
+                        var bothZero = Avx.And(Avx.CompareEqual(va, vZero), Avx.CompareEqual(vb, vZero));
+                        res = Avx.BlendVariable(res, Avx.And(va, vb), bothZero);
+                        Avx.Store(dst + i, res);
+                    }
+                }
+#endif
+                for (; i < count; i++) dst[i] = (float)AiDotNet.Tensors.Helpers.IeeeMinMax.MaxNumber(a[i], b[i]);
+                return;
+            }
+            case SpecialBinaryFastKind.Fmin:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vZero = Vector256<float>.Zero;
+                    for (; i + 8 <= count; i += 8)
+                    {
+                        var va = Avx.LoadVector256(a + i);
+                        var vb = Avx.LoadVector256(b + i);
+                        var res = Avx.BlendVariable(Avx.Min(vb, va), vb, Avx.CompareUnordered(va, va));
+                        var bothZero = Avx.And(Avx.CompareEqual(va, vZero), Avx.CompareEqual(vb, vZero));
+                        res = Avx.BlendVariable(res, Avx.Or(va, vb), bothZero);
+                        Avx.Store(dst + i, res);
+                    }
+                }
+#endif
+                for (; i < count; i++) dst[i] = (float)AiDotNet.Tensors.Helpers.IeeeMinMax.MinNumber(a[i], b[i]);
+                return;
+            }
+            default:
+                for (; i < count; i++) dst[i] = (float)f(a[i], b[i]);
+                return;
+        }
+    }
+
+    [MethodImpl(Compatibility.MethodImplHelper.Hot)]
+    private static unsafe void DispatchSpecialBinaryDouble(
+        SpecialBinaryFastKind fastKind, Func<double, double, double> f,
+        [ReadOnlyOperand] double* a, [ReadOnlyOperand] double* b, double* dst, int count)
+    {
+        int i = 0;
+        switch (fastKind)
+        {
+            case SpecialBinaryFastKind.GreaterEqual:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vOne = Vector256.Create(1.0);
+                    for (; i + 16 <= count; i += 16)
+                    {
+                        Avx.Store(dst + i, Avx.And(Avx.CompareGreaterThanOrEqual(Avx.LoadVector256(a + i), Avx.LoadVector256(b + i)), vOne));
+                        Avx.Store(dst + i + 4, Avx.And(Avx.CompareGreaterThanOrEqual(Avx.LoadVector256(a + i + 4), Avx.LoadVector256(b + i + 4)), vOne));
+                        Avx.Store(dst + i + 8, Avx.And(Avx.CompareGreaterThanOrEqual(Avx.LoadVector256(a + i + 8), Avx.LoadVector256(b + i + 8)), vOne));
+                        Avx.Store(dst + i + 12, Avx.And(Avx.CompareGreaterThanOrEqual(Avx.LoadVector256(a + i + 12), Avx.LoadVector256(b + i + 12)), vOne));
+                    }
+                    for (; i + 4 <= count; i += 4)
+                        Avx.Store(dst + i, Avx.And(Avx.CompareGreaterThanOrEqual(Avx.LoadVector256(a + i), Avx.LoadVector256(b + i)), vOne));
+                }
+                if (Sse2.IsSupported)
+                {
+                    var vOne128 = Vector128.Create(1.0);
+                    for (; i + 2 <= count; i += 2)
+                        Sse2.Store(dst + i, Sse2.And(Sse2.CompareGreaterThanOrEqual(Sse2.LoadVector128(a + i), Sse2.LoadVector128(b + i)), vOne128));
+                }
+#endif
+                for (; i < count; i++) dst[i] = a[i] >= b[i] ? 1.0 : 0.0;
+                return;
+            }
+            case SpecialBinaryFastKind.LessEqual:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vOne = Vector256.Create(1.0);
+                    for (; i + 16 <= count; i += 16)
+                    {
+                        Avx.Store(dst + i, Avx.And(Avx.CompareLessThanOrEqual(Avx.LoadVector256(a + i), Avx.LoadVector256(b + i)), vOne));
+                        Avx.Store(dst + i + 4, Avx.And(Avx.CompareLessThanOrEqual(Avx.LoadVector256(a + i + 4), Avx.LoadVector256(b + i + 4)), vOne));
+                        Avx.Store(dst + i + 8, Avx.And(Avx.CompareLessThanOrEqual(Avx.LoadVector256(a + i + 8), Avx.LoadVector256(b + i + 8)), vOne));
+                        Avx.Store(dst + i + 12, Avx.And(Avx.CompareLessThanOrEqual(Avx.LoadVector256(a + i + 12), Avx.LoadVector256(b + i + 12)), vOne));
+                    }
+                    for (; i + 4 <= count; i += 4)
+                        Avx.Store(dst + i, Avx.And(Avx.CompareLessThanOrEqual(Avx.LoadVector256(a + i), Avx.LoadVector256(b + i)), vOne));
+                }
+                if (Sse2.IsSupported)
+                {
+                    var vOne128 = Vector128.Create(1.0);
+                    for (; i + 2 <= count; i += 2)
+                        Sse2.Store(dst + i, Sse2.And(Sse2.CompareLessThanOrEqual(Sse2.LoadVector128(a + i), Sse2.LoadVector128(b + i)), vOne128));
+                }
+#endif
+                for (; i < count; i++) dst[i] = a[i] <= b[i] ? 1.0 : 0.0;
+                return;
+            }
+            case SpecialBinaryFastKind.FloorDivide:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    for (; i + 16 <= count; i += 16)
+                    {
+                        Avx.Store(dst + i, Avx.Floor(Avx.Divide(Avx.LoadVector256(a + i), Avx.LoadVector256(b + i))));
+                        Avx.Store(dst + i + 4, Avx.Floor(Avx.Divide(Avx.LoadVector256(a + i + 4), Avx.LoadVector256(b + i + 4))));
+                        Avx.Store(dst + i + 8, Avx.Floor(Avx.Divide(Avx.LoadVector256(a + i + 8), Avx.LoadVector256(b + i + 8))));
+                        Avx.Store(dst + i + 12, Avx.Floor(Avx.Divide(Avx.LoadVector256(a + i + 12), Avx.LoadVector256(b + i + 12))));
+                    }
+                    for (; i + 4 <= count; i += 4)
+                        Avx.Store(dst + i, Avx.Floor(Avx.Divide(Avx.LoadVector256(a + i), Avx.LoadVector256(b + i))));
+                }
+                if (Sse41.IsSupported)
+                {
+                    for (; i + 2 <= count; i += 2)
+                        Sse2.Store(dst + i, Sse41.Floor(Sse2.Divide(Sse2.LoadVector128(a + i), Sse2.LoadVector128(b + i))));
+                }
+#endif
+                for (; i < count; i++) dst[i] = Math.Floor(a[i] / b[i]);
+                return;
+            }
+            case SpecialBinaryFastKind.Heaviside:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vZero = Vector256<double>.Zero;
+                    var vOne = Vector256.Create(1.0);
+                    for (; i + 4 <= count; i += 4)
+                    {
+                        var vx = Avx.LoadVector256(a + i);
+                        var vv = Avx.LoadVector256(b + i);
+                        var res = Avx.And(Avx.CompareGreaterThan(vx, vZero), vOne);
+                        res = Avx.BlendVariable(res, vv, Avx.CompareEqual(vx, vZero));
+                        res = Avx.BlendVariable(res, vx, Avx.CompareUnordered(vx, vx));
+                        Avx.Store(dst + i, res);
+                    }
+                }
+#endif
+                for (; i < count; i++)
+                {
+                    double x = a[i];
+                    dst[i] = double.IsNaN(x) ? x : x < 0.0 ? 0.0 : x > 0.0 ? 1.0 : b[i];
+                }
+                return;
+            }
+            case SpecialBinaryFastKind.Fmax:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vZero = Vector256<double>.Zero;
+                    for (; i + 4 <= count; i += 4)
+                    {
+                        var va = Avx.LoadVector256(a + i);
+                        var vb = Avx.LoadVector256(b + i);
+                        var res = Avx.BlendVariable(Avx.Max(vb, va), vb, Avx.CompareUnordered(va, va));
+                        var bothZero = Avx.And(Avx.CompareEqual(va, vZero), Avx.CompareEqual(vb, vZero));
+                        res = Avx.BlendVariable(res, Avx.And(va, vb), bothZero);
+                        Avx.Store(dst + i, res);
+                    }
+                }
+#endif
+                for (; i < count; i++) dst[i] = AiDotNet.Tensors.Helpers.IeeeMinMax.MaxNumber(a[i], b[i]);
+                return;
+            }
+            case SpecialBinaryFastKind.Fmin:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vZero = Vector256<double>.Zero;
+                    for (; i + 4 <= count; i += 4)
+                    {
+                        var va = Avx.LoadVector256(a + i);
+                        var vb = Avx.LoadVector256(b + i);
+                        var res = Avx.BlendVariable(Avx.Min(vb, va), vb, Avx.CompareUnordered(va, va));
+                        var bothZero = Avx.And(Avx.CompareEqual(va, vZero), Avx.CompareEqual(vb, vZero));
+                        res = Avx.BlendVariable(res, Avx.Or(va, vb), bothZero);
+                        Avx.Store(dst + i, res);
+                    }
+                }
+#endif
+                for (; i < count; i++) dst[i] = AiDotNet.Tensors.Helpers.IeeeMinMax.MinNumber(a[i], b[i]);
+                return;
+            }
+            default:
+                for (; i < count; i++) dst[i] = f(a[i], b[i]);
+                return;
+        }
+    }
+
     /// <inheritdoc/>
     public virtual Tensor<T> TensorGreaterEqual<T>(Tensor<T> a, Tensor<T> b)
-        => SpecialBinary("TensorGreaterEqual", a, b, (x, y) => x >= y ? 1 : 0, null, null, e => e.TensorGreaterEqual(a, b));
+        => SpecialBinaryCore("TensorGreaterEqual", a, b, SpecialBinaryFastKind.GreaterEqual,
+            (x, y) => x >= y ? 1 : 0, null, null, e => e.TensorGreaterEqual(a, b));
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorLessEqual<T>(Tensor<T> a, Tensor<T> b)
-        => SpecialBinary("TensorLessEqual", a, b, (x, y) => x <= y ? 1 : 0, null, null, e => e.TensorLessEqual(a, b));
+        => SpecialBinaryCore("TensorLessEqual", a, b, SpecialBinaryFastKind.LessEqual,
+            (x, y) => x <= y ? 1 : 0, null, null, e => e.TensorLessEqual(a, b));
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorHeaviside<T>(Tensor<T> tensor, Tensor<T> values)
-        => SpecialBinary("TensorHeaviside", tensor, values, (x, v) => double.IsNaN(x) ? x : x < 0 ? 0 : x > 0 ? 1 : v,
+        => SpecialBinaryCore("TensorHeaviside", tensor, values, SpecialBinaryFastKind.Heaviside,
+            (x, v) => double.IsNaN(x) ? x : x < 0 ? 0 : x > 0 ? 1 : v,
             null, null, e => e.TensorHeaviside(tensor, values));
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorFmax<T>(Tensor<T> a, Tensor<T> b)
-        => SpecialBinary("TensorFmax", a, b, (x, y) => AiDotNet.Tensors.Helpers.IeeeMinMax.MaxNumber(x, y),
+        => SpecialBinaryCore("TensorFmax", a, b, SpecialBinaryFastKind.Fmax,
+            (x, y) => AiDotNet.Tensors.Helpers.IeeeMinMax.MaxNumber(x, y),
             (x, y, _) => x >= y || double.IsNaN(y) ? 1 : 0, (x, y, _) => x >= y || double.IsNaN(y) ? 0 : 1,
             e => e.TensorFmax(a, b), FminFmaxRecorded<T>(max: true));
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorFmin<T>(Tensor<T> a, Tensor<T> b)
-        => SpecialBinary("TensorFmin", a, b, (x, y) => AiDotNet.Tensors.Helpers.IeeeMinMax.MinNumber(x, y),
+        => SpecialBinaryCore("TensorFmin", a, b, SpecialBinaryFastKind.Fmin,
+            (x, y) => AiDotNet.Tensors.Helpers.IeeeMinMax.MinNumber(x, y),
             (x, y, _) => x <= y || double.IsNaN(y) ? 1 : 0, (x, y, _) => x <= y || double.IsNaN(y) ? 0 : 1,
             e => e.TensorFmin(a, b), FminFmaxRecorded<T>(max: false));
 
@@ -771,7 +1102,8 @@ public partial class CpuEngine
     {
         if (IsIntegral<T>())
             return IntegerBinary("TensorFloorDivide", a, b, (x, y) => FloorDiv(x, y), e => e.TensorFloorDivide(a, b));
-        return SpecialBinary("TensorFloorDivide", a, b, (x, y) => Math.Floor(x / y), null, null, e => e.TensorFloorDivide(a, b));
+        return SpecialBinaryCore("TensorFloorDivide", a, b, SpecialBinaryFastKind.FloorDivide,
+            (x, y) => Math.Floor(x / y), null, null, e => e.TensorFloorDivide(a, b));
     }
 
     private static long FloorDiv(long x, long y)

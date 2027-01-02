@@ -393,4 +393,113 @@ public class ElementwiseExtraOpsTests
         Assert.Equal(0.75, dSs[3], 12);
         Assert.True(double.IsNaN(dSs[4]));
     }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(7)]
+    [InlineData(8)]
+    [InlineData(31)]
+    [InlineData(32)]
+    [InlineData(33)]
+    [InlineData(1025)]
+    [InlineData(65537)]
+    public void SpecialFastBinaryOps_FloatAndDouble_MatchScalarReferenceAcrossRaggedLengths(int length)
+    {
+        var rng = new Random(10963 + length);
+        var fA = new float[length];
+        var fB = new float[length];
+        var dA = new double[length];
+        var dB = new double[length];
+        for (int i = 0; i < length; i++)
+        {
+            double a = (i % 7 == 0) ? 0.0 : (rng.NextDouble() - 0.5) * 20.0;
+            double b = (rng.NextDouble() - 0.5) * 20.0;
+            if (Math.Abs(b) < 0.1) b = b >= 0 ? 0.5 : -0.5;
+            fA[i] = (float)a;
+            fB[i] = (float)b;
+            dA[i] = a;
+            dB[i] = b;
+        }
+
+        var tFA = new Tensor<float>(fA, new[] { length });
+        var tFB = new Tensor<float>(fB, new[] { length });
+        var tDA = new Tensor<double>(dA, new[] { length });
+        var tDB = new Tensor<double>(dB, new[] { length });
+
+        var fGe = _engine.TensorGreaterEqual(tFA, tFB).ToArray();
+        var dGe = _engine.TensorGreaterEqual(tDA, tDB).ToArray();
+        var fLe = _engine.TensorLessEqual(tFA, tFB).ToArray();
+        var dLe = _engine.TensorLessEqual(tDA, tDB).ToArray();
+        var fFd = _engine.TensorFloorDivide(tFA, tFB).ToArray();
+        var dFd = _engine.TensorFloorDivide(tDA, tDB).ToArray();
+        var fHv = _engine.TensorHeaviside(tFA, tFB).ToArray();
+        var dHv = _engine.TensorHeaviside(tDA, tDB).ToArray();
+        var fMx = _engine.TensorFmax(tFA, tFB).ToArray();
+        var dMx = _engine.TensorFmax(tDA, tDB).ToArray();
+        var fMn = _engine.TensorFmin(tFA, tFB).ToArray();
+        var dMn = _engine.TensorFmin(tDA, tDB).ToArray();
+
+        for (int i = 0; i < length; i++)
+        {
+            Assert.Equal(fA[i] >= fB[i] ? 1f : 0f, fGe[i]);
+            Assert.Equal(dA[i] >= dB[i] ? 1.0 : 0.0, dGe[i]);
+            Assert.Equal(fA[i] <= fB[i] ? 1f : 0f, fLe[i]);
+            Assert.Equal(dA[i] <= dB[i] ? 1.0 : 0.0, dLe[i]);
+            Assert.Equal((float)Math.Floor(fA[i] / fB[i]), fFd[i]);
+            Assert.Equal(Math.Floor(dA[i] / dB[i]), dFd[i]);
+            Assert.Equal(fA[i] < 0f ? 0f : fA[i] > 0f ? 1f : fB[i], fHv[i]);
+            Assert.Equal(dA[i] < 0.0 ? 0.0 : dA[i] > 0.0 ? 1.0 : dB[i], dHv[i]);
+            Assert.Equal(Math.Max(fA[i], fB[i]), fMx[i]);
+            Assert.Equal(Math.Max(dA[i], dB[i]), dMx[i]);
+            Assert.Equal(Math.Min(fA[i], fB[i]), fMn[i]);
+            Assert.Equal(Math.Min(dA[i], dB[i]), dMn[i]);
+        }
+    }
+
+    [Fact]
+    public void SpecialFastBinaryOps_NaNAndSignedZeroEdgeValues_MatchIeee754()
+    {
+        var fA = new[] { float.NaN, 1f, float.NaN, -0.0f, 0.0f, -2f, 0f, 2f, float.NaN };
+        var fB = new[] { 1f, float.NaN, float.NaN, 0.0f, -0.0f, 5f, 0.5f, 5f, 0.5f };
+        var tA = new Tensor<float>(fA, new[] { fA.Length });
+        var tB = new Tensor<float>(fB, new[] { fB.Length });
+
+        var fMx = _engine.TensorFmax(tA, tB).ToArray();
+        var fMn = _engine.TensorFmin(tA, tB).ToArray();
+        var fGe = _engine.TensorGreaterEqual(tA, tB).ToArray();
+        var fHv = _engine.TensorHeaviside(tA, tB).ToArray();
+
+        // Fmax ignores single NaN; +0.0 beats -0.0
+        Assert.Equal(1f, fMx[0]);
+        Assert.Equal(1f, fMx[1]);
+        Assert.True(float.IsNaN(fMx[2]));
+        Assert.Equal(0f, fMx[3]);
+        Assert.True(float.IsPositiveInfinity(1f / fMx[3]));
+        Assert.Equal(0f, fMx[4]);
+        Assert.True(float.IsPositiveInfinity(1f / fMx[4]));
+
+        // Fmin ignores single NaN; -0.0 beats +0.0
+        Assert.Equal(1f, fMn[0]);
+        Assert.Equal(1f, fMn[1]);
+        Assert.True(float.IsNaN(fMn[2]));
+        Assert.Equal(0f, fMn[3]);
+        Assert.True(float.IsNegativeInfinity(1f / fMn[3]));
+        Assert.Equal(0f, fMn[4]);
+        Assert.True(float.IsNegativeInfinity(1f / fMn[4]));
+
+        // GreaterEqual returns 0 on any NaN
+        Assert.Equal(0f, fGe[0]);
+        Assert.Equal(0f, fGe[1]);
+        Assert.Equal(0f, fGe[2]);
+
+        // Heaviside preserves NaN, maps <0 -> 0, ==0 -> v, >0 -> 1
+        Assert.True(float.IsNaN(fHv[0]));
+        Assert.Equal(0f, fHv[5]);
+        Assert.Equal(0.5f, fHv[6]);
+        Assert.Equal(1f, fHv[7]);
+        Assert.True(float.IsNaN(fHv[8]));
+    }
 }
