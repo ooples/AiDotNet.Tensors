@@ -945,7 +945,10 @@ public static partial class OpParityRegistry
             {
                 var result = e.TensorSort(values.D(), 1, true);
                 return new(new[] { result.Values }, new[] { result.Indices });
-            }, ParityTol.Exact);
+            }, ParityTol.Exact,
+            graphCaptureExpectation: GraphCaptureExpectation.Required,
+            graphCaptureSignatureConstraint: GraphCaptureSignatureConstraint.HeterogeneousOutput,
+            graphCaptureRecordsMixedSignature: true);
 
         yield return HeterogeneousOutputCase("TensorTopK[all-outputs]", "reduction", "TensorTopK",
             e =>

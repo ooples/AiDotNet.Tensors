@@ -42,7 +42,7 @@ public partial class DirectGpuTensorEngine
     /// <inheritdoc/>
     public override Tensor<T> TensorAdaptiveAvgPool3D<T>(Tensor<T> input, int[] outputSize)
     {
-        if (TryRecordCompiledOp("TensorAdaptiveAvgPool3D", new Tensor<T>?[] { input }, e => e.TensorAdaptiveAvgPool3D(input, outputSize), out var compiledNode))
+        if (TryRecordCompiledOp("TensorAdaptiveAvgPool3D", new Tensor<T>?[] { input }, e => e.TensorAdaptiveAvgPool3D(input, outputSize), out var compiledNode, inInferenceTrace: true))
             return compiledNode;
         return (outputSize is { Length: 3 } ? AdaptiveAverageOnDevice(input, outputSize, "TensorAdaptiveAvgPool3D") : null)
            ?? HostFallback("TensorAdaptiveAvgPool3D", () => base.TensorAdaptiveAvgPool3D(input, outputSize));
@@ -51,7 +51,7 @@ public partial class DirectGpuTensorEngine
     /// <inheritdoc/>
     public override Tensor<T> TensorLpPool<T>(Tensor<T> input, double power, int[] kernelSize, int[]? stride = null)
     {
-        if (TryRecordCompiledOp("TensorLpPool", new Tensor<T>?[] { input }, e => e.TensorLpPool(input, power, kernelSize, stride), out var compiledNode))
+        if (TryRecordCompiledOp("TensorLpPool", new Tensor<T>?[] { input }, e => e.TensorLpPool(input, power, kernelSize, stride), out var compiledNode, inInferenceTrace: true))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
         // The zero pad contributes 0^p, which is 0 only for p > 0; other powers (and invalid arguments) take the CPU path.

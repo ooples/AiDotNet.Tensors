@@ -5167,10 +5167,11 @@ public partial class DirectGpuTensorEngine
     /// <inheritdoc/>
     public override (Tensor<T> Values, Tensor<int> Indices) TensorSort<T>(Tensor<T> input, int axis = -1, bool descending = false)
     {
-        using var __gpuOp = EnterGpuOp();
         if (input is null) throw new ArgumentNullException(nameof(input));
         int rank = input.Rank;
         int ax = axis < 0 ? axis + rank : axis;
+        if (ax >= 0 && ax < rank && TryRecordInferenceSort(input, ax, descending, out var recorded)) return recorded;
+        using var __gpuOp = EnterGpuOp();
         // GPU bitonic handles the contiguous last-axis case (torch default); other axes defer to base.
         if (typeof(T) != typeof(float) || ax != rank - 1 || !TryGetBackend(out var backend))
             return base.TensorSort(input, axis, descending);

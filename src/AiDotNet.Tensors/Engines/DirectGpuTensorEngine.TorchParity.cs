@@ -306,7 +306,7 @@ public partial class DirectGpuTensorEngine
     /// <see cref="GpuLaunchProbe"/> fallback (follow-ups #1124-#1128).</remarks>
     public override Tensor<T> TensorQuantile<T>(Tensor<T> tensor, double q, int? dim = null, bool keepDim = false, QuantileInterpolation interpolation = QuantileInterpolation.Linear)
     {
-        if (TryRecordCompiledOp("TensorQuantile", new Tensor<T>?[] { tensor }, e => e.TensorQuantile(tensor, q, dim, keepDim, interpolation), out var compiledNode))
+        if (TryRecordCompiledOp("TensorQuantile", new Tensor<T>?[] { tensor }, e => e.TensorQuantile(tensor, q, dim, keepDim, interpolation), out var compiledNode, inInferenceTrace: true))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
         if (TryQuantileOnDevice("TensorQuantile", tensor, q, dim, keepDim, interpolation, ignoreNan: false) is { } onDevice) return onDevice;
@@ -319,7 +319,7 @@ public partial class DirectGpuTensorEngine
     /// <see cref="GpuLaunchProbe"/> fallback (follow-ups #1124-#1128).</remarks>
     public override Tensor<T> TensorNanQuantile<T>(Tensor<T> tensor, double q, int? dim = null, bool keepDim = false, QuantileInterpolation interpolation = QuantileInterpolation.Linear)
     {
-        if (TryRecordCompiledOp("TensorNanQuantile", new Tensor<T>?[] { tensor }, e => e.TensorNanQuantile(tensor, q, dim, keepDim, interpolation), out var compiledNode))
+        if (TryRecordCompiledOp("TensorNanQuantile", new Tensor<T>?[] { tensor }, e => e.TensorNanQuantile(tensor, q, dim, keepDim, interpolation), out var compiledNode, inInferenceTrace: true))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
         if (TryQuantileOnDevice("TensorNanQuantile", tensor, q, dim, keepDim, interpolation, ignoreNan: true) is { } onDevice) return onDevice;
@@ -360,7 +360,7 @@ public partial class DirectGpuTensorEngine
     /// <inheritdoc/>
     public override Tensor<T> TensorGridSample3D<T>(Tensor<T> input, Tensor<T> grid, GridSampleMode mode = GridSampleMode.Bilinear, GridSamplePadding padding = GridSamplePadding.Zeros, bool alignCorners = false)
     {
-        if (TryRecordCompiledOp("TensorGridSample3D", new Tensor<T>?[] { input, grid }, e => e.TensorGridSample3D(input, grid, mode, padding, alignCorners), out var compiledNode))
+        if (TryRecordCompiledOp("TensorGridSample3D", new Tensor<T>?[] { input, grid }, e => e.TensorGridSample3D(input, grid, mode, padding, alignCorners), out var compiledNode, inInferenceTrace: true))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
         if (TryGridSample3DOnDevice(input, grid, mode, padding, alignCorners) is { } onDevice) return onDevice;
@@ -448,7 +448,7 @@ public partial class DirectGpuTensorEngine
     /// <inheritdoc/>
     public override Tensor<T> TensorMsort<T>(Tensor<T> tensor)
     {
-        if (TryRecordCompiledOp("TensorMsort", new Tensor<T>?[] { tensor }, e => e.TensorMsort(tensor), out var compiledNode))
+        if (TryRecordCompiledOp("TensorMsort", new Tensor<T>?[] { tensor }, e => e.TensorMsort(tensor), out var compiledNode, inInferenceTrace: true))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
         if (TryMsortOnDevice(tensor) is { } onDevice) return onDevice;
@@ -459,7 +459,7 @@ public partial class DirectGpuTensorEngine
     /// <inheritdoc/>
     public override Tensor<T> TensorDiagflat<T>(Tensor<T> tensor, int offset = 0)
     {
-        if (TryRecordCompiledOp("TensorDiagflat", new Tensor<T>?[] { tensor }, e => e.TensorDiagflat(tensor, offset), out var compiledNode))
+        if (TryRecordCompiledOp("TensorDiagflat", new Tensor<T>?[] { tensor }, e => e.TensorDiagflat(tensor, offset), out var compiledNode, inInferenceTrace: true))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
         if (TryDiagflatOnDevice(tensor, offset) is { } onDevice) return onDevice;
@@ -470,7 +470,7 @@ public partial class DirectGpuTensorEngine
     /// <inheritdoc/>
     public override Tensor<T> TensorDiagonalScatter<T>(Tensor<T> input, Tensor<T> src, int offset = 0, int dim1 = 0, int dim2 = 1)
     {
-        if (TryRecordCompiledOp("TensorDiagonalScatter", new Tensor<T>?[] { input, src }, e => e.TensorDiagonalScatter(input, src, offset, dim1, dim2), out var compiledNode))
+        if (TryRecordCompiledOp("TensorDiagonalScatter", new Tensor<T>?[] { input, src }, e => e.TensorDiagonalScatter(input, src, offset, dim1, dim2), out var compiledNode, inInferenceTrace: true))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
         if (TryDiagonalScatterOnDevice(input, src, offset, dim1, dim2) is { } onDevice) return onDevice;
@@ -1168,7 +1168,7 @@ public partial class DirectGpuTensorEngine
         // The CPU's checks, size limit included, before anything is recorded, allocated or launched.
         ValidateCrfForwardArguments(emissions, transitions, startScores, endScores);
         if (TryRecordCompiledOp("TensorCrfForward", new Tensor<T>?[] { emissions, transitions, startScores, endScores },
-                e => e.TensorCrfForward(emissions, transitions, startScores, endScores), out var compiledNode))
+                e => e.TensorCrfForward(emissions, transitions, startScores, endScores), out var compiledNode, inInferenceTrace: true))
             return compiledNode;
         // An inference trace records one opaque node whose replay re-enters this override (the device kernels).
         if (TryCaptureModelOpInference("TensorCrfForward", new Tensor<T>?[] { emissions, transitions, startScores, endScores },
@@ -1184,7 +1184,7 @@ public partial class DirectGpuTensorEngine
     public override Tensor<T> TensorFakeQuantize<T>(Tensor<T> tensor, int numBits = 8, double? scale = null, int? zeroPoint = null, bool symmetric = true)
     {
         if (TryRecordCompiledOp("TensorFakeQuantize", new Tensor<T>?[] { tensor },
-                e => e.TensorFakeQuantize(tensor, numBits, scale, zeroPoint, symmetric), out var compiledNode))
+                e => e.TensorFakeQuantize(tensor, numBits, scale, zeroPoint, symmetric), out var compiledNode, inInferenceTrace: true))
             return compiledNode;
         if (TryCaptureModelOpInference("TensorFakeQuantize", new Tensor<T>?[] { tensor },
                 e => e.TensorFakeQuantize(tensor, numBits, scale, zeroPoint, symmetric), out var captured))
@@ -1198,7 +1198,7 @@ public partial class DirectGpuTensorEngine
     /// <inheritdoc/>
     public override Tensor<T> TensorTopKSoftmax<T>(Tensor<T> scores, int k)
     {
-        if (TryRecordCompiledOp("TensorTopKSoftmax", new Tensor<T>?[] { scores }, e => e.TensorTopKSoftmax(scores, k), out var compiledNode))
+        if (TryRecordCompiledOp("TensorTopKSoftmax", new Tensor<T>?[] { scores }, e => e.TensorTopKSoftmax(scores, k), out var compiledNode, inInferenceTrace: true))
             return compiledNode;
         if (TryCaptureModelOpInference("TensorTopKSoftmax", new Tensor<T>?[] { scores }, e => e.TensorTopKSoftmax(scores, k), out var captured))
             return captured;
@@ -1212,7 +1212,7 @@ public partial class DirectGpuTensorEngine
     public override Tensor<T> TensorSinusoidalTimeEmbedding<T>(Tensor<T> timesteps, int embeddingDim)
     {
         if (TryRecordCompiledOp("TensorSinusoidalTimeEmbedding", new Tensor<T>?[] { timesteps },
-                e => e.TensorSinusoidalTimeEmbedding(timesteps, embeddingDim), out var compiledNode))
+                e => e.TensorSinusoidalTimeEmbedding(timesteps, embeddingDim), out var compiledNode, inInferenceTrace: true))
             return compiledNode;
         if (TryCaptureModelOpInference("TensorSinusoidalTimeEmbedding", new Tensor<T>?[] { timesteps },
                 e => e.TensorSinusoidalTimeEmbedding(timesteps, embeddingDim), out var captured))

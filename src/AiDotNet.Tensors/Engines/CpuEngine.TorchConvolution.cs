@@ -53,13 +53,14 @@ public partial class CpuEngine
         {
             // The input spread below is a host index map that reads the input's values eagerly, so a graph trace would
             // bake them into the plan as a constant. As the other index-map ops: a training trace records the whole op as
-            // one replayed node, and an inference trace fails closed instead of replaying stale values.
+            // one replayed node
+            // (an inference trace too: each replay re-runs the op on that replay's values).
             if (GraphMode.IsActive)
             {
                 var (capturedInput, capturedWeight, capturedBias) = (input, weight, bias);
                 if (TryRecordCompiledOp("TensorConvolution", new Tensor<T>?[] { capturedInput, capturedWeight, capturedBias },
                         e => e.TensorConvolution(capturedInput, capturedWeight, capturedBias, stride, padding, dilation, true, outputPadding, groups),
-                        out var compiledNode))
+                        out var compiledNode, inInferenceTrace: true))
                     return compiledNode;
                 GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
             }

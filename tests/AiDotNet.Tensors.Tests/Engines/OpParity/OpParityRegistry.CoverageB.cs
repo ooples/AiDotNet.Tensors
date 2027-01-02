@@ -175,8 +175,7 @@ public static partial class OpParityRegistry
         yield return new OpCase("TensorAdaptiveAvgPool3D[1,2,4,6,5->2,3,2]", "pool",
             e => e.TensorAdaptiveAvgPool3D(pool3d.F(), new[] { 2, 3, 2 }),
             e => e.TensorAdaptiveAvgPool3D(pool3d.D(), new[] { 2, 3, 2 }),
-            ParityTol.Accum(1e-3), opMethod: "TensorAdaptiveAvgPool3D",
-            graphCaptureExpectation: GraphCaptureExpectation.HostBoundary);
+            ParityTol.Accum(1e-3), opMethod: "TensorAdaptiveAvgPool3D");
 
         var baddInput = OpInput.Rand(8245, new[] { 2, 3, 4 });
         var baddLeft = OpInput.Rand(8246, new[] { 2, 3, 5 });
@@ -207,12 +206,10 @@ public static partial class OpParityRegistry
         var diagflatInput = OpInput.Rand(8251, new[] { 2, 3 });
         yield return new OpCase("TensorDiagflat[2,3;offset1]", "linalg",
             e => e.TensorDiagflat(diagflatInput.F(), 1), e => e.TensorDiagflat(diagflatInput.D(), 1),
-            ParityTol.Exact, opMethod: "TensorDiagflat",
-            graphCaptureExpectation: GraphCaptureExpectation.HostBoundary);
+            ParityTol.Exact, opMethod: "TensorDiagflat");
         yield return new OpCase("TensorDiagflat[2,3;offset-2]", "linalg",
             e => e.TensorDiagflat(diagflatInput.F(), -2), e => e.TensorDiagflat(diagflatInput.D(), -2),
-            ParityTol.Exact, opMethod: "TensorDiagflat",
-            graphCaptureExpectation: GraphCaptureExpectation.HostBoundary);
+            ParityTol.Exact, opMethod: "TensorDiagflat");
 
         var nanData = Enumerable.Range(0, 24).Select(i => i % 5 == 2 ? double.NaN : (i % 7) * 0.375 - 1.0).ToArray();
         var nanInput = OpInput.From(nanData, new[] { 4, 6 });

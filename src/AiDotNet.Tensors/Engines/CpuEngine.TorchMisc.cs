@@ -69,7 +69,7 @@ public partial class CpuEngine
                 return unseededNode;
         }
         else if (seed is not null && GraphMode.IsActive
-            && TryRecordCompiledOp("TensorRrelu", new Tensor<T>?[] { tensor }, e => e.TensorRrelu(tensor, lower, upper, training, seed), out var compiledNode))
+            && TryRecordCompiledOp("TensorRrelu", new Tensor<T>?[] { tensor }, e => e.TensorRrelu(tensor, lower, upper, training, seed), out var compiledNode, inInferenceTrace: true))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
@@ -242,7 +242,7 @@ public partial class CpuEngine
     /// <inheritdoc/>
     public virtual Tensor<T> TensorMsort<T>(Tensor<T> tensor)
     {
-        if (GraphMode.IsActive && TryRecordCompiledOp("TensorMsort", new Tensor<T>?[] { tensor }, e => e.TensorMsort(tensor), out var compiledNode))
+        if (GraphMode.IsActive && TryRecordCompiledOp("TensorMsort", new Tensor<T>?[] { tensor }, e => e.TensorMsort(tensor), out var compiledNode, inInferenceTrace: true))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
@@ -301,7 +301,7 @@ public partial class CpuEngine
     /// <inheritdoc/>
     public virtual Tensor<T> TensorDiagflat<T>(Tensor<T> tensor, int offset = 0)
     {
-        if (GraphMode.IsActive && TryRecordCompiledOp("TensorDiagflat", new Tensor<T>?[] { tensor }, e => e.TensorDiagflat(tensor, offset), out var compiledNode))
+        if (GraphMode.IsActive && TryRecordCompiledOp("TensorDiagflat", new Tensor<T>?[] { tensor }, e => e.TensorDiagflat(tensor, offset), out var compiledNode, inInferenceTrace: true))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
         if (tensor == null) throw new ArgumentNullException(nameof(tensor));
@@ -319,7 +319,7 @@ public partial class CpuEngine
     /// <inheritdoc/>
     public virtual Tensor<T> TensorDiagonalScatter<T>(Tensor<T> input, Tensor<T> src, int offset = 0, int dim1 = 0, int dim2 = 1)
     {
-        if (GraphMode.IsActive && TryRecordCompiledOp("TensorDiagonalScatter", new Tensor<T>?[] { input, src }, e => e.TensorDiagonalScatter(input, src, offset, dim1, dim2), out var compiledNode))
+        if (GraphMode.IsActive && TryRecordCompiledOp("TensorDiagonalScatter", new Tensor<T>?[] { input, src }, e => e.TensorDiagonalScatter(input, src, offset, dim1, dim2), out var compiledNode, inInferenceTrace: true))
             return compiledNode;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
         if (input == null) throw new ArgumentNullException(nameof(input));

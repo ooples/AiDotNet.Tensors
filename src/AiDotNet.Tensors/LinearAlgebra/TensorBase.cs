@@ -2455,7 +2455,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
             // accessors engine + layer code (e.g. SelfAttentionLayer.Forward) use
             // to reach the buffer, so without this gate a dropped streaming weight
             // would Slice empty storage and throw. See EnsureMaterialized.
-            EnsureMaterialized();
+            EnsureMaterialized(forWrite: true);
             // .Memory / .Data hand out a WRITABLE Memory<T> over the storage (engine + layer code
             // mutate through it), so privatize first if this is a shared COW clone. No-op otherwise.
             EnsureOwnedForWrite();
@@ -2483,7 +2483,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     {
         get
         {
-            EnsureMaterialized();
+            EnsureMaterialized(forWrite: true);
             EnsureOwnedForWrite();
             if (!IsContiguous)
                 throw new InvalidOperationException(
@@ -3011,7 +3011,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
             // Preserve every value other than the element being replaced when a streamed
             // tensor is currently paged out. EnsureOwnedForWrite handles COW ownership,
             // but it cannot restore the canonical bytes from the streaming pool.
-            EnsureMaterialized();
+            EnsureMaterialized(forWrite: true);
             ThrowIfSparse();
             ValidateIndices(indices);
             EnsureOwnedForWrite();
@@ -3088,7 +3088,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     [MethodImpl(Hot)]
     public virtual void CopyFromArray(T[] source)
     {
-        EnsureMaterialized();
+        EnsureMaterialized(forWrite: true);
         ThrowIfSparse();
         if (source == null) throw new ArgumentNullException(nameof(source));
         if (source.Length != Length)
@@ -3150,7 +3150,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
 
     public void SetFlat(int flatIndex, T value)
     {
-        EnsureMaterialized();
+        EnsureMaterialized(forWrite: true);
         ThrowIfSparse();
         if (flatIndex < 0 || flatIndex >= Length)
             throw new ArgumentOutOfRangeException(nameof(flatIndex), "Flat index is out of range.");
@@ -3222,12 +3222,21 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     /// </para>
     /// </remarks>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-    private protected void EnsureMaterialized()
+    private protected void EnsureMaterialized() => EnsureMaterialized(forWrite: false);
+
+    // forWrite: the caller only writes the storage (or hands out writable memory), so the access is not a host read of
+    // its values for the inference trace's input check (LazyTensorScope.NoteHostRead).
+    private protected void EnsureMaterialized(bool forWrite)
     {
         RealizeLazySource();
+        if (!forWrite) NoteHostRead();
 
         EnsureStorageResident();
     }
+
+    // An inference trace records which storages the forward read on the host, so compiling can refuse a plan whose input
+    // the forward read while tracing (whatever it computed from those values would replay the first call's input).
+    private void NoteHostRead() => GraphMode.Current?.NoteHostRead(_storage);
 
     /// <summary>
     /// Computes this tensor's pending lazy node, if any, without touching where its storage lives (deferred, streamed
@@ -3419,7 +3428,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     /// </remarks>
     internal Span<T> AsWritableSpan()
     {
-        EnsureMaterialized();
+        EnsureMaterialized(forWrite: true);
         EnsureOwnedForWrite();
         NoteDerivedCacheWrite();
 
@@ -3445,9 +3454,9 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
         if (LazySource is ILazyNode { IsRealized: false } && GraphMode.Current is { IsProbe: false })
         {
             using (GraphMode.SuspendRecording())
-                EnsureMaterialized();
+                EnsureMaterialized(forWrite: true);
         }
-        EnsureMaterialized();
+        EnsureMaterialized(forWrite: true);
         EnsureOwnedForWrite();
         NoteDerivedCacheWrite();
 
@@ -3707,7 +3716,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     /// </summary>
     internal void PrepareForCopyWrite()
     {
-        EnsureMaterialized();
+        EnsureMaterialized(forWrite: true);
         ThrowIfSparse(nameof(CopyFromArray));
         if (_storage.IsReadOnlyMapped)
             throw new InvalidOperationException("The tensor aliases a read-only memory-mapped weight.");
@@ -4507,7 +4516,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
                     return;
                 }
 
-                requester.EnsureMaterialized();
+                requester.EnsureMaterialized(forWrite: true);
                 // Test-only: the shared elements must be exactly what they were when the sharing began.
                 if (CopyOnWriteGuard.Enabled) requester._storage.VerifyCopyOnWriteSeal("at a detaching write");
                 var liveMembers = new System.Collections.Generic.List<TensorBase<T>>(_members.Count);
@@ -4931,6 +4940,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     internal ReadOnlyMemory<T> ReadRealized()
     {
         RealizeLazySource();
+        NoteHostRead();
         return ReadFlattened();
     }
 
@@ -4938,6 +4948,7 @@ public abstract class TensorBase<T> : IDisposable, IStreamingDroppable, ITensorS
     internal ReadMemoryLease<T> LeaseReadRealized()
     {
         RealizeLazySource();
+        NoteHostRead();
         return LeaseReadMemory();
     }
 

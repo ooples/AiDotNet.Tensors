@@ -36,15 +36,30 @@ public sealed class InferenceTraceHostEscapeTests
     }
 
     [Fact]
-    public void ReadingTheInputLeaf_IsNotAnEscape()
+    public void ReadingTheInputLeafsValues_RefusesToCompile()
     {
-        // A leaf is not a traced value: a forward may validate its input on the host and still compile.
+        // The input leaf's values change on every call: a forward that reads them on the host while tracing computed
+        // something outside the graph from the first call's input, which a plan would replay for every later input.
+        var engine = new CpuEngine();
+        var input = new Tensor<float>(new float[] { 1, -2, 3, -4 }, new[] { 2, 2 });
+        using var cache = new CompiledModelCache<float>();
+        var ex = Assert.Throws<GraphCaptureNotSupportedException>(() => cache.GetOrCompileInference(input._shape, () =>
+        {
+            Assert.Equal(1f, input[0, 0]);
+            return engine.ReLU(input);
+        }));
+        Assert.Equal(GraphCaptureLimitation.HostBoundary, ex.Limitation);
+    }
+
+    [Fact]
+    public void ValidatingTheInputLeafsShape_StillCompiles()
+    {
         var engine = new CpuEngine();
         var input = new Tensor<float>(new float[] { 1, -2, 3, -4 }, new[] { 2, 2 });
         using var cache = new CompiledModelCache<float>();
         var plan = cache.GetOrCompileInference(input._shape, () =>
         {
-            Assert.Equal(1f, input.DataVector.GetDataArray()[0]);
+            Assert.Equal(new[] { 2, 2 }, input.Shape.ToArray());
             return engine.ReLU(input);
         });
         var request = new Tensor<float>(new float[] { -1, 5, -3, 7 }, new[] { 2, 2 });

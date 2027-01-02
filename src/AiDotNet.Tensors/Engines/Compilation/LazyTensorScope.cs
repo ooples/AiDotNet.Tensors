@@ -307,7 +307,21 @@ internal sealed class LazyTensorScope : IDisposable
         Action<IEngine, Tensor<TOut>> execute)
     {
         GraphMode.ThrowIfInferenceUnsupported(GraphCaptureLimitation.MixedElementTypes);
+        return RecordElementTypeConversion(opType, opName, input, outputShape, execute);
+    }
 
+    /// <summary>
+    /// Records a forward-only conversion between element types (TensorCast) in any trace kind, inference included. An
+    /// inference plan replays it, the ops recorded on the other element type and the conversion back as one step
+    /// (<see cref="HeterogeneousInferenceRegions{T}"/>); a value that never converts back is refused when compiling.
+    /// </summary>
+    internal Tensor<TOut> RecordElementTypeConversion<TIn, TOut>(
+        LazyNodeType opType,
+        string opName,
+        Tensor<TIn> input,
+        int[] outputShape,
+        Action<IEngine, Tensor<TOut>> execute)
+    {
         var output = RentOutput<TOut>(outputShape);
         var node = new CrossTypeLazyNode<TIn, TOut>(opType, opName, input, output, execute)
         {
@@ -830,6 +844,31 @@ internal sealed class LazyTensorScope : IDisposable
     internal void MarkHostEscape(string operationName)
     {
         HostEscape ??= $"the result of {operationName}";
+    }
+
+    // The storages the forward read on the host (an indexer, ToArray, AsSpan) while this inference trace was open.
+    private HashSet<object>? _hostReadStorages;
+    private bool _hostReadsClosed;
+
+    /// <summary>
+    /// Stops recording host reads and returns the storages the forward read on the host while tracing (empty when it
+    /// read none). Called when compiling starts, so reads the compiler itself makes are not the forward's.
+    /// </summary>
+    /// <remarks>
+    /// A read of a traced leaf leaves no node behind, so it does not show up as a <see cref="HostEscape"/>. When that
+    /// leaf turns out to be a plan input, whatever the forward computed from the values it read ran outside the graph,
+    /// and the plan would replay the first call's input for every later call.
+    /// </remarks>
+    internal void NoteHostRead(object storage)
+    {
+        if (_traceKind == GraphTraceKind.Inference && !_realized && !_hostReadsClosed)
+            (_hostReadStorages ??= new HashSet<object>(ReferenceEqualityComparer<object>.Instance)).Add(storage);
+    }
+
+    internal IReadOnlyCollection<object> CloseHostReads()
+    {
+        _hostReadsClosed = true;
+        return (IReadOnlyCollection<object>?)_hostReadStorages ?? Array.Empty<object>();
     }
 
     private HashSet<ILazyNode>? _retainedNodes;
