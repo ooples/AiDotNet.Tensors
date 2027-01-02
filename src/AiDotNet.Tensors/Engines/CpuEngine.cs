@@ -34627,10 +34627,13 @@ public partial class CpuEngine : ITensorLevelEngine
         int batch, int heads, int seqQ, int seqK, int elementBytes, string paramName)
     {
         long bhCount = (long)batch * heads;
+        if (bhCount == 0)
+            return 0;
+
         long scoresPerHead = (long)seqQ * seqK;
         if (bhCount > int.MaxValue ||
             scoresPerHead > SdpaMaxManagedArrayLength ||
-            (bhCount > 0 && scoresPerHead > SdpaMaxManagedArrayLength / bhCount))
+            scoresPerHead > SdpaMaxManagedArrayLength / bhCount)
         {
             double totalElements = (double)batch * heads * seqQ * seqK;
             double totalBytes = totalElements * elementBytes;
@@ -34654,8 +34657,14 @@ public partial class CpuEngine : ITensorLevelEngine
         out Tensor<float> attentionWeights,
         double softcap = 0.0)
     {
-        ValidateAttentionScoreMatrixCapacity(batch, heads, seqQ, seqK, sizeof(float), nameof(seqK));
         int bhCount = checked(batch * heads);
+        if (bhCount == 0)
+        {
+            attentionWeights = TensorAllocator.RentUninitialized<float>(new[] { batch, heads, seqQ, seqK });
+            return TensorAllocator.RentUninitialized<float>(new[] { batch, heads, seqQ, d_v });
+        }
+
+        ValidateAttentionScoreMatrixCapacity(batch, heads, seqQ, seqK, sizeof(float), nameof(seqK));
         long outElementsL = (long)bhCount * seqQ * d_v;
         if (outElementsL > SdpaMaxManagedArrayLength)
         {
@@ -35023,6 +35032,15 @@ public partial class CpuEngine : ITensorLevelEngine
         Tensor<bool>? mask, double scaleValue,
         int batch, int heads, int seqQ, int d_k, int seqK, int d_v)
     {
+        int bhCount = checked(batch * heads);
+        if (bhCount == 0 || seqQ == 0 || d_v == 0)
+            return;
+        if (seqK == 0)
+        {
+            outBuf.AsSpan(0, checked(bhCount * seqQ * d_v)).Clear();
+            return;
+        }
+
         if (seqQ == 1 && mask is null)
         {
             Simd.FusedAttention.FlashDecodeGqaFloat(
@@ -35035,10 +35053,6 @@ public partial class CpuEngine : ITensorLevelEngine
                 d_k, d_v, (float)scaleValue, softcap: 0f);
             return;
         }
-
-        int bhCount = checked(batch * heads);
-        if (bhCount == 0 || seqQ == 0 || seqK == 0 || d_v == 0)
-            return;
 
         // Allocate scores per query-row block (O(rowBlock * seqK) per worker thread) rather than
         // O(bhCount * seqQ * seqK) all at once, so long sequences (e.g. 465k tokens where
@@ -35264,8 +35278,14 @@ public partial class CpuEngine : ITensorLevelEngine
         out Tensor<double> attentionWeights,
         double softcap = 0.0)
     {
-        int scoresLen = ValidateAttentionScoreMatrixCapacity(batch, heads, seqQ, seqK, sizeof(double), nameof(seqK));
         int bhCount = checked(batch * heads);
+        if (bhCount == 0)
+        {
+            attentionWeights = new Tensor<double>(Array.Empty<double>(), new[] { batch, heads, seqQ, seqK });
+            return new Tensor<double>(Array.Empty<double>(), new[] { batch, heads, seqQ, d_v });
+        }
+
+        int scoresLen = ValidateAttentionScoreMatrixCapacity(batch, heads, seqQ, seqK, sizeof(double), nameof(seqK));
         long outElementsL = (long)bhCount * seqQ * d_v;
         if (outElementsL > SdpaMaxManagedArrayLength)
         {

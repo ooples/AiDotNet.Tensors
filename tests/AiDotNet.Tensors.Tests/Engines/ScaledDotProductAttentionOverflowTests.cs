@@ -117,4 +117,41 @@ public class ScaledDotProductAttentionOverflowTests
         Assert.InRange(outData[outData.Length / 2], 2.49f, 2.51f);
         Assert.InRange(outData[outData.Length - 1], 2.49f, 2.51f);
     }
+
+    [Fact]
+    public void ScaledDotProductAttention_EmptyBatchWithHugeSeqProduct_SucceedsForFloatAndDouble()
+    {
+        var engine = new CpuEngine();
+
+        var qf = new Tensor<float>(new[] { 0, 1, 50000, 1 });
+        var kf = new Tensor<float>(new[] { 0, 1, 50000, 1 });
+        var vf = new Tensor<float>(new[] { 0, 1, 50000, 1 });
+        var outF = engine.ScaledDotProductAttention(qf, kf, vf, mask: null, scale: 1.0, out var weightsF);
+        Assert.Equal(0, outF.Length);
+        Assert.Equal(0, weightsF.Length);
+
+        var qd = new Tensor<double>(new[] { 0, 1, 50000, 1 });
+        var kd = new Tensor<double>(new[] { 0, 1, 50000, 1 });
+        var vd = new Tensor<double>(new[] { 0, 1, 50000, 1 });
+        var outD = engine.ScaledDotProductAttention(qd, kd, vd, mask: null, scale: 1.0, out var weightsD);
+        Assert.Equal(0, outD.Length);
+        Assert.Equal(0, weightsD.Length);
+    }
+
+    [Fact]
+    public void ScaledDotProductAttentionInto_EmptySeqK_ClearsPrefilledDestination()
+    {
+        var engine = new CpuEngine();
+        var q = new Tensor<float>(new[] { 1f, 2f }, new[] { 1, 1, 2, 1 });
+        var k = new Tensor<float>(new[] { 1, 1, 0, 1 });
+        var v = new Tensor<float>(new[] { 1, 1, 0, 1 });
+        var destination = new Tensor<float>(new[] { 7f, 7f }, new[] { 1, 1, 2, 1 });
+
+        engine.ScaledDotProductAttentionInto(destination, q, k, v, scale: 1.0);
+
+        var outData = destination.GetDataArray();
+        Assert.Equal(2, outData.Length);
+        Assert.Equal(0f, outData[0]);
+        Assert.Equal(0f, outData[1]);
+    }
 }
