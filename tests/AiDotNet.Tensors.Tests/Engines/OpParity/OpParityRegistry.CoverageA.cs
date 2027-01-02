@@ -125,7 +125,7 @@ public static partial class OpParityRegistry
             e => e.TensorAmin(red.F(), new[] { 0, 2 }, true), e => e.TensorAmin(red.D(), new[] { 0, 2 }, true),
             ParityTol.Exact, opMethod: "TensorAmin");
         yield return new OpCase("TensorMsort[3,4,5]", "reduction",
-            e => e.TensorMsort(red.F()), e => e.TensorMsort(red.D()), ParityTol.Exact, opMethod: "TensorMsort", graphCaptureExpectation: GraphCaptureExpectation.HostBoundary);
+            e => e.TensorMsort(red.F()), e => e.TensorMsort(red.D()), ParityTol.Exact, opMethod: "TensorMsort");
         yield return new OpCase("TensorNormExceptDim[3,4,5;p2;d0]", "reduction",
             e => e.TensorNormExceptDim(red.F()), e => e.TensorNormExceptDim(red.D()),
             ParityTol.Accum(1e-5), opMethod: "TensorNormExceptDim");
@@ -143,16 +143,16 @@ public static partial class OpParityRegistry
         var nanIn = OpInput.From(nanData, new[] { 4, 8 });
         yield return new OpCase("TensorNanQuantile[4,8;q0.3;ax1]", "reduction",
             e => e.TensorNanQuantile(nanIn.F(), 0.3, 1), e => e.TensorNanQuantile(nanIn.D(), 0.3, 1),
-            ParityTol.Accum(1e-5), opMethod: "TensorNanQuantile", graphCaptureExpectation: GraphCaptureExpectation.HostBoundary);
+            ParityTol.Accum(1e-5), opMethod: "TensorNanQuantile");
         yield return new OpCase("TensorNanQuantile[4,8;q0.75;all]", "reduction",
             e => e.TensorNanQuantile(nanIn.F(), 0.75), e => e.TensorNanQuantile(nanIn.D(), 0.75),
-            ParityTol.Accum(1e-5), opMethod: "TensorNanQuantile", graphCaptureExpectation: GraphCaptureExpectation.HostBoundary);
+            ParityTol.Accum(1e-5), opMethod: "TensorNanQuantile");
 
         // Pooling and linear algebra.
         var seq = OpInput.Rand(9121, new[] { 2, 3, 10 });
         yield return new OpCase("TensorAdaptiveAvgPool1D[2,3,10->4]", "pool",
             e => e.TensorAdaptiveAvgPool1D(seq.F(), 4), e => e.TensorAdaptiveAvgPool1D(seq.D(), 4),
-            ParityTol.Accum(1e-5), opMethod: "TensorAdaptiveAvgPool1D", graphCaptureExpectation: GraphCaptureExpectation.HostBoundary);
+            ParityTol.Accum(1e-5), opMethod: "TensorAdaptiveAvgPool1D");
         var addbmmIn = OpInput.Rand(9122, new[] { 3, 5 });
         var b1 = OpInput.Rand(9123, new[] { 4, 3, 6 });
         var b2 = OpInput.Rand(9124, new[] { 4, 6, 5 });
@@ -187,16 +187,16 @@ public static partial class OpParityRegistry
         yield return new OpCase("TensorConvolution[1,2,6,6;transposed;s2]", "conv",
             e => e.TensorConvolution(convIn.F(), convTW.F(), null, new[] { 2, 2 }, new[] { 1, 1 }, new[] { 1, 1 }, true, new[] { 1, 1 }),
             e => e.TensorConvolution(convIn.D(), convTW.D(), null, new[] { 2, 2 }, new[] { 1, 1 }, new[] { 1, 1 }, true, new[] { 1, 1 }),
-            ParityTol.Accum(1e-4), opMethod: "TensorConvolution", graphCaptureExpectation: GraphCaptureExpectation.HostBoundary);
+            ParityTol.Accum(1e-4), opMethod: "TensorConvolution");
         var vol = OpInput.Rand(9135, new[] { 1, 2, 3, 4, 5 });
         var grid3 = OpInput.Rand(9136, new[] { 1, 2, 3, 3, 3 }, -1.1, 1.1);
         yield return new OpCase("TensorGridSample3D[1,2,3,4,5;bilinear;zeros]", "sampling",
             e => e.TensorGridSample3D(vol.F(), grid3.F()), e => e.TensorGridSample3D(vol.D(), grid3.D()),
-            ParityTol.Accum(1e-4), opMethod: "TensorGridSample3D", graphCaptureExpectation: GraphCaptureExpectation.HostBoundary);
+            ParityTol.Accum(1e-4), opMethod: "TensorGridSample3D");
         yield return new OpCase("TensorGridSample3D[1,2,3,4,5;bilinear;border;align]", "sampling",
             e => e.TensorGridSample3D(vol.F(), grid3.F(), GridSampleMode.Bilinear, GridSamplePadding.Border, true),
             e => e.TensorGridSample3D(vol.D(), grid3.D(), GridSampleMode.Bilinear, GridSamplePadding.Border, true),
-            ParityTol.Accum(1e-4), opMethod: "TensorGridSample3D", graphCaptureExpectation: GraphCaptureExpectation.HostBoundary);
+            ParityTol.Accum(1e-4), opMethod: "TensorGridSample3D");
 
         // Recurrent cells, scans and attention.
         var rx = OpInput.Rand(9137, new[] { 3, 5 });

@@ -307,12 +307,28 @@ internal sealed class LazyTensorScope : IDisposable
         Action<IEngine, Tensor<TOut>> execute)
     {
         GraphMode.ThrowIfInferenceUnsupported(GraphCaptureLimitation.MixedElementTypes);
+        return RecordElementTypeConversion(opType, opName, input, outputShape, execute);
+    }
 
+    /// <summary>
+    /// Records a forward-only conversion between element types (TensorCast) in any trace kind, inference included. An
+    /// inference plan replays it, the ops recorded on the other element type and the conversion back as one step
+    /// (<see cref="HeterogeneousInferenceRegions{T}"/>); a value that never converts back is refused when compiling.
+    /// </summary>
+    internal Tensor<TOut> RecordElementTypeConversion<TIn, TOut>(
+        LazyNodeType opType,
+        string opName,
+        Tensor<TIn> input,
+        int[] outputShape,
+        Action<IEngine, Tensor<TOut>> execute)
+    {
         var output = RentOutput<TOut>(outputShape);
         var node = new CrossTypeLazyNode<TIn, TOut>(opType, opName, input, output, execute)
         {
             RecordedUnderNoGrad = RecordsWithoutGradient<TIn>() || RecordsWithoutGradient<TOut>(),
         };
+        if (TryGetAuxiliaryProducerNode(input, out var auxProducer))
+            node.OrderPrerequisites = new[] { auxProducer };
         output.LazySource = node;
         AddNode(node);
         return output;
@@ -424,10 +440,27 @@ internal sealed class LazyTensorScope : IDisposable
         return output;
     }
 
-    // Auxiliary outputs (argmax indices) of recorded nodes, keyed by the object the caller holds, mapped to the
-    // node's primary output. A node that consumes the auxiliary output depends on that output, so a schedule cannot
-    // run it before the producer refreshes the indices.
+    // Auxiliary outputs (argmax/sort indices) of recorded nodes, keyed by the object the caller holds, mapped to the
+    // node's primary output and its recording node. A node that consumes the auxiliary output depends on that producer,
+    // so a schedule cannot run it before the producer refreshes the indices.
     private readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, object> _auxiliaryProducers = new();
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, ILazyNode> _auxiliaryProducerNodes = new();
+
+    /// <summary>Records that each replay of the node producing <paramref name="producerOutput"/> refreshes <paramref name="auxiliary"/>.</summary>
+    internal void RegisterAuxiliaryOutput<T>(object auxiliary, Tensor<T> producerOutput)
+    {
+        RegisterAuxiliaryOutput(auxiliary, (object)producerOutput);
+        if (producerOutput.LazySource is { } producerNode)
+        {
+            _auxiliaryProducerNodes.Remove(auxiliary);
+            _auxiliaryProducerNodes.Add(auxiliary, producerNode);
+            if (auxiliary is Tensor<int> intAux && intAux._storage is { } storage && !ReferenceEquals(storage, auxiliary))
+            {
+                _auxiliaryProducerNodes.Remove(storage);
+                _auxiliaryProducerNodes.Add(storage, producerNode);
+            }
+        }
+    }
 
     /// <summary>Records that each replay of the node producing <paramref name="producerOutput"/> refreshes <paramref name="auxiliary"/>.</summary>
     internal void RegisterAuxiliaryOutput(object auxiliary, object producerOutput)
@@ -455,6 +488,23 @@ internal sealed class LazyTensorScope : IDisposable
             return true;
         }
         producerOutput = null;
+        return false;
+    }
+
+    /// <summary>The recording node whose replay refreshes <paramref name="auxiliary"/>, if one does.</summary>
+    internal bool TryGetAuxiliaryProducerNode(object auxiliary, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out ILazyNode? producerNode)
+    {
+        if (_auxiliaryProducerNodes.TryGetValue(auxiliary, out var node))
+        {
+            producerNode = node;
+            return true;
+        }
+        if (auxiliary is Tensor<int> intAux && intAux._storage is { } storage && _auxiliaryProducerNodes.TryGetValue(storage, out node))
+        {
+            producerNode = node;
+            return true;
+        }
+        producerNode = null;
         return false;
     }
 
@@ -830,6 +880,31 @@ internal sealed class LazyTensorScope : IDisposable
     internal void MarkHostEscape(string operationName)
     {
         HostEscape ??= $"the result of {operationName}";
+    }
+
+    // The storages the forward read on the host (an indexer, ToArray, AsSpan) while this inference trace was open.
+    private HashSet<object>? _hostReadStorages;
+    private bool _hostReadsClosed;
+
+    /// <summary>
+    /// Stops recording host reads and returns the storages the forward read on the host while tracing (empty when it
+    /// read none). Called when compiling starts, so reads the compiler itself makes are not the forward's.
+    /// </summary>
+    /// <remarks>
+    /// A read of a traced leaf leaves no node behind, so it does not show up as a <see cref="HostEscape"/>. When that
+    /// leaf turns out to be a plan input, whatever the forward computed from the values it read ran outside the graph,
+    /// and the plan would replay the first call's input for every later call.
+    /// </remarks>
+    internal void NoteHostRead(object storage)
+    {
+        if (_traceKind == GraphTraceKind.Inference && !_realized && !_hostReadsClosed)
+            (_hostReadStorages ??= new HashSet<object>(ReferenceEqualityComparer<object>.Instance)).Add(storage);
+    }
+
+    internal IReadOnlyCollection<object> CloseHostReads()
+    {
+        _hostReadsClosed = true;
+        return (IReadOnlyCollection<object>?)_hostReadStorages ?? Array.Empty<object>();
     }
 
     private HashSet<ILazyNode>? _retainedNodes;

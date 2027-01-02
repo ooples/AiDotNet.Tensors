@@ -131,10 +131,10 @@ public static partial class OpParityRegistry
         var quant = OpInput.Rand(9431, new[] { 4, 9 }, -3.0, 3.0);
         yield return new OpCase("TensorQuantile[4,9;q0.3;ax1]", "reduction",
             e => e.TensorQuantile(quant.F(), 0.3, 1), e => e.TensorQuantile(quant.D(), 0.3, 1),
-            ParityTol.Accum(1e-5), opMethod: "TensorQuantile", graphCaptureExpectation: GraphCaptureExpectation.HostBoundary);
+            ParityTol.Accum(1e-5), opMethod: "TensorQuantile");
         yield return new OpCase("TensorQuantile[4,9;q0.75;all]", "reduction",
             e => e.TensorQuantile(quant.F(), 0.75), e => e.TensorQuantile(quant.D(), 0.75),
-            ParityTol.Accum(1e-5), opMethod: "TensorQuantile", graphCaptureExpectation: GraphCaptureExpectation.HostBoundary);
+            ParityTol.Accum(1e-5), opMethod: "TensorQuantile");
         // The normalized block Walsh-Hadamard transform: each output is a signed sum of blockSize inputs, scaled once.
         var fwht = OpInput.Rand(9433, new[] { 6, 32 }, -3.0, 3.0);
         yield return new OpCase("TensorFastWalshHadamard[6,32;b8;-1]", "arithmetic",
@@ -205,16 +205,16 @@ public static partial class OpParityRegistry
         var pool3 = OpInput.Rand(9452, new[] { 1, 2, 5, 6, 7 });
         yield return new OpCase("TensorAdaptiveMaxPool3D[1,2,5,6,7->2,3,4]", "pool",
             e => e.TensorAdaptiveMaxPool3D(pool3.F(), new[] { 2, 3, 4 }), e => e.TensorAdaptiveMaxPool3D(pool3.D(), new[] { 2, 3, 4 }),
-            ParityTol.Exact, opMethod: "TensorAdaptiveMaxPool3D", graphCaptureExpectation: GraphCaptureExpectation.HostBoundary);
+            ParityTol.Exact, opMethod: "TensorAdaptiveMaxPool3D");
         var lpIn = OpInput.Rand(9453, new[] { 1, 2, 6, 6 }, -2.0, 2.0);
         yield return new OpCase("TensorLpPool[1,2,6,6;p2;k2]", "pool",
             e => e.TensorLpPool(lpIn.F(), 2, new[] { 2, 2 }), e => e.TensorLpPool(lpIn.D(), 2, new[] { 2, 2 }),
-            ParityTol.Accum(1e-5), opMethod: "TensorLpPool", graphCaptureExpectation: GraphCaptureExpectation.HostBoundary);
+            ParityTol.Accum(1e-5), opMethod: "TensorLpPool");
         // An odd power: positive inputs keep the power sum in the root's domain.
         var lpPos = OpInput.RandPositive(9454, new[] { 1, 2, 7, 7 }, 0.1, 2.0);
         yield return new OpCase("TensorLpPool[1,2,7,7;p3;k3;s2]", "pool",
             e => e.TensorLpPool(lpPos.F(), 3, new[] { 3, 3 }, new[] { 2, 2 }), e => e.TensorLpPool(lpPos.D(), 3, new[] { 3, 3 }, new[] { 2, 2 }),
-            ParityTol.Accum(1e-5), opMethod: "TensorLpPool", graphCaptureExpectation: GraphCaptureExpectation.HostBoundary);
+            ParityTol.Accum(1e-5), opMethod: "TensorLpPool");
 
         // batchnorm1 -> ReLU -> conv -> batchnorm2 (folded) -> ReLU.
         var bnIn = OpInput.Rand(9460, new[] { 1, 2, 8, 8 });

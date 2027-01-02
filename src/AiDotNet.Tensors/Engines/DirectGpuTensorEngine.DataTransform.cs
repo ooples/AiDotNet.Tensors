@@ -302,9 +302,10 @@ public partial class DirectGpuTensorEngine
     public override Tensor<TOut> TensorCast<TIn, TOut>(Tensor<TIn> input, RoundingMode mode = RoundingMode.TowardZero,
         CastOverflowBehavior overflow = CastOverflowBehavior.Saturate)
     {
-        using var __gpuOp = EnterGpuOp();
         if (input is null) throw new ArgumentNullException(nameof(input));
         ValidateRounding(mode, overflow);
+        if (TryRecordInferenceCast<TIn, TOut>(input, mode, overflow, out var recorded)) return recorded;
+        using var __gpuOp = EnterGpuOp();
         int count = input.Length;
         if (typeof(TIn) != typeof(float) || !IsIntegral(typeof(TOut)) || overflow != CastOverflowBehavior.Saturate
             || count == 0 || !IsOnDevice(input) || !TryGetTransformBackend("TensorCast", out var backend, out var transforms))

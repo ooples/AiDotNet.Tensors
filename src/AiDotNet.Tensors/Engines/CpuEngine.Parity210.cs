@@ -3142,13 +3142,35 @@ public partial class CpuEngine
         Tensor<T> input, int axis = -1, bool descending = false)
     {
         if (input == null) throw new ArgumentNullException(nameof(input));
-        GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HeterogeneousOutput);
         int rank = input.Rank;
         if (axis < 0) axis += rank;
         if (axis < 0 || axis >= rank) throw new ArgumentOutOfRangeException(nameof(axis));
+        if (TryRecordInferenceSort(input, axis, descending, out var recorded)) return recorded;
+        GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HeterogeneousOutput);
         var valuesOut = AutoTensorCache.RentOrAllocate<T>(input._shape);
         var indicesOut = StableSortAlongAxis(input, axis, descending, valuesOut);
         return (valuesOut, indicesOut);
+    }
+
+    /// <summary>
+    /// Records <see cref="TensorSort{T}"/> in an inference trace as one node whose replay sorts that replay's values and
+    /// refreshes the traced indices tensor in place (as <see cref="TensorTopK{T}"/> does), so the plan returns exactly
+    /// what the eager sort returns. Training and compatibility traces still refuse the sort: the eager sort records no
+    /// tape edge a training plan could replay. <paramref name="axis"/> is already normalized.
+    /// </summary>
+    private protected bool TryRecordInferenceSort<T>(Tensor<T> input, int axis, bool descending,
+        out (Tensor<T> Values, Tensor<int> Indices) result)
+    {
+        if (GraphMode.IsInferenceTrace
+            && TryRecordCompiledOp("TensorSort", new Tensor<T>?[] { input },
+                e => e.TensorSort(input, axis, descending), RefreshIndices,
+                out var values, out var indices, inInferenceTrace: true))
+        {
+            result = (values, indices);
+            return true;
+        }
+        result = default;
+        return false;
     }
 
     /// <summary>

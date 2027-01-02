@@ -109,6 +109,9 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
     private Engines.DirectGpu.IGpuBuffer?[] _capturedRetainedBuffers = Array.Empty<Engines.DirectGpu.IGpuBuffer?>();
     private readonly CompiledTrainingPlan<T>.SpecializedForwards? _specialized;
     private TensorStorageLeaseSet? _storageLeases;
+    // The nodes of element types other than T that cross-type steps replay (HeterogeneousInferenceRegions). Their
+    // buffers are the plan's too, so the plan leases their storage with its own.
+    private ILazyNode[] _crossTypeNodes = Array.Empty<ILazyNode>();
 
     // Source plans that were stitched to form this plan â€” empty for plans
     // constructed from a scope compile, length 2 for each ThenAsync result.
@@ -1054,7 +1057,8 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             containsCrossEngineSteps: crossEngine || _containsCrossEngineSteps || nextPlan._containsCrossEngineSteps)
         {
             _containsStitchedState = _containsStitchedState || nextPlan._containsStitchedState
-                || _stateTensors.Length != 0 || nextPlan._stateTensors.Length != 0
+                || _stateTensors.Length != 0 || nextPlan._stateTensors.Length != 0,
+            _graphCaptureDisabled = _graphCaptureDisabled || nextPlan._graphCaptureDisabled
         };
     }
 
@@ -2238,6 +2242,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         Tensor<T>[]? explicitInputs = null,
         IReadOnlyList<(Tensor<T> State, Tensor<T> Next)>? stateUpdates = null)
     {
+        var forwardHostReads = scope.CloseHostReads();
         if (scope.HostEscape is { } escaped)
             throw new GraphCaptureNotSupportedException(
                 nameof(Compile),
@@ -2291,12 +2296,9 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                 GraphCaptureLimitation.NoCompilableOperations,
                 "The captured inference graph contains no compilable tensor operations.");
 
-        if (optimized.Any(node => node is not LazyNode<T>))
-            throw new GraphCaptureNotSupportedException(
-                nameof(Compile),
-                GraphCaptureLimitation.MixedElementTypes,
-                "The captured inference graph crosses tensor element types. " +
-                "Heterogeneous compiled inference plans are not supported yet.");
+        // A step computed in another element type (a cast out of T, ops on that type, the cast back) replays as one
+        // step per cast back to T; a value that never returns to T is refused here.
+        var crossTypeRegions = HeterogeneousInferenceRegions<T>.Build(optimized);
 
         if (explicitOutput is not null)
         {
@@ -2350,6 +2352,15 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                 typed.IsRealized = true;
                 typed.ClearOutputLazySource();
             }
+            else if (crossTypeRegions.TryGetStep(node, out var regionStep))
+            {
+                steps.Add(regionStep);
+            }
+        }
+        foreach (var foreignNode in crossTypeRegions.ForeignNodes)
+        {
+            foreignNode.IsRealized = true;
+            foreignNode.ClearOutputLazySource();
         }
 
         // Owns the pinned arrays of the specialized steps until the plan is disposed
@@ -2395,6 +2406,8 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         // cloned its input before tracing, which Clone() does by default) would detach on that first write and leave
         // the kernels reading the trace-time array: every later call returned the first input's result. Privatize the
         // slots now, before anything captures their arrays (the contract PrepareForInPlaceWrite documents).
+        ThrowIfInputReadOnHost(compiledInputTensors ?? (inputTensor is null ? Array.Empty<Tensor<T>>() : new[] { inputTensor }),
+            forwardHostReads);
         foreach (var slot in compiledInputTensors ?? (inputTensor is null ? Array.Empty<Tensor<T>>() : new[] { inputTensor }))
             slot.PrepareForInPlaceWrite();
 
@@ -2588,7 +2601,8 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         TensorStorageLeaseSet? storageLeases = CaptureStorageLeases(
             optimizedSteps,
             finalOutput,
-            compiledInputTensors ?? (inputTensor is null ? Array.Empty<Tensor<T>>() : new[] { inputTensor }));
+            compiledInputTensors ?? (inputTensor is null ? Array.Empty<Tensor<T>>() : new[] { inputTensor }),
+            crossTypeRegions.ForeignNodes);
         try
         {
             var plan = new CompiledInferencePlan<T>(
@@ -2596,6 +2610,9 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
                 compiledInputTensors: compiledInputTensors,
                 storageLeases: storageLeases);
             plan._stateTensors = stateTensors;
+            plan._crossTypeNodes = crossTypeRegions.ForeignNodes;
+            // A cross-type step runs host conversions between element types, which a captured CUDA graph cannot replay.
+            if (!crossTypeRegions.IsEmpty) plan._graphCaptureDisabled = true;
             plan._retainedOutputs = retainedOutputs.Where(kept => !ReferenceEquals(kept, finalOutput)).ToArray();
             if (stateTensors.Length > 0) ValidateStateStepsSurvived(optimizedSteps, stateTensors);
             // Only when a pass replaced steps: otherwise the executed steps already are the recorded ones.
@@ -2610,10 +2627,30 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
         }
     }
 
+    // A forward that read a plan input on the host (its values, through an indexer, ToArray or AsSpan) while tracing
+    // computed something outside the graph from that call's input. The plan would replay it with the first call's
+    // values for every later input, so the trace is refused as any other host read is.
+    private static void ThrowIfInputReadOnHost(Tensor<T>[] slots, IReadOnlyCollection<object> hostReads)
+    {
+        if (hostReads.Count == 0) return;
+        var read = hostReads as ICollection<object> ?? hostReads.ToList();
+        for (int i = 0; i < slots.Length; i++)
+        {
+            if (!read.Contains(slots[i].StorageIdentity)) continue;
+            throw new GraphCaptureNotSupportedException(
+                nameof(Compile),
+                GraphCaptureLimitation.HostBoundary,
+                $"The forward read the values of its input{(slots.Length > 1 ? $" {i}" : "")} on the host while tracing, so " +
+                "whatever it computed from them ran outside the graph and would replay the first call's input as a " +
+                "stale constant. Express that computation with engine operations to make the forward compilable.");
+        }
+    }
+
     private static TensorStorageLeaseSet CaptureStorageLeases(
         CompiledStep<T>[] steps,
         Tensor<T> finalOutput,
-        Tensor<T>[] compiledInputs)
+        Tensor<T>[] compiledInputs,
+        ILazyNode[]? crossTypeNodes = null)
     {
         var leases = new TensorStorageLeaseSet();
         try
@@ -2621,6 +2658,8 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             for (int i = 0; i < steps.Length; i++) leases.Add(steps[i]);
             leases.Add(finalOutput);
             for (int i = 0; i < compiledInputs.Length; i++) leases.Add(compiledInputs[i]);
+            if (crossTypeNodes is not null)
+                for (int i = 0; i < crossTypeNodes.Length; i++) crossTypeNodes[i].AddStorageLeases(leases);
             return leases;
         }
         catch
@@ -2632,7 +2671,7 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
 
     private void RefreshStorageLeasesAfterRebind()
     {
-        var replacement = CaptureStorageLeases(_steps, _finalOutput, _compiledInputTensors);
+        var replacement = CaptureStorageLeases(_steps, _finalOutput, _compiledInputTensors, _crossTypeNodes);
         var previous = _storageLeases;
         _storageLeases = replacement;
         previous?.Dispose();

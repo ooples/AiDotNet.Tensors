@@ -119,7 +119,7 @@ public partial class CpuEngine
         if (scale is { } given && (double.IsNaN(given) || double.IsInfinity(given) || given < 0))
             throw new ArgumentOutOfRangeException(nameof(scale), "scale must be a finite non-negative number (0 or null derives it).");
         if (TryRecordCompiledOp("TensorFakeQuantize", new Tensor<T>?[] { tensor },
-                e => e.TensorFakeQuantize(tensor, numBits, scale, zeroPoint, symmetric), out var compiledNode))
+                e => e.TensorFakeQuantize(tensor, numBits, scale, zeroPoint, symmetric), out var compiledNode, inInferenceTrace: true))
             return compiledNode;
         if (TryCaptureModelOpInference("TensorFakeQuantize", new Tensor<T>?[] { tensor }, e => e.TensorFakeQuantize(tensor, numBits, scale, zeroPoint, symmetric), out var captured)) return captured;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
@@ -182,7 +182,7 @@ public partial class CpuEngine
         int width = scores._shape[scores.Rank - 1];
         if (k < 1 || k > width)
             throw new ArgumentOutOfRangeException(nameof(k), $"k must be between 1 and the last axis' length {width}; got {k}.");
-        if (TryRecordCompiledOp("TensorTopKSoftmax", new Tensor<T>?[] { scores }, e => e.TensorTopKSoftmax(scores, k), out var compiledNode))
+        if (TryRecordCompiledOp("TensorTopKSoftmax", new Tensor<T>?[] { scores }, e => e.TensorTopKSoftmax(scores, k), out var compiledNode, inInferenceTrace: true))
             return compiledNode;
         if (TryCaptureModelOpInference("TensorTopKSoftmax", new Tensor<T>?[] { scores }, e => e.TensorTopKSoftmax(scores, k), out var captured)) return captured;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
@@ -231,7 +231,7 @@ public partial class CpuEngine
             throw new ArgumentException(
                 $"timesteps must be [batch] or [batch, 1]; got [{string.Join(", ", timesteps._shape)}].", nameof(timesteps));
         if (TryRecordCompiledOp("TensorSinusoidalTimeEmbedding", new Tensor<T>?[] { timesteps },
-                e => e.TensorSinusoidalTimeEmbedding(timesteps, embeddingDim), out var compiledNode))
+                e => e.TensorSinusoidalTimeEmbedding(timesteps, embeddingDim), out var compiledNode, inInferenceTrace: true))
             return compiledNode;
         if (TryCaptureModelOpInference("TensorSinusoidalTimeEmbedding", new Tensor<T>?[] { timesteps }, e => e.TensorSinusoidalTimeEmbedding(timesteps, embeddingDim), out var captured)) return captured;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);
@@ -315,7 +315,7 @@ public partial class CpuEngine
         int seqLen = emissions._shape[emissions.Rank - 2];
         int numTags = emissions._shape[emissions.Rank - 1];
         if (TryRecordCompiledOp("TensorCrfForward", new Tensor<T>?[] { emissions, transitions, startScores, endScores },
-                e => e.TensorCrfForward(emissions, transitions, startScores, endScores), out var compiledNode))
+                e => e.TensorCrfForward(emissions, transitions, startScores, endScores), out var compiledNode, inInferenceTrace: true))
             return compiledNode;
         if (TryCaptureModelOpInference("TensorCrfForward", new Tensor<T>?[] { emissions, transitions, startScores, endScores }, e => e.TensorCrfForward(emissions, transitions, startScores, endScores), out var captured)) return captured;
         GraphMode.ThrowIfActiveUnsupported(GraphCaptureLimitation.HostBoundary);

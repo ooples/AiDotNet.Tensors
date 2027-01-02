@@ -1,8 +1,10 @@
 using System;
 using System.Buffers.Binary;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using AiDotNet.Tensors.Engines.Autodiff;
+using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
@@ -314,6 +316,7 @@ public partial class CpuEngine
     {
         if (input is null) throw new ArgumentNullException(nameof(input));
         ValidateRounding(mode, overflow);
+        if (TryRecordInferenceCast<TIn, TOut>(input, mode, overflow, out var recorded)) return recorded;
         var result = new Tensor<TOut>((int[])input._shape.Clone());
         int count = input.Length;
         if (count == 0) return result;
@@ -357,6 +360,28 @@ public partial class CpuEngine
         }
         ConvertNonIntegral(ReadAll(input), destination);
         return result;
+    }
+
+    /// <summary>
+    /// Records a conversion between two element types in an inference trace as a node of the graph, so a forward can
+    /// compute a step in another element type (exact double arithmetic inside a float model) and convert back: the
+    /// compiled plan replays the conversion, the ops on the other type and the conversion back on every execution
+    /// (<see cref="HeterogeneousInferenceRegions{T}"/>), with exactly the eager conversion's values. Without the node the
+    /// conversion read its input on the host while tracing and the plan replayed the trace's values. Training and
+    /// compatibility traces keep the eager conversion (it has no gradient to replay), as does an identity cast.
+    /// </summary>
+    private protected bool TryRecordInferenceCast<TIn, TOut>(Tensor<TIn> input, RoundingMode mode,
+        CastOverflowBehavior overflow, [NotNullWhen(true)] out Tensor<TOut>? result)
+    {
+        result = null;
+        if (typeof(TIn) == typeof(TOut) || !GraphMode.IsInferenceTrace
+            || GraphMode.Current is not { } scope || !scope.BindEngine(this)) return false;
+        var source = input;
+        result = scope.RecordElementTypeConversion<TIn, TOut>(LazyNodeType.Custom, "TensorCast", source,
+            (int[])source._shape.Clone(),
+            (engine, output) => DirectGpuTensorEngine.CopyResultInto(engine,
+                engine.TensorCast<TIn, TOut>(source, mode, overflow), output));
+        return true;
     }
 
     // d(identity)/dx = 1: the output gradient passes straight to the input.

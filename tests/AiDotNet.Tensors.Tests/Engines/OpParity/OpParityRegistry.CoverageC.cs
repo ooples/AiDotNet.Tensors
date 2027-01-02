@@ -144,18 +144,18 @@ public static partial class OpParityRegistry
         var diagSrc = OpInput.Rand(8421, new[] { 4 });
         yield return new OpCase("TensorDiagonalScatter[4,5;off0]", "shape",
             e => e.TensorDiagonalScatter(diagInput.F(), diagSrc.F()), e => e.TensorDiagonalScatter(diagInput.D(), diagSrc.D()),
-            ParityTol.Exact, opMethod: "TensorDiagonalScatter", graphCaptureExpectation: GraphCaptureExpectation.HostBoundary);
+            ParityTol.Exact, opMethod: "TensorDiagonalScatter");
         var diagSrcOffset = OpInput.Rand(8422, new[] { 3 });
         yield return new OpCase("TensorDiagonalScatter[4,5;off-1]", "shape",
             e => e.TensorDiagonalScatter(diagInput.F(), diagSrcOffset.F(), -1),
             e => e.TensorDiagonalScatter(diagInput.D(), diagSrcOffset.D(), -1),
-            ParityTol.Exact, opMethod: "TensorDiagonalScatter", graphCaptureExpectation: GraphCaptureExpectation.HostBoundary);
+            ParityTol.Exact, opMethod: "TensorDiagonalScatter");
 
         // Pooling, normalization and convolution.
         var pool = OpInput.Rand(8423, new[] { 2, 3, 10 });
         yield return new OpCase("TensorAdaptiveMaxPool1D[2,3,10->4]", "pool",
             e => e.TensorAdaptiveMaxPool1D(pool.F(), 4), e => e.TensorAdaptiveMaxPool1D(pool.D(), 4), ParityTol.Exact,
-            opMethod: "TensorAdaptiveMaxPool1D", graphCaptureExpectation: GraphCaptureExpectation.HostBoundary);
+            opMethod: "TensorAdaptiveMaxPool1D");
         var lrn = OpInput.Rand(8424, new[] { 2, 6, 3, 3 }, -2.0, 2.0);
         yield return new OpCase("TensorLocalResponseNorm[2,6,3,3;size3]", "norm",
             e => e.TensorLocalResponseNorm(lrn.F(), 3, 0.5, 0.75, 1.0),
