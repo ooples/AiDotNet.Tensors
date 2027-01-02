@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Linq;
 using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines.Compilation;
@@ -77,13 +78,32 @@ internal sealed class HeterogeneousInferenceRegions<T>
                     for (int j = 0; j < signable.SignatureInputCount; j++)
                         if (signable.GetSignatureInput(j) is Tensor<T> typedInput) AddDistinct(inputs, typedInput);
                 }
-                foreach (var producer in member.GetInputNodes())
+                foreach (var producer in member.GetInputNodes().Where(position.ContainsKey))
                 {
-                    // A producer outside the compiled nodes has run already: its output is a constant of the plan.
-                    if (!position.ContainsKey(producer)) continue;
+                    // Producers outside the compiled nodes have already run; their outputs are plan constants.
                     if (producer is LazyNode<T> typedProducer) AddDistinct(inputs, typedProducer.Output);
                     else if (owner.TryGetValue(producer, out var earlier)) AddDistinct(inputs, earlier);
                     else pending.Push(producer);
+                }
+            }
+
+            // If any T-typed in-place write scheduled before this cast-back node must run after a member of this
+            // region (e.g. cast(x) -> x *= 2 -> cast(x) -> castBack), collapsing the region to one step at `node`
+            // would move the earlier read after the write. Refuse so eager execution preserves read-before-write order.
+            for (int k = 0; k < i; k++)
+            {
+                if (nodes[k] is LazyNode<T> { OrderPrerequisites: { Length: > 0 } prerequisites })
+                {
+                    for (int p = 0; p < prerequisites.Length; p++)
+                    {
+                        if (seen.Contains(prerequisites[p]))
+                            throw new GraphCaptureNotSupportedException(
+                                "Compile",
+                                GraphCaptureLimitation.MixedElementTypes,
+                                $"The captured inference graph mutates a {typeof(T).Name} tensor in place between a " +
+                                $"cross-type read ({prerequisites[p].OpName}) and its conversion back ({node.OpName}), " +
+                                "so a single cross-type step cannot preserve eager read-before-write order.");
+                    }
                 }
             }
 

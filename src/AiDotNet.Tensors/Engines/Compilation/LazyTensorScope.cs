@@ -327,6 +327,8 @@ internal sealed class LazyTensorScope : IDisposable
         {
             RecordedUnderNoGrad = RecordsWithoutGradient<TIn>() || RecordsWithoutGradient<TOut>(),
         };
+        if (TryGetAuxiliaryProducerNode(input, out var auxProducer))
+            node.OrderPrerequisites = new[] { auxProducer };
         output.LazySource = node;
         AddNode(node);
         return output;
@@ -438,10 +440,27 @@ internal sealed class LazyTensorScope : IDisposable
         return output;
     }
 
-    // Auxiliary outputs (argmax indices) of recorded nodes, keyed by the object the caller holds, mapped to the
-    // node's primary output. A node that consumes the auxiliary output depends on that output, so a schedule cannot
-    // run it before the producer refreshes the indices.
+    // Auxiliary outputs (argmax/sort indices) of recorded nodes, keyed by the object the caller holds, mapped to the
+    // node's primary output and its recording node. A node that consumes the auxiliary output depends on that producer,
+    // so a schedule cannot run it before the producer refreshes the indices.
     private readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, object> _auxiliaryProducers = new();
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, ILazyNode> _auxiliaryProducerNodes = new();
+
+    /// <summary>Records that each replay of the node producing <paramref name="producerOutput"/> refreshes <paramref name="auxiliary"/>.</summary>
+    internal void RegisterAuxiliaryOutput<T>(object auxiliary, Tensor<T> producerOutput)
+    {
+        RegisterAuxiliaryOutput(auxiliary, (object)producerOutput);
+        if (producerOutput.LazySource is { } producerNode)
+        {
+            _auxiliaryProducerNodes.Remove(auxiliary);
+            _auxiliaryProducerNodes.Add(auxiliary, producerNode);
+            if (auxiliary is Tensor<int> intAux && intAux._storage is { } storage && !ReferenceEquals(storage, auxiliary))
+            {
+                _auxiliaryProducerNodes.Remove(storage);
+                _auxiliaryProducerNodes.Add(storage, producerNode);
+            }
+        }
+    }
 
     /// <summary>Records that each replay of the node producing <paramref name="producerOutput"/> refreshes <paramref name="auxiliary"/>.</summary>
     internal void RegisterAuxiliaryOutput(object auxiliary, object producerOutput)
@@ -469,6 +488,23 @@ internal sealed class LazyTensorScope : IDisposable
             return true;
         }
         producerOutput = null;
+        return false;
+    }
+
+    /// <summary>The recording node whose replay refreshes <paramref name="auxiliary"/>, if one does.</summary>
+    internal bool TryGetAuxiliaryProducerNode(object auxiliary, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out ILazyNode? producerNode)
+    {
+        if (_auxiliaryProducerNodes.TryGetValue(auxiliary, out var node))
+        {
+            producerNode = node;
+            return true;
+        }
+        if (auxiliary is Tensor<int> intAux && intAux._storage is { } storage && _auxiliaryProducerNodes.TryGetValue(storage, out node))
+        {
+            producerNode = node;
+            return true;
+        }
+        producerNode = null;
         return false;
     }
 

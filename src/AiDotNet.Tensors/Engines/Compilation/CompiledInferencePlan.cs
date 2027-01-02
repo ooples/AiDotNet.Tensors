@@ -1057,7 +1057,8 @@ internal sealed class CompiledInferencePlan<T> : ICompiledPlan<T>
             containsCrossEngineSteps: crossEngine || _containsCrossEngineSteps || nextPlan._containsCrossEngineSteps)
         {
             _containsStitchedState = _containsStitchedState || nextPlan._containsStitchedState
-                || _stateTensors.Length != 0 || nextPlan._stateTensors.Length != 0
+                || _stateTensors.Length != 0 || nextPlan._stateTensors.Length != 0,
+            _graphCaptureDisabled = _graphCaptureDisabled || nextPlan._graphCaptureDisabled
         };
     }
 

@@ -181,4 +181,66 @@ public class InferenceCaptureGapTests
         Func<Tensor<float>, Tensor<float>> forward = x => engine.TensorMultiplyScalar(engine.TensorAdd(x, w), w[1, 2]);
         AssertCompiledMatchesEager(forward, Input(9, 2, 3), Input(10, 2, 3));
     }
+
+    [Fact]
+    public void CastOfSortIndices_OrdersAfterSortReplay()
+    {
+        var engine = new CpuEngine();
+        Func<Tensor<float>, Tensor<float>> forward = x =>
+        {
+            // Record an unrelated op before the sort so the scheduler has >= 3 nodes to reorder.
+            var shifted = engine.TensorAddScalar(x, 1f);
+            var (_, indices) = engine.TensorSort(shifted, 0);
+            return engine.TensorCast<int, float>(indices);
+        };
+
+        var a = new Tensor<float>(new[] { 2f, 1f }, new[] { 2 });
+        var b = new Tensor<float>(new[] { 1f, 2f }, new[] { 2 });
+        AssertCompiledMatchesEager(forward, a, b);
+    }
+
+    [Fact]
+    public void CrossTypeRegion_WithInterveningInPlaceWrite_IsRefusedInsteadOfReadingStaleWrite()
+    {
+        var engine = new CpuEngine();
+        Func<Tensor<float>, Tensor<float>> forward = x =>
+        {
+            var before = engine.TensorCast<float, double>(x);
+            engine.TensorMultiplyScalarInPlace(x, 2f);
+            var after = engine.TensorCast<float, double>(x);
+            return engine.TensorCast<double, float>(engine.TensorAdd(before, after));
+        };
+
+        var a = new Tensor<float>(new[] { 1f }, new[] { 1 });
+        using var cache = new CompiledModelCache<float>();
+        var refused = Assert.Throws<GraphCaptureNotSupportedException>(() => cache.GetOrCompileInference(a, forward));
+        Assert.Equal(GraphCaptureLimitation.MixedElementTypes, refused.Limitation);
+    }
+
+    [Fact]
+    public void StitchedPlan_WithCrossTypeRegion_DisablesGraphCaptureAndMatchesEager()
+    {
+        var engine = new CpuEngine();
+        var a = Input(21, 2, 4);
+        var b = Input(22, 2, 4);
+        Func<Tensor<float>, Tensor<float>> first = x => ThroughDouble(engine, x);
+        Func<Tensor<float>, Tensor<float>> second = x => engine.TensorAddScalar(x, 0.5f);
+
+        using var cache1 = new CompiledModelCache<float>();
+        using var cache2 = new CompiledModelCache<float>();
+        var p1 = cache1.GetOrCompileInference(a, () => first(a));
+        var mid = first(a);
+        var p2 = cache2.GetOrCompileInference(mid, () => second(mid));
+        using var stitched = p1.Stitch(p2);
+
+        var field = typeof(CompiledInferencePlan<float>).GetField(
+            "_graphCaptureDisabled",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(field);
+        Assert.Equal(true, field?.GetValue(stitched));
+
+        AssertBitwiseEqual(second(first(a)), stitched.Execute());
+        for (int i = 0; i < b.Length; i++) a.SetFlat(i, b.GetFlat(i));
+        AssertBitwiseEqual(second(first(b)), stitched.Execute());
+    }
 }
