@@ -5864,8 +5864,11 @@ public partial class CpuEngine : ITensorLevelEngine
             return;
         }
 
-        // Generic / double fallback: allocate via the existing overload, copy out, release.
-        var result = ScaledDotProductAttention(query, key, value, mask: null, scale: scaleVal, out var weights);
+        // Generic / double fallback: run the non-weight-returning SDPA path so we never
+        // materialize an O(B*H*seqQ*seqK) attention-weights tensor just to discard it.
+        var result = ScaledDotProductAttentionCore(
+            query, key, value, mask: null, scale: scaleVal,
+            returnAttentionWeights: false, out _, softcap: 0.0);
         try
         {
             using var resultDataKeep8 = new KeepAliveScope(result);
@@ -5875,7 +5878,6 @@ public partial class CpuEngine : ITensorLevelEngine
         finally
         {
             TensorAllocator.Return(result);
-            if (weights != null) TensorAllocator.Return(weights);
         }
     }
 
@@ -33991,7 +33993,8 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 var (b0, h0, sq, sk) = key;
                 int offset = sk - sq; // KV-cache offset: query i is at absolute key position i + offset.
-                var maskData = new bool[b0 * h0 * sq * sk];
+                int maskLen = CheckedSdpaBufferLength((long)b0 * h0 * sq * sk, sizeof(bool), "causal mask", b0, h0, sq, sk, nameof(key));
+                var maskData = new bool[maskLen];
                 int idx = 0;
                 for (int i = 0; i < sq; i++)
                     for (int j = 0; j < sk; j++)
@@ -34000,7 +34003,10 @@ public partial class CpuEngine : ITensorLevelEngine
             });
         }
 
-        return ScaledDotProductAttention(query, k, v, mask, scale, out _, softcap);
+        // Non-recording GQA discards attention weights: avoid allocating [batch, qHeads, seqQ, seqK].
+        return ScaledDotProductAttentionCore(
+            query, k, v, mask, scale,
+            returnAttentionWeights: recording, out _, softcap);
     }
 
     // Causal mask is a pure function of (seqQ, seqK) -- it does not vary by batch or head -- so it is
@@ -34037,7 +34043,13 @@ public partial class CpuEngine : ITensorLevelEngine
     private static Tensor<bool> CreateCausalAttentionMaskForGraph(
         int batch, int heads, int seqQ, int seqK, int queryOffset)
     {
-        var data = new bool[batch * heads * seqQ * seqK];
+        int maskLen = CheckedSdpaBufferLength(
+            (long)batch * heads * seqQ * seqK,
+            sizeof(bool),
+            "causal mask",
+            batch, heads, seqQ, seqK,
+            nameof(seqK));
+        var data = new bool[maskLen];
         int index = 0;
         for (int b = 0; b < batch; b++)
             for (int h = 0; h < heads; h++)
@@ -34045,6 +34057,65 @@ public partial class CpuEngine : ITensorLevelEngine
                     for (int k = 0; k < seqK; k++)
                         data[index++] = k <= q + queryOffset;
         return new Tensor<bool>(data, new[] { batch, heads, seqQ, seqK });
+    }
+
+    // Safe cross-TFM maximum single-dimensional CLR array length (Array.MaxLength on .NET 6+).
+    private static readonly int SdpaMaxArrayLength =
+#if NET6_0_OR_GREATER
+        Array.MaxLength;
+#else
+        0x7FFFFFC7;
+#endif
+
+    private static int CheckedSdpaBufferLength(
+        long elements,
+        int elementBytes,
+        string bufferName,
+        int batch,
+        int heads,
+        int seqQ,
+        int seqK,
+        string paramName)
+    {
+        if (elements < 0 || elements > SdpaMaxArrayLength)
+        {
+            long bytesNeeded = elements > 0 && elementBytes > 0 && elements <= long.MaxValue / elementBytes
+                ? elements * elementBytes
+                : long.MaxValue;
+            throw new ArgumentOutOfRangeException(
+                paramName,
+                $"Attention {bufferName} buffer requires {elements:N0} elements (~{bytesNeeded:N0} bytes) " +
+                $"for shape [batch={batch}, heads={heads}, seqQ={seqQ}, seqK={seqK}], which exceeds " +
+                $"the maximum single-array length ({SdpaMaxArrayLength:N0}). " +
+                "Reduce batch, heads, or sequence length, or use a non-weight-returning SDPA path.");
+        }
+
+        return (int)elements;
+    }
+
+    private static int ClampSdpaTileRows(
+        int desiredRows,
+        int seqQ,
+        int seqK,
+        int elementBytes,
+        int batch,
+        int heads)
+    {
+        if (seqQ <= 0) return 0;
+        if (seqK <= 0) return Math.Max(1, Math.Min(desiredRows, seqQ));
+
+        int maxRowsForBuffer = seqK > SdpaMaxArrayLength ? 0 : SdpaMaxArrayLength / seqK;
+        if (maxRowsForBuffer <= 0)
+        {
+            CheckedSdpaBufferLength(seqK, elementBytes, "scores tile", batch, heads, seqQ, seqK, nameof(seqK));
+        }
+
+        int rows = Math.Min(desiredRows, seqQ);
+        if (rows > maxRowsForBuffer)
+        {
+            rows = maxRowsForBuffer;
+        }
+        return Math.Max(1, rows);
     }
 
     public Tensor<T> ScaledDotProductAttention<T>(
@@ -34056,6 +34127,26 @@ public partial class CpuEngine : ITensorLevelEngine
         out Tensor<T> attentionWeights,
         double softcap = 0.0)
     {
+        var output = ScaledDotProductAttentionCore(
+            query, key, value, mask, scale,
+            returnAttentionWeights: true,
+            out var weights,
+            softcap);
+        attentionWeights = weights
+            ?? throw new InvalidOperationException("ScaledDotProductAttention expected attention weights to be produced.");
+        return output;
+    }
+
+    private Tensor<T> ScaledDotProductAttentionCore<T>(
+        Tensor<T> query,
+        Tensor<T> key,
+        Tensor<T> value,
+        Tensor<bool>? mask,
+        double? scale,
+        bool returnAttentionWeights,
+        out Tensor<T>? attentionWeights,
+        double softcap = 0.0)
+    {
         using var _opScope = AiDotNet.Tensors.Engines.Profiling.Profiler.OpScope("ScaledDotProductAttention");
         if (query == null)
             throw new ArgumentNullException(nameof(query));
@@ -34065,6 +34156,9 @@ public partial class CpuEngine : ITensorLevelEngine
             throw new ArgumentNullException(nameof(value));
         if (mask is not null)
             GraphMode.ThrowIfInferenceUnsupported(GraphCaptureLimitation.HeterogeneousInput);
+
+        // Recording on the autodiff tape requires the attention weights tensor for backward.
+        bool needWeights = returnAttentionWeights || DifferentiableOps.IsRecording<T>();
 
         // AiDotNet#1331: under GraphMode, decompose into primitive ops so each
         // records itself and the compiled plan's backward chains through the
@@ -34193,19 +34287,23 @@ public partial class CpuEngine : ITensorLevelEngine
         // ────────────────────────────────────────────────────────────────────
         if (typeof(T) == typeof(float))
         {
-            var resultF = ScaledDotProductAttentionFloat(
+            var resultF = ScaledDotProductAttentionFloatCore(
                 (Tensor<float>)(object)query,
                 (Tensor<float>)(object)key,
                 (Tensor<float>)(object)value,
                 mask, scaleVal,
                 batch, heads, seqQ, d_k, seqK, d_v,
+                needWeights,
                 out var weightsF, softcap);
-            attentionWeights = (Tensor<T>)(object)weightsF;
+            attentionWeights = weightsF is null ? null : (Tensor<T>)(object)weightsF;
             var resultFCast = (Tensor<T>)(object)resultF;
-            DifferentiableOps.RecordIfActive("ScaledDotProductAttention", resultFCast,
-                new[] { queryOrig, keyOrig, valueOrig },
-                BackwardFunctions<T>.ScaledDotProductAttentionBackward,
-                new object[] { attentionWeights, scaleVal, softcap });
+            if (needWeights && attentionWeights is not null)
+            {
+                DifferentiableOps.RecordIfActive("ScaledDotProductAttention", resultFCast,
+                    new[] { queryOrig, keyOrig, valueOrig },
+                    BackwardFunctions<T>.ScaledDotProductAttentionBackward,
+                    new object[] { attentionWeights, scaleVal, softcap });
+            }
             return resultFCast;
         }
 
@@ -34219,146 +34317,196 @@ public partial class CpuEngine : ITensorLevelEngine
         // call (× 24-28 blocks × 50 inference steps) into batched SIMD GEMMs.
         if (typeof(T) == typeof(double))
         {
-            var resultD = ScaledDotProductAttentionDouble(
+            var resultD = ScaledDotProductAttentionDoubleCore(
                 (Tensor<double>)(object)query,
                 (Tensor<double>)(object)key,
                 (Tensor<double>)(object)value,
                 mask, scaleVal,
                 batch, heads, seqQ, d_k, seqK, d_v,
+                needWeights,
                 out var weightsD, softcap);
-            attentionWeights = (Tensor<T>)(object)weightsD;
+            attentionWeights = weightsD is null ? null : (Tensor<T>)(object)weightsD;
             var resultDCast = (Tensor<T>)(object)resultD;
-            DifferentiableOps.RecordIfActive("ScaledDotProductAttention", resultDCast,
-                new[] { queryOrig, keyOrig, valueOrig },
-                BackwardFunctions<T>.ScaledDotProductAttentionBackward,
-                new object[] { attentionWeights, scaleVal, softcap });
+            if (needWeights && attentionWeights is not null)
+            {
+                DifferentiableOps.RecordIfActive("ScaledDotProductAttention", resultDCast,
+                    new[] { queryOrig, keyOrig, valueOrig },
+                    BackwardFunctions<T>.ScaledDotProductAttentionBackward,
+                    new object[] { attentionWeights, scaleVal, softcap });
+            }
             return resultDCast;
         }
 
         T scaleFactor = numOps.FromDouble(scaleVal);
+        var doubleOps = MathHelper.GetNumericOperations<double>();
+        T zeroVal = numOps.Zero;
+        var eqComparer = System.Collections.Generic.EqualityComparer<T>.Default;
+        int genericElemBytes = System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
+        long bhCountGenL = (long)batch * heads;
+        int bhCountGen = CheckedSdpaBufferLength(bhCountGenL, genericElemBytes, "head count", batch, heads, seqQ, seqK, nameof(heads));
+        int outputLenGen = CheckedSdpaBufferLength(bhCountGenL * seqQ * d_v, genericElemBytes, "output", batch, heads, seqQ, seqK, nameof(value));
+        var outputData = new T[outputLenGen];
+        T[]? weightsData = null;
+        if (needWeights)
+        {
+            int weightsLenGen = CheckedSdpaBufferLength(bhCountGenL * seqQ * seqK, genericElemBytes, "attention weights", batch, heads, seqQ, seqK, nameof(key));
+            weightsData = new T[weightsLenGen];
+        }
 
-        // Compute attention scores: Q @ K^T -> [batch, heads, seqQ, seqK]
-        var scoresData = new T[batch * heads * seqQ * seqK];
+        if (bhCountGen == 0 || seqQ == 0 || seqK == 0)
+        {
+            attentionWeights = weightsData is not null ? TensorAllocator.Rent<T>([batch, heads, seqQ, seqK], weightsData) : null;
+            var emptyGen = TensorAllocator.Rent<T>([batch, heads, seqQ, d_v], outputData);
+            if (needWeights && attentionWeights is not null)
+            {
+                DifferentiableOps.RecordIfActive("ScaledDotProductAttention", emptyGen,
+                    new[] { queryOrig, keyOrig, valueOrig },
+                    BackwardFunctions<T>.ScaledDotProductAttentionBackward,
+                    new object[] { attentionWeights, scaleVal, softcap });
+            }
+            return emptyGen;
+        }
+
         var queryData = ReadOnlyKernelArray.Of(query.ReadFlattened());
         var keyData = ReadOnlyKernelArray.Of(key.ReadFlattened());
-
-        AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, batch * heads, (long)batch * heads * seqQ * seqK * d_k, bh =>
-        {
-            int qOffset = bh * seqQ * d_k;
-            int kOffset = bh * seqK * d_k;
-            int sOffset = bh * seqQ * seqK;
-
-            for (int i = 0; i < seqQ; i++)
-            {
-                for (int j = 0; j < seqK; j++)
-                {
-                    T sum = numOps.Zero;
-                    for (int k = 0; k < d_k; k++)
-                    {
-                        sum = numOps.Add(sum, numOps.Multiply(queryData[qOffset + i * d_k + k], keyData[kOffset + j * d_k + k]));
-                    }
-                    var scaledScore = numOps.Multiply(sum, scaleFactor);
-                    // Attention-logit soft-cap (Gemma-2), generic-T path.
-                    if (softcap > 0.0)
-                        scaledScore = GenericSoftCap(scaledScore, softcap);
-                    scoresData[sOffset + i * seqK + j] = scaledScore;
-                }
-            }
-        });
-
-        // Apply mask (if provided) and softmax
-        var weightsData = new T[batch * heads * seqQ * seqK];
-        T negInf = numOps.FromDouble(double.NegativeInfinity);
-
-        AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, batch * heads, (long)batch * heads * seqQ * seqK * d_k, bh =>
-        {
-            int b = bh / heads;
-            int h = bh % heads;
-
-            // Mask broadcasting (IEngine contract: the attention mask is broadcastable to
-            // [batch, heads, seq_q, seq_k]). A size-1 axis maps EVERY index to 0, so a shared
-            // mask such as [1, 1, seq, seq] or [batch, 1, seq, seq] is read correctly instead
-            // of indexing past its bounds. The MHA fast paths already did this; these generic
-            // SDPA workers did not, which is why the GQA causal path had to materialize a full
-            // batch*heads*seqQ*seqK bool plane purely to make it indexable.
-            int mskB = mask is null ? 1 : mask.Shape[0];
-            int mskH = mask is null ? 1 : mask.Shape[1];
-            int mskQ = mask is null ? 1 : mask.Shape[2];
-            int mskK = mask is null ? 1 : mask.Shape[3];
-            int mskb = BroadcastMaskIndex(b, mskB);
-            int mskh = BroadcastMaskIndex(h, mskH);
-            int offset = (b * heads + h) * seqQ * seqK;
-
-            for (int i = 0; i < seqQ; i++)
-            {
-                // Apply mask and find max for numerical stability
-                T maxVal = negInf;
-                for (int j = 0; j < seqK; j++)
-                {
-                    int idx = offset + i * seqK + j;
-                    if (mask != null && !mask[mskb, mskh, BroadcastMaskIndex(i, mskQ), BroadcastMaskIndex(j, mskK)])
-                    {
-                        scoresData[idx] = negInf;
-                    }
-                    if (numOps.GreaterThan(scoresData[idx], maxVal))
-                    {
-                        maxVal = scoresData[idx];
-                    }
-                }
-
-                // Compute exp and sum
-                T sumExp = numOps.Zero;
-                for (int j = 0; j < seqK; j++)
-                {
-                    int idx = offset + i * seqK + j;
-                    T expVal = numOps.Exp(numOps.Subtract(scoresData[idx], maxVal));
-                    weightsData[idx] = expVal;
-                    sumExp = numOps.Add(sumExp, expVal);
-                }
-
-                // Normalize
-                for (int j = 0; j < seqK; j++)
-                {
-                    int idx = offset + i * seqK + j;
-                    weightsData[idx] = numOps.Divide(weightsData[idx], sumExp);
-                }
-            }
-        });
-
-        attentionWeights = TensorAllocator.Rent<T>([batch, heads, seqQ, seqK], weightsData);
-
-        // Compute output: weights @ V -> [batch, heads, seqQ, d_v]
-        var outputData = new T[batch * heads * seqQ * d_v];
         using var valueDataLease = value.LeaseReadMemory();
         var valueData = ReadOnlyKernelArray.Of(valueDataLease.Memory);
 
-        AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, batch * heads, (long)batch * heads * seqQ * seqK * d_k, bh =>
+        bool[]? genMaskData = mask is null ? null : ReadOnlyKernelArray.Of(mask.ReadFlattened());
+        int genMskB = mask is null ? 1 : mask._shape[0];
+        int genMskH = mask is null ? 1 : mask._shape[1];
+        int genMskQ = mask is null ? 1 : mask._shape[2];
+        int genMskK = mask is null ? 1 : mask._shape[3];
+        long genMskStrideK = genMskK == 1 ? 0L : 1L;
+        long genMskStrideQ = genMskQ == 1 ? 0L : genMskK;
+        long genMskStrideH = genMskH == 1 ? 0L : (long)genMskQ * genMskK;
+        long genMskStrideB = genMskB == 1 ? 0L : (long)genMskH * genMskQ * genMskK;
+
+        T negInf = numOps.FromDouble(double.NegativeInfinity);
+        int genTileRows = ClampSdpaTileRows(SdpaRowBlock, seqQ, seqK, genericElemBytes, batch, heads);
+        int genTileScoresLen = Math.Max(1, CheckedSdpaBufferLength((long)genTileRows * seqK, genericElemBytes, "scores tile", batch, heads, seqQ, seqK, nameof(seqK)));
+        int genKtPerHead = Math.Max(1, CheckedSdpaBufferLength((long)d_k * seqK, genericElemBytes, "transposed key", batch, heads, seqQ, seqK, nameof(seqK)));
+
+        // Row-tiled vectorized computation keeps scratch O(tileRows * seqK) per head instead of O(batch * heads * seqQ * seqK).
+        AiDotNet.Tensors.Helpers.CpuParallelSettings.ParallelForOrSerial(0, bhCountGen, bhCountGenL * seqQ * seqK * (d_k + d_v), bh =>
         {
             int b = bh / heads;
             int h = bh % heads;
-            int wOffset = (b * heads + h) * seqQ * seqK;
-            int vOffset = (b * heads + h) * seqK * d_v;
-            int oOffset = (b * heads + h) * seqQ * d_v;
+            long qOffset = (long)bh * seqQ * d_k;
+            long kOffset = (long)bh * seqK * d_k;
+            long vOffset = (long)bh * seqK * d_v;
+            long oOffset = (long)bh * seqQ * d_v;
+            long wOffset = (long)bh * seqQ * seqK;
+            long maskBhOff = b * genMskStrideB + h * genMskStrideH;
 
-            for (int i = 0; i < seqQ; i++)
+            var kt = System.Buffers.ArrayPool<T>.Shared.Rent(genKtPerHead);
+            var tileScores = System.Buffers.ArrayPool<T>.Shared.Rent(genTileScoresLen);
+            try
             {
-                for (int j = 0; j < d_v; j++)
+                for (int i = 0; i < seqK; i++)
+                    for (int j = 0; j < d_k; j++)
+                        kt[j * seqK + i] = keyData[kOffset + (long)i * d_k + j];
+
+                var ktMem = new ReadOnlyMemory<T>(kt, 0, d_k * seqK);
+                var vMem = new ReadOnlyMemory<T>(valueData, (int)vOffset, seqK * d_v);
+
+                for (int i0 = 0; i0 < seqQ; i0 += genTileRows)
                 {
-                    T sum = numOps.Zero;
-                    for (int k = 0; k < seqK; k++)
+                    int rows = Math.Min(genTileRows, seqQ - i0);
+                    int tileElemCount = rows * seqK;
+
+                    var scoresSlice = new Memory<T>(tileScores, 0, tileElemCount);
+                    scoresSlice.Span.Clear();
+                    MatrixMultiplyHelper.MultiplyBlocked(
+                        numOps,
+                        new ReadOnlyMemory<T>(queryData, (int)(qOffset + (long)i0 * d_k), rows * d_k),
+                        ktMem,
+                        scoresSlice,
+                        rows, d_k, seqK,
+                        d_k, seqK, seqK,
+                        allowParallel: false);
+
+                    var tileSpan = tileScores.AsSpan(0, tileElemCount);
+                    numOps.MultiplyScalar(tileSpan, scaleFactor, tileSpan);
+                    if (softcap > 0.0)
                     {
-                        sum = numOps.Add(sum, numOps.Multiply(weightsData[wOffset + i * seqK + k], valueData[vOffset + k * d_v + j]));
+                        // Evaluate softcap in double so narrow types (e.g. Half) never overflow 1.0 / softcap
+                        // to Infinity and turn zero logits into 0 * Infinity = NaN.
+                        var tileCopy = tileSpan.ToArray();
+                        var doubleBuf = new double[tileElemCount];
+                        ConvertNonIntegral(tileCopy, doubleBuf);
+                        var doubleSpan = doubleBuf.AsSpan();
+                        doubleOps.DivideScalar(doubleSpan, softcap, doubleSpan);
+                        doubleOps.Tanh(doubleSpan, doubleSpan);
+                        doubleOps.MultiplyScalar(doubleSpan, softcap, doubleSpan);
+                        ConvertNonIntegral(doubleBuf, tileCopy);
+                        tileCopy.AsSpan().CopyTo(tileSpan);
                     }
-                    outputData[oOffset + i * d_v + j] = sum;
+
+                    for (int r = 0; r < rows; r++)
+                    {
+                        int i = i0 + r;
+                        var rowSpan = tileScores.AsSpan(r * seqK, seqK);
+                        if (genMaskData is not null)
+                        {
+                            long maskRowOff = maskBhOff + i * genMskStrideQ;
+                            for (int j = 0; j < seqK; j++)
+                            {
+                                if (!genMaskData[maskRowOff + j * genMskStrideK])
+                                    rowSpan[j] = negInf;
+                            }
+                        }
+
+                        T maxVal = numOps.Max(rowSpan);
+                        if (eqComparer.Equals(maxVal, negInf))
+                        {
+                            rowSpan.Clear();
+                        }
+                        else
+                        {
+                            numOps.SubtractScalar(rowSpan, maxVal, rowSpan);
+                            numOps.Exp(rowSpan, rowSpan);
+                            T sumExp = numOps.Sum(rowSpan);
+                            if (!eqComparer.Equals(sumExp, zeroVal))
+                            {
+                                numOps.DivideScalar(rowSpan, sumExp, rowSpan);
+                            }
+                        }
+
+                        if (weightsData is not null)
+                        {
+                            rowSpan.CopyTo(weightsData.AsSpan((int)(wOffset + (long)i * seqK), seqK));
+                        }
+                    }
+
+                    var outSlice = new Memory<T>(outputData, (int)(oOffset + (long)i0 * d_v), rows * d_v);
+                    outSlice.Span.Clear();
+                    MatrixMultiplyHelper.MultiplyBlocked(
+                        numOps,
+                        new ReadOnlyMemory<T>(tileScores, 0, tileElemCount),
+                        vMem,
+                        outSlice,
+                        rows, seqK, d_v,
+                        seqK, d_v, d_v,
+                        allowParallel: false);
                 }
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<T>.Shared.Return(kt, clearArray: false);
+                System.Buffers.ArrayPool<T>.Shared.Return(tileScores, clearArray: false);
             }
         });
 
+        attentionWeights = weightsData is not null ? TensorAllocator.Rent<T>([batch, heads, seqQ, seqK], weightsData) : null;
         var resultGen = TensorAllocator.Rent<T>([batch, heads, seqQ, d_v], outputData);
-        DifferentiableOps.RecordIfActive("ScaledDotProductAttention", resultGen,
-            new[] { queryOrig, keyOrig, valueOrig },
-            BackwardFunctions<T>.ScaledDotProductAttentionBackward,
-            new object[] { attentionWeights, scaleVal, softcap });
+        if (needWeights && attentionWeights is not null)
+        {
+            DifferentiableOps.RecordIfActive("ScaledDotProductAttention", resultGen,
+                new[] { queryOrig, keyOrig, valueOrig },
+                BackwardFunctions<T>.ScaledDotProductAttentionBackward,
+                new object[] { attentionWeights, scaleVal, softcap });
+        }
         return resultGen;
     }
 
@@ -34619,37 +34767,51 @@ public partial class CpuEngine : ITensorLevelEngine
         }
     }
 
-    private Tensor<float> ScaledDotProductAttentionFloat(
+    private Tensor<float> ScaledDotProductAttentionFloatCore(
         Tensor<float> query,
         Tensor<float> key,
         Tensor<float> value,
         Tensor<bool>? mask,
         double scaleValue,
         int batch, int heads, int seqQ, int d_k, int seqK, int d_v,
-        out Tensor<float> attentionWeights,
+        bool returnAttentionWeights,
+        out Tensor<float>? attentionWeights,
         double softcap = 0.0)
     {
-        int bhCount = batch * heads;
+        long bhCountL = (long)batch * heads;
+        int bhCount = CheckedSdpaBufferLength(bhCountL, sizeof(float), "head count", batch, heads, seqQ, seqK, nameof(heads));
+        CheckedSdpaBufferLength(bhCountL * seqQ * d_v, sizeof(float), "output", batch, heads, seqQ, seqK, nameof(value));
+
         var qf = ReadOnlyKernelArray.Of(query.ReadFlattened());
         var kf = ReadOnlyKernelArray.Of(key.ReadFlattened());
         using var vfLease = value.LeaseReadMemory();
         var vf = ReadOnlyKernelArray.Of(vfLease.Memory);
 
-        // scoresData is internal scratch — reused between the QK^T and softmax
-        // steps within each call and never escapes this method. Rent from
-        // ArrayPool to amortize the ~16 MB allocation over many calls on the
-        // DiT-XL hot path (28 SDPA calls per forward × ~16 MB = 448 MB of raw
-        // allocation saved per forward).
-        //
-        // weightsData and outputData are returned to the caller via
-        // attentionWeights + the return tensor, so they must stay independently
-        // allocated. Caller owns the array lifetime after this returns.
-        int scoresPerHead = seqQ * seqK;
-        int weightsLen = bhCount * scoresPerHead;
-        var weightsTensor = TensorAllocator.RentUninitialized<float>(new[] { batch, heads, seqQ, seqK });
+        // Tile scores scratch is O(br * seqK) per worker, never O(B * H * seqQ * seqK).
+        // Only allocate weightsTensor when the caller (or active autodiff tape) requires it.
+        long scoresPerHeadL = (long)seqQ * seqK;
+        Tensor<float>? weightsTensor = null;
+        float[]? weightsData = null;
+        if (returnAttentionWeights)
+        {
+            CheckedSdpaBufferLength(bhCountL * scoresPerHeadL, sizeof(float), "attention weights", batch, heads, seqQ, seqK, nameof(seqK));
+            weightsTensor = TensorAllocator.RentUninitialized<float>(new[] { batch, heads, seqQ, seqK });
+            weightsData = weightsTensor.GetDataArray();
+        }
         var outputTensor = TensorAllocator.RentUninitialized<float>(new[] { batch, heads, seqQ, d_v });
-        var weightsData = weightsTensor.GetDataArray();
         var outputData = outputTensor.GetDataArray();
+
+        if (bhCount == 0 || seqQ == 0)
+        {
+            attentionWeights = weightsTensor;
+            return outputTensor;
+        }
+        if (seqK == 0)
+        {
+            outputData.AsSpan().Clear();
+            attentionWeights = weightsTensor;
+            return outputTensor;
+        }
 
         float scaleF  = (float)scaleValue;
         float negInfF = float.NegativeInfinity;
@@ -34662,30 +34824,28 @@ public partial class CpuEngine : ITensorLevelEngine
         int mskH = mask is null ? 1 : mask._shape[1];
         int mskQ = mask is null ? 1 : mask._shape[2];
         int mskK = mask is null ? 1 : mask._shape[3];
-        int mskStrideK = mskK == 1 ? 0 : 1;
-        int mskStrideQ = mskQ == 1 ? 0 : mskK;
-        int mskStrideH = mskH == 1 ? 0 : mskQ * mskK;
-        int mskStrideB = mskB == 1 ? 0 : mskH * mskQ * mskK;
+        long mskStrideK = mskK == 1 ? 0L : 1L;
+        long mskStrideQ = mskQ == 1 ? 0L : mskK;
+        long mskStrideH = mskH == 1 ? 0L : (long)mskQ * mskK;
+        long mskStrideB = mskB == 1 ? 0L : (long)mskH * mskQ * mskK;
 
         int maxThreads = CpuParallelSettings.MaxDegreeOfParallelism;
-        long totalWork = (long)bhCount * seqQ * seqK * (d_k + d_v);
+        long totalWork = bhCountL * seqQ * seqK * (d_k + d_v);
 
-        // Choose L2/L1-friendly query row tile Br (multiple of 6 for 6x16 AVX2+FMA microkernel).
-        // Br=48 keeps S_tile (48 KB for seqK=256) + K^T (64 KB) + V (64 KB) well inside 512 KB L2
-        // while amortizing K^T and V reads across 48 query rows (only 6 tiles for seqQ=256).
-        int br = seqK <= SdpaTileSeqKThreshold
+        // Choose L2/L1-friendly query row tile Br (multiple of 6 for 6x16 AVX2+FMA microkernel),
+        // clamped so br * seqK never overflows single-array bounds.
+        int desiredBr = seqK <= SdpaTileSeqKThreshold
             ? SdpaDefaultQueryTileRows
             : Math.Max(SdpaQueryTileRowAlignment, (SdpaTileScoresElementBudget / Math.Max(1, seqK) / SdpaQueryTileRowAlignment) * SdpaQueryTileRowAlignment);
-        if (br > seqQ) br = seqQ;
-        if (br <= 0)
-        {
-            attentionWeights = weightsTensor;
-            return outputTensor;
-        }
-        int tileScoresLen = Math.Max(1, br * seqK);
+        int br = ClampSdpaTileRows(desiredBr, seqQ, seqK, sizeof(float), batch, heads);
+        int tileScoresLen = Math.Max(1, CheckedSdpaBufferLength((long)br * seqK, sizeof(float), "scores tile", batch, heads, seqQ, seqK, nameof(seqK)));
+        long ktPerHeadL = Math.Max(1L, (long)d_k * seqK);
+        int ktPerHead = CheckedSdpaBufferLength(ktPerHeadL, sizeof(float), "transposed key tile", batch, heads, seqQ, seqK, nameof(seqK));
+
         bool fastUnmasked = !useSoftcap && maskData is null;
         int numQueryTiles = (seqQ + br - 1) / br;
-        bool parallelizeQueryTiles = bhCount < maxThreads && numQueryTiles > 1 && totalWork >= SdpaForwardParallelMinWork && maxThreads > 1;
+        bool canPoolAllKt = bhCountL * ktPerHeadL <= SdpaMaxArrayLength && bhCountL * numQueryTiles <= int.MaxValue;
+        bool parallelizeQueryTiles = canPoolAllKt && bhCount < maxThreads && numQueryTiles > 1 && totalWork >= SdpaForwardParallelMinWork && maxThreads > 1;
         int nChunks = (!parallelizeQueryTiles && bhCount >= 2 && totalWork >= SdpaForwardParallelMinWork && maxThreads > 1)
             ? Math.Min(bhCount, maxThreads)
             : 1;
@@ -34694,27 +34854,27 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             int b = bh / heads;
             int h = bh % heads;
-            int maskBhOff = b * mskStrideB + h * mskStrideH;
+            long maskBhOff = b * mskStrideB + h * mskStrideH;
 
-            int qOff = bh * seqQ * d_k;
-            int vOff = bh * seqK * d_v;
-            int wOff = bh * scoresPerHead;
-            int oOff = bh * seqQ * d_v;
+            long qOff = (long)bh * seqQ * d_k;
+            long vOff = (long)bh * seqK * d_v;
+            long wOff = (long)bh * scoresPerHeadL;
+            long oOff = (long)bh * seqQ * d_v;
             int rows = Math.Min(br, seqQ - i0);
 
             // Step 1: S_tile[rows, seqK] = (Q_tile[rows, d_k] @ K^T[d_k, seqK]) * scale (fused when unmasked)
-            SdpaSgemm4x16Float(pQ + qOff + i0 * d_k, pKT, pS, rows, seqK, d_k, fastUnmasked ? scaleF : 1f);
+            SdpaSgemm4x16Float(pQ + qOff + (long)i0 * d_k, pKT, pS, rows, seqK, d_k, fastUnmasked ? scaleF : 1f);
 
-            // Step 2: row-wise softmax in L1-resident S_tile, writing P to both S_tile (L1) and pW (output)
+            // Step 2: row-wise softmax in L1-resident S_tile, optionally writing P to pW
             for (int r = 0; r < rows; r++)
             {
                 int i = i0 + r;
                 int sRowOff = r * seqK;
-                int wRowOff = wOff + i * seqK;
+                long wRowOff = wOff + (long)i * seqK;
                 if ((uint)sRowOff + (uint)seqK > (uint)scoresScratch.Length)
                     throw new InvalidOperationException("Scratch buffer overflow.");
                 float* pSR = pS + sRowOff;
-                float* pWR = pW + wRowOff;
+                float* pWR = pW != null ? pW + wRowOff : null;
                 float maxVal = negInfF;
 
                 if (fastUnmasked)
@@ -34741,30 +34901,30 @@ public partial class CpuEngine : ITensorLevelEngine
                 }
                 else if (useSoftcap)
                 {
-                    int maskRowOff = maskBhOff + i * mskStrideQ;
+                    long maskRowOff = maskBhOff + i * mskStrideQ;
                     for (int j = 0; j < seqK; j++)
                     {
                         float v = capF * MathF.Tanh(pSR[j] * scaleF * invCapF);
-                        if (maskData != null && !maskData[maskRowOff + j * mskStrideK]) v = negInfF;
+                        if (maskData is not null && !maskData[maskRowOff + j * mskStrideK]) v = negInfF;
                         if (v > maxVal) maxVal = v;
                         pSR[j] = v;
                     }
                 }
-                else
+                else if (maskData is not null)
                 {
-                    int maskRowOff = maskBhOff + i * mskStrideQ;
-                    if (mskStrideK == 1)
+                    long maskRowOff = maskBhOff + i * mskStrideQ;
+                    if (mskStrideK == 1L)
                     {
                         for (int j = 0; j < seqK; j++)
                         {
-                            float v = maskData![maskRowOff + j] ? pSR[j] * scaleF : negInfF;
+                            float v = maskData[maskRowOff + j] ? pSR[j] * scaleF : negInfF;
                             if (v > maxVal) maxVal = v;
                             pSR[j] = v;
                         }
                     }
                     else
                     {
-                        bool keepRow = maskData![maskRowOff];
+                        bool keepRow = maskData[maskRowOff];
                         if (!keepRow)
                         {
                             scoresScratch.AsSpan(sRowOff, seqK).Fill(negInfF);
@@ -34785,7 +34945,10 @@ public partial class CpuEngine : ITensorLevelEngine
                 if (float.IsNegativeInfinity(maxVal))
                 {
                     scoresScratch.AsSpan(sRowOff, seqK).Clear();
-                    weightsData.AsSpan(wRowOff, seqK).Clear();
+                    if (weightsData is not null)
+                    {
+                        weightsData.AsSpan((int)wRowOff, seqK).Clear();
+                    }
                     continue;
                 }
 
@@ -34828,35 +34991,56 @@ public partial class CpuEngine : ITensorLevelEngine
                 {
                     var vInv = System.Runtime.Intrinsics.Vector256.Create(inv);
                     int bulkEnd = seqK - (seqK & 7);
-                    for (; jn < bulkEnd; jn += 8)
+                    if (pWR != null)
                     {
-                        var w = System.Runtime.Intrinsics.X86.Avx.Multiply(
-                            System.Runtime.Intrinsics.X86.Avx.LoadVector256(pSR + jn), vInv);
-                        System.Runtime.Intrinsics.X86.Avx.Store(pSR + jn, w);
-                        System.Runtime.Intrinsics.X86.Avx.Store(pWR + jn, w);
+                        for (; jn < bulkEnd; jn += 8)
+                        {
+                            var w = System.Runtime.Intrinsics.X86.Avx.Multiply(
+                                System.Runtime.Intrinsics.X86.Avx.LoadVector256(pSR + jn), vInv);
+                            System.Runtime.Intrinsics.X86.Avx.Store(pSR + jn, w);
+                            System.Runtime.Intrinsics.X86.Avx.Store(pWR + jn, w);
+                        }
+                    }
+                    else
+                    {
+                        for (; jn < bulkEnd; jn += 8)
+                        {
+                            var w = System.Runtime.Intrinsics.X86.Avx.Multiply(
+                                System.Runtime.Intrinsics.X86.Avx.LoadVector256(pSR + jn), vInv);
+                            System.Runtime.Intrinsics.X86.Avx.Store(pSR + jn, w);
+                        }
                     }
                 }
 #endif
-                for (; jn < seqK; jn++)
+                if (pWR != null)
                 {
-                    float w = pSR[jn] * inv;
-                    pSR[jn] = w;
-                    pWR[jn] = w;
+                    for (; jn < seqK; jn++)
+                    {
+                        float w = pSR[jn] * inv;
+                        pSR[jn] = w;
+                        pWR[jn] = w;
+                    }
+                }
+                else
+                {
+                    for (; jn < seqK; jn++)
+                    {
+                        pSR[jn] *= inv;
+                    }
                 }
             }
 
             // Step 3: O_tile[rows, d_v] = S_tile[rows, seqK] @ V[seqK, d_v] while S_tile is hot in L1
-            SdpaSgemm4x16Float(pS, pV + vOff, pO + oOff + i0 * d_v, rows, d_v, seqK);
+            SdpaSgemm4x16Float(pS, pV + vOff, pO + oOff + (long)i0 * d_v, rows, d_v, seqK);
         }
 
         void ProcessHeadRange(int startBh, int endBh)
         {
-            int ktLen = Math.Max(1, d_k * seqK);
-            var ktScratch = System.Buffers.ArrayPool<float>.Shared.Rent(ktLen);
+            var ktScratch = System.Buffers.ArrayPool<float>.Shared.Rent(ktPerHead);
             var scoresScratch = System.Buffers.ArrayPool<float>.Shared.Rent(tileScoresLen);
             try
             {
-                if (ktScratch.Length < ktLen || scoresScratch.Length < tileScoresLen)
+                if (ktScratch.Length < ktPerHead || scoresScratch.Length < tileScoresLen)
                     throw new InvalidOperationException("Rented scratch buffer is smaller than requested.");
                 unsafe
                 {
@@ -34864,7 +35048,7 @@ public partial class CpuEngine : ITensorLevelEngine
                     {
                         for (int bh = startBh; bh < endBh; bh++)
                         {
-                            int kOff = bh * seqK * d_k;
+                            long kOff = (long)bh * seqK * d_k;
                             // Transpose K[seqK, d_k] -> K^T[d_k, seqK] once per head via 8x8 AVX2 SIMD
                             SdpaTransposeFloat(pK + kOff, pKT, seqK, d_k);
 
@@ -34886,19 +35070,17 @@ public partial class CpuEngine : ITensorLevelEngine
 
         if (parallelizeQueryTiles)
         {
-            int ktPerHead = Math.Max(1, d_k * seqK);
-            int ktTotal = checked(bhCount * ktPerHead);
+            int ktTotal = (int)(bhCountL * ktPerHeadL);
             var ktAll = System.Buffers.ArrayPool<float>.Shared.Rent(ktTotal);
             try
             {
                 unsafe
                 {
-                    fixed (float* pK = kf)
+                    fixed (float* pK = kf, pKTAll = ktAll)
                     {
                         for (int bh = 0; bh < bhCount; bh++)
                         {
-                            fixed (float* pKT = &ktAll[bh * ktPerHead])
-                                SdpaTransposeFloat(pK + bh * seqK * d_k, pKT, seqK, d_k);
+                            SdpaTransposeFloat(pK + (long)bh * seqK * d_k, pKTAll + (long)bh * ktPerHead, seqK, d_k);
                         }
                     }
                 }
@@ -34923,7 +35105,7 @@ public partial class CpuEngine : ITensorLevelEngine
                                 {
                                     int bh = t / numQueryTiles;
                                     int tileIdx = t - bh * numQueryTiles;
-                                    ProcessQueryTile(bh, tileIdx * br, pQ, pV, pW, pO, pKTAll + bh * ktPerHead, pS, scoresScratch);
+                                    ProcessQueryTile(bh, tileIdx * br, pQ, pV, pW, pO, pKTAll + (long)bh * ktPerHead, pS, scoresScratch);
                                 }
                             }
                         }
@@ -34961,25 +35143,11 @@ public partial class CpuEngine : ITensorLevelEngine
     /// <summary>
     /// Output-only float SDPA for the fused MHA forward, which discards the attention-weight
     /// matrix. Computes scale + softmax + P·V straight into <paramref name="outBuf"/> using a
-    /// single ArrayPool scratch that holds each head's scores then (in place) its softmax
-    /// probabilities. Versus <see cref="ScaledDotProductAttentionFloat"/> + a copy, this skips the
-    /// per-call weightsData array, the attentionWeights tensor, the output tensor, and the
-    /// caller's copy-out — the MHA path only ever wanted the output buffer. Same per-head kernel
-    /// (incl. the nested-parallel sequential-GEMM guard), so numerics are identical.
+    /// per-worker row-tiled scores scratch (<c>O(tileRows * seqK)</c>) instead of materializing
+    /// an <c>O(batch * heads * seqQ * seqK)</c> scores tensor. This prevents int32 overflow and
+    /// multi-GB allocations on long sequences while keeping steady-state allocations near zero
+    /// via <see cref="System.Buffers.ArrayPool{T}.Shared"/>.
     /// </summary>
-    // Resident per-thread scores scratch for the float *Into SDPA (#1672). Replaces the
-    // per-call ArrayPool.Shared.Rent, whose first-touch on freshly-committed pages cost
-    // ~12.6% of the DiT critical path (Buffer.ZeroMemoryInternal). [ThreadStatic] so the
-    // committed pages stay warm across calls on the SAME thread and there is no cross-call
-    // aliasing between concurrent SDPA calls on different threads. The buffer is captured
-    // into the parallel closure before dispatch; the inner Parallel.For workers each write
-    // a DISJOINT [sOff, seqQ*seqK) slice, so a single shared buffer is race-free (identical
-    // ownership model to the old per-call rented buffer). Each scores element is fully
-    // written (GEMM beta=0 SET, or the negInf-row 0f fill) before it is read, so no pre-zero
-    // is needed — the resident buffer's stale contents are always overwritten in-place.
-    [ThreadStatic]
-    private static float[]? t_sdpaScoresScratch;
-
     [MethodImpl(Hot)]
     internal void ScaledDotProductAttentionFloatInto(
         [ReadOnlyOperand] float[] qf, int qBase, int qBatchStride, int qHeadStride, int qRowStride,
@@ -35002,122 +35170,110 @@ public partial class CpuEngine : ITensorLevelEngine
             return;
         }
 
-        int bhCount = batch * heads;
-        // Use long arithmetic for the score-buffer size: for large attention contexts
-        // (e.g. batch=8, heads=16, seq=4096 → 2.1B floats) the 32-bit product would
-        // silently overflow.
-        long scoresLenL = (long)bhCount * seqQ * seqK;
-        if (scoresLenL > int.MaxValue)
-            throw new ArgumentOutOfRangeException(
-                nameof(seqK),
-                $"Attention scores buffer size ({scoresLenL:N0} floats) exceeds int.MaxValue; " +
-                "reduce batch, heads, or sequence length.");
-        int scoresLen = (int)scoresLenL;
-        // Lazily allocate / grow the resident scratch. Growth keeps the previous capacity's
-        // committed pages warm by handing the larger buffer to subsequent calls; we never
-        // shrink (the steady-state DiT forward reaches a fixed max and reuses it).
-        var scratch = t_sdpaScoresScratch;
-        if (scratch == null || scratch.Length < scoresLen)
+        long bhCountL = (long)batch * heads;
+        int bhCount = CheckedSdpaBufferLength(bhCountL, sizeof(float), "head count", batch, heads, seqQ, seqK, nameof(heads));
+        int outputLen = CheckedSdpaBufferLength(bhCountL * seqQ * d_v, sizeof(float), "output", batch, heads, seqQ, seqK, nameof(outBuf));
+        if (bhCount == 0 || seqQ == 0) return;
+        if (seqK == 0)
         {
-            scratch = new float[scoresLen];
-            t_sdpaScoresScratch = scratch;
+            outBuf.AsSpan(0, outputLen).Clear();
+            return;
         }
 
         float scaleF = (float)scaleValue;
         float negInfF = float.NegativeInfinity;
 
-        // Work items are (head, block of SdpaRowBlock query rows), as in ScaledDotProductAttentionFloat: few heads no
-        // longer leave most cores idle, and every item runs the same single-threaded SIMD GEMM on the same fixed
-        // blocks, so the output is bit-identical at any degree of parallelism. K^T (and V, when its rows are strided)
-        // is packed once per head; a strided Q block is packed per item.
-        int qBlocks = (seqQ + SdpaRowBlock - 1) / SdpaRowBlock;
-        int ktLen = bhCount * d_k * seqK;
-        bool packV = vRowStride != d_v;
-        var ktAll = System.Buffers.ArrayPool<float>.Shared.Rent(Math.Max(1, ktLen));
-        var vPacked = packV ? System.Buffers.ArrayPool<float>.Shared.Rent(Math.Max(1, bhCount * seqK * d_v)) : null;
-        try
-        {
-        CpuParallelSettings.ParallelForOrSerial(0, bhCount, (long)bhCount * seqK * (d_k + d_v), bh =>
-        {
-            int b = bh / heads, h = bh % heads;
-            int kOff = kBase + b * kBatchStride + h * kHeadStride, tOff = bh * d_k * seqK;
-            for (int i = 0; i < seqK; i++)
-                for (int j = 0; j < d_k; j++)
-                    ktAll[tOff + j * seqK + i] = kf[kOff + i * kRowStride + j];
-            if (vPacked != null)
-            {
-                int vOff = vBase + b * vBatchStride + h * vHeadStride, pOff = bh * seqK * d_v;
-                for (int i = 0; i < seqK; i++)
-                    Array.Copy(vf, vOff + i * vRowStride, vPacked, pOff + i * d_v, d_v);
-            }
-        }, deterministicSafe: true);
+        bool[]? maskData = mask is null ? null : ReadOnlyKernelArray.Of(mask.ReadFlattened());
+        int mskB = mask is null ? 1 : mask._shape[0];
+        int mskH = mask is null ? 1 : mask._shape[1];
+        int mskQ = mask is null ? 1 : mask._shape[2];
+        int mskK = mask is null ? 1 : mask._shape[3];
+        long mskStrideK = mskK == 1 ? 0L : 1L;
+        long mskStrideQ = mskQ == 1 ? 0L : mskK;
+        long mskStrideH = mskH == 1 ? 0L : (long)mskQ * mskK;
+        long mskStrideB = mskB == 1 ? 0L : (long)mskH * mskQ * mskK;
 
-        CpuParallelSettings.ParallelForOrSerial(0, bhCount * qBlocks, (long)bhCount * seqQ * seqK * (d_k + d_v), [MethodImpl(Hot)] (item) =>
+        int tileRows = ClampSdpaTileRows(SdpaRowBlock, seqQ, seqK, sizeof(float), batch, heads);
+        int tileScoresLen = Math.Max(1, CheckedSdpaBufferLength((long)tileRows * seqK, sizeof(float), "scores tile", batch, heads, seqQ, seqK, nameof(seqK)));
+        int qBlocks = (seqQ + tileRows - 1) / tileRows;
+        long ktPerHeadL = (long)d_k * seqK;
+        long vPerHeadL = (long)seqK * d_v;
+        int ktPerHead = Math.Max(1, CheckedSdpaBufferLength(ktPerHeadL, sizeof(float), "transposed key", batch, heads, seqQ, seqK, nameof(seqK)));
+        bool packV = vRowStride != d_v;
+        int vPerHead = packV
+            ? Math.Max(1, CheckedSdpaBufferLength(vPerHeadL, sizeof(float), "packed value", batch, heads, seqQ, seqK, nameof(seqK)))
+            : 0;
+        bool packQ = qRowStride != d_k;
+        int qPackLen = packQ
+            ? Math.Max(1, CheckedSdpaBufferLength((long)tileRows * d_k, sizeof(float), "packed query tile", batch, heads, seqQ, seqK, nameof(seqQ)))
+            : 0;
+
+        void ProcessTileBlock(
+            int bh, int i0,
+            ReadOnlySpan<float> ktHeadSpan,
+            ReadOnlySpan<float> vHeadSpan,
+            float[] tileScratch,
+            float[]? qPackScratch)
         {
-            int bh = item / qBlocks;
-            int i0 = (item % qBlocks) * SdpaRowBlock;
-            int rows = Math.Min(SdpaRowBlock, seqQ - i0);
+            int rows = Math.Min(tileRows, seqQ - i0);
             int b = bh / heads;
             int h = bh % heads;
+            long maskBhOff = b * mskStrideB + h * mskStrideH;
 
-            // Mask broadcasting (IEngine contract: the attention mask is broadcastable to
-            // [batch, heads, seq_q, seq_k]); a size-1 axis maps every index to 0.
-            int mskB = mask is null ? 1 : mask.Shape[0];
-            int mskH = mask is null ? 1 : mask.Shape[1];
-            int mskQ = mask is null ? 1 : mask.Shape[2];
-            int mskK = mask is null ? 1 : mask.Shape[3];
-            int mskb = BroadcastMaskIndex(b, mskB);
-            int mskh = BroadcastMaskIndex(h, mskH);
-            // Per-head storage offsets via the operands' (possibly permuted) strides.
-            int qOff = qBase + b * qBatchStride + h * qHeadStride + i0 * qRowStride;
-            int sOff = bh * seqQ * seqK + i0 * seqK;
-            int oOff = bh * seqQ * d_v + i0 * d_v;
+            int qOff = (int)((long)qBase + (long)b * qBatchStride + (long)h * qHeadStride + (long)i0 * qRowStride);
+            int oOff = (int)((long)bh * seqQ * d_v + (long)i0 * d_v);
 
-            // Step 1: the block's scores = Q[i0 .. i0+rows) @ K^T -> scratch. The d_k dimension is unit-stride (the
-            // resolver guarantees it); rows with a wider stride are packed first.
-            float[]? qPackRented = qRowStride != d_k ? System.Buffers.ArrayPool<float>.Shared.Rent(rows * d_k) : null;
-            try
+            ReadOnlySpan<float> qSpan;
+            if (qPackScratch is not null)
             {
-                ReadOnlySpan<float> qSpan;
-                if (qPackRented != null)
-                {
-                    for (int r = 0; r < rows; r++)
-                        Array.Copy(qf, qOff + r * qRowStride, qPackRented, r * d_k, d_k);
-                    qSpan = qPackRented.AsSpan(0, rows * d_k);
-                }
-                else
-                {
-                    qSpan = qf.AsSpan(qOff, rows * d_k);
-                }
-                Engines.Simd.SimdGemm.SgemmSequential(
-                    qSpan,
-                    ktAll.AsSpan(bh * d_k * seqK, d_k * seqK),
-                    scratch.AsSpan(sOff, rows * seqK),
-                    rows, d_k, seqK);
+                for (int r = 0; r < rows; r++)
+                    Array.Copy(qf, qOff + r * qRowStride, qPackScratch, r * d_k, d_k);
+                qSpan = qPackScratch.AsSpan(0, rows * d_k);
             }
-            finally
+            else
             {
-                if (qPackRented != null) System.Buffers.ArrayPool<float>.Shared.Return(qPackRented);
+                qSpan = new ReadOnlySpan<float>(qf, qOff, rows * d_k);
             }
 
-            // Step 2: scale + mask + numerically-stable softmax, IN PLACE in scratch.
+            // Step 1: tileScores[rows, seqK] = Q_tile[rows, d_k] @ K^T[d_k, seqK]
+            Engines.Simd.SimdGemm.SgemmSequential(
+                qSpan,
+                ktHeadSpan,
+                tileScratch.AsSpan(0, rows * seqK),
+                rows, d_k, seqK);
+
+            // Step 2: scale + mask + numerically-stable softmax, IN PLACE in tileScratch.
             for (int r = 0; r < rows; r++)
             {
                 int i = i0 + r;
-                int rowOff = sOff + r * seqK;
+                int rowOff = r * seqK;
                 float maxVal = negInfF;
-                for (int j = 0; j < seqK; j++)
+                if (maskData is not null)
                 {
-                    float val = scratch[rowOff + j] * scaleF;
-                    if (mask != null && !mask[mskb, mskh, BroadcastMaskIndex(i, mskQ), BroadcastMaskIndex(j, mskK)]) val = negInfF;
-                    if (val > maxVal) maxVal = val;
-                    scratch[rowOff + j] = val;
+                    long maskRowOff = maskBhOff + i * mskStrideQ;
+                    for (int j = 0; j < seqK; j++)
+                    {
+                        float val = maskData[maskRowOff + j * mskStrideK] ? tileScratch[rowOff + j] * scaleF : negInfF;
+                        if (val > maxVal) maxVal = val;
+                        tileScratch[rowOff + j] = val;
+                    }
                 }
+                else
+                {
+                    for (int j = 0; j < seqK; j++)
+                    {
+                        float val = tileScratch[rowOff + j] * scaleF;
+                        if (val > maxVal) maxVal = val;
+                        tileScratch[rowOff + j] = val;
+                    }
+                }
+
                 if (float.IsNegativeInfinity(maxVal))
                 {
-                    for (int j = 0; j < seqK; j++) scratch[rowOff + j] = 0f;
+                    tileScratch.AsSpan(rowOff, seqK).Clear();
                     continue;
                 }
+
                 float sumExp = 0f;
                 int je = 0;
 #if NET5_0_OR_GREATER
@@ -35129,7 +35285,7 @@ public partial class CpuEngine : ITensorLevelEngine
                     int bulkEnd = seqK - (seqK & 7);
                     unsafe
                     {
-                        fixed (float* pS = &scratch[rowOff])
+                        fixed (float* pS = &tileScratch[rowOff])
                         {
                             for (; je < bulkEnd; je += 8)
                             {
@@ -35148,10 +35304,11 @@ public partial class CpuEngine : ITensorLevelEngine
 #endif
                 for (; je < seqK; je++)
                 {
-                    float ev = MathF.Exp(scratch[rowOff + je] - maxVal);
-                    scratch[rowOff + je] = ev;
+                    float ev = MathF.Exp(tileScratch[rowOff + je] - maxVal);
+                    tileScratch[rowOff + je] = ev;
                     sumExp += ev;
                 }
+
                 float inv = sumExp != 0f ? 1f / sumExp : 0f;
                 int jn = 0;
 #if NET5_0_OR_GREATER
@@ -35161,7 +35318,7 @@ public partial class CpuEngine : ITensorLevelEngine
                     int bulkEnd = seqK - (seqK & 7);
                     unsafe
                     {
-                        fixed (float* pS = &scratch[rowOff])
+                        fixed (float* pS = &tileScratch[rowOff])
                         {
                             for (; jn < bulkEnd; jn += 8)
                             {
@@ -35173,176 +35330,356 @@ public partial class CpuEngine : ITensorLevelEngine
                     }
                 }
 #endif
-                for (; jn < seqK; jn++) scratch[rowOff + jn] *= inv;
+                for (; jn < seqK; jn++) tileScratch[rowOff + jn] *= inv;
             }
 
-            // Step 3: the block's output rows = probs @ V -> outBuf (SgemmSequential overwrites, no pre-zero).
-            ReadOnlySpan<float> vSpan = vPacked != null
-                ? vPacked.AsSpan(bh * seqK * d_v, seqK * d_v)
-                : new ReadOnlySpan<float>(vf, vBase + b * vBatchStride + h * vHeadStride, seqK * d_v);
+            // Step 3: output tile rows = probs @ V -> outBuf (SgemmSequential overwrites, no pre-zero).
             Engines.Simd.SimdGemm.SgemmSequential(
-                scratch.AsSpan(sOff, rows * seqK),
-                vSpan,
+                tileScratch.AsSpan(0, rows * seqK),
+                vHeadSpan,
                 outBuf.AsSpan(oOff, rows * d_v),
                 rows, seqK, d_v);
-        }, deterministicSafe: true);
         }
-        finally
+
+        int maxThreads = CpuParallelSettings.MaxDegreeOfParallelism;
+        long totalWork = bhCountL * seqQ * seqK * (d_k + d_v);
+        bool canPackAllHeads =
+            bhCountL * ktPerHeadL <= SdpaMaxArrayLength &&
+            (!packV || bhCountL * vPerHeadL <= SdpaMaxArrayLength) &&
+            bhCountL * qBlocks <= int.MaxValue;
+
+        if (canPackAllHeads)
         {
-            System.Buffers.ArrayPool<float>.Shared.Return(ktAll, clearArray: false);
-            if (vPacked != null) System.Buffers.ArrayPool<float>.Shared.Return(vPacked, clearArray: false);
+            int ktTotal = Math.Max(1, (int)(bhCountL * ktPerHeadL));
+            var ktAll = System.Buffers.ArrayPool<float>.Shared.Rent(ktTotal);
+            var vPacked = packV
+                ? System.Buffers.ArrayPool<float>.Shared.Rent(Math.Max(1, (int)(bhCountL * vPerHeadL)))
+                : null;
+            try
+            {
+                CpuParallelSettings.ParallelForOrSerial(0, bhCount, bhCountL * seqK * (d_k + d_v), bh =>
+                {
+                    int b = bh / heads, h = bh % heads;
+                    int kOff = (int)((long)kBase + (long)b * kBatchStride + (long)h * kHeadStride);
+                    int tOff = (int)((long)bh * ktPerHeadL);
+                    for (int i = 0; i < seqK; i++)
+                        for (int j = 0; j < d_k; j++)
+                            ktAll[tOff + j * seqK + i] = kf[kOff + i * kRowStride + j];
+                    if (vPacked is not null)
+                    {
+                        int vOff = (int)((long)vBase + (long)b * vBatchStride + (long)h * vHeadStride);
+                        int pOff = (int)((long)bh * vPerHeadL);
+                        for (int i = 0; i < seqK; i++)
+                            Array.Copy(vf, vOff + i * vRowStride, vPacked, pOff + i * d_v, d_v);
+                    }
+                }, deterministicSafe: true);
+
+                int totalItems = bhCount * qBlocks;
+                int nWorkers = (totalItems > 1 && totalWork >= SdpaForwardParallelMinWork && maxThreads > 1)
+                    ? Math.Min(totalItems, maxThreads)
+                    : 1;
+
+                void RunItemRange(int startItem, int endItem)
+                {
+                    var tileScratch = System.Buffers.ArrayPool<float>.Shared.Rent(tileScoresLen);
+                    float[]? qPackScratch = packQ ? System.Buffers.ArrayPool<float>.Shared.Rent(qPackLen) : null;
+                    try
+                    {
+                        for (int item = startItem; item < endItem; item++)
+                        {
+                            int bh = item / qBlocks;
+                            int i0 = (item - bh * qBlocks) * tileRows;
+                            int b = bh / heads;
+                            int h = bh % heads;
+                            var ktSpan = ktAll.AsSpan((int)((long)bh * ktPerHeadL), (int)ktPerHeadL);
+                            ReadOnlySpan<float> vSpan = vPacked is not null
+                                ? new ReadOnlySpan<float>(vPacked, (int)((long)bh * vPerHeadL), (int)vPerHeadL)
+                                : new ReadOnlySpan<float>(vf, (int)((long)vBase + (long)b * vBatchStride + (long)h * vHeadStride), (int)vPerHeadL);
+                            ProcessTileBlock(bh, i0, ktSpan, vSpan, tileScratch, qPackScratch);
+                        }
+                    }
+                    finally
+                    {
+                        System.Buffers.ArrayPool<float>.Shared.Return(tileScratch, clearArray: false);
+                        if (qPackScratch is not null) System.Buffers.ArrayPool<float>.Shared.Return(qPackScratch, clearArray: false);
+                    }
+                }
+
+                if (nWorkers >= 2)
+                {
+                    int itemsPerWorker = (totalItems + nWorkers - 1) / nWorkers;
+                    Helpers.PersistentParallelExecutor.Instance.Execute(nWorkers, worker =>
+                    {
+                        int startItem = worker * itemsPerWorker;
+                        int endItem = Math.Min(startItem + itemsPerWorker, totalItems);
+                        if (startItem < endItem) RunItemRange(startItem, endItem);
+                    });
+                }
+                else
+                {
+                    RunItemRange(0, totalItems);
+                }
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<float>.Shared.Return(ktAll, clearArray: false);
+                if (vPacked is not null) System.Buffers.ArrayPool<float>.Shared.Return(vPacked, clearArray: false);
+            }
+        }
+        else
+        {
+            // Fallback when all-head packed K^T/V would exceed single-array bounds: pack one head at a time per worker.
+            int nWorkers = (bhCount > 1 && totalWork >= SdpaForwardParallelMinWork && maxThreads > 1)
+                ? Math.Min(bhCount, maxThreads)
+                : 1;
+
+            void RunHeadRange(int startBh, int endBh)
+            {
+                var ktHead = System.Buffers.ArrayPool<float>.Shared.Rent(ktPerHead);
+                float[]? vHead = packV ? System.Buffers.ArrayPool<float>.Shared.Rent(vPerHead) : null;
+                var tileScratch = System.Buffers.ArrayPool<float>.Shared.Rent(tileScoresLen);
+                float[]? qPackScratch = packQ ? System.Buffers.ArrayPool<float>.Shared.Rent(qPackLen) : null;
+                try
+                {
+                    for (int bh = startBh; bh < endBh; bh++)
+                    {
+                        int b = bh / heads, h = bh % heads;
+                        int kOff = (int)((long)kBase + (long)b * kBatchStride + (long)h * kHeadStride);
+                        for (int i = 0; i < seqK; i++)
+                            for (int j = 0; j < d_k; j++)
+                                ktHead[j * seqK + i] = kf[kOff + i * kRowStride + j];
+
+                        ReadOnlySpan<float> vSpan;
+                        if (vHead is not null)
+                        {
+                            int vOff = (int)((long)vBase + (long)b * vBatchStride + (long)h * vHeadStride);
+                            for (int i = 0; i < seqK; i++)
+                                Array.Copy(vf, vOff + i * vRowStride, vHead, i * d_v, d_v);
+                            vSpan = vHead.AsSpan(0, (int)vPerHeadL);
+                        }
+                        else
+                        {
+                            vSpan = new ReadOnlySpan<float>(vf, (int)((long)vBase + (long)b * vBatchStride + (long)h * vHeadStride), (int)vPerHeadL);
+                        }
+
+                        var ktSpan = ktHead.AsSpan(0, (int)ktPerHeadL);
+                        for (int i0 = 0; i0 < seqQ; i0 += tileRows)
+                        {
+                            ProcessTileBlock(bh, i0, ktSpan, vSpan, tileScratch, qPackScratch);
+                        }
+                    }
+                }
+                finally
+                {
+                    System.Buffers.ArrayPool<float>.Shared.Return(ktHead, clearArray: false);
+                    if (vHead is not null) System.Buffers.ArrayPool<float>.Shared.Return(vHead, clearArray: false);
+                    System.Buffers.ArrayPool<float>.Shared.Return(tileScratch, clearArray: false);
+                    if (qPackScratch is not null) System.Buffers.ArrayPool<float>.Shared.Return(qPackScratch, clearArray: false);
+                }
+            }
+
+            if (nWorkers >= 2)
+            {
+                int headsPerWorker = (bhCount + nWorkers - 1) / nWorkers;
+                Helpers.PersistentParallelExecutor.Instance.Execute(nWorkers, worker =>
+                {
+                    int startBh = worker * headsPerWorker;
+                    int endBh = Math.Min(startBh + headsPerWorker, bhCount);
+                    if (startBh < endBh) RunHeadRange(startBh, endBh);
+                });
+            }
+            else
+            {
+                RunHeadRange(0, bhCount);
+            }
         }
     }
 
     /// <summary>
     /// SIMD-backed double-precision fast path for <see cref="ScaledDotProductAttention{T}"/>.
-    /// Replaces the scalar virtual-dispatch triple-loop with two SIMD-blocked DGEMMs per head
-    /// (Q·K^T then P·V), parallelized across batch*heads. Uses
+    /// Replaces the scalar virtual-dispatch triple-loop with row-tiled SIMD-blocked DGEMMs per head
+    /// (Q_tile·K^T then P_tile·V), parallelized across batch*heads. Uses
     /// <see cref="MatrixMultiplyHelper.MultiplyBlocked"/> as the kernel because BlasProvider
     /// is disabled and SimdGemm only ships an Sgemm path; MultiplyBlocked's inner
     /// numOps.MultiplyAdd dispatches to SimdKernels' AVX2/FMA Vector256&lt;double&gt; kernel.
     /// <para>
-    /// Mirrors the structure of <see cref="ScaledDotProductAttentionFloat"/> exactly so the
-    /// two paths stay easy to keep in sync. The K^T transpose is materialized into a per-head
-    /// scratch buffer because MultiplyBlocked has no transposed-B variant.
+    /// Tiles query rows in <see cref="SdpaRowBlock"/> blocks so scratch stays
+    /// <c>O(tileRows * seqK)</c> per head and skips materializing <c>attentionWeights</c>
+    /// when <paramref name="returnAttentionWeights"/> is false.
     /// </para>
     /// </summary>
-    private Tensor<double> ScaledDotProductAttentionDouble(
+    private Tensor<double> ScaledDotProductAttentionDoubleCore(
         Tensor<double> query,
         Tensor<double> key,
         Tensor<double> value,
         Tensor<bool>? mask,
         double scaleValue,
         int batch, int heads, int seqQ, int d_k, int seqK, int d_v,
-        out Tensor<double> attentionWeights,
+        bool returnAttentionWeights,
+        out Tensor<double>? attentionWeights,
         double softcap = 0.0)
     {
-        int bhCount = batch * heads;
-        // Use the stride-aware accessor on all three operands for consistency.
-        // Contiguous() was already called on the public entry point, so the
-        // three calls return identical data today — but keeping them on the
-        // same accessor guards against divergence if the contract ever changes
-        // or a future caller forgets the contiguity contract.
+        long bhCountL = (long)batch * heads;
+        int bhCount = CheckedSdpaBufferLength(bhCountL, sizeof(double), "head count", batch, heads, seqQ, seqK, nameof(heads));
+        int outputLen = CheckedSdpaBufferLength(bhCountL * seqQ * d_v, sizeof(double), "output", batch, heads, seqQ, seqK, nameof(value));
+        long scoresPerHeadL = (long)seqQ * seqK;
+
+        double[]? weightsData = null;
+        if (returnAttentionWeights)
+        {
+            int weightsLen = CheckedSdpaBufferLength(bhCountL * scoresPerHeadL, sizeof(double), "attention weights", batch, heads, seqQ, seqK, nameof(seqK));
+            weightsData = new double[weightsLen];
+        }
+        var outputData = new double[outputLen];
+
+        if (bhCount == 0 || seqQ == 0 || seqK == 0)
+        {
+            attentionWeights = weightsData is not null
+                ? TensorAllocator.Rent<double>(new[] { batch, heads, seqQ, seqK }, new Vector<double>(weightsData))
+                : null;
+            return TensorAllocator.Rent<double>(new[] { batch, heads, seqQ, d_v }, new Vector<double>(outputData));
+        }
+
         var qd = ReadOnlyKernelArray.Of(query.ReadFlattened());
         var kd = ReadOnlyKernelArray.Of(key.ReadFlattened());
         var vd = ReadOnlyKernelArray.Of(value.ReadFlattened());
         var doubleOps = MathHelper.GetNumericOperations<double>();
 
-        // scoresData is internal scratch — rent from ArrayPool to amortize the
-        // per-call allocation across the SDPA hot path (24-28 calls per DiT
-        // forward × 50 inference steps).
-        int scoresLen = bhCount * seqQ * seqK;
-        var scoresData = System.Buffers.ArrayPool<double>.Shared.Rent(scoresLen);
-        try
+        bool[]? maskData = mask is null ? null : ReadOnlyKernelArray.Of(mask.ReadFlattened());
+        int mskB = mask is null ? 1 : mask._shape[0];
+        int mskH = mask is null ? 1 : mask._shape[1];
+        int mskQ = mask is null ? 1 : mask._shape[2];
+        int mskK = mask is null ? 1 : mask._shape[3];
+        long mskStrideK = mskK == 1 ? 0L : 1L;
+        long mskStrideQ = mskQ == 1 ? 0L : mskK;
+        long mskStrideH = mskH == 1 ? 0L : (long)mskQ * mskK;
+        long mskStrideB = mskB == 1 ? 0L : (long)mskH * mskQ * mskK;
+
+        int tileRows = ClampSdpaTileRows(SdpaRowBlock, seqQ, seqK, sizeof(double), batch, heads);
+        int tileScoresLen = Math.Max(1, CheckedSdpaBufferLength((long)tileRows * seqK, sizeof(double), "scores tile", batch, heads, seqQ, seqK, nameof(seqK)));
+        int ktPerHead = Math.Max(1, CheckedSdpaBufferLength((long)d_k * seqK, sizeof(double), "transposed key", batch, heads, seqQ, seqK, nameof(seqK)));
+        double negInfD = double.NegativeInfinity;
+
+        CpuParallelSettings.ParallelForOrSerial(0, bhCount, bhCountL * seqQ * seqK * (d_k + d_v), [MethodImpl(Hot)] (bh) =>
         {
-            var weightsData = new double[scoresLen];
-            var outputData = new double[bhCount * seqQ * d_v];
-            double negInfD = double.NegativeInfinity;
+            int b = bh / heads;
+            int h = bh % heads;
+            long maskBhOff = b * mskStrideB + h * mskStrideH;
 
-            CpuParallelSettings.ParallelForOrSerial(0, bhCount, (long)bhCount * seqQ * d_k, [MethodImpl(Hot)] (bh) =>
+            long qOff = (long)bh * seqQ * d_k;
+            long kOff = (long)bh * seqK * d_k;
+            long vOff = (long)bh * seqK * d_v;
+            long oOff = (long)bh * seqQ * d_v;
+            long wOff = (long)bh * scoresPerHeadL;
+
+            var kt = System.Buffers.ArrayPool<double>.Shared.Rent(ktPerHead);
+            var tileScores = System.Buffers.ArrayPool<double>.Shared.Rent(tileScoresLen);
+            try
             {
-                int b = bh / heads;
-                int h = bh % heads;
+                // Transpose K[seqK, d_k] -> kt[d_k, seqK] once per head.
+                for (int i = 0; i < seqK; i++)
+                    for (int j = 0; j < d_k; j++)
+                        kt[j * seqK + i] = kd[kOff + (long)i * d_k + j];
 
-                // Mask broadcasting (IEngine contract: the attention mask is broadcastable to
-                // [batch, heads, seq_q, seq_k]). A size-1 axis maps EVERY index to 0, so a shared
-                // mask such as [1, 1, seq, seq] or [batch, 1, seq, seq] is read correctly instead
-                // of indexing past its bounds. The MHA fast paths already did this; these generic
-                // SDPA workers did not, which is why the GQA causal path had to materialize a full
-                // batch*heads*seqQ*seqK bool plane purely to make it indexable.
-                int mskB = mask is null ? 1 : mask.Shape[0];
-                int mskH = mask is null ? 1 : mask.Shape[1];
-                int mskQ = mask is null ? 1 : mask.Shape[2];
-                int mskK = mask is null ? 1 : mask.Shape[3];
-                int mskb = BroadcastMaskIndex(b, mskB);
-                int mskh = BroadcastMaskIndex(h, mskH);
-                int qOff = bh * seqQ * d_k;
-                int kOff = bh * seqK * d_k;
-                int sOff = bh * seqQ * seqK;
+                var ktMem = new ReadOnlyMemory<double>(kt, 0, d_k * seqK);
+                var vMem = new ReadOnlyMemory<double>(vd, (int)vOff, seqK * d_v);
 
-                // ──── Step 1: scores = Q @ K^T.
-                // MultiplyBlocked has no transposed-B variant, so materialize K^T
-                // into a per-head scratch buffer rented from ArrayPool. allowParallel:
-                // false because we're already inside Parallel.For(bhCount).
-                var kt = System.Buffers.ArrayPool<double>.Shared.Rent(d_k * seqK);
-                try
+                for (int i0 = 0; i0 < seqQ; i0 += tileRows)
                 {
-                    for (int i = 0; i < seqK; i++)
-                        for (int j = 0; j < d_k; j++)
-                            kt[j * seqK + i] = kd[kOff + i * d_k + j];
+                    int rows = Math.Min(tileRows, seqQ - i0);
+                    int tileElemCount = rows * seqK;
 
-                    var scoresSlice = new Memory<double>(scoresData, sOff, seqQ * seqK);
+                    // Step 1: tileScores[rows, seqK] = Q_tile[rows, d_k] @ K^T[d_k, seqK].
+                    var scoresSlice = new Memory<double>(tileScores, 0, tileElemCount);
                     scoresSlice.Span.Clear();
                     MatrixMultiplyHelper.MultiplyBlocked(
                         doubleOps,
-                        new ReadOnlyMemory<double>(qd, qOff, seqQ * d_k),
-                        new ReadOnlyMemory<double>(kt, 0, d_k * seqK),
+                        new ReadOnlyMemory<double>(qd, (int)(qOff + (long)i0 * d_k), rows * d_k),
+                        ktMem,
                         scoresSlice,
-                        seqQ, d_k, seqK,
+                        rows, d_k, seqK,
                         d_k, seqK, seqK,
                         allowParallel: false);
-                }
-                finally { System.Buffers.ArrayPool<double>.Shared.Return(kt, clearArray: false); }
 
-                // ──── Step 2: fused scale + mask + numerically-stable softmax.
-                for (int i = 0; i < seqQ; i++)
-                {
-                    int rowOff = sOff + i * seqK;
-                    double maxVal = negInfD;
-                    for (int j = 0; j < seqK; j++)
+                    // Step 2: fused scale + softcap + mask + numerically-stable softmax in place.
+                    for (int r = 0; r < rows; r++)
                     {
-                        double v = scoresData[rowOff + j] * scaleValue;
-                        // Attention-logit soft-cap (Gemma-2): applied to the scaled logit before masking/softmax.
-                        if (softcap > 0.0) v = softcap * Math.Tanh(v / softcap);
-                        if (mask != null && !mask[mskb, mskh, BroadcastMaskIndex(i, mskQ), BroadcastMaskIndex(j, mskK)]) v = negInfD;
-                        if (v > maxVal) maxVal = v;
-                        scoresData[rowOff + j] = v;
-                    }
-                    if (double.IsNegativeInfinity(maxVal))
-                    {
+                        int i = i0 + r;
+                        int sRowOff = r * seqK;
+                        long wRowOff = wOff + (long)i * seqK;
+                        long maskRowOff = maskBhOff + i * mskStrideQ;
+                        double maxVal = negInfD;
                         for (int j = 0; j < seqK; j++)
-                            weightsData[rowOff + j] = 0d;
-                        continue;
+                        {
+                            double v = tileScores[sRowOff + j] * scaleValue;
+                            if (softcap > 0.0) v = softcap * Math.Tanh(v / softcap);
+                            if (maskData is not null && !maskData[maskRowOff + j * mskStrideK]) v = negInfD;
+                            if (v > maxVal) maxVal = v;
+                            tileScores[sRowOff + j] = v;
+                        }
+                        if (double.IsNegativeInfinity(maxVal))
+                        {
+                            tileScores.AsSpan(sRowOff, seqK).Clear();
+                            if (weightsData is not null)
+                            {
+                                weightsData.AsSpan((int)wRowOff, seqK).Clear();
+                            }
+                            continue;
+                        }
+                        double sumExp = 0d;
+                        for (int j = 0; j < seqK; j++)
+                        {
+                            double e = Math.Exp(tileScores[sRowOff + j] - maxVal);
+                            tileScores[sRowOff + j] = e;
+                            sumExp += e;
+                        }
+                        double inv = sumExp != 0d ? 1d / sumExp : 0d;
+                        if (weightsData is not null)
+                        {
+                            for (int j = 0; j < seqK; j++)
+                            {
+                                double prob = tileScores[sRowOff + j] * inv;
+                                tileScores[sRowOff + j] = prob;
+                                weightsData[wRowOff + j] = prob;
+                            }
+                        }
+                        else
+                        {
+                            for (int j = 0; j < seqK; j++)
+                            {
+                                tileScores[sRowOff + j] *= inv;
+                            }
+                        }
                     }
-                    double sumExp = 0d;
-                    for (int j = 0; j < seqK; j++)
-                    {
-                        double e = Math.Exp(scoresData[rowOff + j] - maxVal);
-                        weightsData[rowOff + j] = e;
-                        sumExp += e;
-                    }
-                    double inv = sumExp != 0d ? 1d / sumExp : 0d;
-                    for (int j = 0; j < seqK; j++)
-                        weightsData[rowOff + j] *= inv;
+
+                    // Step 3: output_tile[rows, d_v] = tileScores[rows, seqK] @ V[seqK, d_v].
+                    var outSlice = new Memory<double>(outputData, (int)(oOff + (long)i0 * d_v), rows * d_v);
+                    outSlice.Span.Clear();
+                    MatrixMultiplyHelper.MultiplyBlocked(
+                        doubleOps,
+                        new ReadOnlyMemory<double>(tileScores, 0, tileElemCount),
+                        vMem,
+                        outSlice,
+                        rows, seqK, d_v,
+                        seqK, d_v, d_v,
+                        allowParallel: false);
                 }
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<double>.Shared.Return(kt, clearArray: false);
+                System.Buffers.ArrayPool<double>.Shared.Return(tileScores, clearArray: false);
+            }
+        });
 
-                // ──── Step 3: output = weights @ V (no transpose).
-                int wOff = bh * seqQ * seqK;
-                int vOff = bh * seqK * d_v;
-                int oOff = bh * seqQ * d_v;
-                var outSlice = new Memory<double>(outputData, oOff, seqQ * d_v);
-                outSlice.Span.Clear();
-                MatrixMultiplyHelper.MultiplyBlocked(
-                    doubleOps,
-                    new ReadOnlyMemory<double>(weightsData, wOff, seqQ * seqK),
-                    new ReadOnlyMemory<double>(vd, vOff, seqK * d_v),
-                    outSlice,
-                    seqQ, seqK, d_v,
-                    seqK, d_v, d_v,
-                    allowParallel: false);
-            });
-
-            attentionWeights = TensorAllocator.Rent<double>(
+        attentionWeights = weightsData is not null
+            ? TensorAllocator.Rent<double>(
                 new[] { batch, heads, seqQ, seqK },
-                new Vector<double>(weightsData));
-            return TensorAllocator.Rent<double>(
-                new[] { batch, heads, seqQ, d_v },
-                new Vector<double>(outputData));
-        }
-        finally
-        {
-            System.Buffers.ArrayPool<double>.Shared.Return(scoresData, clearArray: false);
-        }
+                new Vector<double>(weightsData))
+            : null;
+        return TensorAllocator.Rent<double>(
+            new[] { batch, heads, seqQ, d_v },
+            new Vector<double>(outputData));
     }
 
     /// <summary>
@@ -35537,7 +35874,7 @@ public partial class CpuEngine : ITensorLevelEngine
 
     /// <summary>
     /// Float-only fast path for <see cref="ScaledDotProductAttentionBackward{T}"/>.
-    /// Counterpart to <see cref="ScaledDotProductAttentionFloat"/> — replaces the
+    /// Counterpart to <see cref="ScaledDotProductAttentionFloatCore"/> — replaces the
     /// generic method's scalar INumericOperations-dispatch triple-loops with four
     /// BLAS SGEMMs per head plus a row-wise softmax-backward pass in managed float.
     /// </summary>
@@ -37067,14 +37404,16 @@ public partial class CpuEngine : ITensorLevelEngine
         if (typeof(T) == typeof(float))
         {
             int valueDim = value._shape[3];
+            int outLenF = CheckedSdpaBufferLength((long)batch * numQHeads * seqQ * valueDim, sizeof(float), "output", batch, numQHeads, seqQ, seqK, nameof(value));
+            int weightsLenF = CheckedSdpaBufferLength((long)batch * numQHeads * seqQ * seqK, sizeof(float), "attention weights", batch, numQHeads, seqQ, seqK, nameof(key));
             var qContig = query.IsContiguous ? query : query.Contiguous();
             var kContig = key.IsContiguous ? key : key.Contiguous();
             var vContig = value.IsContiguous ? value : value.Contiguous();
             var qArr = ReadOnlyKernelArray.Of(((Tensor<float>)(object)qContig).ReadFlattened());
             var kArr = ReadOnlyKernelArray.Of(((Tensor<float>)(object)kContig).ReadFlattened());
             var vArr = ReadOnlyKernelArray.Of(((Tensor<float>)(object)vContig).ReadFlattened());
-            var outArrF = new float[batch * numQHeads * seqQ * valueDim];
-            var weightsArrF = new float[batch * numQHeads * seqQ * seqK];
+            var outArrF = new float[outLenF];
+            var weightsArrF = new float[weightsLenF];
 
             Simd.FusedAttention.GroupedQueryAttentionFloat(
                 qArr, kArr, vArr, outArrF, weightsArrF,
@@ -37095,6 +37434,10 @@ public partial class CpuEngine : ITensorLevelEngine
         T scaleFactor = numOps.FromDouble(scaleValue);
         T negInf = numOps.FromDouble(double.NegativeInfinity);
 
+        int gqaElemBytes = System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
+        int gqaOutLen = CheckedSdpaBufferLength((long)batch * numQHeads * seqQ * headDim, gqaElemBytes, "output", batch, numQHeads, seqQ, seqK, nameof(value));
+        int gqaWeightsLen = CheckedSdpaBufferLength((long)batch * numQHeads * seqQ * seqK, gqaElemBytes, "attention weights", batch, numQHeads, seqQ, seqK, nameof(key));
+
         using var queryDataLease = query.LeaseReadMemory();
         var queryData = ReadOnlyKernelArray.Of(queryDataLease.Memory);
         using var keyDataLease = key.LeaseReadMemory();
@@ -37102,8 +37445,8 @@ public partial class CpuEngine : ITensorLevelEngine
         using var valueDataLease = value.LeaseReadMemory();
         var valueData = ReadOnlyKernelArray.Of(valueDataLease.Memory);
 
-        var outputData = new T[batch * numQHeads * seqQ * headDim];
-        var weightsData = new T[batch * numQHeads * seqQ * seqK];
+        var outputData = new T[gqaOutLen];
+        var weightsData = new T[gqaWeightsLen];
 
         CpuParallelSettings.ParallelForOrSerial(0, batch * numQHeads, outputData.Length, bqh =>
         {

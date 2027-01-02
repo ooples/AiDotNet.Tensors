@@ -32,23 +32,43 @@ namespace AiDotNet.Tensors.Engines;
 public partial class CpuEngine
 {
     /// <inheritdoc/>
-    public virtual Tensor<T> TensorAsin<T>(Tensor<T> tensor) =>
-        InverseTrigUnary(tensor, "TensorAsin", Math.Asin,
+    public virtual Tensor<T> TensorAsin<T>(Tensor<T> tensor)
+    {
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            return FastElementwiseExtraUnary(tensor, "TensorAsin", ExtraUnaryOp.Asin,
+                static (eng, t) => eng.TensorAsin(t), BackwardFunctions<T>.AsinBackward);
+        return InverseTrigUnary(tensor, "TensorAsin", Math.Asin,
             static (eng, t) => eng.TensorAsin(t), BackwardFunctions<T>.AsinBackward);
+    }
 
     /// <inheritdoc/>
-    public virtual Tensor<T> TensorAcos<T>(Tensor<T> tensor) =>
-        InverseTrigUnary(tensor, "TensorAcos", Math.Acos,
+    public virtual Tensor<T> TensorAcos<T>(Tensor<T> tensor)
+    {
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            return FastElementwiseExtraUnary(tensor, "TensorAcos", ExtraUnaryOp.Acos,
+                static (eng, t) => eng.TensorAcos(t), BackwardFunctions<T>.AcosBackward);
+        return InverseTrigUnary(tensor, "TensorAcos", Math.Acos,
             static (eng, t) => eng.TensorAcos(t), BackwardFunctions<T>.AcosBackward);
+    }
 
     /// <inheritdoc/>
-    public virtual Tensor<T> TensorAtan<T>(Tensor<T> tensor) =>
-        InverseTrigUnary(tensor, "TensorAtan", Math.Atan,
+    public virtual Tensor<T> TensorAtan<T>(Tensor<T> tensor)
+    {
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            return FastElementwiseExtraUnary(tensor, "TensorAtan", ExtraUnaryOp.Atan,
+                static (eng, t) => eng.TensorAtan(t), BackwardFunctions<T>.AtanBackward);
+        return InverseTrigUnary(tensor, "TensorAtan", Math.Atan,
             static (eng, t) => eng.TensorAtan(t), BackwardFunctions<T>.AtanBackward);
+    }
 
-    public virtual Tensor<T> TensorAtanh<T>(Tensor<T> tensor) =>
-        InverseTrigUnary(tensor, "TensorAtanh", AtanhScalar,
+    public virtual Tensor<T> TensorAtanh<T>(Tensor<T> tensor)
+    {
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            return FastElementwiseExtraUnary(tensor, "TensorAtanh", ExtraUnaryOp.Atanh,
+                static (eng, t) => eng.TensorAtanh(t), BackwardFunctions<T>.AtanhBackward);
+        return InverseTrigUnary(tensor, "TensorAtanh", AtanhScalar,
             static (eng, t) => eng.TensorAtanh(t), BackwardFunctions<T>.AtanhBackward);
+    }
 
     /// <summary>atanh with torch.atanh's edges: +/-infinity at +/-1, NaN beyond.</summary>
     private static double AtanhScalar(double x)
@@ -121,22 +141,86 @@ public partial class CpuEngine
         if (typeof(T) == typeof(double))
         {
             using var dyLease = y.LeaseReadMemory();
-            var dy = (double[])(object)ReadOnlyKernelArray.Of(dyLease.Memory);
             using var dxLease = x.LeaseReadMemory();
-            var dx = (double[])(object)ReadOnlyKernelArray.Of(dxLease.Memory);
             using var dstLease = result.LeaseArray();
-            var dst = (double[])(object)dstLease.Array;
-            for (int i = 0; i < length; i++) dst[i] = Math.Atan2(dy[i], dx[i]);
+            if (ReadOnlyKernelArray.Of(dyLease.Memory) is double[] dy &&
+                ReadOnlyKernelArray.Of(dxLease.Memory) is double[] dx &&
+                dstLease.Array is double[] dst &&
+                length > 0)
+            {
+                int chunks = Math.Max(1, CpuParallelSettings.ElementwiseChunkCount(length));
+                int chunkSize = ((length + chunks - 1) / chunks + ElementwiseExtraChunkAlignment - 1) & ~(ElementwiseExtraChunkAlignment - 1);
+                unsafe
+                {
+                    fixed (double* pY = dy, pX = dx, pDst = dst)
+                    {
+                        IntPtr ipY = (IntPtr)pY, ipX = (IntPtr)pX, ipDst = (IntPtr)pDst;
+                        CpuParallelSettings.ParallelForOrSerial(0, chunks, length, (int chunk) =>
+                        {
+                            int start = chunk * chunkSize;
+                            int count = Math.Min(chunkSize, length - start);
+                            if (count <= 0) return;
+                            double* sy = (double*)ipY + start;
+                            double* sx = (double*)ipX + start;
+                            double* sd = (double*)ipDst + start;
+                            int i = 0;
+                            int unrolled = count & ~3;
+                            for (; i < unrolled; i += 4)
+                            {
+                                sd[i] = Math.Atan2(sy[i], sx[i]);
+                                sd[i + 1] = Math.Atan2(sy[i + 1], sx[i + 1]);
+                                sd[i + 2] = Math.Atan2(sy[i + 2], sx[i + 2]);
+                                sd[i + 3] = Math.Atan2(sy[i + 3], sx[i + 3]);
+                            }
+                            for (; i < count; i++) sd[i] = Math.Atan2(sy[i], sx[i]);
+                        }, deterministicSafe: true);
+                    }
+                }
+            }
         }
         else if (typeof(T) == typeof(float))
         {
             using var fyLease = y.LeaseReadMemory();
-            var fy = (float[])(object)ReadOnlyKernelArray.Of(fyLease.Memory);
             using var fxLease = x.LeaseReadMemory();
-            var fx = (float[])(object)ReadOnlyKernelArray.Of(fxLease.Memory);
             using var dstLease = result.LeaseArray();
-            var dst = (float[])(object)dstLease.Array;
-            for (int i = 0; i < length; i++) dst[i] = MathF.Atan2(fy[i], fx[i]);
+            if (ReadOnlyKernelArray.Of(fyLease.Memory) is float[] fy &&
+                ReadOnlyKernelArray.Of(fxLease.Memory) is float[] fx &&
+                dstLease.Array is float[] dst &&
+                length > 0)
+            {
+                int chunks = Math.Max(1, CpuParallelSettings.ElementwiseChunkCount(length));
+                int chunkSize = ((length + chunks - 1) / chunks + ElementwiseExtraChunkAlignment - 1) & ~(ElementwiseExtraChunkAlignment - 1);
+                unsafe
+                {
+                    fixed (float* pY = fy, pX = fx, pDst = dst)
+                    {
+                        IntPtr ipY = (IntPtr)pY, ipX = (IntPtr)pX, ipDst = (IntPtr)pDst;
+                        CpuParallelSettings.ParallelForOrSerial(0, chunks, length, (int chunk) =>
+                        {
+                            int start = chunk * chunkSize;
+                            int count = Math.Min(chunkSize, length - start);
+                            if (count <= 0) return;
+                            float* sy = (float*)ipY + start;
+                            float* sx = (float*)ipX + start;
+                            float* sd = (float*)ipDst + start;
+                            int i = 0;
+#if NET5_0_OR_GREATER
+                            int unrolled = count & ~3;
+                            for (; i < unrolled; i += 4)
+                            {
+                                sd[i] = MathF.Atan2(sy[i], sx[i]);
+                                sd[i + 1] = MathF.Atan2(sy[i + 1], sx[i + 1]);
+                                sd[i + 2] = MathF.Atan2(sy[i + 2], sx[i + 2]);
+                                sd[i + 3] = MathF.Atan2(sy[i + 3], sx[i + 3]);
+                            }
+                            for (; i < count; i++) sd[i] = MathF.Atan2(sy[i], sx[i]);
+#else
+                            for (; i < count; i++) sd[i] = (float)Math.Atan2(sy[i], sx[i]);
+#endif
+                        }, deterministicSafe: true);
+                    }
+                }
+            }
         }
         else
         {

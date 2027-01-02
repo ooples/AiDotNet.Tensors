@@ -1,11 +1,16 @@
 using System;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+#if NET5_0_OR_GREATER
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+#endif
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.Interfaces;
 using AiDotNet.Tensors.LinearAlgebra;
-using System.Runtime.CompilerServices;
 using static AiDotNet.Tensors.Compatibility.MethodImplHelper;
 
 namespace AiDotNet.Tensors.Engines;
@@ -4269,10 +4274,9 @@ public partial class CpuEngine
         var lazy = TryRecordLazyBinary("TensorHypot", a, b,
             eng => eng.TensorHypot(a, b), BackwardFunctions<T>.HypotBackward);
         if (lazy != null) return lazy;
-        var result = ElementwiseBinary(a, b, (ax, bx) => {
-            var ops = MathHelper.GetNumericOperations<T>();
-            return ops.Sqrt(ops.Add(ops.Multiply(ax, ax), ops.Multiply(bx, bx)));
-        }, "TensorHypot");
+        var ops = MathHelper.GetNumericOperations<T>();
+        var result = ElementwiseBinaryFast(a, b, ParityBinaryFastKind.Hypot,
+            (ax, bx) => ops.Sqrt(ops.Add(ops.Multiply(ax, ax), ops.Multiply(bx, bx))), "TensorHypot");
         DifferentiableOps.RecordBinary("TensorHypot", result, a, b, BackwardFunctions<T>.HypotBackward);
         return result;
     }
@@ -4283,8 +4287,9 @@ public partial class CpuEngine
         var lazy = TryRecordLazyBinary("TensorCopysign", a, b,
             eng => eng.TensorCopysign(a, b), BackwardFunctions<T>.CopysignBackward);
         if (lazy != null) return lazy;
-        var result = ElementwiseBinary(a, b, (ax, bx) => {
-            var ops = MathHelper.GetNumericOperations<T>();
+        var ops = MathHelper.GetNumericOperations<T>();
+        var result = ElementwiseBinaryFast(a, b, ParityBinaryFastKind.Copysign, (ax, bx) =>
+        {
             var sign = ops.SignOrZero(bx);
             var mag = ops.Abs(ax);
             return ops.LessThan(sign, ops.Zero) ? ops.Negate(mag) : mag;
@@ -4299,8 +4304,9 @@ public partial class CpuEngine
         var lazy = TryRecordLazyBinary("TensorFmod", a, b,
             eng => eng.TensorFmod(a, b), BackwardFunctions<T>.FmodBackward);
         if (lazy != null) return lazy;
-        var result = ElementwiseBinary(a, b, (ax, bx) => {
-            var ops = MathHelper.GetNumericOperations<T>();
+        var ops = MathHelper.GetNumericOperations<T>();
+        var result = ElementwiseBinaryFast(a, b, ParityBinaryFastKind.Fmod, (ax, bx) =>
+        {
             if (ops.Equals(bx, ops.Zero)) return ops.Zero;
             var q = TruncateTowardZero(ops.Divide(ax, bx));
             return ops.Subtract(ax, ops.Multiply(q, bx));
@@ -4315,8 +4321,9 @@ public partial class CpuEngine
         var lazy = TryRecordLazyBinary("TensorRemainder", a, b,
             eng => eng.TensorRemainder(a, b), BackwardFunctions<T>.RemainderBackward);
         if (lazy != null) return lazy;
-        var result = ElementwiseBinary(a, b, (ax, bx) => {
-            var ops = MathHelper.GetNumericOperations<T>();
+        var ops = MathHelper.GetNumericOperations<T>();
+        var result = ElementwiseBinaryFast(a, b, ParityBinaryFastKind.Remainder, (ax, bx) =>
+        {
             if (ops.Equals(bx, ops.Zero)) return ops.Zero;
             var q = ops.Floor(ops.Divide(ax, bx));
             return ops.Subtract(ax, ops.Multiply(q, bx));
@@ -4331,8 +4338,8 @@ public partial class CpuEngine
         var lazy = TryRecordLazyBinary("TensorFloatPower", a, b,
             eng => eng.TensorFloatPower(a, b), BackwardFunctions<T>.FloatPowerBackward);
         if (lazy != null) return lazy;
-        var result = ElementwiseBinary(a, b, (ax, bx) =>
-            MathHelper.GetNumericOperations<T>().Power(ax, bx), "TensorFloatPower");
+        var ops = MathHelper.GetNumericOperations<T>();
+        var result = ElementwiseBinary(a, b, (ax, bx) => ops.Power(ax, bx), "TensorFloatPower");
         DifferentiableOps.RecordBinary("TensorFloatPower", result, a, b, BackwardFunctions<T>.FloatPowerBackward);
         return result;
     }
@@ -4343,8 +4350,9 @@ public partial class CpuEngine
         var lazy = TryRecordLazyBinary("TensorLogAddExp", a, b,
             eng => eng.TensorLogAddExp(a, b), BackwardFunctions<T>.LogAddExpBackward);
         if (lazy != null) return lazy;
-        var result = ElementwiseBinary(a, b, (av, bv) => {
-            var ops = MathHelper.GetNumericOperations<T>();
+        var ops = MathHelper.GetNumericOperations<T>();
+        var result = ElementwiseBinaryFast(a, b, ParityBinaryFastKind.LogAddExp, (av, bv) =>
+        {
             var larger = ops.GreaterThan(av, bv) ? av : bv;
             var smaller = ops.GreaterThan(av, bv) ? bv : av;
             var diff = ops.Subtract(smaller, larger);
@@ -4361,12 +4369,13 @@ public partial class CpuEngine
         var lazy = TryRecordLazyBinary("TensorLogAddExp2", a, b,
             eng => eng.TensorLogAddExp2(a, b), BackwardFunctions<T>.LogAddExp2Backward);
         if (lazy != null) return lazy;
-        var result = ElementwiseBinary(a, b, (av, bv) => {
-            var ops = MathHelper.GetNumericOperations<T>();
+        var ops = MathHelper.GetNumericOperations<T>();
+        var ln2 = ops.FromDouble(System.Math.Log(2.0));
+        var result = ElementwiseBinaryFast(a, b, ParityBinaryFastKind.LogAddExp2, (av, bv) =>
+        {
             var larger = ops.GreaterThan(av, bv) ? av : bv;
             var smaller = ops.GreaterThan(av, bv) ? bv : av;
             var diff = ops.Subtract(smaller, larger);
-            var ln2 = ops.FromDouble(System.Math.Log(2.0));
             var pow2 = ops.Exp(ops.Multiply(diff, ln2));
             var log1p = ops.Log(ops.Add(ops.One, pow2));
             return ops.Add(larger, ops.Divide(log1p, ln2));
@@ -4635,10 +4644,9 @@ public partial class CpuEngine
         var lazy = TryRecordLazyBinary("TensorXlogy", x, y,
             eng => eng.TensorXlogy(x, y), BackwardFunctions<T>.XlogyBackward);
         if (lazy != null) return lazy;
-        var result = ElementwiseBinary(x, y, (xv, yv) => {
-            var ops = MathHelper.GetNumericOperations<T>();
-            return ops.Equals(xv, ops.Zero) ? ops.Zero : ops.Multiply(xv, ops.Log(yv));
-        }, "TensorXlogy");
+        var ops = MathHelper.GetNumericOperations<T>();
+        var result = ElementwiseBinaryFast(x, y, ParityBinaryFastKind.Xlogy,
+            (xv, yv) => ops.Equals(xv, ops.Zero) ? ops.Zero : ops.Multiply(xv, ops.Log(yv)), "TensorXlogy");
         DifferentiableOps.RecordBinary("TensorXlogy", result, x, y, BackwardFunctions<T>.XlogyBackward);
         return result;
     }
@@ -4649,12 +4657,9 @@ public partial class CpuEngine
         var lazy = TryRecordLazyBinary("TensorXlog1py", x, y,
             eng => eng.TensorXlog1py(x, y), BackwardFunctions<T>.Xlog1pyBackward);
         if (lazy != null) return lazy;
-        var result = ElementwiseBinary(x, y, (xv, yv) => {
-            var ops = MathHelper.GetNumericOperations<T>();
-            return ops.Equals(xv, ops.Zero)
-                ? ops.Zero
-                : ops.Multiply(xv, ops.Log(ops.Add(ops.One, yv)));
-        }, "TensorXlog1py");
+        var ops = MathHelper.GetNumericOperations<T>();
+        var result = ElementwiseBinaryFast(x, y, ParityBinaryFastKind.Xlog1py,
+            (xv, yv) => ops.Equals(xv, ops.Zero) ? ops.Zero : ops.Multiply(xv, ops.Log(ops.Add(ops.One, yv))), "TensorXlog1py");
         DifferentiableOps.RecordBinary("TensorXlog1py", result, x, y, BackwardFunctions<T>.Xlog1pyBackward);
         return result;
     }
@@ -5074,6 +5079,616 @@ public partial class CpuEngine
         return scope.RecordBinary(LazyNodeType.Custom, opName, a, b, (int[])a._shape.Clone(),
             (eng, output) => { var r = execute(eng); AiDotNet.Tensors.Engines.DirectGpuTensorEngine.CopyResultInto(eng, r, output); },
             backward, savedState);
+    }
+
+    private enum ParityBinaryFastKind : byte
+    {
+        Hypot,
+        Copysign,
+        Fmod,
+        Remainder,
+        LogAddExp,
+        LogAddExp2,
+        Xlogy,
+        Xlog1py
+    }
+
+    [MethodImpl(Hot)]
+    private static unsafe Tensor<T> ElementwiseBinaryFast<T>(
+        Tensor<T> a, Tensor<T> b, ParityBinaryFastKind kind, Func<T, T, T> fallback, string opName)
+    {
+        if (a == null) throw new ArgumentNullException(nameof(a));
+        if (b == null) throw new ArgumentNullException(nameof(b));
+        if (!a._shape.SequenceEqual(b._shape))
+            throw new ArgumentException(
+                $"{opName}: shape mismatch [{string.Join(", ", a._shape)}] vs [{string.Join(", ", b._shape)}]");
+        if (!a.IsContiguous) a = a.Contiguous();
+        if (!b.IsContiguous) b = b.Contiguous();
+
+        var result = AutoTensorCache.RentOrAllocate<T>(a._shape);
+        int len = a.Length;
+        if (len == 0) return result;
+
+        if (typeof(T) == typeof(float))
+        {
+            using var aLease = a.Lease();
+            using var bLease = b.Lease();
+            using var dstLease = result.LeaseWritable();
+            fixed (float* aPtr = &Unsafe.As<T, float>(ref MemoryMarshal.GetReference(aLease.Span)))
+            fixed (float* bPtr = &Unsafe.As<T, float>(ref MemoryMarshal.GetReference(bLease.Span)))
+            fixed (float* dstPtr = &Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dstLease.Span)))
+            {
+                int parallelThreshold = (kind == ParityBinaryFastKind.LogAddExp
+                    || kind == ParityBinaryFastKind.LogAddExp2
+                    || kind == ParityBinaryFastKind.Xlogy
+                    || kind == ParityBinaryFastKind.Xlog1py) ? 4096 : 16384;
+                if (len >= parallelThreshold)
+                {
+                    const int chunkSize = 4096;
+                    int chunks = (len + chunkSize - 1) / chunkSize;
+                    nint aAddr = (nint)aPtr;
+                    nint bAddr = (nint)bPtr;
+                    nint dAddr = (nint)dstPtr;
+                    CpuParallelSettings.ParallelForOrSerial(0, chunks, len, c =>
+                    {
+                        int start = c * chunkSize;
+                        int count = Math.Min(chunkSize, len - start);
+                        DispatchParityBinaryFloat(kind, (float*)aAddr + start, (float*)bAddr + start, (float*)dAddr + start, count);
+                    });
+                }
+                else
+                {
+                    DispatchParityBinaryFloat(kind, aPtr, bPtr, dstPtr, len);
+                }
+            }
+            return result;
+        }
+
+        if (typeof(T) == typeof(double))
+        {
+            using var aLease = a.Lease();
+            using var bLease = b.Lease();
+            using var dstLease = result.LeaseWritable();
+            fixed (double* aPtr = &Unsafe.As<T, double>(ref MemoryMarshal.GetReference(aLease.Span)))
+            fixed (double* bPtr = &Unsafe.As<T, double>(ref MemoryMarshal.GetReference(bLease.Span)))
+            fixed (double* dstPtr = &Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dstLease.Span)))
+            {
+                int parallelThreshold = (kind == ParityBinaryFastKind.LogAddExp
+                    || kind == ParityBinaryFastKind.LogAddExp2
+                    || kind == ParityBinaryFastKind.Xlogy
+                    || kind == ParityBinaryFastKind.Xlog1py) ? 4096 : 16384;
+                if (len >= parallelThreshold)
+                {
+                    const int chunkSize = 4096;
+                    int chunks = (len + chunkSize - 1) / chunkSize;
+                    nint aAddr = (nint)aPtr;
+                    nint bAddr = (nint)bPtr;
+                    nint dAddr = (nint)dstPtr;
+                    CpuParallelSettings.ParallelForOrSerial(0, chunks, len, c =>
+                    {
+                        int start = c * chunkSize;
+                        int count = Math.Min(chunkSize, len - start);
+                        DispatchParityBinaryDouble(kind, (double*)aAddr + start, (double*)bAddr + start, (double*)dAddr + start, count);
+                    });
+                }
+                else
+                {
+                    DispatchParityBinaryDouble(kind, aPtr, bPtr, dstPtr, len);
+                }
+            }
+            return result;
+        }
+
+        using var avLease = a.Lease();
+        var av = avLease.Span;
+        using var bvLease = b.Lease();
+        var bv = bvLease.Span;
+        using var dLease = result.LeaseWritable();
+        var dst = dLease.Span;
+        for (int i = 0; i < av.Length; i++) dst[i] = fallback(av[i], bv[i]);
+        return result;
+    }
+
+    [MethodImpl(Hot)]
+    private static unsafe void DispatchParityBinaryFloat(
+        ParityBinaryFastKind kind,
+        [ReadOnlyOperand] float* a, [ReadOnlyOperand] float* b, float* dst, int count)
+    {
+        int i = 0;
+        switch (kind)
+        {
+            case ParityBinaryFastKind.Hypot:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    for (; i + 32 <= count; i += 32)
+                    {
+                        var a0 = Avx.LoadVector256(a + i);
+                        var b0 = Avx.LoadVector256(b + i);
+                        var a1 = Avx.LoadVector256(a + i + 8);
+                        var b1 = Avx.LoadVector256(b + i + 8);
+                        var a2 = Avx.LoadVector256(a + i + 16);
+                        var b2 = Avx.LoadVector256(b + i + 16);
+                        var a3 = Avx.LoadVector256(a + i + 24);
+                        var b3 = Avx.LoadVector256(b + i + 24);
+                        Avx.Store(dst + i, Avx.Sqrt(Avx.Add(Avx.Multiply(a0, a0), Avx.Multiply(b0, b0))));
+                        Avx.Store(dst + i + 8, Avx.Sqrt(Avx.Add(Avx.Multiply(a1, a1), Avx.Multiply(b1, b1))));
+                        Avx.Store(dst + i + 16, Avx.Sqrt(Avx.Add(Avx.Multiply(a2, a2), Avx.Multiply(b2, b2))));
+                        Avx.Store(dst + i + 24, Avx.Sqrt(Avx.Add(Avx.Multiply(a3, a3), Avx.Multiply(b3, b3))));
+                    }
+                    for (; i + 8 <= count; i += 8)
+                    {
+                        var va = Avx.LoadVector256(a + i);
+                        var vb = Avx.LoadVector256(b + i);
+                        Avx.Store(dst + i, Avx.Sqrt(Avx.Add(Avx.Multiply(va, va), Avx.Multiply(vb, vb))));
+                    }
+                }
+                if (Sse.IsSupported)
+                {
+                    for (; i + 4 <= count; i += 4)
+                    {
+                        var va = Sse.LoadVector128(a + i);
+                        var vb = Sse.LoadVector128(b + i);
+                        Sse.Store(dst + i, Sse.Sqrt(Sse.Add(Sse.Multiply(va, va), Sse.Multiply(vb, vb))));
+                    }
+                }
+#endif
+                for (; i < count; i++)
+                {
+                    float ax = a[i], bx = b[i];
+#if NET5_0_OR_GREATER
+                    dst[i] = MathF.Sqrt(ax * ax + bx * bx);
+#else
+                    dst[i] = (float)Math.Sqrt(ax * ax + bx * bx);
+#endif
+                }
+                return;
+            }
+            case ParityBinaryFastKind.Copysign:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vSignMask = Vector256.Create(-0.0f);
+                    for (; i + 32 <= count; i += 32)
+                    {
+                        Avx.Store(dst + i, Avx.Or(Avx.AndNot(vSignMask, Avx.LoadVector256(a + i)), Avx.And(vSignMask, Avx.LoadVector256(b + i))));
+                        Avx.Store(dst + i + 8, Avx.Or(Avx.AndNot(vSignMask, Avx.LoadVector256(a + i + 8)), Avx.And(vSignMask, Avx.LoadVector256(b + i + 8))));
+                        Avx.Store(dst + i + 16, Avx.Or(Avx.AndNot(vSignMask, Avx.LoadVector256(a + i + 16)), Avx.And(vSignMask, Avx.LoadVector256(b + i + 16))));
+                        Avx.Store(dst + i + 24, Avx.Or(Avx.AndNot(vSignMask, Avx.LoadVector256(a + i + 24)), Avx.And(vSignMask, Avx.LoadVector256(b + i + 24))));
+                    }
+                    for (; i + 8 <= count; i += 8)
+                        Avx.Store(dst + i, Avx.Or(Avx.AndNot(vSignMask, Avx.LoadVector256(a + i)), Avx.And(vSignMask, Avx.LoadVector256(b + i))));
+                }
+                if (Sse.IsSupported)
+                {
+                    var vSignMask128 = Vector128.Create(-0.0f);
+                    for (; i + 4 <= count; i += 4)
+                        Sse.Store(dst + i, Sse.Or(Sse.AndNot(vSignMask128, Sse.LoadVector128(a + i)), Sse.And(vSignMask128, Sse.LoadVector128(b + i))));
+                }
+#endif
+                for (; i < count; i++)
+                {
+                    int aBits = Unsafe.As<float, int>(ref a[i]);
+                    int bBits = Unsafe.As<float, int>(ref b[i]);
+                    int rBits = (aBits & 0x7FFFFFFF) | (bBits & unchecked((int)0x80000000));
+                    dst[i] = Unsafe.As<int, float>(ref rBits);
+                }
+                return;
+            }
+            case ParityBinaryFastKind.Fmod:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vZero = Vector256<float>.Zero;
+                    for (; i + 32 <= count; i += 32)
+                    {
+                        var a0 = Avx.LoadVector256(a + i);
+                        var b0 = Avx.LoadVector256(b + i);
+                        var a1 = Avx.LoadVector256(a + i + 8);
+                        var b1 = Avx.LoadVector256(b + i + 8);
+                        var a2 = Avx.LoadVector256(a + i + 16);
+                        var b2 = Avx.LoadVector256(b + i + 16);
+                        var a3 = Avx.LoadVector256(a + i + 24);
+                        var b3 = Avx.LoadVector256(b + i + 24);
+                        var r0 = Avx.Subtract(a0, Avx.Multiply(Avx.RoundToZero(Avx.Divide(a0, b0)), b0));
+                        var r1 = Avx.Subtract(a1, Avx.Multiply(Avx.RoundToZero(Avx.Divide(a1, b1)), b1));
+                        var r2 = Avx.Subtract(a2, Avx.Multiply(Avx.RoundToZero(Avx.Divide(a2, b2)), b2));
+                        var r3 = Avx.Subtract(a3, Avx.Multiply(Avx.RoundToZero(Avx.Divide(a3, b3)), b3));
+                        Avx.Store(dst + i, Avx.BlendVariable(r0, vZero, Avx.CompareEqual(b0, vZero)));
+                        Avx.Store(dst + i + 8, Avx.BlendVariable(r1, vZero, Avx.CompareEqual(b1, vZero)));
+                        Avx.Store(dst + i + 16, Avx.BlendVariable(r2, vZero, Avx.CompareEqual(b2, vZero)));
+                        Avx.Store(dst + i + 24, Avx.BlendVariable(r3, vZero, Avx.CompareEqual(b3, vZero)));
+                    }
+                    for (; i + 8 <= count; i += 8)
+                    {
+                        var va = Avx.LoadVector256(a + i);
+                        var vb = Avx.LoadVector256(b + i);
+                        var rem = Avx.Subtract(va, Avx.Multiply(Avx.RoundToZero(Avx.Divide(va, vb)), vb));
+                        Avx.Store(dst + i, Avx.BlendVariable(rem, vZero, Avx.CompareEqual(vb, vZero)));
+                    }
+                }
+                if (Sse41.IsSupported)
+                {
+                    var vZero128 = Vector128<float>.Zero;
+                    for (; i + 4 <= count; i += 4)
+                    {
+                        var va = Sse.LoadVector128(a + i);
+                        var vb = Sse.LoadVector128(b + i);
+                        var rem = Sse.Subtract(va, Sse.Multiply(Sse41.RoundToZero(Sse.Divide(va, vb)), vb));
+                        Sse.Store(dst + i, Sse41.BlendVariable(rem, vZero128, Sse.CompareEqual(vb, vZero128)));
+                    }
+                }
+#endif
+                for (; i < count; i++)
+                {
+                    float bx = b[i];
+                    if (bx == 0.0f) { dst[i] = 0.0f; continue; }
+                    float ax = a[i];
+#if NET5_0_OR_GREATER
+                    dst[i] = ax - MathF.Truncate(ax / bx) * bx;
+#else
+                    dst[i] = ax - (float)Math.Truncate(ax / bx) * bx;
+#endif
+                }
+                return;
+            }
+            case ParityBinaryFastKind.Remainder:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vZero = Vector256<float>.Zero;
+                    for (; i + 32 <= count; i += 32)
+                    {
+                        var a0 = Avx.LoadVector256(a + i);
+                        var b0 = Avx.LoadVector256(b + i);
+                        var a1 = Avx.LoadVector256(a + i + 8);
+                        var b1 = Avx.LoadVector256(b + i + 8);
+                        var a2 = Avx.LoadVector256(a + i + 16);
+                        var b2 = Avx.LoadVector256(b + i + 16);
+                        var a3 = Avx.LoadVector256(a + i + 24);
+                        var b3 = Avx.LoadVector256(b + i + 24);
+                        var r0 = Avx.Subtract(a0, Avx.Multiply(Avx.Floor(Avx.Divide(a0, b0)), b0));
+                        var r1 = Avx.Subtract(a1, Avx.Multiply(Avx.Floor(Avx.Divide(a1, b1)), b1));
+                        var r2 = Avx.Subtract(a2, Avx.Multiply(Avx.Floor(Avx.Divide(a2, b2)), b2));
+                        var r3 = Avx.Subtract(a3, Avx.Multiply(Avx.Floor(Avx.Divide(a3, b3)), b3));
+                        Avx.Store(dst + i, Avx.BlendVariable(r0, vZero, Avx.CompareEqual(b0, vZero)));
+                        Avx.Store(dst + i + 8, Avx.BlendVariable(r1, vZero, Avx.CompareEqual(b1, vZero)));
+                        Avx.Store(dst + i + 16, Avx.BlendVariable(r2, vZero, Avx.CompareEqual(b2, vZero)));
+                        Avx.Store(dst + i + 24, Avx.BlendVariable(r3, vZero, Avx.CompareEqual(b3, vZero)));
+                    }
+                    for (; i + 8 <= count; i += 8)
+                    {
+                        var va = Avx.LoadVector256(a + i);
+                        var vb = Avx.LoadVector256(b + i);
+                        var rem = Avx.Subtract(va, Avx.Multiply(Avx.Floor(Avx.Divide(va, vb)), vb));
+                        Avx.Store(dst + i, Avx.BlendVariable(rem, vZero, Avx.CompareEqual(vb, vZero)));
+                    }
+                }
+                if (Sse41.IsSupported)
+                {
+                    var vZero128 = Vector128<float>.Zero;
+                    for (; i + 4 <= count; i += 4)
+                    {
+                        var va = Sse.LoadVector128(a + i);
+                        var vb = Sse.LoadVector128(b + i);
+                        var rem = Sse.Subtract(va, Sse.Multiply(Sse41.Floor(Sse.Divide(va, vb)), vb));
+                        Sse.Store(dst + i, Sse41.BlendVariable(rem, vZero128, Sse.CompareEqual(vb, vZero128)));
+                    }
+                }
+#endif
+                for (; i < count; i++)
+                {
+                    float bx = b[i];
+                    if (bx == 0.0f) { dst[i] = 0.0f; continue; }
+                    float ax = a[i];
+#if NET5_0_OR_GREATER
+                    dst[i] = ax - MathF.Floor(ax / bx) * bx;
+#else
+                    dst[i] = ax - (float)Math.Floor(ax / bx) * bx;
+#endif
+                }
+                return;
+            }
+            case ParityBinaryFastKind.LogAddExp:
+            {
+                for (; i < count; i++)
+                {
+                    float av = a[i], bv = b[i];
+                    float larger = av > bv ? av : bv;
+                    float smaller = av > bv ? bv : av;
+#if NET5_0_OR_GREATER
+                    dst[i] = larger + MathF.Log(1.0f + MathF.Exp(smaller - larger));
+#else
+                    dst[i] = larger + (float)Math.Log(1.0 + Math.Exp(smaller - larger));
+#endif
+                }
+                return;
+            }
+            case ParityBinaryFastKind.LogAddExp2:
+            {
+#if NET5_0_OR_GREATER
+                const float ln2f = 0.6931471805599453f;
+                const float invLn2f = 1.4426950408889634f;
+#endif
+                for (; i < count; i++)
+                {
+                    float av = a[i], bv = b[i];
+                    float larger = av > bv ? av : bv;
+                    float smaller = av > bv ? bv : av;
+#if NET5_0_OR_GREATER
+                    dst[i] = larger + MathF.Log(1.0f + MathF.Exp((smaller - larger) * ln2f)) * invLn2f;
+#else
+                    dst[i] = larger + (float)(Math.Log(1.0 + Math.Exp((smaller - larger) * Ln2)) / Ln2);
+#endif
+                }
+                return;
+            }
+            case ParityBinaryFastKind.Xlogy:
+            {
+                for (; i < count; i++)
+                {
+                    float xv = a[i];
+#if NET5_0_OR_GREATER
+                    dst[i] = xv == 0.0f ? 0.0f : xv * MathF.Log(b[i]);
+#else
+                    dst[i] = xv == 0.0f ? 0.0f : xv * (float)Math.Log(b[i]);
+#endif
+                }
+                return;
+            }
+            case ParityBinaryFastKind.Xlog1py:
+            {
+                for (; i < count; i++)
+                {
+                    float xv = a[i];
+#if NET5_0_OR_GREATER
+                    dst[i] = xv == 0.0f ? 0.0f : xv * MathF.Log(1.0f + b[i]);
+#else
+                    dst[i] = xv == 0.0f ? 0.0f : xv * (float)Math.Log(1.0 + b[i]);
+#endif
+                }
+                return;
+            }
+        }
+    }
+
+    [MethodImpl(Hot)]
+    private static unsafe void DispatchParityBinaryDouble(
+        ParityBinaryFastKind kind,
+        [ReadOnlyOperand] double* a, [ReadOnlyOperand] double* b, double* dst, int count)
+    {
+        int i = 0;
+        switch (kind)
+        {
+            case ParityBinaryFastKind.Hypot:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    for (; i + 16 <= count; i += 16)
+                    {
+                        var a0 = Avx.LoadVector256(a + i);
+                        var b0 = Avx.LoadVector256(b + i);
+                        var a1 = Avx.LoadVector256(a + i + 4);
+                        var b1 = Avx.LoadVector256(b + i + 4);
+                        var a2 = Avx.LoadVector256(a + i + 8);
+                        var b2 = Avx.LoadVector256(b + i + 8);
+                        var a3 = Avx.LoadVector256(a + i + 12);
+                        var b3 = Avx.LoadVector256(b + i + 12);
+                        Avx.Store(dst + i, Avx.Sqrt(Avx.Add(Avx.Multiply(a0, a0), Avx.Multiply(b0, b0))));
+                        Avx.Store(dst + i + 4, Avx.Sqrt(Avx.Add(Avx.Multiply(a1, a1), Avx.Multiply(b1, b1))));
+                        Avx.Store(dst + i + 8, Avx.Sqrt(Avx.Add(Avx.Multiply(a2, a2), Avx.Multiply(b2, b2))));
+                        Avx.Store(dst + i + 12, Avx.Sqrt(Avx.Add(Avx.Multiply(a3, a3), Avx.Multiply(b3, b3))));
+                    }
+                    for (; i + 4 <= count; i += 4)
+                    {
+                        var va = Avx.LoadVector256(a + i);
+                        var vb = Avx.LoadVector256(b + i);
+                        Avx.Store(dst + i, Avx.Sqrt(Avx.Add(Avx.Multiply(va, va), Avx.Multiply(vb, vb))));
+                    }
+                }
+                if (Sse2.IsSupported)
+                {
+                    for (; i + 2 <= count; i += 2)
+                    {
+                        var va = Sse2.LoadVector128(a + i);
+                        var vb = Sse2.LoadVector128(b + i);
+                        Sse2.Store(dst + i, Sse2.Sqrt(Sse2.Add(Sse2.Multiply(va, va), Sse2.Multiply(vb, vb))));
+                    }
+                }
+#endif
+                for (; i < count; i++)
+                {
+                    double ax = a[i], bx = b[i];
+                    dst[i] = Math.Sqrt(ax * ax + bx * bx);
+                }
+                return;
+            }
+            case ParityBinaryFastKind.Copysign:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vSignMask = Vector256.Create(-0.0);
+                    for (; i + 16 <= count; i += 16)
+                    {
+                        Avx.Store(dst + i, Avx.Or(Avx.AndNot(vSignMask, Avx.LoadVector256(a + i)), Avx.And(vSignMask, Avx.LoadVector256(b + i))));
+                        Avx.Store(dst + i + 4, Avx.Or(Avx.AndNot(vSignMask, Avx.LoadVector256(a + i + 4)), Avx.And(vSignMask, Avx.LoadVector256(b + i + 4))));
+                        Avx.Store(dst + i + 8, Avx.Or(Avx.AndNot(vSignMask, Avx.LoadVector256(a + i + 8)), Avx.And(vSignMask, Avx.LoadVector256(b + i + 8))));
+                        Avx.Store(dst + i + 12, Avx.Or(Avx.AndNot(vSignMask, Avx.LoadVector256(a + i + 12)), Avx.And(vSignMask, Avx.LoadVector256(b + i + 12))));
+                    }
+                    for (; i + 4 <= count; i += 4)
+                        Avx.Store(dst + i, Avx.Or(Avx.AndNot(vSignMask, Avx.LoadVector256(a + i)), Avx.And(vSignMask, Avx.LoadVector256(b + i))));
+                }
+                if (Sse2.IsSupported)
+                {
+                    var vSignMask128 = Vector128.Create(-0.0);
+                    for (; i + 2 <= count; i += 2)
+                        Sse2.Store(dst + i, Sse2.Or(Sse2.AndNot(vSignMask128, Sse2.LoadVector128(a + i)), Sse2.And(vSignMask128, Sse2.LoadVector128(b + i))));
+                }
+#endif
+                for (; i < count; i++)
+                {
+                    long aBits = BitConverter.DoubleToInt64Bits(a[i]);
+                    long bBits = BitConverter.DoubleToInt64Bits(b[i]);
+                    dst[i] = BitConverter.Int64BitsToDouble((aBits & 0x7FFFFFFFFFFFFFFFL) | (bBits & long.MinValue));
+                }
+                return;
+            }
+            case ParityBinaryFastKind.Fmod:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vZero = Vector256<double>.Zero;
+                    for (; i + 16 <= count; i += 16)
+                    {
+                        var a0 = Avx.LoadVector256(a + i);
+                        var b0 = Avx.LoadVector256(b + i);
+                        var a1 = Avx.LoadVector256(a + i + 4);
+                        var b1 = Avx.LoadVector256(b + i + 4);
+                        var a2 = Avx.LoadVector256(a + i + 8);
+                        var b2 = Avx.LoadVector256(b + i + 8);
+                        var a3 = Avx.LoadVector256(a + i + 12);
+                        var b3 = Avx.LoadVector256(b + i + 12);
+                        var r0 = Avx.Subtract(a0, Avx.Multiply(Avx.RoundToZero(Avx.Divide(a0, b0)), b0));
+                        var r1 = Avx.Subtract(a1, Avx.Multiply(Avx.RoundToZero(Avx.Divide(a1, b1)), b1));
+                        var r2 = Avx.Subtract(a2, Avx.Multiply(Avx.RoundToZero(Avx.Divide(a2, b2)), b2));
+                        var r3 = Avx.Subtract(a3, Avx.Multiply(Avx.RoundToZero(Avx.Divide(a3, b3)), b3));
+                        Avx.Store(dst + i, Avx.BlendVariable(r0, vZero, Avx.CompareEqual(b0, vZero)));
+                        Avx.Store(dst + i + 4, Avx.BlendVariable(r1, vZero, Avx.CompareEqual(b1, vZero)));
+                        Avx.Store(dst + i + 8, Avx.BlendVariable(r2, vZero, Avx.CompareEqual(b2, vZero)));
+                        Avx.Store(dst + i + 12, Avx.BlendVariable(r3, vZero, Avx.CompareEqual(b3, vZero)));
+                    }
+                    for (; i + 4 <= count; i += 4)
+                    {
+                        var va = Avx.LoadVector256(a + i);
+                        var vb = Avx.LoadVector256(b + i);
+                        var rem = Avx.Subtract(va, Avx.Multiply(Avx.RoundToZero(Avx.Divide(va, vb)), vb));
+                        Avx.Store(dst + i, Avx.BlendVariable(rem, vZero, Avx.CompareEqual(vb, vZero)));
+                    }
+                }
+                if (Sse41.IsSupported)
+                {
+                    var vZero128 = Vector128<double>.Zero;
+                    for (; i + 2 <= count; i += 2)
+                    {
+                        var va = Sse2.LoadVector128(a + i);
+                        var vb = Sse2.LoadVector128(b + i);
+                        var rem = Sse2.Subtract(va, Sse2.Multiply(Sse41.RoundToZero(Sse2.Divide(va, vb)), vb));
+                        Sse2.Store(dst + i, Sse41.BlendVariable(rem, vZero128, Sse2.CompareEqual(vb, vZero128)));
+                    }
+                }
+#endif
+                for (; i < count; i++)
+                {
+                    double bx = b[i];
+                    if (bx == 0.0) { dst[i] = 0.0; continue; }
+                    double ax = a[i];
+                    dst[i] = ax - Math.Truncate(ax / bx) * bx;
+                }
+                return;
+            }
+            case ParityBinaryFastKind.Remainder:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vZero = Vector256<double>.Zero;
+                    for (; i + 16 <= count; i += 16)
+                    {
+                        var a0 = Avx.LoadVector256(a + i);
+                        var b0 = Avx.LoadVector256(b + i);
+                        var a1 = Avx.LoadVector256(a + i + 4);
+                        var b1 = Avx.LoadVector256(b + i + 4);
+                        var a2 = Avx.LoadVector256(a + i + 8);
+                        var b2 = Avx.LoadVector256(b + i + 8);
+                        var a3 = Avx.LoadVector256(a + i + 12);
+                        var b3 = Avx.LoadVector256(b + i + 12);
+                        var r0 = Avx.Subtract(a0, Avx.Multiply(Avx.Floor(Avx.Divide(a0, b0)), b0));
+                        var r1 = Avx.Subtract(a1, Avx.Multiply(Avx.Floor(Avx.Divide(a1, b1)), b1));
+                        var r2 = Avx.Subtract(a2, Avx.Multiply(Avx.Floor(Avx.Divide(a2, b2)), b2));
+                        var r3 = Avx.Subtract(a3, Avx.Multiply(Avx.Floor(Avx.Divide(a3, b3)), b3));
+                        Avx.Store(dst + i, Avx.BlendVariable(r0, vZero, Avx.CompareEqual(b0, vZero)));
+                        Avx.Store(dst + i + 4, Avx.BlendVariable(r1, vZero, Avx.CompareEqual(b1, vZero)));
+                        Avx.Store(dst + i + 8, Avx.BlendVariable(r2, vZero, Avx.CompareEqual(b2, vZero)));
+                        Avx.Store(dst + i + 12, Avx.BlendVariable(r3, vZero, Avx.CompareEqual(b3, vZero)));
+                    }
+                    for (; i + 4 <= count; i += 4)
+                    {
+                        var va = Avx.LoadVector256(a + i);
+                        var vb = Avx.LoadVector256(b + i);
+                        var rem = Avx.Subtract(va, Avx.Multiply(Avx.Floor(Avx.Divide(va, vb)), vb));
+                        Avx.Store(dst + i, Avx.BlendVariable(rem, vZero, Avx.CompareEqual(vb, vZero)));
+                    }
+                }
+                if (Sse41.IsSupported)
+                {
+                    var vZero128 = Vector128<double>.Zero;
+                    for (; i + 2 <= count; i += 2)
+                    {
+                        var va = Sse2.LoadVector128(a + i);
+                        var vb = Sse2.LoadVector128(b + i);
+                        var rem = Sse2.Subtract(va, Sse2.Multiply(Sse41.Floor(Sse2.Divide(va, vb)), vb));
+                        Sse2.Store(dst + i, Sse41.BlendVariable(rem, vZero128, Sse2.CompareEqual(vb, vZero128)));
+                    }
+                }
+#endif
+                for (; i < count; i++)
+                {
+                    double bx = b[i];
+                    if (bx == 0.0) { dst[i] = 0.0; continue; }
+                    double ax = a[i];
+                    dst[i] = ax - Math.Floor(ax / bx) * bx;
+                }
+                return;
+            }
+            case ParityBinaryFastKind.LogAddExp:
+            {
+                for (; i < count; i++)
+                {
+                    double av = a[i], bv = b[i];
+                    double larger = av > bv ? av : bv;
+                    double smaller = av > bv ? bv : av;
+                    dst[i] = larger + Math.Log(1.0 + Math.Exp(smaller - larger));
+                }
+                return;
+            }
+            case ParityBinaryFastKind.LogAddExp2:
+            {
+                const double invLn2 = 1.44269504088896340736;
+                for (; i < count; i++)
+                {
+                    double av = a[i], bv = b[i];
+                    double larger = av > bv ? av : bv;
+                    double smaller = av > bv ? bv : av;
+                    dst[i] = larger + Math.Log(1.0 + Math.Exp((smaller - larger) * Ln2)) * invLn2;
+                }
+                return;
+            }
+            case ParityBinaryFastKind.Xlogy:
+            {
+                for (; i < count; i++)
+                {
+                    double xv = a[i];
+                    dst[i] = xv == 0.0 ? 0.0 : xv * Math.Log(b[i]);
+                }
+                return;
+            }
+            case ParityBinaryFastKind.Xlog1py:
+            {
+                for (; i < count; i++)
+                {
+                    double xv = a[i];
+                    dst[i] = xv == 0.0 ? 0.0 : xv * Math.Log(1.0 + b[i]);
+                }
+                return;
+            }
+        }
     }
 
     [MethodImpl(Hot)]

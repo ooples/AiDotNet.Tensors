@@ -122,7 +122,9 @@ public partial class CpuEngine
         bool[]? emptyRows = null;
         if (mask is not null || isCausal)
         {
-            var allowed = new bool[batch * heads * seqQ * seqK];
+            int allowedLen = CheckedSdpaBufferLength((long)batch * heads * seqQ * seqK, sizeof(bool), "expanded mask", batch, heads, seqQ, seqK, nameof(mask));
+            int rowsCount = CheckedSdpaBufferLength((long)batch * heads * seqQ, sizeof(bool), "mask row flags", batch, heads, seqQ, seqK, nameof(query));
+            var allowed = new bool[allowedLen];
             var accessor = mask is null ? default : new MaskAccessor(mask);
             for (int b = 0, at = 0, row = 0; b < batch; b++)
                 for (int h = 0; h < heads; h++)
@@ -135,16 +137,19 @@ public partial class CpuEngine
                         // A row with no allowed key outputs zeros, as the fused kernel does: give the softmax a finite
                         // (all-open) row and zero its output below, so it also passes no gradient instead of NaN.
                         for (int j = at - seqK; j < at; j++) allowed[j] = true;
-                        (emptyRows ??= new bool[batch * heads * seqQ])[row] = true;
+                        (emptyRows ??= new bool[rowsCount])[row] = true;
                     }
             full = new Tensor<bool>(allowed, new[] { batch, heads, seqQ, seqK });
         }
-        var result = ScaledDotProductAttention(query, key, value, full, scale, out _, softcap);
+        var result = ScaledDotProductAttentionCore(
+            query, key, value, full, scale,
+            returnAttentionWeights: DifferentiableOps.IsRecording<T>(), out _, softcap);
         if (emptyRows is null) return result;
-        var blocked = new bool[batch * heads * seqQ * valueDim];
+        int blockedLen = CheckedSdpaBufferLength((long)batch * heads * seqQ * valueDim, sizeof(bool), "empty-row mask", batch, heads, seqQ, seqK, nameof(value));
+        var blocked = new bool[blockedLen];
         for (int row = 0; row < emptyRows.Length; row++)
             if (emptyRows[row])
-                for (int d = 0; d < valueDim; d++) blocked[row * valueDim + d] = true;
+                for (int d = 0; d < valueDim; d++) blocked[(long)row * valueDim + d] = true;
         return TensorMaskedFill(result, new Tensor<bool>(blocked, new[] { batch, heads, seqQ, valueDim }),
             MathHelper.GetNumericOperations<T>().Zero);
     }
@@ -153,25 +158,25 @@ public partial class CpuEngine
     internal readonly struct MaskAccessor
     {
         private readonly ReadOnlyMemory<bool> _data;
-        private readonly int _offset, _sb, _sh, _si, _sj;
+        private readonly long _offset, _sb, _sh, _si, _sj;
 
         public MaskAccessor(Tensor<bool> mask)
         {
             // Row-major view of the mask's own extents (a copy only when it is a strided or offset view).
             _data = (mask.IsContiguous ? mask : mask.Contiguous()).ReadFlattened();
             _offset = 0;
-            var strides = new int[4];
-            int stride = 1;
+            var strides = new long[4];
+            long stride = 1;
             for (int d = mask.Rank - 1; d >= 0; d--)
             {
                 int axis = 4 - mask.Rank + d;
-                strides[axis] = mask._shape[d] == 1 ? 0 : stride;
+                strides[axis] = mask._shape[d] == 1 ? 0L : stride;
                 stride *= mask._shape[d];
             }
             _sb = strides[0]; _sh = strides[1]; _si = strides[2]; _sj = strides[3];
         }
 
-        public bool Allowed(int b, int h, int i, int j) => _data.Span[_offset + b * _sb + h * _sh + i * _si + j * _sj];
+        public bool Allowed(int b, int h, int i, int j) => _data.Span[(int)(_offset + b * _sb + h * _sh + i * _si + j * _sj)];
     }
 
     /// <summary>Shape and options of one fused attention call, kept with its tape / graph node.</summary>
