@@ -123,6 +123,10 @@ public class ElementwiseExtraOpsTests
         var log2Out = _engine.TensorLog2(new Tensor<float>(logData, new[] { length })).ToArray();
         var log10Out = _engine.TensorLog10(new Tensor<float>(logData, new[] { length })).ToArray();
 
+        Assert.Equal(length, expOut.Length);
+        Assert.Equal(length, log2Out.Length);
+        Assert.Equal(length, log10Out.Length);
+
         for (int i = 0; i < length; i++)
         {
             float expRef = (float)Math.Pow(2.0, expData[i]);
@@ -167,6 +171,10 @@ public class ElementwiseExtraOpsTests
         var expOut = _engine.TensorExp2(new Tensor<double>(expData, new[] { length })).ToArray();
         var log2Out = _engine.TensorLog2(new Tensor<double>(logData, new[] { length })).ToArray();
         var log10Out = _engine.TensorLog10(new Tensor<double>(logData, new[] { length })).ToArray();
+
+        Assert.Equal(length, expOut.Length);
+        Assert.Equal(length, log2Out.Length);
+        Assert.Equal(length, log10Out.Length);
 
         for (int i = 0; i < length; i++)
         {
