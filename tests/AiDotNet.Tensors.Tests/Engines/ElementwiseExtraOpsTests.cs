@@ -92,4 +92,79 @@ public class ElementwiseExtraOpsTests
             Assert.Equal(numeric, g[i], 6);
         }
     }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(7)]
+    [InlineData(8)]
+    [InlineData(15)]
+    [InlineData(16)]
+    [InlineData(31)]
+    [InlineData(32)]
+    [InlineData(33)]
+    [InlineData(1025)]
+    [InlineData(65537)]
+    public void RsqrtAndTrunc_FloatAndDouble_MatchScalarReferenceAcrossRaggedLengths(int length)
+    {
+        var rng = new Random(1096 + length);
+        var fPos = new float[length];
+        var dPos = new double[length];
+        var fAny = new float[length];
+        var dAny = new double[length];
+        for (int i = 0; i < length; i++)
+        {
+            double p = 0.05 + rng.NextDouble() * 500.0;
+            fPos[i] = (float)p;
+            dPos[i] = p;
+            double a = (rng.NextDouble() - 0.5) * 200.0;
+            fAny[i] = (float)a;
+            dAny[i] = a;
+        }
+
+        var fRsqrt = _engine.TensorRsqrt(new Tensor<float>(fPos, new[] { length })).ToArray();
+        var dRsqrt = _engine.TensorRsqrt(new Tensor<double>(dPos, new[] { length })).ToArray();
+        var fTrunc = _engine.TensorTrunc(new Tensor<float>(fAny, new[] { length })).ToArray();
+        var dTrunc = _engine.TensorTrunc(new Tensor<double>(dAny, new[] { length })).ToArray();
+
+        for (int i = 0; i < length; i++)
+        {
+            float expectedFRsqrt = (float)(1.0 / Math.Sqrt(fPos[i]));
+            Assert.True(Math.Abs(fRsqrt[i] - expectedFRsqrt) <= 1e-6f * Math.Max(1.0f, Math.Abs(expectedFRsqrt)),
+                $"Rsqrt<float> mismatch at {i} (len={length}): expected {expectedFRsqrt:R}, got {fRsqrt[i]:R}");
+            Assert.Equal(1.0 / Math.Sqrt(dPos[i]), dRsqrt[i]);
+            Assert.Equal((float)Math.Truncate(fAny[i]), fTrunc[i]);
+            Assert.Equal(Math.Truncate(dAny[i]), dTrunc[i]);
+        }
+    }
+
+    [Fact]
+    public void RsqrtAndTrunc_EdgeValues_MatchIeee754Reference()
+    {
+        var fRsqrtIn = new[] { 0.0f, 1.0f, 4.0f, float.PositiveInfinity, float.NaN, -1.0f, 0.25f, 16.0f, 9.0f };
+        var fRsqrtOut = _engine.TensorRsqrt(new Tensor<float>(fRsqrtIn, new[] { fRsqrtIn.Length })).ToArray();
+        Assert.Equal(float.PositiveInfinity, fRsqrtOut[0]);
+        Assert.Equal(1.0f, fRsqrtOut[1]);
+        Assert.Equal(0.5f, fRsqrtOut[2]);
+        Assert.Equal(0.0f, fRsqrtOut[3]);
+        Assert.True(float.IsNaN(fRsqrtOut[4]));
+        Assert.True(float.IsNaN(fRsqrtOut[5]));
+        Assert.Equal(2.0f, fRsqrtOut[6]);
+        Assert.Equal(0.25f, fRsqrtOut[7]);
+        Assert.Equal(1.0f / 3.0f, fRsqrtOut[8], 6);
+
+        var dTruncIn = new[] { -3.9, -0.5, -0.0, 0.0, 0.5, 3.9, double.PositiveInfinity, double.NegativeInfinity, double.NaN };
+        var dTruncOut = _engine.TensorTrunc(new Tensor<double>(dTruncIn, new[] { dTruncIn.Length })).ToArray();
+        Assert.Equal(-3.0, dTruncOut[0]);
+        Assert.Equal(0.0, dTruncOut[1]);
+        Assert.Equal(0.0, dTruncOut[2]);
+        Assert.Equal(0.0, dTruncOut[3]);
+        Assert.Equal(0.0, dTruncOut[4]);
+        Assert.Equal(3.0, dTruncOut[5]);
+        Assert.Equal(double.PositiveInfinity, dTruncOut[6]);
+        Assert.Equal(double.NegativeInfinity, dTruncOut[7]);
+        Assert.True(double.IsNaN(dTruncOut[8]));
+    }
 }

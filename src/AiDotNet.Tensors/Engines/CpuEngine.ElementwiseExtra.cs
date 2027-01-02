@@ -1,5 +1,12 @@
 using System;
+using System.Runtime.CompilerServices;
+#if NET5_0_OR_GREATER
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+#endif
 using AiDotNet.Tensors.Engines.Autodiff;
+using AiDotNet.Tensors.Engines.Compilation;
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines;
@@ -57,9 +64,14 @@ public partial class CpuEngine
             static (eng, t) => eng.TensorLog2(t), BackwardFunctions<T>.Log2Backward);
 
     /// <inheritdoc/>
-    public virtual Tensor<T> TensorRsqrt<T>(Tensor<T> tensor) =>
-        InverseTrigUnary(tensor, "TensorRsqrt", static x => 1.0 / Math.Sqrt(x),
+    public virtual Tensor<T> TensorRsqrt<T>(Tensor<T> tensor)
+    {
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            return FastElementwiseExtraUnary(tensor, "TensorRsqrt", isRsqrt: true,
+                static (eng, t) => eng.TensorRsqrt(t), BackwardFunctions<T>.RsqrtBackward);
+        return InverseTrigUnary(tensor, "TensorRsqrt", static x => 1.0 / Math.Sqrt(x),
             static (eng, t) => eng.TensorRsqrt(t), BackwardFunctions<T>.RsqrtBackward);
+    }
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorTan<T>(Tensor<T> tensor) =>
@@ -67,9 +79,227 @@ public partial class CpuEngine
             static (eng, t) => eng.TensorTan(t), BackwardFunctions<T>.TanBackward);
 
     /// <inheritdoc/>
-    public virtual Tensor<T> TensorTrunc<T>(Tensor<T> tensor) =>
-        InverseTrigUnary(tensor, "TensorTrunc", Math.Truncate,
+    public virtual Tensor<T> TensorTrunc<T>(Tensor<T> tensor)
+    {
+        if (typeof(T) == typeof(float) || typeof(T) == typeof(double))
+            return FastElementwiseExtraUnary(tensor, "TensorTrunc", isRsqrt: false,
+                static (eng, t) => eng.TensorTrunc(t), BackwardFunctions<T>.TruncBackward);
+        return InverseTrigUnary(tensor, "TensorTrunc", Math.Truncate,
             static (eng, t) => eng.TensorTrunc(t), BackwardFunctions<T>.TruncBackward);
+    }
+
+    private const int ElementwiseExtraChunkAlignment = 32;
+
+    private unsafe Tensor<T> FastElementwiseExtraUnary<T>(
+        Tensor<T> tensor,
+        string opName,
+        bool isRsqrt,
+        Func<IEngine, Tensor<T>, Tensor<T>> reapply,
+        BackwardFunction<T> backward)
+    {
+        if (tensor is null) throw new ArgumentNullException(nameof(tensor));
+
+        if (GraphMode.IsActive)
+        {
+            var ac = AutoTracer.TryGetCompiledPlan<T>(opName, tensor._shape);
+            if (ac is not null) return ac.Execute();
+        }
+
+        {
+            var scope = GraphMode.Current;
+            scope?.BindEngineIfUnset(this);
+            if (scope is not null)
+            {
+                var captured = tensor;
+                var capturedApply = reapply;
+                return scope.RecordUnary(LazyNodeType.Custom, opName, tensor, tensor._shape,
+                    (eng, output) =>
+                    {
+                        var r = capturedApply(eng, captured);
+                        DirectGpuTensorEngine.CopyResultInto(eng, r, output);
+                    },
+                    backward);
+            }
+        }
+
+        var tensorOrig = tensor;
+        if (tensor.IsContiguous == false) tensor = tensor.Contiguous();
+
+        var result = AutoTensorCache.RentOrAllocate<T>(tensor._shape);
+        int length = tensor.Length;
+
+        if (length > 0)
+        {
+            int chunks = Math.Max(1, CpuParallelSettings.ElementwiseChunkCount(length));
+            int chunkSize = ((length + chunks - 1) / chunks + ElementwiseExtraChunkAlignment - 1) & ~(ElementwiseExtraChunkAlignment - 1);
+
+            if (typeof(T) == typeof(float))
+            {
+                using var srcLease = tensor.LeaseReadMemory();
+                var src = (float[])(object)ReadOnlyKernelArray.Of(srcLease.Memory);
+                using var dstLease = result.LeaseArray();
+                var dst = (float[])(object)dstLease.Array;
+                fixed (float* pSrc = src, pDst = dst)
+                {
+                    IntPtr ipSrc = (IntPtr)pSrc, ipDst = (IntPtr)pDst;
+                    CpuParallelSettings.ParallelForOrSerial(0, chunks, length, (int chunk) =>
+                    {
+                        int start = chunk * chunkSize;
+                        int count = Math.Min(chunkSize, length - start);
+                        if (count <= 0) return;
+                        if (isRsqrt)
+                            RsqrtFloatSpan((float*)ipSrc + start, (float*)ipDst + start, count);
+                        else
+                            TruncFloatSpan((float*)ipSrc + start, (float*)ipDst + start, count);
+                    }, deterministicSafe: true);
+                }
+            }
+            else if (typeof(T) == typeof(double))
+            {
+                using var srcLease = tensor.LeaseReadMemory();
+                var src = (double[])(object)ReadOnlyKernelArray.Of(srcLease.Memory);
+                using var dstLease = result.LeaseArray();
+                var dst = (double[])(object)dstLease.Array;
+                fixed (double* pSrc = src, pDst = dst)
+                {
+                    IntPtr ipSrc = (IntPtr)pSrc, ipDst = (IntPtr)pDst;
+                    CpuParallelSettings.ParallelForOrSerial(0, chunks, length, (int chunk) =>
+                    {
+                        int start = chunk * chunkSize;
+                        int count = Math.Min(chunkSize, length - start);
+                        if (count <= 0) return;
+                        if (isRsqrt)
+                            RsqrtDoubleSpan((double*)ipSrc + start, (double*)ipDst + start, count);
+                        else
+                            TruncDoubleSpan((double*)ipSrc + start, (double*)ipDst + start, count);
+                    }, deterministicSafe: true);
+                }
+            }
+        }
+
+        DifferentiableOps.RecordUnary(opName, result, tensorOrig, backward);
+        { var c = tensor; var a = reapply; AutoTracer.RecordOp(opName, result, eng => a(eng, c)); }
+
+        return result;
+    }
+
+    [MethodImpl(Compatibility.MethodImplHelper.Hot)]
+    private static unsafe void RsqrtFloatSpan([ReadOnlyOperand] float* src, float* dst, int count)
+    {
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (Avx.IsSupported)
+        {
+            var vOne = Vector256.Create(1.0f);
+            for (; i + 32 <= count; i += 32)
+            {
+                Avx.Store(dst + i, Avx.Divide(vOne, Avx.Sqrt(Avx.LoadVector256(src + i))));
+                Avx.Store(dst + i + 8, Avx.Divide(vOne, Avx.Sqrt(Avx.LoadVector256(src + i + 8))));
+                Avx.Store(dst + i + 16, Avx.Divide(vOne, Avx.Sqrt(Avx.LoadVector256(src + i + 16))));
+                Avx.Store(dst + i + 24, Avx.Divide(vOne, Avx.Sqrt(Avx.LoadVector256(src + i + 24))));
+            }
+            for (; i + 8 <= count; i += 8)
+                Avx.Store(dst + i, Avx.Divide(vOne, Avx.Sqrt(Avx.LoadVector256(src + i))));
+        }
+        if (Sse.IsSupported)
+        {
+            var vOne128 = Vector128.Create(1.0f);
+            for (; i + 4 <= count; i += 4)
+                Sse.Store(dst + i, Sse.Divide(vOne128, Sse.Sqrt(Sse.LoadVector128(src + i))));
+        }
+        for (; i < count; i++)
+            dst[i] = 1.0f / MathF.Sqrt(src[i]);
+#else
+        for (; i < count; i++)
+            dst[i] = 1.0f / (float)Math.Sqrt(src[i]);
+#endif
+    }
+
+    [MethodImpl(Compatibility.MethodImplHelper.Hot)]
+    private static unsafe void RsqrtDoubleSpan([ReadOnlyOperand] double* src, double* dst, int count)
+    {
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (Avx.IsSupported)
+        {
+            var vOne = Vector256.Create(1.0);
+            for (; i + 16 <= count; i += 16)
+            {
+                Avx.Store(dst + i, Avx.Divide(vOne, Avx.Sqrt(Avx.LoadVector256(src + i))));
+                Avx.Store(dst + i + 4, Avx.Divide(vOne, Avx.Sqrt(Avx.LoadVector256(src + i + 4))));
+                Avx.Store(dst + i + 8, Avx.Divide(vOne, Avx.Sqrt(Avx.LoadVector256(src + i + 8))));
+                Avx.Store(dst + i + 12, Avx.Divide(vOne, Avx.Sqrt(Avx.LoadVector256(src + i + 12))));
+            }
+            for (; i + 4 <= count; i += 4)
+                Avx.Store(dst + i, Avx.Divide(vOne, Avx.Sqrt(Avx.LoadVector256(src + i))));
+        }
+        if (Sse2.IsSupported)
+        {
+            var vOne128 = Vector128.Create(1.0);
+            for (; i + 2 <= count; i += 2)
+                Sse2.Store(dst + i, Sse2.Divide(vOne128, Sse2.Sqrt(Sse2.LoadVector128(src + i))));
+        }
+#endif
+        for (; i < count; i++)
+            dst[i] = 1.0 / Math.Sqrt(src[i]);
+    }
+
+    [MethodImpl(Compatibility.MethodImplHelper.Hot)]
+    private static unsafe void TruncFloatSpan([ReadOnlyOperand] float* src, float* dst, int count)
+    {
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (Avx.IsSupported)
+        {
+            for (; i + 32 <= count; i += 32)
+            {
+                Avx.Store(dst + i, Avx.RoundToZero(Avx.LoadVector256(src + i)));
+                Avx.Store(dst + i + 8, Avx.RoundToZero(Avx.LoadVector256(src + i + 8)));
+                Avx.Store(dst + i + 16, Avx.RoundToZero(Avx.LoadVector256(src + i + 16)));
+                Avx.Store(dst + i + 24, Avx.RoundToZero(Avx.LoadVector256(src + i + 24)));
+            }
+            for (; i + 8 <= count; i += 8)
+                Avx.Store(dst + i, Avx.RoundToZero(Avx.LoadVector256(src + i)));
+        }
+        if (Sse41.IsSupported)
+        {
+            for (; i + 4 <= count; i += 4)
+                Sse.Store(dst + i, Sse41.RoundToZero(Sse.LoadVector128(src + i)));
+        }
+        for (; i < count; i++)
+            dst[i] = MathF.Truncate(src[i]);
+#else
+        for (; i < count; i++)
+            dst[i] = (float)Math.Truncate(src[i]);
+#endif
+    }
+
+    [MethodImpl(Compatibility.MethodImplHelper.Hot)]
+    private static unsafe void TruncDoubleSpan([ReadOnlyOperand] double* src, double* dst, int count)
+    {
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (Avx.IsSupported)
+        {
+            for (; i + 16 <= count; i += 16)
+            {
+                Avx.Store(dst + i, Avx.RoundToZero(Avx.LoadVector256(src + i)));
+                Avx.Store(dst + i + 4, Avx.RoundToZero(Avx.LoadVector256(src + i + 4)));
+                Avx.Store(dst + i + 8, Avx.RoundToZero(Avx.LoadVector256(src + i + 8)));
+                Avx.Store(dst + i + 12, Avx.RoundToZero(Avx.LoadVector256(src + i + 12)));
+            }
+            for (; i + 4 <= count; i += 4)
+                Avx.Store(dst + i, Avx.RoundToZero(Avx.LoadVector256(src + i)));
+        }
+        if (Sse41.IsSupported)
+        {
+            for (; i + 2 <= count; i += 2)
+                Sse2.Store(dst + i, Sse41.RoundToZero(Sse2.LoadVector128(src + i)));
+        }
+#endif
+        for (; i < count; i++)
+            dst[i] = Math.Truncate(src[i]);
+    }
 
     /// <summary>acosh with torch's edges: NaN below 1, +infinity at +infinity.</summary>
     private static double AcoshScalar(double x)
