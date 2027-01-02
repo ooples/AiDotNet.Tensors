@@ -2,6 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+#if NET5_0_OR_GREATER
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+#endif
 using AiDotNet.Tensors.Engines.Autodiff;
 using AiDotNet.Tensors.Engines.Compilation;
 using AiDotNet.Tensors.Helpers;
@@ -17,10 +21,27 @@ namespace AiDotNet.Tensors.Engines;
 /// </summary>
 public partial class CpuEngine
 {
+    private enum SpecialUnaryFastKind : byte
+    {
+        None = 0,
+        Scale,
+        Hardtanh,
+        Softsign,
+        LogSigmoid,
+        Celu
+    }
+
     // y = f(x) element-wise; dy/dx = derivative(x, y) when the op is differentiable. recordedDerivative(engine, x, y)
     // is the same derivative written as recorded engine ops: under create-graph the backward multiplies by it, so the
     // gradient stays differentiable in both the upstream gradient and x (see SpecialBackward.Unary).
     private static Tensor<T> SpecialUnary<T>(string opName, Tensor<T> tensor, Func<double, double> f,
+        Func<double, double, double>? derivative, Func<IEngine, Tensor<T>> replay,
+        Func<IEngine, Tensor<T>, Tensor<T>, Tensor<T>>? recordedDerivative = null)
+        => SpecialUnaryCore(opName, tensor, SpecialUnaryFastKind.None, 0.0, 0.0, f, derivative, replay, recordedDerivative);
+
+    private static unsafe Tensor<T> SpecialUnaryCore<T>(string opName, Tensor<T> tensor,
+        SpecialUnaryFastKind fastKind, double param1, double param2,
+        Func<double, double> f,
         Func<double, double, double>? derivative, Func<IEngine, Tensor<T>> replay,
         Func<IEngine, Tensor<T>, Tensor<T>, Tensor<T>>? recordedDerivative = null)
     {
@@ -38,30 +59,58 @@ public partial class CpuEngine
         Tensor<T> result;
         if (typeof(T) == typeof(float))
         {
-            using var srcLease = tensor.Lease();
-            var srcSpan = srcLease.Span;
+            var source = tensor.IsContiguous ? tensor : tensor.Contiguous();
             var res = TensorAllocator.Rent<T>(tensor._shape);
-            using var dstLease = res.LeaseWritable();
-            var dstSpan = dstLease.Span;
-            ref float sRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(srcSpan));
-            ref float dRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dstSpan));
-            int len = srcSpan.Length;
-            for (int i = 0; i < len; i++)
-                Unsafe.Add(ref dRef, i) = (float)f(Unsafe.Add(ref sRef, i));
+            int len = source.Length;
+            if (len > 0)
+            {
+                using var srcLease = source.LeaseReadMemory();
+                using var dstLease = res.LeaseArray();
+                if (ReadOnlyKernelArray.Of(srcLease.Memory) is float[] srcArr && dstLease.Array is float[] dstArr)
+                {
+                    int chunks = Math.Max(1, CpuParallelSettings.ElementwiseChunkCount(len));
+                    int chunkSize = ((len + chunks - 1) / chunks + ElementwiseExtraChunkAlignment - 1) & ~(ElementwiseExtraChunkAlignment - 1);
+                    fixed (float* pSrc = srcArr, pDst = dstArr)
+                    {
+                        IntPtr ipSrc = (IntPtr)pSrc, ipDst = (IntPtr)pDst;
+                        CpuParallelSettings.ParallelForOrSerial(0, chunks, len, (int chunk) =>
+                        {
+                            int start = chunk * chunkSize;
+                            int count = Math.Min(chunkSize, len - start);
+                            if (count <= 0) return;
+                            DispatchSpecialUnaryFloat(fastKind, param1, param2, f, (float*)ipSrc + start, (float*)ipDst + start, count);
+                        }, deterministicSafe: true);
+                    }
+                }
+            }
             result = res;
         }
         else if (typeof(T) == typeof(double))
         {
-            using var srcLease = tensor.Lease();
-            var srcSpan = srcLease.Span;
+            var source = tensor.IsContiguous ? tensor : tensor.Contiguous();
             var res = TensorAllocator.Rent<T>(tensor._shape);
-            using var dstLease = res.LeaseWritable();
-            var dstSpan = dstLease.Span;
-            ref double sRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(srcSpan));
-            ref double dRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dstSpan));
-            int len = srcSpan.Length;
-            for (int i = 0; i < len; i++)
-                Unsafe.Add(ref dRef, i) = f(Unsafe.Add(ref sRef, i));
+            int len = source.Length;
+            if (len > 0)
+            {
+                using var srcLease = source.LeaseReadMemory();
+                using var dstLease = res.LeaseArray();
+                if (ReadOnlyKernelArray.Of(srcLease.Memory) is double[] srcArr && dstLease.Array is double[] dstArr)
+                {
+                    int chunks = Math.Max(1, CpuParallelSettings.ElementwiseChunkCount(len));
+                    int chunkSize = ((len + chunks - 1) / chunks + ElementwiseExtraChunkAlignment - 1) & ~(ElementwiseExtraChunkAlignment - 1);
+                    fixed (double* pSrc = srcArr, pDst = dstArr)
+                    {
+                        IntPtr ipSrc = (IntPtr)pSrc, ipDst = (IntPtr)pDst;
+                        CpuParallelSettings.ParallelForOrSerial(0, chunks, len, (int chunk) =>
+                        {
+                            int start = chunk * chunkSize;
+                            int count = Math.Min(chunkSize, len - start);
+                            if (count <= 0) return;
+                            DispatchSpecialUnaryDouble(fastKind, param1, param2, f, (double*)ipSrc + start, (double*)ipDst + start, count);
+                        }, deterministicSafe: true);
+                    }
+                }
+            }
             result = res;
         }
         else
@@ -71,6 +120,333 @@ public partial class CpuEngine
         }
         if (backward != null) DifferentiableOps.RecordUnary(opName, result, tensor, backward, saved);
         return result;
+    }
+
+    [MethodImpl(Compatibility.MethodImplHelper.Hot)]
+    private static unsafe void DispatchSpecialUnaryFloat(
+        SpecialUnaryFastKind fastKind, double param1, double param2, Func<double, double> f,
+        [ReadOnlyOperand] float* src, float* dst, int count)
+    {
+        int i = 0;
+        switch (fastKind)
+        {
+            case SpecialUnaryFastKind.Scale:
+            {
+                float factor = (float)param1;
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vFac = Vector256.Create(factor);
+                    for (; i + 32 <= count; i += 32)
+                    {
+                        Avx.Store(dst + i, Avx.Multiply(Avx.LoadVector256(src + i), vFac));
+                        Avx.Store(dst + i + 8, Avx.Multiply(Avx.LoadVector256(src + i + 8), vFac));
+                        Avx.Store(dst + i + 16, Avx.Multiply(Avx.LoadVector256(src + i + 16), vFac));
+                        Avx.Store(dst + i + 24, Avx.Multiply(Avx.LoadVector256(src + i + 24), vFac));
+                    }
+                    for (; i + 8 <= count; i += 8)
+                        Avx.Store(dst + i, Avx.Multiply(Avx.LoadVector256(src + i), vFac));
+                }
+                if (Sse.IsSupported)
+                {
+                    var vFac128 = Vector128.Create(factor);
+                    for (; i + 4 <= count; i += 4)
+                        Sse.Store(dst + i, Sse.Multiply(Sse.LoadVector128(src + i), vFac128));
+                }
+#endif
+                for (; i < count; i++) dst[i] = src[i] * factor;
+                return;
+            }
+            case SpecialUnaryFastKind.Hardtanh:
+            {
+                float minF = (float)param1;
+                float maxF = (float)param2;
+#if NET5_0_OR_GREATER
+                // VMAXPS(vMin, v) returns v if v is NaN; VMINPS(vMax, t) returns t if t is NaN -> exact NaN propagation when min <= max.
+                if (!float.IsNaN(minF) && !float.IsNaN(maxF) && minF <= maxF)
+                {
+                    if (Avx.IsSupported)
+                    {
+                        var vMin = Vector256.Create(minF);
+                        var vMax = Vector256.Create(maxF);
+                        for (; i + 32 <= count; i += 32)
+                        {
+                            Avx.Store(dst + i, Avx.Min(vMax, Avx.Max(vMin, Avx.LoadVector256(src + i))));
+                            Avx.Store(dst + i + 8, Avx.Min(vMax, Avx.Max(vMin, Avx.LoadVector256(src + i + 8))));
+                            Avx.Store(dst + i + 16, Avx.Min(vMax, Avx.Max(vMin, Avx.LoadVector256(src + i + 16))));
+                            Avx.Store(dst + i + 24, Avx.Min(vMax, Avx.Max(vMin, Avx.LoadVector256(src + i + 24))));
+                        }
+                        for (; i + 8 <= count; i += 8)
+                            Avx.Store(dst + i, Avx.Min(vMax, Avx.Max(vMin, Avx.LoadVector256(src + i))));
+                    }
+                    if (Sse.IsSupported)
+                    {
+                        var vMin128 = Vector128.Create(minF);
+                        var vMax128 = Vector128.Create(maxF);
+                        for (; i + 4 <= count; i += 4)
+                            Sse.Store(dst + i, Sse.Min(vMax128, Sse.Max(vMin128, Sse.LoadVector128(src + i))));
+                    }
+                }
+#endif
+                for (; i < count; i++) dst[i] = (float)Math.Min(Math.Max(src[i], param1), param2);
+                return;
+            }
+            case SpecialUnaryFastKind.Softsign:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vOne = Vector256.Create(1.0f);
+                    var vSign = Vector256.Create(-0.0f);
+                    for (; i + 32 <= count; i += 32)
+                    {
+                        var x0 = Avx.LoadVector256(src + i);
+                        var x1 = Avx.LoadVector256(src + i + 8);
+                        var x2 = Avx.LoadVector256(src + i + 16);
+                        var x3 = Avx.LoadVector256(src + i + 24);
+                        Avx.Store(dst + i, Avx.Divide(x0, Avx.Add(vOne, Avx.AndNot(vSign, x0))));
+                        Avx.Store(dst + i + 8, Avx.Divide(x1, Avx.Add(vOne, Avx.AndNot(vSign, x1))));
+                        Avx.Store(dst + i + 16, Avx.Divide(x2, Avx.Add(vOne, Avx.AndNot(vSign, x2))));
+                        Avx.Store(dst + i + 24, Avx.Divide(x3, Avx.Add(vOne, Avx.AndNot(vSign, x3))));
+                    }
+                    for (; i + 8 <= count; i += 8)
+                    {
+                        var x = Avx.LoadVector256(src + i);
+                        Avx.Store(dst + i, Avx.Divide(x, Avx.Add(vOne, Avx.AndNot(vSign, x))));
+                    }
+                }
+                if (Sse.IsSupported)
+                {
+                    var vOne128 = Vector128.Create(1.0f);
+                    var vSign128 = Vector128.Create(-0.0f);
+                    for (; i + 4 <= count; i += 4)
+                    {
+                        var x = Sse.LoadVector128(src + i);
+                        Sse.Store(dst + i, Sse.Divide(x, Sse.Add(vOne128, Sse.AndNot(vSign128, x))));
+                    }
+                }
+                for (; i < count; i++)
+                {
+                    float x = src[i];
+                    dst[i] = x / (1.0f + MathF.Abs(x));
+                }
+#else
+                for (; i < count; i++)
+                {
+                    float x = src[i];
+                    dst[i] = x / (1.0f + Math.Abs(x));
+                }
+#endif
+                return;
+            }
+            case SpecialUnaryFastKind.LogSigmoid:
+            {
+#if NET5_0_OR_GREATER
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    float x0 = src[i], x1 = src[i + 1], x2 = src[i + 2], x3 = src[i + 3];
+                    dst[i] = MathF.Min(x0, 0f) - MathF.Log(1f + MathF.Exp(-MathF.Abs(x0)));
+                    dst[i + 1] = MathF.Min(x1, 0f) - MathF.Log(1f + MathF.Exp(-MathF.Abs(x1)));
+                    dst[i + 2] = MathF.Min(x2, 0f) - MathF.Log(1f + MathF.Exp(-MathF.Abs(x2)));
+                    dst[i + 3] = MathF.Min(x3, 0f) - MathF.Log(1f + MathF.Exp(-MathF.Abs(x3)));
+                }
+                for (; i < count; i++)
+                {
+                    float x = src[i];
+                    dst[i] = MathF.Min(x, 0f) - MathF.Log(1f + MathF.Exp(-MathF.Abs(x)));
+                }
+#else
+                for (; i < count; i++)
+                {
+                    double x = src[i];
+                    dst[i] = (float)(Math.Min(x, 0.0) - Math.Log(1.0 + Math.Exp(-Math.Abs(x))));
+                }
+#endif
+                return;
+            }
+            case SpecialUnaryFastKind.Celu:
+            {
+                float alphaF = (float)param1;
+                float invAlphaF = 1.0f / alphaF;
+#if NET5_0_OR_GREATER
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    float x0 = src[i], x1 = src[i + 1], x2 = src[i + 2], x3 = src[i + 3];
+                    dst[i] = x0 > 0f ? x0 : alphaF * (MathF.Exp(x0 * invAlphaF) - 1f);
+                    dst[i + 1] = x1 > 0f ? x1 : alphaF * (MathF.Exp(x1 * invAlphaF) - 1f);
+                    dst[i + 2] = x2 > 0f ? x2 : alphaF * (MathF.Exp(x2 * invAlphaF) - 1f);
+                    dst[i + 3] = x3 > 0f ? x3 : alphaF * (MathF.Exp(x3 * invAlphaF) - 1f);
+                }
+                for (; i < count; i++)
+                {
+                    float x = src[i];
+                    dst[i] = x > 0f ? x : alphaF * (MathF.Exp(x * invAlphaF) - 1f);
+                }
+#else
+                for (; i < count; i++)
+                {
+                    double x = src[i];
+                    dst[i] = (float)(x > 0.0 ? x : param1 * (Math.Exp(x / param1) - 1.0));
+                }
+#endif
+                return;
+            }
+            default:
+                for (; i < count; i++) dst[i] = (float)f(src[i]);
+                return;
+        }
+    }
+
+    [MethodImpl(Compatibility.MethodImplHelper.Hot)]
+    private static unsafe void DispatchSpecialUnaryDouble(
+        SpecialUnaryFastKind fastKind, double param1, double param2, Func<double, double> f,
+        [ReadOnlyOperand] double* src, double* dst, int count)
+    {
+        int i = 0;
+        switch (fastKind)
+        {
+            case SpecialUnaryFastKind.Scale:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vFac = Vector256.Create(param1);
+                    for (; i + 16 <= count; i += 16)
+                    {
+                        Avx.Store(dst + i, Avx.Multiply(Avx.LoadVector256(src + i), vFac));
+                        Avx.Store(dst + i + 4, Avx.Multiply(Avx.LoadVector256(src + i + 4), vFac));
+                        Avx.Store(dst + i + 8, Avx.Multiply(Avx.LoadVector256(src + i + 8), vFac));
+                        Avx.Store(dst + i + 12, Avx.Multiply(Avx.LoadVector256(src + i + 12), vFac));
+                    }
+                    for (; i + 4 <= count; i += 4)
+                        Avx.Store(dst + i, Avx.Multiply(Avx.LoadVector256(src + i), vFac));
+                }
+                if (Sse2.IsSupported)
+                {
+                    var vFac128 = Vector128.Create(param1);
+                    for (; i + 2 <= count; i += 2)
+                        Sse2.Store(dst + i, Sse2.Multiply(Sse2.LoadVector128(src + i), vFac128));
+                }
+#endif
+                for (; i < count; i++) dst[i] = src[i] * param1;
+                return;
+            }
+            case SpecialUnaryFastKind.Hardtanh:
+            {
+#if NET5_0_OR_GREATER
+                if (!double.IsNaN(param1) && !double.IsNaN(param2) && param1 <= param2)
+                {
+                    if (Avx.IsSupported)
+                    {
+                        var vMin = Vector256.Create(param1);
+                        var vMax = Vector256.Create(param2);
+                        for (; i + 16 <= count; i += 16)
+                        {
+                            Avx.Store(dst + i, Avx.Min(vMax, Avx.Max(vMin, Avx.LoadVector256(src + i))));
+                            Avx.Store(dst + i + 4, Avx.Min(vMax, Avx.Max(vMin, Avx.LoadVector256(src + i + 4))));
+                            Avx.Store(dst + i + 8, Avx.Min(vMax, Avx.Max(vMin, Avx.LoadVector256(src + i + 8))));
+                            Avx.Store(dst + i + 12, Avx.Min(vMax, Avx.Max(vMin, Avx.LoadVector256(src + i + 12))));
+                        }
+                        for (; i + 4 <= count; i += 4)
+                            Avx.Store(dst + i, Avx.Min(vMax, Avx.Max(vMin, Avx.LoadVector256(src + i))));
+                    }
+                    if (Sse2.IsSupported)
+                    {
+                        var vMin128 = Vector128.Create(param1);
+                        var vMax128 = Vector128.Create(param2);
+                        for (; i + 2 <= count; i += 2)
+                            Sse2.Store(dst + i, Sse2.Min(vMax128, Sse2.Max(vMin128, Sse2.LoadVector128(src + i))));
+                    }
+                }
+#endif
+                for (; i < count; i++) dst[i] = Math.Min(Math.Max(src[i], param1), param2);
+                return;
+            }
+            case SpecialUnaryFastKind.Softsign:
+            {
+#if NET5_0_OR_GREATER
+                if (Avx.IsSupported)
+                {
+                    var vOne = Vector256.Create(1.0);
+                    var vSign = Vector256.Create(-0.0);
+                    for (; i + 16 <= count; i += 16)
+                    {
+                        var x0 = Avx.LoadVector256(src + i);
+                        var x1 = Avx.LoadVector256(src + i + 4);
+                        var x2 = Avx.LoadVector256(src + i + 8);
+                        var x3 = Avx.LoadVector256(src + i + 12);
+                        Avx.Store(dst + i, Avx.Divide(x0, Avx.Add(vOne, Avx.AndNot(vSign, x0))));
+                        Avx.Store(dst + i + 4, Avx.Divide(x1, Avx.Add(vOne, Avx.AndNot(vSign, x1))));
+                        Avx.Store(dst + i + 8, Avx.Divide(x2, Avx.Add(vOne, Avx.AndNot(vSign, x2))));
+                        Avx.Store(dst + i + 12, Avx.Divide(x3, Avx.Add(vOne, Avx.AndNot(vSign, x3))));
+                    }
+                    for (; i + 4 <= count; i += 4)
+                    {
+                        var x = Avx.LoadVector256(src + i);
+                        Avx.Store(dst + i, Avx.Divide(x, Avx.Add(vOne, Avx.AndNot(vSign, x))));
+                    }
+                }
+                if (Sse2.IsSupported)
+                {
+                    var vOne128 = Vector128.Create(1.0);
+                    var vSign128 = Vector128.Create(-0.0);
+                    for (; i + 2 <= count; i += 2)
+                    {
+                        var x = Sse2.LoadVector128(src + i);
+                        Sse2.Store(dst + i, Sse2.Divide(x, Sse2.Add(vOne128, Sse2.AndNot(vSign128, x))));
+                    }
+                }
+#endif
+                for (; i < count; i++)
+                {
+                    double x = src[i];
+                    dst[i] = x / (1.0 + Math.Abs(x));
+                }
+                return;
+            }
+            case SpecialUnaryFastKind.LogSigmoid:
+            {
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    double x0 = src[i], x1 = src[i + 1], x2 = src[i + 2], x3 = src[i + 3];
+                    dst[i] = Math.Min(x0, 0.0) - Math.Log(1.0 + Math.Exp(-Math.Abs(x0)));
+                    dst[i + 1] = Math.Min(x1, 0.0) - Math.Log(1.0 + Math.Exp(-Math.Abs(x1)));
+                    dst[i + 2] = Math.Min(x2, 0.0) - Math.Log(1.0 + Math.Exp(-Math.Abs(x2)));
+                    dst[i + 3] = Math.Min(x3, 0.0) - Math.Log(1.0 + Math.Exp(-Math.Abs(x3)));
+                }
+                for (; i < count; i++)
+                {
+                    double x = src[i];
+                    dst[i] = Math.Min(x, 0.0) - Math.Log(1.0 + Math.Exp(-Math.Abs(x)));
+                }
+                return;
+            }
+            case SpecialUnaryFastKind.Celu:
+            {
+                double invAlpha = 1.0 / param1;
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    double x0 = src[i], x1 = src[i + 1], x2 = src[i + 2], x3 = src[i + 3];
+                    dst[i] = x0 > 0.0 ? x0 : param1 * (Math.Exp(x0 * invAlpha) - 1.0);
+                    dst[i + 1] = x1 > 0.0 ? x1 : param1 * (Math.Exp(x1 * invAlpha) - 1.0);
+                    dst[i + 2] = x2 > 0.0 ? x2 : param1 * (Math.Exp(x2 * invAlpha) - 1.0);
+                    dst[i + 3] = x3 > 0.0 ? x3 : param1 * (Math.Exp(x3 * invAlpha) - 1.0);
+                }
+                for (; i < count; i++)
+                {
+                    double x = src[i];
+                    dst[i] = x > 0.0 ? x : param1 * (Math.Exp(x * invAlpha) - 1.0);
+                }
+                return;
+            }
+            default:
+                for (; i < count; i++) dst[i] = f(src[i]);
+                return;
+        }
     }
 
     // y = f(a, b) element-wise over equal shapes; ∂y/∂a and ∂y/∂b = da/db(a, b, y) when given.
@@ -94,29 +470,61 @@ public partial class CpuEngine
         Tensor<T> result;
         if (a._shape.AsSpan().SequenceEqual(b._shape) && (typeof(T) == typeof(float) || typeof(T) == typeof(double)))
         {
-            using var aLease = a.Lease();
-            using var bLease = b.Lease();
-            var aSpan = aLease.Span;
-            var bSpan = bLease.Span;
+            var aContig = a.IsContiguous ? a : a.Contiguous();
+            var bContig = b.IsContiguous ? b : b.Contiguous();
             var res = TensorAllocator.Rent<T>(a._shape);
-            using var dstLease = res.LeaseWritable();
-            var dstSpan = dstLease.Span;
-            int len = aSpan.Length;
-            if (typeof(T) == typeof(float))
+            int len = aContig.Length;
+            if (len > 0)
             {
-                ref float aRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(aSpan));
-                ref float bRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(bSpan));
-                ref float dRef = ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(dstSpan));
-                for (int i = 0; i < len; i++)
-                    Unsafe.Add(ref dRef, i) = (float)f(Unsafe.Add(ref aRef, i), Unsafe.Add(ref bRef, i));
-            }
-            else
-            {
-                ref double aRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(aSpan));
-                ref double bRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(bSpan));
-                ref double dRef = ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(dstSpan));
-                for (int i = 0; i < len; i++)
-                    Unsafe.Add(ref dRef, i) = f(Unsafe.Add(ref aRef, i), Unsafe.Add(ref bRef, i));
+                using var aLease = aContig.LeaseReadMemory();
+                using var bLease = bContig.LeaseReadMemory();
+                using var dstLease = res.LeaseArray();
+                int chunks = Math.Max(1, CpuParallelSettings.ElementwiseChunkCount(len));
+                int chunkSize = ((len + chunks - 1) / chunks + ElementwiseExtraChunkAlignment - 1) & ~(ElementwiseExtraChunkAlignment - 1);
+                if (typeof(T) == typeof(float) &&
+                    ReadOnlyKernelArray.Of(aLease.Memory) is float[] aArr &&
+                    ReadOnlyKernelArray.Of(bLease.Memory) is float[] bArr &&
+                    dstLease.Array is float[] dArr)
+                {
+                    unsafe
+                    {
+                        fixed (float* pA = aArr, pB = bArr, pD = dArr)
+                        {
+                            IntPtr ipA = (IntPtr)pA, ipB = (IntPtr)pB, ipD = (IntPtr)pD;
+                            CpuParallelSettings.ParallelForOrSerial(0, chunks, len, (int chunk) =>
+                            {
+                                int start = chunk * chunkSize;
+                                int end = Math.Min(start + chunkSize, len);
+                                float* sa = (float*)ipA;
+                                float* sb = (float*)ipB;
+                                float* sd = (float*)ipD;
+                                for (int i = start; i < end; i++) sd[i] = (float)f(sa[i], sb[i]);
+                            }, deterministicSafe: true);
+                        }
+                    }
+                }
+                else if (typeof(T) == typeof(double) &&
+                    ReadOnlyKernelArray.Of(aLease.Memory) is double[] aArrD &&
+                    ReadOnlyKernelArray.Of(bLease.Memory) is double[] bArrD &&
+                    dstLease.Array is double[] dArrD)
+                {
+                    unsafe
+                    {
+                        fixed (double* pA = aArrD, pB = bArrD, pD = dArrD)
+                        {
+                            IntPtr ipA = (IntPtr)pA, ipB = (IntPtr)pB, ipD = (IntPtr)pD;
+                            CpuParallelSettings.ParallelForOrSerial(0, chunks, len, (int chunk) =>
+                            {
+                                int start = chunk * chunkSize;
+                                int end = Math.Min(start + chunkSize, len);
+                                double* sa = (double*)ipA;
+                                double* sb = (double*)ipB;
+                                double* sd = (double*)ipD;
+                                for (int i = start; i < end; i++) sd[i] = f(sa[i], sb[i]);
+                            }, deterministicSafe: true);
+                        }
+                    }
+                }
             }
             result = res;
         }
@@ -303,12 +711,14 @@ public partial class CpuEngine
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorDeg2Rad<T>(Tensor<T> tensor)
-        => SpecialUnary("TensorDeg2Rad", tensor, x => x * (Math.PI / 180), (_, _) => Math.PI / 180, e => e.TensorDeg2Rad(tensor),
+        => SpecialUnaryCore("TensorDeg2Rad", tensor, SpecialUnaryFastKind.Scale, Math.PI / 180.0, 0.0,
+            x => x * (Math.PI / 180), (_, _) => Math.PI / 180, e => e.TensorDeg2Rad(tensor),
             (_, x, _) => BackwardFunctions<T>.ConstantLike(x, Math.PI / 180));
 
     /// <inheritdoc/>
     public virtual Tensor<T> TensorRad2Deg<T>(Tensor<T> tensor)
-        => SpecialUnary("TensorRad2Deg", tensor, x => x * (180 / Math.PI), (_, _) => 180 / Math.PI, e => e.TensorRad2Deg(tensor),
+        => SpecialUnaryCore("TensorRad2Deg", tensor, SpecialUnaryFastKind.Scale, 180.0 / Math.PI, 0.0,
+            x => x * (180 / Math.PI), (_, _) => 180 / Math.PI, e => e.TensorRad2Deg(tensor),
             (_, x, _) => BackwardFunctions<T>.ConstantLike(x, 180 / Math.PI));
 
     /// <inheritdoc/>

@@ -306,4 +306,91 @@ public class ElementwiseExtraOpsTests
             CheckD(Math.Atan2(dUnit[i], dOther[i]), dAtan2[i], "atan2", i);
         }
     }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(7)]
+    [InlineData(8)]
+    [InlineData(31)]
+    [InlineData(32)]
+    [InlineData(33)]
+    [InlineData(1025)]
+    [InlineData(65537)]
+    public void SpecialFastActivationsAndAngles_FloatAndDouble_MatchScalarReferenceAcrossRaggedLengths(int length)
+    {
+        var rng = new Random(10962 + length);
+        var fIn = new float[length];
+        var dIn = new double[length];
+        for (int i = 0; i < length; i++)
+        {
+            double v = (rng.NextDouble() - 0.5) * 10.0;
+            fIn[i] = (float)v;
+            dIn[i] = v;
+        }
+
+        const double minV = -1.5, maxV = 2.0, alpha = 1.25;
+        var fHt = _engine.TensorHardtanh(new Tensor<float>(fIn, new[] { length }), minV, maxV).ToArray();
+        var dHt = _engine.TensorHardtanh(new Tensor<double>(dIn, new[] { length }), minV, maxV).ToArray();
+        var fSs = _engine.TensorSoftsign(new Tensor<float>(fIn, new[] { length })).ToArray();
+        var dSs = _engine.TensorSoftsign(new Tensor<double>(dIn, new[] { length })).ToArray();
+        var fLs = _engine.TensorLogSigmoid(new Tensor<float>(fIn, new[] { length })).ToArray();
+        var dLs = _engine.TensorLogSigmoid(new Tensor<double>(dIn, new[] { length })).ToArray();
+        var fCe = _engine.TensorCelu(new Tensor<float>(fIn, new[] { length }), alpha).ToArray();
+        var dCe = _engine.TensorCelu(new Tensor<double>(dIn, new[] { length }), alpha).ToArray();
+        var fD2R = _engine.TensorDeg2Rad(new Tensor<float>(fIn, new[] { length })).ToArray();
+        var dD2R = _engine.TensorDeg2Rad(new Tensor<double>(dIn, new[] { length })).ToArray();
+        var fR2D = _engine.TensorRad2Deg(new Tensor<float>(fIn, new[] { length })).ToArray();
+        var dR2D = _engine.TensorRad2Deg(new Tensor<double>(dIn, new[] { length })).ToArray();
+
+        static void CheckF(float expected, float actual, string name, int idx) =>
+            Assert.True(Math.Abs(actual - expected) <= 1e-5f * Math.Max(1.0f, Math.Abs(expected)),
+                $"{name}<float> mismatch at {idx}: expected {expected:R}, got {actual:R}");
+        static void CheckD(double expected, double actual, string name, int idx) =>
+            Assert.True(Math.Abs(actual - expected) <= 1e-12 * Math.Max(1.0, Math.Abs(expected)),
+                $"{name}<double> mismatch at {idx}: expected {expected:R}, got {actual:R}");
+
+        for (int i = 0; i < length; i++)
+        {
+            double fx = fIn[i], dx = dIn[i];
+            CheckF((float)Math.Min(Math.Max(fx, minV), maxV), fHt[i], "hardtanh", i);
+            CheckD(Math.Min(Math.Max(dx, minV), maxV), dHt[i], "hardtanh", i);
+            CheckF((float)(fx / (1.0 + Math.Abs(fx))), fSs[i], "softsign", i);
+            CheckD(dx / (1.0 + Math.Abs(dx)), dSs[i], "softsign", i);
+            CheckF((float)(Math.Min(fx, 0.0) - Math.Log(1.0 + Math.Exp(-Math.Abs(fx)))), fLs[i], "logsigmoid", i);
+            CheckD(Math.Min(dx, 0.0) - Math.Log(1.0 + Math.Exp(-Math.Abs(dx))), dLs[i], "logsigmoid", i);
+            CheckF((float)(fx > 0.0 ? fx : alpha * (Math.Exp(fx / alpha) - 1.0)), fCe[i], "celu", i);
+            CheckD(dx > 0.0 ? dx : alpha * (Math.Exp(dx / alpha) - 1.0), dCe[i], "celu", i);
+            CheckF((float)(fx * (Math.PI / 180.0)), fD2R[i], "deg2rad", i);
+            CheckD(dx * (Math.PI / 180.0), dD2R[i], "deg2rad", i);
+            CheckF((float)(fx * (180.0 / Math.PI)), fR2D[i], "rad2deg", i);
+            CheckD(dx * (180.0 / Math.PI), dR2D[i], "rad2deg", i);
+        }
+    }
+
+    [Fact]
+    public void HardtanhAndSoftsign_EdgeValues_PreserveNaNAndBounds()
+    {
+        var fIn = new[] { float.NaN, float.NegativeInfinity, -5f, -1f, 0f, 1f, 5f, float.PositiveInfinity, float.NaN };
+        var fHt = _engine.TensorHardtanh(new Tensor<float>(fIn, new[] { fIn.Length }), -1.0, 1.0).ToArray();
+        Assert.True(float.IsNaN(fHt[0]));
+        Assert.Equal(-1f, fHt[1]);
+        Assert.Equal(-1f, fHt[2]);
+        Assert.Equal(-1f, fHt[3]);
+        Assert.Equal(0f, fHt[4]);
+        Assert.Equal(1f, fHt[5]);
+        Assert.Equal(1f, fHt[6]);
+        Assert.Equal(1f, fHt[7]);
+        Assert.True(float.IsNaN(fHt[8]));
+
+        var dIn = new[] { double.NaN, -3.0, 0.0, 3.0, double.NaN };
+        var dSs = _engine.TensorSoftsign(new Tensor<double>(dIn, new[] { dIn.Length })).ToArray();
+        Assert.True(double.IsNaN(dSs[0]));
+        Assert.Equal(-0.75, dSs[1], 12);
+        Assert.Equal(0.0, dSs[2], 12);
+        Assert.Equal(0.75, dSs[3], 12);
+        Assert.True(double.IsNaN(dSs[4]));
+    }
 }
