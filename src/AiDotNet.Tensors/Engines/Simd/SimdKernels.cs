@@ -3187,7 +3187,7 @@ namespace AiDotNet.Tensors.Engines.Simd
         /// over x in [-700, 700]), so results are not correctly rounded.
         /// </summary>
         [MethodImpl(HotInline)]
-        private static Vector256<double> FastExpDouble256(Vector256<double> x, bool minusOne = false)
+        internal static Vector256<double> FastExpDouble256(Vector256<double> x, bool minusOne = false)
         {
             // Clamp to avoid inf/nan in polynomial — no per-vector edge-case handling
             // (edge cases are handled at the span level for Math.Exp compatibility)

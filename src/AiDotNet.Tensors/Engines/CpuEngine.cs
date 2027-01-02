@@ -53050,6 +53050,14 @@ public partial class CpuEngine : ITensorLevelEngine
                     (Tensor<float>)(object)gradOutput, (Tensor<float>)(object)input, (float)negativeSlope);
             }
         }
+        if (typeof(T) == typeof(double))
+        {
+            unsafe
+            {
+                return (Tensor<T>)(object)LeakyReluBackwardDoublePooled(
+                    (Tensor<double>)(object)gradOutput, (Tensor<double>)(object)input, negativeSlope);
+            }
+        }
 
         var numOps = MathHelper.GetNumericOperations<T>();
         if (!gradOutput.IsContiguous) gradOutput = gradOutput.Contiguous();
@@ -53177,6 +53185,14 @@ public partial class CpuEngine : ITensorLevelEngine
                     return rT;
             }
         }
+        if (gradOutput is Tensor<double> gDouble && input is Tensor<double> iDouble)
+        {
+            unsafe
+            {
+                if (RunPooledBinaryDouble(gDouble, iDouble, SwishBackwardDoublePtr) is Tensor<T> rT)
+                    return rT;
+            }
+        }
         var numOps = MathHelper.GetNumericOperations<T>();
         // A pooled result, so a caller that is done with it (a compiled backward copies it into its planned gradient)
         // can hand the buffer to the next one instead of each call allocating a fresh activation-sized array.
@@ -53222,35 +53238,68 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             var one = Vector256.Create(1f);
             var negZero = Vector256.Create(-0.0f);
+            var absMask = Vector256.Create(int.MaxValue).AsSingle();
+            var limit = Vector256.Create(80.0f);
             int simd32 = count & ~31;
             for (; i < simd32; i += 32)
             {
                 var x0 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i);
-                var s0 = System.Runtime.Intrinsics.X86.Avx.Divide(one, System.Runtime.Intrinsics.X86.Avx.Add(one, SimdKernels.FastExp256(System.Runtime.Intrinsics.X86.Avx.Xor(x0, negZero))));
-                var d0 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(x0, System.Runtime.Intrinsics.X86.Fma.MultiplyAddNegated(s0, s0, s0), s0);
-                System.Runtime.Intrinsics.X86.Avx.Store(result + i, System.Runtime.Intrinsics.X86.Avx.Multiply(System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i), d0));
-
                 var x1 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i + 8);
-                var s1 = System.Runtime.Intrinsics.X86.Avx.Divide(one, System.Runtime.Intrinsics.X86.Avx.Add(one, SimdKernels.FastExp256(System.Runtime.Intrinsics.X86.Avx.Xor(x1, negZero))));
-                var d1 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(x1, System.Runtime.Intrinsics.X86.Fma.MultiplyAddNegated(s1, s1, s1), s1);
-                System.Runtime.Intrinsics.X86.Avx.Store(result + i + 8, System.Runtime.Intrinsics.X86.Avx.Multiply(System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i + 8), d1));
-
                 var x2 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i + 16);
-                var s2 = System.Runtime.Intrinsics.X86.Avx.Divide(one, System.Runtime.Intrinsics.X86.Avx.Add(one, SimdKernels.FastExp256(System.Runtime.Intrinsics.X86.Avx.Xor(x2, negZero))));
-                var d2 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(x2, System.Runtime.Intrinsics.X86.Fma.MultiplyAddNegated(s2, s2, s2), s2);
-                System.Runtime.Intrinsics.X86.Avx.Store(result + i + 16, System.Runtime.Intrinsics.X86.Avx.Multiply(System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i + 16), d2));
-
                 var x3 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i + 24);
-                var s3 = System.Runtime.Intrinsics.X86.Avx.Divide(one, System.Runtime.Intrinsics.X86.Avx.Add(one, SimdKernels.FastExp256(System.Runtime.Intrinsics.X86.Avx.Xor(x3, negZero))));
-                var d3 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(x3, System.Runtime.Intrinsics.X86.Fma.MultiplyAddNegated(s3, s3, s3), s3);
-                System.Runtime.Intrinsics.X86.Avx.Store(result + i + 24, System.Runtime.Intrinsics.X86.Avx.Multiply(System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i + 24), d3));
+                var safeAll = System.Runtime.Intrinsics.X86.Avx.And(
+                    System.Runtime.Intrinsics.X86.Avx.And(
+                        System.Runtime.Intrinsics.X86.Avx.CompareLessThanOrEqual(System.Runtime.Intrinsics.X86.Avx.And(x0, absMask), limit),
+                        System.Runtime.Intrinsics.X86.Avx.CompareLessThanOrEqual(System.Runtime.Intrinsics.X86.Avx.And(x1, absMask), limit)),
+                    System.Runtime.Intrinsics.X86.Avx.And(
+                        System.Runtime.Intrinsics.X86.Avx.CompareLessThanOrEqual(System.Runtime.Intrinsics.X86.Avx.And(x2, absMask), limit),
+                        System.Runtime.Intrinsics.X86.Avx.CompareLessThanOrEqual(System.Runtime.Intrinsics.X86.Avx.And(x3, absMask), limit)));
+                if (System.Runtime.Intrinsics.X86.Avx.MoveMask(safeAll) == 0xFF)
+                {
+                    var s0 = System.Runtime.Intrinsics.X86.Avx.Divide(one, System.Runtime.Intrinsics.X86.Avx.Add(one, SimdKernels.FastExp256(System.Runtime.Intrinsics.X86.Avx.Xor(x0, negZero))));
+                    var d0 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(x0, System.Runtime.Intrinsics.X86.Fma.MultiplyAddNegated(s0, s0, s0), s0);
+                    System.Runtime.Intrinsics.X86.Avx.Store(result + i, System.Runtime.Intrinsics.X86.Avx.Multiply(System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i), d0));
+
+                    var s1 = System.Runtime.Intrinsics.X86.Avx.Divide(one, System.Runtime.Intrinsics.X86.Avx.Add(one, SimdKernels.FastExp256(System.Runtime.Intrinsics.X86.Avx.Xor(x1, negZero))));
+                    var d1 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(x1, System.Runtime.Intrinsics.X86.Fma.MultiplyAddNegated(s1, s1, s1), s1);
+                    System.Runtime.Intrinsics.X86.Avx.Store(result + i + 8, System.Runtime.Intrinsics.X86.Avx.Multiply(System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i + 8), d1));
+
+                    var s2 = System.Runtime.Intrinsics.X86.Avx.Divide(one, System.Runtime.Intrinsics.X86.Avx.Add(one, SimdKernels.FastExp256(System.Runtime.Intrinsics.X86.Avx.Xor(x2, negZero))));
+                    var d2 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(x2, System.Runtime.Intrinsics.X86.Fma.MultiplyAddNegated(s2, s2, s2), s2);
+                    System.Runtime.Intrinsics.X86.Avx.Store(result + i + 16, System.Runtime.Intrinsics.X86.Avx.Multiply(System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i + 16), d2));
+
+                    var s3 = System.Runtime.Intrinsics.X86.Avx.Divide(one, System.Runtime.Intrinsics.X86.Avx.Add(one, SimdKernels.FastExp256(System.Runtime.Intrinsics.X86.Avx.Xor(x3, negZero))));
+                    var d3 = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(x3, System.Runtime.Intrinsics.X86.Fma.MultiplyAddNegated(s3, s3, s3), s3);
+                    System.Runtime.Intrinsics.X86.Avx.Store(result + i + 24, System.Runtime.Intrinsics.X86.Avx.Multiply(System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i + 24), d3));
+                }
+                else
+                {
+                    for (int k = 0; k < 32; k++)
+                    {
+                        float xk = input[i + k];
+                        float sig = 1f / (1f + MathF.Exp(-xk));
+                        result[i + k] = grad[i + k] * (sig + xk * sig * (1f - sig));
+                    }
+                }
             }
             for (; i + 8 <= count; i += 8)
             {
                 var x = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i);
-                var sig = System.Runtime.Intrinsics.X86.Avx.Divide(one, System.Runtime.Intrinsics.X86.Avx.Add(one, SimdKernels.FastExp256(System.Runtime.Intrinsics.X86.Avx.Xor(x, negZero))));
-                var deriv = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(x, System.Runtime.Intrinsics.X86.Fma.MultiplyAddNegated(sig, sig, sig), sig);
-                System.Runtime.Intrinsics.X86.Avx.Store(result + i, System.Runtime.Intrinsics.X86.Avx.Multiply(System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i), deriv));
+                if (System.Runtime.Intrinsics.X86.Avx.MoveMask(System.Runtime.Intrinsics.X86.Avx.CompareLessThanOrEqual(System.Runtime.Intrinsics.X86.Avx.And(x, absMask), limit)) == 0xFF)
+                {
+                    var sig = System.Runtime.Intrinsics.X86.Avx.Divide(one, System.Runtime.Intrinsics.X86.Avx.Add(one, SimdKernels.FastExp256(System.Runtime.Intrinsics.X86.Avx.Xor(x, negZero))));
+                    var deriv = System.Runtime.Intrinsics.X86.Fma.MultiplyAdd(x, System.Runtime.Intrinsics.X86.Fma.MultiplyAddNegated(sig, sig, sig), sig);
+                    System.Runtime.Intrinsics.X86.Avx.Store(result + i, System.Runtime.Intrinsics.X86.Avx.Multiply(System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i), deriv));
+                }
+                else
+                {
+                    for (int k = 0; k < 8; k++)
+                    {
+                        float xk = input[i + k];
+                        float sig = 1f / (1f + MathF.Exp(-xk));
+                        result[i + k] = grad[i + k] * (sig + xk * sig * (1f - sig));
+                    }
+                }
             }
         }
 #endif
@@ -53277,6 +53326,14 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 return (Tensor<T>)(object)RunPooledBinary(
                     (Tensor<float>)(object)gradOutput, (Tensor<float>)(object)input, MishBackwardPtr);
+            }
+        }
+        if (typeof(T) == typeof(double))
+        {
+            unsafe
+            {
+                return (Tensor<T>)(object)RunPooledBinaryDouble(
+                    (Tensor<double>)(object)gradOutput, (Tensor<double>)(object)input, MishBackwardDoublePtr);
             }
         }
 
@@ -53334,6 +53391,26 @@ public partial class CpuEngine : ITensorLevelEngine
                 for (int k = 0; k < 32; k += 8)
                 {
                     var x = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i + k);
+                    if (System.Runtime.Intrinsics.X86.Avx.MoveMask(System.Runtime.Intrinsics.X86.Avx.CompareEqual(x, x)) != 0xFF)
+                    {
+                        for (int m = 0; m < 8; m++)
+                        {
+                            float xm = input[i + k + m];
+                            if (xm > 20f)
+                            {
+                                result[i + k + m] = grad[i + k + m];
+                            }
+                            else
+                            {
+                                float em = MathF.Exp(xm);
+                                float e2Plus2em = em * (em + 2f);
+                                float tspm = e2Plus2em / (e2Plus2em + 2f);
+                                float sigm = em / (1f + em);
+                                result[i + k + m] = grad[i + k + m] * (tspm + xm * sigm * (1f - tspm * tspm));
+                            }
+                        }
+                        continue;
+                    }
                     var g = System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i + k);
                     var xClamped = System.Runtime.Intrinsics.X86.Avx.Min(x, v20);
                     var e = SimdKernels.FastExp256(xClamped);
@@ -53354,6 +53431,26 @@ public partial class CpuEngine : ITensorLevelEngine
             for (; i + 8 <= length; i += 8)
             {
                 var x = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i);
+                if (System.Runtime.Intrinsics.X86.Avx.MoveMask(System.Runtime.Intrinsics.X86.Avx.CompareEqual(x, x)) != 0xFF)
+                {
+                    for (int m = 0; m < 8; m++)
+                    {
+                        float xm = input[i + m];
+                        if (xm > 20f)
+                        {
+                            result[i + m] = grad[i + m];
+                        }
+                        else
+                        {
+                            float em = MathF.Exp(xm);
+                            float e2Plus2em = em * (em + 2f);
+                            float tspm = e2Plus2em / (e2Plus2em + 2f);
+                            float sigm = em / (1f + em);
+                            result[i + m] = grad[i + m] * (tspm + xm * sigm * (1f - tspm * tspm));
+                        }
+                    }
+                    continue;
+                }
                 var g = System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i);
                 var xClamped = System.Runtime.Intrinsics.X86.Avx.Min(x, v20);
                 var e = SimdKernels.FastExp256(xClamped);
@@ -53402,6 +53499,14 @@ public partial class CpuEngine : ITensorLevelEngine
                     (Tensor<float>)(object)gradOutput, (Tensor<float>)(object)input, SoftplusBackwardPtr);
             }
         }
+        if (typeof(T) == typeof(double))
+        {
+            unsafe
+            {
+                return (Tensor<T>)(object)RunPooledBinaryDouble(
+                    (Tensor<double>)(object)gradOutput, (Tensor<double>)(object)input, SoftplusBackwardDoublePtr);
+            }
+        }
 
         var numOps = MathHelper.GetNumericOperations<T>();
         var resultTensor = AutoTensorCache.RentOrAllocate<T>(gradOutput._shape);
@@ -53438,31 +53543,62 @@ public partial class CpuEngine : ITensorLevelEngine
         {
             var one = System.Runtime.Intrinsics.Vector256.Create(1.0f);
             var negZero = System.Runtime.Intrinsics.Vector256.Create(-0.0f);
+            var absMask = System.Runtime.Intrinsics.Vector256.Create(int.MaxValue).AsSingle();
+            var limit = System.Runtime.Intrinsics.Vector256.Create(80.0f);
             int simd32 = length & ~31;
             for (; i < simd32; i += 32)
             {
                 var x0 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i);
-                var g0 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i);
-                System.Runtime.Intrinsics.X86.Avx.Store(result + i, System.Runtime.Intrinsics.X86.Avx.Divide(g0, System.Runtime.Intrinsics.X86.Avx.Add(one, SimdKernels.FastExp256(System.Runtime.Intrinsics.X86.Avx.Xor(x0, negZero)))));
-
                 var x1 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i + 8);
-                var g1 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i + 8);
-                System.Runtime.Intrinsics.X86.Avx.Store(result + i + 8, System.Runtime.Intrinsics.X86.Avx.Divide(g1, System.Runtime.Intrinsics.X86.Avx.Add(one, SimdKernels.FastExp256(System.Runtime.Intrinsics.X86.Avx.Xor(x1, negZero)))));
-
                 var x2 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i + 16);
-                var g2 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i + 16);
-                System.Runtime.Intrinsics.X86.Avx.Store(result + i + 16, System.Runtime.Intrinsics.X86.Avx.Divide(g2, System.Runtime.Intrinsics.X86.Avx.Add(one, SimdKernels.FastExp256(System.Runtime.Intrinsics.X86.Avx.Xor(x2, negZero)))));
-
                 var x3 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i + 24);
-                var g3 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i + 24);
-                System.Runtime.Intrinsics.X86.Avx.Store(result + i + 24, System.Runtime.Intrinsics.X86.Avx.Divide(g3, System.Runtime.Intrinsics.X86.Avx.Add(one, SimdKernels.FastExp256(System.Runtime.Intrinsics.X86.Avx.Xor(x3, negZero)))));
+                var safeAll = System.Runtime.Intrinsics.X86.Avx.And(
+                    System.Runtime.Intrinsics.X86.Avx.And(
+                        System.Runtime.Intrinsics.X86.Avx.CompareLessThanOrEqual(System.Runtime.Intrinsics.X86.Avx.And(x0, absMask), limit),
+                        System.Runtime.Intrinsics.X86.Avx.CompareLessThanOrEqual(System.Runtime.Intrinsics.X86.Avx.And(x1, absMask), limit)),
+                    System.Runtime.Intrinsics.X86.Avx.And(
+                        System.Runtime.Intrinsics.X86.Avx.CompareLessThanOrEqual(System.Runtime.Intrinsics.X86.Avx.And(x2, absMask), limit),
+                        System.Runtime.Intrinsics.X86.Avx.CompareLessThanOrEqual(System.Runtime.Intrinsics.X86.Avx.And(x3, absMask), limit)));
+                if (System.Runtime.Intrinsics.X86.Avx.MoveMask(safeAll) == 0xFF)
+                {
+                    var g0 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i);
+                    System.Runtime.Intrinsics.X86.Avx.Store(result + i, System.Runtime.Intrinsics.X86.Avx.Divide(g0, System.Runtime.Intrinsics.X86.Avx.Add(one, SimdKernels.FastExp256(System.Runtime.Intrinsics.X86.Avx.Xor(x0, negZero)))));
+
+                    var g1 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i + 8);
+                    System.Runtime.Intrinsics.X86.Avx.Store(result + i + 8, System.Runtime.Intrinsics.X86.Avx.Divide(g1, System.Runtime.Intrinsics.X86.Avx.Add(one, SimdKernels.FastExp256(System.Runtime.Intrinsics.X86.Avx.Xor(x1, negZero)))));
+
+                    var g2 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i + 16);
+                    System.Runtime.Intrinsics.X86.Avx.Store(result + i + 16, System.Runtime.Intrinsics.X86.Avx.Divide(g2, System.Runtime.Intrinsics.X86.Avx.Add(one, SimdKernels.FastExp256(System.Runtime.Intrinsics.X86.Avx.Xor(x2, negZero)))));
+
+                    var g3 = System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i + 24);
+                    System.Runtime.Intrinsics.X86.Avx.Store(result + i + 24, System.Runtime.Intrinsics.X86.Avx.Divide(g3, System.Runtime.Intrinsics.X86.Avx.Add(one, SimdKernels.FastExp256(System.Runtime.Intrinsics.X86.Avx.Xor(x3, negZero)))));
+                }
+                else
+                {
+                    for (int k = 0; k < 32; k++)
+                    {
+                        float xk = input[i + k];
+                        result[i + k] = grad[i + k] * (1f / (1f + MathF.Exp(-xk)));
+                    }
+                }
             }
             for (; i + 8 <= length; i += 8)
             {
                 var x = System.Runtime.Intrinsics.X86.Avx.LoadVector256(input + i);
-                var g = System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i);
-                var negX = System.Runtime.Intrinsics.X86.Avx.Xor(x, negZero);
-                System.Runtime.Intrinsics.X86.Avx.Store(result + i, System.Runtime.Intrinsics.X86.Avx.Divide(g, System.Runtime.Intrinsics.X86.Avx.Add(one, SimdKernels.FastExp256(negX))));
+                if (System.Runtime.Intrinsics.X86.Avx.MoveMask(System.Runtime.Intrinsics.X86.Avx.CompareLessThanOrEqual(System.Runtime.Intrinsics.X86.Avx.And(x, absMask), limit)) == 0xFF)
+                {
+                    var g = System.Runtime.Intrinsics.X86.Avx.LoadVector256(grad + i);
+                    var negX = System.Runtime.Intrinsics.X86.Avx.Xor(x, negZero);
+                    System.Runtime.Intrinsics.X86.Avx.Store(result + i, System.Runtime.Intrinsics.X86.Avx.Divide(g, System.Runtime.Intrinsics.X86.Avx.Add(one, SimdKernels.FastExp256(negX))));
+                }
+                else
+                {
+                    for (int k = 0; k < 8; k++)
+                    {
+                        float xk = input[i + k];
+                        result[i + k] = grad[i + k] * (1f / (1f + MathF.Exp(-xk)));
+                    }
+                }
             }
         }
 #endif
@@ -53483,6 +53619,14 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 return (Tensor<T>)(object)RunPooledBinary(
                     (Tensor<float>)(object)gradOutput, (Tensor<float>)(object)input, HardswishBackwardPtr);
+            }
+        }
+        if (typeof(T) == typeof(double))
+        {
+            unsafe
+            {
+                return (Tensor<T>)(object)RunPooledBinaryDouble(
+                    (Tensor<double>)(object)gradOutput, (Tensor<double>)(object)input, HardswishBackwardDoublePtr);
             }
         }
 
@@ -53543,6 +53687,22 @@ public partial class CpuEngine : ITensorLevelEngine
     public virtual Tensor<T> SeluBackward<T>(Tensor<T> gradOutput, Tensor<T> input)
     {
         ValidateElementwisePair("SeluBackward", gradOutput, input);
+        if (typeof(T) == typeof(float))
+        {
+            unsafe
+            {
+                return (Tensor<T>)(object)RunPooledBinary(
+                    (Tensor<float>)(object)gradOutput, (Tensor<float>)(object)input, SeluBackwardPtr);
+            }
+        }
+        if (typeof(T) == typeof(double))
+        {
+            unsafe
+            {
+                return (Tensor<T>)(object)RunPooledBinaryDouble(
+                    (Tensor<double>)(object)gradOutput, (Tensor<double>)(object)input, SeluBackwardDoublePtr);
+            }
+        }
         const double alpha = 1.6732632423543772;
         const double scale = 1.0507009873554805;
         var numOps = MathHelper.GetNumericOperations<T>();
@@ -53564,26 +53724,28 @@ public partial class CpuEngine : ITensorLevelEngine
     public virtual Tensor<T> HardsigmoidBackward<T>(Tensor<T> gradOutput, Tensor<T> input)
     {
         ValidateElementwisePair("HardsigmoidBackward", gradOutput, input);
+        if (typeof(T) == typeof(float))
+        {
+            unsafe
+            {
+                return (Tensor<T>)(object)RunPooledBinary(
+                    (Tensor<float>)(object)gradOutput, (Tensor<float>)(object)input, HardsigmoidBackwardPtr);
+            }
+        }
+        if (typeof(T) == typeof(double))
+        {
+            unsafe
+            {
+                return (Tensor<T>)(object)RunPooledBinaryDouble(
+                    (Tensor<double>)(object)gradOutput, (Tensor<double>)(object)input, HardsigmoidBackwardDoublePtr);
+            }
+        }
         var numOps = MathHelper.GetNumericOperations<T>();
         var result = new T[gradOutput.Length];
         using var gDataLease = gradOutput.LeaseReadMemory();
         var gData = ReadOnlyKernelArray.Of(gDataLease.Memory);
         using var iDataLease = input.LeaseReadMemory();
         var iData = ReadOnlyKernelArray.Of(iDataLease.Memory);
-
-        if (typeof(T) == typeof(float))
-        {
-            float derivative = 1.0f / 6.0f;
-            for (int i = 0; i < result.Length; i++)
-            {
-                float x = System.Runtime.CompilerServices.Unsafe.As<T, float>(ref iData[i]);
-                float grad = System.Runtime.CompilerServices.Unsafe.As<T, float>(ref gData[i]);
-                float localDerivative = (x > -3.0f && x < 3.0f) ? derivative : 0.0f;
-                float value = grad * localDerivative;
-                System.Runtime.CompilerServices.Unsafe.As<T, float>(ref result[i]) = value;
-            }
-            return new Tensor<T>(result, gradOutput.Shape.ToArray());
-        }
 
         for (int i = 0; i < result.Length; i++)
         {
@@ -53598,6 +53760,22 @@ public partial class CpuEngine : ITensorLevelEngine
     public virtual Tensor<T> Relu6Backward<T>(Tensor<T> gradOutput, Tensor<T> input)
     {
         ValidateElementwisePair("Relu6Backward", gradOutput, input);
+        if (typeof(T) == typeof(float))
+        {
+            unsafe
+            {
+                return (Tensor<T>)(object)RunPooledBinary(
+                    (Tensor<float>)(object)gradOutput, (Tensor<float>)(object)input, Relu6BackwardPtr);
+            }
+        }
+        if (typeof(T) == typeof(double))
+        {
+            unsafe
+            {
+                return (Tensor<T>)(object)RunPooledBinaryDouble(
+                    (Tensor<double>)(object)gradOutput, (Tensor<double>)(object)input, Relu6BackwardDoublePtr);
+            }
+        }
         var numOps = MathHelper.GetNumericOperations<T>();
         var result = new T[gradOutput.Length];
         using var gDataLease = gradOutput.LeaseReadMemory();
@@ -53623,6 +53801,14 @@ public partial class CpuEngine : ITensorLevelEngine
             {
                 return (Tensor<T>)(object)EluBackwardFloatPooled(
                     (Tensor<float>)(object)gradOutput, (Tensor<float>)(object)input, (Tensor<float>)(object)output, (float)alpha);
+            }
+        }
+        if (typeof(T) == typeof(double))
+        {
+            unsafe
+            {
+                return (Tensor<T>)(object)EluBackwardDoublePooled(
+                    (Tensor<double>)(object)gradOutput, (Tensor<double>)(object)input, (Tensor<double>)(object)output, alpha);
             }
         }
 
