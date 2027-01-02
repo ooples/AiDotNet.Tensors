@@ -5058,6 +5058,32 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
         int kernelH, int kernelW,
         int strideH, int strideW, int padH, int padW)
     {
+        if (kernelH == 2 && kernelW == 2 && strideH == 2 && strideW == 2 && padH == 0 && padW == 0
+            && inHeight >= outHeight * 2 && inWidth >= outWidth * 2
+            && _kernelCache.TryGetValue("maxpool2d_2x2s2", out var krnl2))
+        {
+            int planes = batch * channels;
+            int total = checked(planes * outHeight * outWidth);
+            if (total <= 0) return;
+            var pInput2 = input.Handle;
+            var pOutput2 = output.Handle;
+            var pIndices2 = indices?.Handle ?? IntPtr.Zero;
+            int saveIndices2 = indices is not null ? 1 : 0;
+            void** args2 = stackalloc void*[9];
+            args2[0] = &pInput2;
+            args2[1] = &pOutput2;
+            args2[2] = &pIndices2;
+            args2[3] = &planes;
+            args2[4] = &inHeight;
+            args2[5] = &inWidth;
+            args2[6] = &outHeight;
+            args2[7] = &outWidth;
+            args2[8] = &saveIndices2;
+            uint grid2 = (uint)((total + DefaultBlockSize - 1) / DefaultBlockSize);
+            LaunchKernel(krnl2, grid2, DefaultBlockSize, args2);
+            Synchronize();
+            return;
+        }
         if (!_kernelCache.TryGetValue("maxpool2d", out var krnl))
             throw new GpuCapabilityUnavailableException("HIP kernel not found: maxpool2d");
 
@@ -5138,6 +5164,28 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
         int strideH, int strideW, int padH, int padW,
         bool countIncludePad)
     {
+        if (kernelH == 2 && kernelW == 2 && strideH == 2 && strideW == 2 && padH == 0 && padW == 0
+            && inHeight >= outHeight * 2 && inWidth >= outWidth * 2
+            && _kernelCache.TryGetValue("avgpool2d_2x2s2", out var krnl2))
+        {
+            int planes = batch * channels;
+            int total = checked(planes * outHeight * outWidth);
+            if (total <= 0) return;
+            IntPtr pIn2 = input.Handle;
+            IntPtr pOut2 = output.Handle;
+            void** args2 = stackalloc void*[7];
+            args2[0] = &pIn2;
+            args2[1] = &pOut2;
+            args2[2] = &planes;
+            args2[3] = &inHeight;
+            args2[4] = &inWidth;
+            args2[5] = &outHeight;
+            args2[6] = &outWidth;
+            uint grid2 = (uint)((total + DefaultBlockSize - 1) / DefaultBlockSize);
+            LaunchKernel(krnl2, grid2, DefaultBlockSize, args2);
+            Synchronize();
+            return;
+        }
         if (!_kernelCache.TryGetValue("avgpool2d", out var krnl))
             throw new GpuCapabilityUnavailableException("HIP kernel not found: avgpool2d");
 
@@ -5215,6 +5263,8 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
 
     public unsafe void GlobalAvgPool2D(IGpuBuffer input, IGpuBuffer output, int batch, int channels, int height, int width)
     {
+        int planes = batch * channels;
+        if (planes <= 0) return;
         if (!_kernelCache.TryGetValue("global_avgpool2d", out var krnl))
             throw new GpuCapabilityUnavailableException("HIP kernel not found: global_avgpool2d");
 
@@ -5229,9 +5279,8 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
             args[4] = &height;
             args[5] = &width;
 
-
-            uint grid = (uint)((batch * channels + DefaultBlockSize - 1) / DefaultBlockSize);
-            LaunchKernel(krnl, grid, DefaultBlockSize, args);
+            // One 256-thread workgroup per (b, c) plane for shared-memory parallel reduction.
+            LaunchKernel(krnl, (uint)planes, 256u, args);
             Synchronize();
             }
     }
@@ -5325,6 +5374,11 @@ public sealed partial class HipBackend : IAsyncGpuBackend, IFusedAdvancedKernels
 
     public unsafe void AdaptiveAvgPool2D(IGpuBuffer input, IGpuBuffer output, int batch, int channels, int inHeight, int inWidth, int outHeight, int outWidth)
     {
+        if (outHeight == 1 && outWidth == 1)
+        {
+            GlobalAvgPool2D(input, output, batch, channels, inHeight, inWidth);
+            return;
+        }
         if (!_kernelCache.TryGetValue("adaptive_avgpool2d", out var krnl))
             throw new GpuCapabilityUnavailableException("HIP kernel not found: adaptive_avgpool2d");
 

@@ -28,10 +28,12 @@ internal static class AccurateTanh
     public static unsafe void Tanh(float* input, float* output, int length)
     {
         int i = 0;
-        for (; i + 16 <= length; i += 16)
+        for (; i + 32 <= length; i += 32)
         {
             Avx.Store(output + i, Tanh256(Avx.LoadVector256(input + i)));
             Avx.Store(output + i + 8, Tanh256(Avx.LoadVector256(input + i + 8)));
+            Avx.Store(output + i + 16, Tanh256(Avx.LoadVector256(input + i + 16)));
+            Avx.Store(output + i + 24, Tanh256(Avx.LoadVector256(input + i + 24)));
         }
         for (; i + 8 <= length; i += 8)
             Avx.Store(output + i, Tanh256(Avx.LoadVector256(input + i)));

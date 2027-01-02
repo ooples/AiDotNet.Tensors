@@ -134,7 +134,7 @@ internal static class GotoGemmFp32
     internal static (int mc, int nc, int kc) ChooseParallelBlocks(int m, int n)
     {
         int kc = s_kcOverride > 0 ? s_kcOverride : ParallelKc;
-        if (m >= 1536 && n >= 1536) return (192, 256, kc); // large square
+        if ((m >= 1536 && n >= 1536) || (m >= 768 && n >= 768 && (long)m * n >= 1536L * 1536L)) return (192, 256, kc); // large square or large rectangular (e.g. 768x3072)
         if (m >= 640 && n >= 640) return (96, 128, kc);    // medium square
         if (m <= 512)
         {
@@ -414,6 +414,8 @@ internal static class GotoGemmFp32
                 Interlocked.Increment(ref s_tileCount);
             }
         }
+        if (maxWorkers == 0 && Environment.ProcessorCount >= 32 && totalTiles > Environment.ProcessorCount / 2)
+            maxWorkers = Environment.ProcessorCount / 2;
         if (maxWorkers == 1)
         {
             using var workspace = TileWorkspace.Rent(mcL, ncL, kcL);
@@ -437,6 +439,151 @@ internal static class GotoGemmFp32
         {
             Interlocked.Add(ref s_runParallelTicks, System.Diagnostics.Stopwatch.GetTimestamp() - enter);
             if (callMin != long.MaxValue) { Interlocked.Add(ref s_tileMaxTicksSum, callMax); Interlocked.Add(ref s_tileMinTicksSum, callMin); }
+        }
+    }
+
+    /// <summary>
+    /// <see cref="RunParallel"/> for <c>C = Aᵀ · B</c> where A is stored as <c>[K, M]</c> row-major
+    /// (<paramref name="lda"/> &gt;= <paramref name="m"/>) and B is <c>[K, N]</c> row-major.
+    /// Packing Aᵀ into <c>[mTiles, effKc, 6]</c> is a contiguous 6-float copy per K-step (no transpose).
+    /// </summary>
+    internal static unsafe void RunParallelTransA(
+        [ReadOnlyOperand] float* a, int lda, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc,
+        int m, int n, int k, int mc, int nc, int kc, int maxWorkers = 0)
+    {
+        if (k <= 0) { ZeroCBlock(c, ldc, 0, 0, m, n); return; }
+        int numIc = (m + mc - 1) / mc;
+        int numJc = (n + nc - 1) / nc;
+        int totalTiles = numIc * numJc;
+
+        nint ai = (nint)a, bi = (nint)b, ci = (nint)c;
+        int numIcL = numIc, mcL = mc, ncL = nc, kcL = kc, mL = m, nL = n, kL = k, ldaL = lda, ldbL = ldb, ldcL = ldc;
+        void Tile(int tileIdx, TileWorkspace workspace)
+        {
+            int ic = (tileIdx % numIcL) * mcL;
+            int jc = (tileIdx / numIcL) * ncL;
+            int effMc = Math.Min(mcL, mL - ic);
+            int effNc = Math.Min(ncL, nL - jc);
+            if (effMc <= 0 || effNc <= 0) return;
+            RunTileWithWorkspaceTransA((float*)ai, ldaL, (float*)bi, ldbL, (float*)ci, ldcL,
+                ic, jc, effMc, effNc, kL, kcL, workspace.PackA, workspace.PackB);
+        }
+        if (maxWorkers == 0 && Environment.ProcessorCount >= 32 && totalTiles > Environment.ProcessorCount / 2)
+            maxWorkers = Environment.ProcessorCount / 2;
+        if (totalTiles <= 1 || maxWorkers == 1)
+        {
+            using var workspace = TileWorkspace.Rent(mcL, ncL, kcL);
+            for (int t = 0; t < totalTiles; t++) Tile(t, workspace);
+        }
+        else if (maxWorkers > 1 && maxWorkers < totalTiles)
+        {
+            int workers = maxWorkers;
+            CpuParallelSettings.ParallelForIndependentWithLocal(0, workers, (long)m * n * k,
+                () => TileWorkspace.Rent(mcL, ncL, kcL), (w, workspace) =>
+            {
+                for (int t = w; t < totalTiles; t += workers) Tile(t, workspace);
+            }, static workspace => workspace.Dispose());
+        }
+        else
+        {
+            CpuParallelSettings.ParallelForIndependentWithLocal(0, totalTiles, (long)m * n * k,
+                () => TileWorkspace.Rent(mcL, ncL, kcL), Tile, static workspace => workspace.Dispose());
+        }
+    }
+
+    [MethodImpl(Hot)]
+    private static unsafe void RunTileWithWorkspaceTransA(
+        [ReadOnlyOperand] float* a, int lda, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc,
+        int ic, int jc, int effMc, int effNc, int k, int kc, float[] paArr, float[] pbArr)
+    {
+        int nFull = effNc - (effNc % Nr); int nTiles = nFull / Nr;
+        int mFull = effMc - (effMc % Mr); int mTiles = mFull / Mr;
+        int mTail = effMc - mFull;
+        fixed (float* pa = paArr, pb = pbArr)
+        {
+            var kAcc = Kernel(); var kOw = KernelOw();
+            for (int pc = 0; pc < k; pc += kc)
+            {
+                int effKc = Math.Min(kc, k - pc);
+                for (int nt = 0; nt < nTiles; nt++)
+                {
+                    float* dst = pb + (long)nt * effKc * Nr; int col0 = jc + nt * Nr;
+                    for (int kk = 0; kk < effKc; kk++)
+                    {
+                        float* brow = b + (long)(pc + kk) * ldb + col0; float* d = dst + (long)kk * Nr;
+                        Vector256.Store(Vector256.Load(brow), d);
+                        Vector256.Store(Vector256.Load(brow + 8), d + 8);
+                    }
+                }
+                PackA6TransA(a, lda, pa, ic, pc, effKc, mTiles);
+                float* paTail = pa + (long)mTiles * effKc * Mr;
+                if (mTail > 0) PackATailTransA(a, lda, paTail, ic + mFull, pc, effKc, mTail);
+                var kern = pc == 0 ? kOw : kAcc;
+                if (pc == 0) ZeroTailStrips(c, ldc, ic, jc, effMc, effNc, mFull, nFull);
+                for (int nt = 0; nt < nTiles; nt++)
+                {
+                    float* bp = pb + (long)nt * effKc * Nr; int col0 = jc + nt * Nr;
+                    for (int mt = 0; mt < mTiles; mt++)
+                    {
+                        float* ap = pa + (long)mt * effKc * Mr;
+                        float* cp = c + (long)(ic + mt * Mr) * ldc + col0;
+                        kern(ap, bp, cp, (long)ldc * 4, effKc);
+                    }
+                }
+                if (mTail > 0) KernelMTail(kOw, paTail, pb, (long)effKc * Nr, c, ldc, ic + mFull, jc, nTiles, effKc, mTail);
+                if (nFull < effNc)
+                    ScalarTailsTransA(a, lda, b, ldb, c, ldc, ic, jc, effMc, effNc, nFull, pc, effKc);
+            }
+        }
+    }
+
+    [MethodImpl(Hot)]
+    private static unsafe void PackA6TransA([ReadOnlyOperand] float* a, int lda, float* pa, int ic, int pc, int effKc, int mTiles)
+    {
+        for (int mt = 0; mt < mTiles; mt++)
+        {
+            float* dst = pa + (long)mt * effKc * Mr;
+            int col0 = ic + mt * Mr;
+            for (int kk = 0; kk < effKc; kk++)
+            {
+                float* arow = a + (long)(pc + kk) * lda + col0;
+                float* d = dst + (long)kk * Mr;
+                Vector128.Store(Vector128.Load(arow), d);
+                d[4] = arow[4];
+                d[5] = arow[5];
+            }
+        }
+    }
+
+    [MethodImpl(Hot)]
+    private static unsafe void PackATailTransA([ReadOnlyOperand] float* a, int lda, float* dst, int row0, int pc, int effKc, int mTail)
+    {
+        for (int kk = 0; kk < effKc; kk++)
+        {
+            float* arow = a + (long)(pc + kk) * lda + row0;
+            float* d = dst + (long)kk * Mr;
+            int row = 0;
+            for (; row < mTail; row++) d[row] = arow[row];
+            for (; row < Mr; row++) d[row] = 0f;
+        }
+    }
+
+    [MethodImpl(Hot)]
+    private static unsafe void ScalarTailsTransA(
+        [ReadOnlyOperand] float* a, int lda, [ReadOnlyOperand] float* b, int ldb, float* c, int ldc,
+        int ic, int jc, int effMc, int effNc, int nFull, int pc, int effKc)
+    {
+        for (int r = 0; r < effMc; r++)
+        {
+            float* crow = c + (long)(ic + r) * ldc;
+            int aCol = ic + r;
+            for (int col = jc + nFull; col < jc + effNc; col++)
+            {
+                float s = 0f;
+                for (int kk = 0; kk < effKc; kk++)
+                    s += a[(long)(pc + kk) * lda + aCol] * b[(long)(pc + kk) * ldb + col];
+                crow[col] += s;
+            }
         }
     }
 
@@ -1231,6 +1378,11 @@ internal static class GotoGemmFp32
         => throw new NotSupportedException("GotoGemmFp32 requires the net5.0+ machine-code JIT path; gate on IsAvailable.");
 
     internal static unsafe void RunParallel(
+        float* a, int lda, float* b, int ldb, float* c, int ldc, int m, int n, int k, int mc, int nc, int kc,
+        int maxWorkers = 0)
+        => throw new NotSupportedException("GotoGemmFp32 requires the net5.0+ machine-code JIT path; gate on IsAvailable.");
+
+    internal static unsafe void RunParallelTransA(
         float* a, int lda, float* b, int ldb, float* c, int ldc, int m, int n, int k, int mc, int nc, int kc,
         int maxWorkers = 0)
         => throw new NotSupportedException("GotoGemmFp32 requires the net5.0+ machine-code JIT path; gate on IsAvailable.");

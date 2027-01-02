@@ -125,16 +125,48 @@ extern ""C"" __global__ __launch_bounds__(256) void layernorm_forward(
     int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= batchSize) return;
 
+    const float* rowIn = input + b * normalizedSize;
+    float* rowOut = output + b * normalizedSize;
+    int vecCount = normalizedSize >> 2;
+    int tailStart = vecCount << 2;
+    bool alignedIn = (((unsigned long long)rowIn & 15ULL) == 0ULL);
+    bool alignedAll = alignedIn && (((unsigned long long)rowOut & 15ULL) == 0ULL)
+        && (((unsigned long long)gamma & 15ULL) == 0ULL) && (((unsigned long long)beta & 15ULL) == 0ULL);
+
     float mean = 0.0f;
-    for (int i = 0; i < normalizedSize; i++) {
-        mean += input[b * normalizedSize + i];
+    if (alignedIn && vecCount > 0) {
+        const float4* rowIn4 = reinterpret_cast<const float4*>(rowIn);
+        float4 sum4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int i = 0; i < vecCount; i++) {
+            float4 v = rowIn4[i];
+            sum4.x += v.x; sum4.y += v.y; sum4.z += v.z; sum4.w += v.w;
+        }
+        mean = sum4.x + sum4.y + sum4.z + sum4.w;
+        for (int i = tailStart; i < normalizedSize; i++) mean += rowIn[i];
+    } else {
+        for (int i = 0; i < normalizedSize; i++) mean += rowIn[i];
     }
     mean /= (float)normalizedSize;
 
     float var = 0.0f;
-    for (int i = 0; i < normalizedSize; i++) {
-        float diff = input[b * normalizedSize + i] - mean;
-        var += diff * diff;
+    if (alignedIn && vecCount > 0) {
+        const float4* rowIn4 = reinterpret_cast<const float4*>(rowIn);
+        float4 var4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int i = 0; i < vecCount; i++) {
+            float4 v = rowIn4[i];
+            float dx = v.x - mean, dy = v.y - mean, dz = v.z - mean, dw = v.w - mean;
+            var4.x += dx * dx; var4.y += dy * dy; var4.z += dz * dz; var4.w += dw * dw;
+        }
+        var = var4.x + var4.y + var4.z + var4.w;
+        for (int i = tailStart; i < normalizedSize; i++) {
+            float diff = rowIn[i] - mean;
+            var += diff * diff;
+        }
+    } else {
+        for (int i = 0; i < normalizedSize; i++) {
+            float diff = rowIn[i] - mean;
+            var += diff * diff;
+        }
     }
     var /= (float)normalizedSize;
 
@@ -142,10 +174,27 @@ extern ""C"" __global__ __launch_bounds__(256) void layernorm_forward(
     saveMean[b] = mean;
     saveInvVar[b] = invVar;
 
-    for (int i = 0; i < normalizedSize; i++) {
-        int idx = b * normalizedSize + i;
-        float normalized = (input[idx] - mean) * invVar;
-        output[idx] = gamma[i] * normalized + beta[i];
+    if (alignedAll && vecCount > 0) {
+        const float4* rowIn4 = reinterpret_cast<const float4*>(rowIn);
+        const float4* g4 = reinterpret_cast<const float4*>(gamma);
+        const float4* b4 = reinterpret_cast<const float4*>(beta);
+        float4* rowOut4 = reinterpret_cast<float4*>(rowOut);
+        for (int i = 0; i < vecCount; i++) {
+            float4 v = rowIn4[i], gv = g4[i], bv = b4[i];
+            rowOut4[i] = make_float4(
+                gv.x * ((v.x - mean) * invVar) + bv.x,
+                gv.y * ((v.y - mean) * invVar) + bv.y,
+                gv.z * ((v.z - mean) * invVar) + bv.z,
+                gv.w * ((v.w - mean) * invVar) + bv.w);
+        }
+        for (int i = tailStart; i < normalizedSize; i++) {
+            rowOut[i] = gamma[i] * ((rowIn[i] - mean) * invVar) + beta[i];
+        }
+    } else {
+        for (int i = 0; i < normalizedSize; i++) {
+            float normalized = (rowIn[i] - mean) * invVar;
+            rowOut[i] = gamma[i] * normalized + beta[i];
+        }
     }
 }
 
@@ -294,10 +343,32 @@ extern ""C"" __global__ __launch_bounds__(256) void rmsnorm_forward(
     int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= batchSize) return;
 
+    const float* rowIn = input + b * normalizedSize;
+    float* rowOut = output + b * normalizedSize;
+    int vecCount = normalizedSize >> 2;
+    int tailStart = vecCount << 2;
+    bool alignedIn = (((unsigned long long)rowIn & 15ULL) == 0ULL);
+    bool alignedAll = alignedIn && (((unsigned long long)rowOut & 15ULL) == 0ULL)
+        && (((unsigned long long)gamma & 15ULL) == 0ULL);
+
     float meanSq = 0.0f;
-    for (int i = 0; i < normalizedSize; i++) {
-        float x = input[b * normalizedSize + i];
-        meanSq += x * x;
+    if (alignedIn && vecCount > 0) {
+        const float4* rowIn4 = reinterpret_cast<const float4*>(rowIn);
+        float4 sum4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int i = 0; i < vecCount; i++) {
+            float4 v = rowIn4[i];
+            sum4.x += v.x * v.x; sum4.y += v.y * v.y; sum4.z += v.z * v.z; sum4.w += v.w * v.w;
+        }
+        meanSq = sum4.x + sum4.y + sum4.z + sum4.w;
+        for (int i = tailStart; i < normalizedSize; i++) {
+            float x = rowIn[i];
+            meanSq += x * x;
+        }
+    } else {
+        for (int i = 0; i < normalizedSize; i++) {
+            float x = rowIn[i];
+            meanSq += x * x;
+        }
     }
     meanSq /= (float)normalizedSize;
 
@@ -305,9 +376,25 @@ extern ""C"" __global__ __launch_bounds__(256) void rmsnorm_forward(
     float invRms = 1.0f / rms;
     saveRms[b] = rms;
 
-    for (int i = 0; i < normalizedSize; i++) {
-        int idx = b * normalizedSize + i;
-        output[idx] = input[idx] * invRms * gamma[i];
+    if (alignedAll && vecCount > 0) {
+        const float4* rowIn4 = reinterpret_cast<const float4*>(rowIn);
+        const float4* g4 = reinterpret_cast<const float4*>(gamma);
+        float4* rowOut4 = reinterpret_cast<float4*>(rowOut);
+        for (int i = 0; i < vecCount; i++) {
+            float4 v = rowIn4[i], gv = g4[i];
+            rowOut4[i] = make_float4(
+                v.x * invRms * gv.x,
+                v.y * invRms * gv.y,
+                v.z * invRms * gv.z,
+                v.w * invRms * gv.w);
+        }
+        for (int i = tailStart; i < normalizedSize; i++) {
+            rowOut[i] = rowIn[i] * invRms * gamma[i];
+        }
+    } else {
+        for (int i = 0; i < normalizedSize; i++) {
+            rowOut[i] = rowIn[i] * invRms * gamma[i];
+        }
     }
 }
 

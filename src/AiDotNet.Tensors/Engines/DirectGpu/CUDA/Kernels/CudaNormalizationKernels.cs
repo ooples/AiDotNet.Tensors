@@ -42,8 +42,8 @@ __device__ __forceinline__ float warpReduceSumNorm(float val) {
     } \
     __syncthreads();
 
-// Batch Normalization forward pass
-// 1 block per channel, 256 threads parallel reduce across batch*spatial
+// Batch Normalization forward pass (training & fallback)
+// 1 block per channel, 256 threads, single-pass double-precision sum/sumSq + float4 vectorized loads/stores
 extern ""C"" __global__ __launch_bounds__(256) void batchnorm_forward(
     const float* __restrict__ input, float* __restrict__ output,
     const float* __restrict__ gamma, const float* __restrict__ beta,
@@ -52,131 +52,280 @@ extern ""C"" __global__ __launch_bounds__(256) void batchnorm_forward(
     int batch, int channels, int spatialSize,
     float epsilon, float momentum, int training)
 {
-    extern __shared__ float smem[];
     int c = blockIdx.x;
     if (c >= channels) return;
     int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warpId = tid >> 5;
     int batchSpatial = batch * spatialSize;
+
+    __shared__ double sSum[8];
+    __shared__ double sSumSq[8];
+    __shared__ float sStats[2];
 
     float mean, invVar;
 
     if (training) {
-        // Training: compute mean/var from batch data
-        float localSum = 0.0f;
-        for (int i = tid; i < batchSpatial; i += blockDim.x) {
-            int b = i / spatialSize;
-            int s = i % spatialSize;
-            localSum += input[(b * channels + c) * spatialSize + s];
+        double localSum = 0.0;
+        double localSumSq = 0.0;
+        bool spatialVec = ((spatialSize & 3) == 0) && (((size_t)input & 15) == 0);
+        int vecS = spatialVec ? (spatialSize >> 2) : 0;
+
+        for (int b = 0; b < batch; b++) {
+            const float* in_ptr = input + ((size_t)b * channels + c) * spatialSize;
+            if (spatialVec) {
+                const float4* in4 = (const float4*)in_ptr;
+                for (int s = tid; s < vecS; s += 256) {
+                    float4 v = in4[s];
+                    localSum += (double)v.x + (double)v.y + (double)v.z + (double)v.w;
+                    localSumSq += (double)v.x * (double)v.x + (double)v.y * (double)v.y
+                                + (double)v.z * (double)v.z + (double)v.w * (double)v.w;
+                }
+            } else {
+                for (int s = tid; s < spatialSize; s += 256) {
+                    double v = (double)in_ptr[s];
+                    localSum += v;
+                    localSumSq += v * v;
+                }
+            }
         }
-        smem[tid] = localSum;
-        BLOCK_REDUCE(smem, tid);
-        mean = smem[0] / (float)batchSpatial;
+
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            localSum += __shfl_down_sync(0xffffffff, localSum, offset);
+            localSumSq += __shfl_down_sync(0xffffffff, localSumSq, offset);
+        }
+        if (lane == 0) {
+            sSum[warpId] = localSum;
+            sSumSq[warpId] = localSumSq;
+        }
         __syncthreads();
-
-        float localVar = 0.0f;
-        for (int i = tid; i < batchSpatial; i += blockDim.x) {
-            int b = i / spatialSize;
-            int s = i % spatialSize;
-            float diff = input[(b * channels + c) * spatialSize + s] - mean;
-            localVar += diff * diff;
+        if (warpId == 0) {
+            double sm = (lane < 8) ? sSum[lane] : 0.0;
+            double sq = (lane < 8) ? sSumSq[lane] : 0.0;
+            #pragma unroll
+            for (int offset = 4; offset > 0; offset >>= 1) {
+                sm += __shfl_down_sync(0xffffffff, sm, offset);
+                sq += __shfl_down_sync(0xffffffff, sq, offset);
+            }
+            if (lane == 0) {
+                double invN = 1.0 / (double)batchSpatial;
+                double meanD = sm * invN;
+                double varD = sq * invN - meanD * meanD;
+                float mF = (float)meanD;
+                float vF = (varD > 0.0) ? (float)varD : 0.0f;
+                float ivF = rsqrtf(vF + epsilon);
+                sStats[0] = mF;
+                sStats[1] = ivF;
+                saveMean[c] = mF;
+                saveInvVar[c] = ivF;
+                runningMean[c] = (1.0f - momentum) * runningMean[c] + momentum * mF;
+                float runVarUnbiased = batchSpatial > 1
+                    ? vF * (float)batchSpatial / (float)(batchSpatial - 1)
+                    : vF;
+                runningVar[c] = (1.0f - momentum) * runningVar[c] + momentum * runVarUnbiased;
+            }
         }
-        smem[tid] = localVar;
-        BLOCK_REDUCE(smem, tid);
-        float var = smem[0] / (float)batchSpatial;
-
-        invVar = rsqrtf(var + epsilon);
-
-        if (tid == 0) {
-            saveMean[c] = mean;
-            saveInvVar[c] = invVar;
-            runningMean[c] = (1.0f - momentum) * runningMean[c] + momentum * mean;
-            // Running variance uses the UNBIASED (Bessel-corrected) estimate —
-            // paper-faithful (Ioffe & Szegedy 2015 §3.1) and identical to cuDNN's
-            // ForwardTraining. The current-batch normalization above still uses
-            // the biased var. Guard batchSpatial==1 (unbiased is undefined).
-            float runVarUnbiased = batchSpatial > 1
-                ? var * (float)batchSpatial / (float)(batchSpatial - 1)
-                : var;
-            runningVar[c] = (1.0f - momentum) * runningVar[c] + momentum * runVarUnbiased;
-        }
+        __syncthreads();
+        mean = sStats[0];
+        invVar = sStats[1];
     } else {
-        // Inference: use running statistics
         mean = runningMean[c];
         invVar = rsqrtf(runningVar[c] + epsilon);
     }
 
-    // Parallel normalize + scale + shift
     float g = gamma[c];
-    float b_val = beta[c];
-    for (int i = tid; i < batchSpatial; i += blockDim.x) {
-        int b = i / spatialSize;
-        int s = i % spatialSize;
-        int idx = (b * channels + c) * spatialSize + s;
-        float normalized = (input[idx] - mean) * invVar;
-        output[idx] = g * normalized + b_val;
+    float bVal = beta[c];
+    bool bothVec = ((spatialSize & 3) == 0) && (((size_t)input & 15) == 0) && (((size_t)output & 15) == 0);
+    int vecS = bothVec ? (spatialSize >> 2) : 0;
+
+    for (int b = 0; b < batch; b++) {
+        size_t base = ((size_t)b * channels + c) * spatialSize;
+        const float* in_ptr = input + base;
+        float* out_ptr = output + base;
+        if (bothVec) {
+            const float4* in4 = (const float4*)in_ptr;
+            float4* out4 = (float4*)out_ptr;
+            for (int s = tid; s < vecS; s += 256) {
+                float4 v = in4[s];
+                out4[s] = make_float4(
+                    fmaf(g, (v.x - mean) * invVar, bVal),
+                    fmaf(g, (v.y - mean) * invVar, bVal),
+                    fmaf(g, (v.z - mean) * invVar, bVal),
+                    fmaf(g, (v.w - mean) * invVar, bVal));
+            }
+        } else {
+            for (int s = tid; s < spatialSize; s += 256) {
+                out_ptr[s] = fmaf(g, (in_ptr[s] - mean) * invVar, bVal);
+            }
+        }
+    }
+}
+
+// High-occupancy Batch Normalization inference pass: 1 block per (batch, channel), float4 vectorized
+extern ""C"" __global__ __launch_bounds__(256) void batchnorm_inference(
+    const float* __restrict__ input, float* __restrict__ output,
+    const float* __restrict__ gamma, const float* __restrict__ beta,
+    const float* __restrict__ runningMean, const float* __restrict__ runningVar,
+    int batch, int channels, int spatialSize, float epsilon)
+{
+    int bc = blockIdx.x;
+    if (bc >= batch * channels) return;
+    int c = bc % channels;
+    int tid = threadIdx.x;
+
+    float mean = runningMean[c];
+    float invVar = rsqrtf(runningVar[c] + epsilon);
+    float g = gamma[c];
+    float bVal = beta[c];
+
+    size_t base = (size_t)bc * spatialSize;
+    const float* in_ptr = input + base;
+    float* out_ptr = output + base;
+
+    bool bothVec = (((size_t)in_ptr & 15) == 0) && (((size_t)out_ptr & 15) == 0);
+    int vecS = bothVec ? (spatialSize >> 2) : 0;
+    const float4* in4 = (const float4*)in_ptr;
+    float4* out4 = (float4*)out_ptr;
+    for (int s = tid; s < vecS; s += 256) {
+        float4 v = in4[s];
+        out4[s] = make_float4(
+            fmaf(g, (v.x - mean) * invVar, bVal),
+            fmaf(g, (v.y - mean) * invVar, bVal),
+            fmaf(g, (v.z - mean) * invVar, bVal),
+            fmaf(g, (v.w - mean) * invVar, bVal));
+    }
+    for (int s = (vecS << 2) + tid; s < spatialSize; s += 256) {
+        out_ptr[s] = fmaf(g, (in_ptr[s] - mean) * invVar, bVal);
     }
 }
 
 // Batch Normalization backward pass
-// 1 block per channel, 256 threads parallel reduce
+// 1 block per channel, 256 threads parallel reduce with float4 vectorization and warp-shuffle
 extern ""C"" __global__ __launch_bounds__(256) void batchnorm_backward(
     const float* __restrict__ gradOutput, const float* __restrict__ input,
     const float* __restrict__ gamma, const float* __restrict__ saveMean, const float* __restrict__ saveInvVar,
     float* __restrict__ gradInput, float* __restrict__ gradGamma, float* __restrict__ gradBeta,
     int batch, int channels, int spatialSize, float epsilon)
 {
-    extern __shared__ float smem[];
-    float* smem2 = smem + blockDim.x;
-    float* smem3 = smem2 + blockDim.x;
+    __shared__ float warpS0[8];
+    __shared__ float warpS1[8];
+    __shared__ float warpS2[8];
+    __shared__ float warpS3[8];
     int c = blockIdx.x;
     if (c >= channels) return;
     int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warpId = tid >> 5;
     int batchSpatial = batch * spatialSize;
     float mean = saveMean[c];
     float invVar = saveInvVar[c];
     float g = gamma[c];
 
-    // Parallel reduction for dGamma, dBeta, and gamma-scaled sums
     float locDGamma = 0.0f, locDBeta = 0.0f, locSumDxhat = 0.0f, locSumDxhatXhat = 0.0f;
-    for (int i = tid; i < batchSpatial; i += blockDim.x) {
-        int b = i / spatialSize;
-        int s = i % spatialSize;
-        int idx = (b * channels + c) * spatialSize + s;
-        float xhat = (input[idx] - mean) * invVar;
-        float dxhat = gradOutput[idx] * g;
-        locDGamma += gradOutput[idx] * xhat;
-        locDBeta += gradOutput[idx];
-        locSumDxhat += dxhat;
-        locSumDxhatXhat += dxhat * xhat;
+    bool useVec4 = ((spatialSize & 3) == 0) &&
+                   ((((size_t)input | (size_t)gradOutput | (size_t)gradInput) & 15) == 0);
+    if (useVec4) {
+        int vecS = spatialSize >> 2;
+        for (int b = 0; b < batch; b++) {
+            size_t base = ((size_t)b * channels + c) * spatialSize;
+            const float4* x4Ptr = reinterpret_cast<const float4*>(input + base);
+            const float4* dy4Ptr = reinterpret_cast<const float4*>(gradOutput + base);
+            for (int s = tid; s < vecS; s += 256) {
+                float4 x4 = x4Ptr[s];
+                float4 dy4 = dy4Ptr[s];
+                float xh0 = (x4.x - mean) * invVar, xh1 = (x4.y - mean) * invVar;
+                float xh2 = (x4.z - mean) * invVar, xh3 = (x4.w - mean) * invVar;
+                locDGamma += dy4.x * xh0 + dy4.y * xh1 + dy4.z * xh2 + dy4.w * xh3;
+                locDBeta += dy4.x + dy4.y + dy4.z + dy4.w;
+                float dxh0 = dy4.x * g, dxh1 = dy4.y * g, dxh2 = dy4.z * g, dxh3 = dy4.w * g;
+                locSumDxhat += dxh0 + dxh1 + dxh2 + dxh3;
+                locSumDxhatXhat += dxh0 * xh0 + dxh1 * xh1 + dxh2 * xh2 + dxh3 * xh3;
+            }
+        }
+    } else {
+        for (int b = 0; b < batch; b++) {
+            size_t base = ((size_t)b * channels + c) * spatialSize;
+            for (int s = tid; s < spatialSize; s += 256) {
+                size_t idx = base + s;
+                float xhat = (input[idx] - mean) * invVar;
+                float dy = gradOutput[idx];
+                float dxhat = dy * g;
+                locDGamma += dy * xhat;
+                locDBeta += dy;
+                locSumDxhat += dxhat;
+                locSumDxhatXhat += dxhat * xhat;
+            }
+        }
     }
-    smem[tid] = locDGamma;
-    smem2[tid] = locDBeta;
-    smem3[tid] = locSumDxhat;
-    BLOCK_REDUCE(smem, tid);
-    BLOCK_REDUCE(smem2, tid);
-    BLOCK_REDUCE(smem3, tid);
 
-    if (tid == 0) {
-        gradGamma[c] = smem[0];
-        gradBeta[c] = smem2[0];
+    locDGamma = warpReduceSumNorm(locDGamma);
+    locDBeta = warpReduceSumNorm(locDBeta);
+    locSumDxhat = warpReduceSumNorm(locSumDxhat);
+    locSumDxhatXhat = warpReduceSumNorm(locSumDxhatXhat);
+    if (lane == 0) {
+        warpS0[warpId] = locDGamma;
+        warpS1[warpId] = locDBeta;
+        warpS2[warpId] = locSumDxhat;
+        warpS3[warpId] = locSumDxhatXhat;
     }
-    float sumDxhat = smem3[0];
     __syncthreads();
+    if (warpId == 0) {
+        float v0 = (lane < 8) ? warpS0[lane] : 0.0f;
+        float v1 = (lane < 8) ? warpS1[lane] : 0.0f;
+        float v2 = (lane < 8) ? warpS2[lane] : 0.0f;
+        float v3 = (lane < 8) ? warpS3[lane] : 0.0f;
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            v0 += __shfl_down_sync(0xffffffff, v0, offset);
+            v1 += __shfl_down_sync(0xffffffff, v1, offset);
+            v2 += __shfl_down_sync(0xffffffff, v2, offset);
+            v3 += __shfl_down_sync(0xffffffff, v3, offset);
+        }
+        if (lane == 0) {
+            gradGamma[c] = v0;
+            gradBeta[c] = v1;
+            warpS2[0] = v2;
+            warpS3[0] = v3;
+        }
+    }
+    __syncthreads();
+    float sumDxhat = warpS2[0];
+    float sumDxhatXhat = warpS3[0];
 
-    // Second reduction for sum(dxhat * xhat)
-    smem[tid] = locSumDxhatXhat;
-    BLOCK_REDUCE(smem, tid);
-    float sumDxhatXhat = smem[0];
-
-    // Parallel gradInput computation
     float invN = 1.0f / (float)batchSpatial;
-    for (int i = tid; i < batchSpatial; i += blockDim.x) {
-        int b = i / spatialSize;
-        int s = i % spatialSize;
-        int idx = (b * channels + c) * spatialSize + s;
-        float xhat = (input[idx] - mean) * invVar;
-        float dxhat = gradOutput[idx] * g;
-        gradInput[idx] = invVar * (dxhat - invN * (sumDxhat + xhat * sumDxhatXhat));
+    if (useVec4) {
+        int vecS = spatialSize >> 2;
+        for (int b = 0; b < batch; b++) {
+            size_t base = ((size_t)b * channels + c) * spatialSize;
+            const float4* x4Ptr = reinterpret_cast<const float4*>(input + base);
+            const float4* dy4Ptr = reinterpret_cast<const float4*>(gradOutput + base);
+            float4* dx4Ptr = reinterpret_cast<float4*>(gradInput + base);
+            for (int s = tid; s < vecS; s += 256) {
+                float4 x4 = x4Ptr[s];
+                float4 dy4 = dy4Ptr[s];
+                float4 dx4;
+                float xh0 = (x4.x - mean) * invVar;
+                float xh1 = (x4.y - mean) * invVar;
+                float xh2 = (x4.z - mean) * invVar;
+                float xh3 = (x4.w - mean) * invVar;
+                dx4.x = invVar * (dy4.x * g - invN * (sumDxhat + xh0 * sumDxhatXhat));
+                dx4.y = invVar * (dy4.y * g - invN * (sumDxhat + xh1 * sumDxhatXhat));
+                dx4.z = invVar * (dy4.z * g - invN * (sumDxhat + xh2 * sumDxhatXhat));
+                dx4.w = invVar * (dy4.w * g - invN * (sumDxhat + xh3 * sumDxhatXhat));
+                dx4Ptr[s] = dx4;
+            }
+        }
+    } else {
+        for (int b = 0; b < batch; b++) {
+            size_t base = ((size_t)b * channels + c) * spatialSize;
+            for (int s = tid; s < spatialSize; s += 256) {
+                size_t idx = base + s;
+                float xhat = (input[idx] - mean) * invVar;
+                float dxhat = gradOutput[idx] * g;
+                gradInput[idx] = invVar * (dxhat - invN * (sumDxhat + xhat * sumDxhatXhat));
+            }
+        }
     }
 }
 
@@ -708,44 +857,321 @@ extern ""C"" __global__ __launch_bounds__(256) void layernorm_forward(
     }
 }
 
+// Vectorized float4 LayerNorm forward with single-pass sum+sumSq warp-shuffle reduction.
+// Zero local memory spilling, 128-bit coalesced loads/stores, single synchronization barrier.
+extern ""C"" __global__ __launch_bounds__(256) void layernorm_forward_vec4(
+    const float4* __restrict__ input, float4* __restrict__ output,
+    const float4* __restrict__ gamma, const float4* __restrict__ beta,
+    float* __restrict__ saveMean, float* __restrict__ saveInvVar,
+    int batchSize, int n4, float epsilon)
+{
+    __shared__ float warpSum[8];
+    __shared__ float warpSumSq[8];
+    int b = blockIdx.x;
+    if (b >= batchSize) return;
+
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warpId = tid >> 5;
+    int numWarps = blockDim.x >> 5;
+    const float4* rowIn = input + (long long)b * n4;
+    float4* rowOut = output + (long long)b * n4;
+
+    float localSum = 0.0f;
+    float localSumSq = 0.0f;
+    for (int i = tid; i < n4; i += blockDim.x) {
+        float4 v = rowIn[i];
+        localSum += (v.x + v.y) + (v.z + v.w);
+        localSumSq += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+    }
+
+    localSum = warpReduceSumNorm(localSum);
+    localSumSq = warpReduceSumNorm(localSumSq);
+    if (lane == 0) {
+        warpSum[warpId] = localSum;
+        warpSumSq[warpId] = localSumSq;
+    }
+    __syncthreads();
+
+    float totalSum = (tid < numWarps) ? warpSum[tid] : 0.0f;
+    float totalSumSq = (tid < numWarps) ? warpSumSq[tid] : 0.0f;
+    if (warpId == 0) {
+        totalSum = warpReduceSumNorm(totalSum);
+        totalSumSq = warpReduceSumNorm(totalSumSq);
+        if (lane == 0) {
+            warpSum[0] = totalSum;
+            warpSumSq[0] = totalSumSq;
+        }
+    }
+    __syncthreads();
+
+    float invN = 1.0f / (float)(n4 * 4);
+    float mean = warpSum[0] * invN;
+
+    // Centered variance pass (numerically stable for large-offset inputs)
+    float localVar = 0.0f;
+    for (int i = tid; i < n4; i += blockDim.x) {
+        float4 v = rowIn[i];
+        float d0 = v.x - mean;
+        float d1 = v.y - mean;
+        float d2 = v.z - mean;
+        float d3 = v.w - mean;
+        localVar += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+    }
+    localVar = warpReduceSumNorm(localVar);
+    if (lane == 0) warpSumSq[warpId] = localVar;
+    __syncthreads();
+    float totalVar = (tid < numWarps) ? warpSumSq[tid] : 0.0f;
+    if (warpId == 0) {
+        totalVar = warpReduceSumNorm(totalVar);
+        if (lane == 0) warpSumSq[0] = totalVar;
+    }
+    __syncthreads();
+
+    float var = warpSumSq[0] * invN;
+    float invVar = rsqrtf(var + epsilon);
+    if (tid == 0) {
+        saveMean[b] = mean;
+        saveInvVar[b] = invVar;
+    }
+
+    for (int i = tid; i < n4; i += blockDim.x) {
+        float4 v = rowIn[i];
+        float4 g = gamma[i];
+        float4 bt = beta[i];
+        float4 o;
+        o.x = fmaf(g.x, (v.x - mean) * invVar, bt.x);
+        o.y = fmaf(g.y, (v.y - mean) * invVar, bt.y);
+        o.z = fmaf(g.z, (v.z - mean) * invVar, bt.z);
+        o.w = fmaf(g.w, (v.w - mean) * invVar, bt.w);
+        rowOut[i] = o;
+    }
+}
+
+// Warp-per-row register-cached float4 LayerNorm forward (normalizedSize % 4 == 0 && normalizedSize <= 1024)
+extern ""C"" __global__ __launch_bounds__(256) void layernorm_forward_warp_vec4(
+    const float* __restrict__ input, float* __restrict__ output,
+    const float* __restrict__ gamma, const float* __restrict__ beta,
+    float* __restrict__ saveMean, float* __restrict__ saveInvVar,
+    int batchSize, int normalizedSize, float epsilon)
+{
+    int warpId = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warpId >= batchSize) return;
+
+    int vecN = normalizedSize >> 2;
+    long long rowOff = (long long)warpId * normalizedSize;
+    const float4* __restrict__ in4 = reinterpret_cast<const float4*>(input + rowOff);
+    float4* __restrict__ out4 = reinterpret_cast<float4*>(output + rowOff);
+    const float4* __restrict__ g4 = reinterpret_cast<const float4*>(gamma);
+    const float4* __restrict__ b4 = reinterpret_cast<const float4*>(beta);
+
+    float4 cache[8];
+    float sum = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        int i = lane + (k << 5);
+        if (i < vecN) {
+            float4 v = in4[i];
+            cache[k] = v;
+            sum += (v.x + v.y) + (v.z + v.w);
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sum += __shfl_xor_sync(0xffffffff, sum, offset);
+    float invN = 1.0f / (float)normalizedSize;
+    float mean = sum * invN;
+
+    float varSum = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        int i = lane + (k << 5);
+        if (i < vecN) {
+            float4 v = cache[k];
+            float d0 = v.x - mean, d1 = v.y - mean, d2 = v.z - mean, d3 = v.w - mean;
+            varSum += (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        varSum += __shfl_xor_sync(0xffffffff, varSum, offset);
+    float invVar = rsqrtf(varSum * invN + epsilon);
+
+    if (lane == 0) {
+        saveMean[warpId] = mean;
+        saveInvVar[warpId] = invVar;
+    }
+
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        int i = lane + (k << 5);
+        if (i < vecN) {
+            float4 v = cache[k];
+            float4 gv = g4[i];
+            float4 bv = b4[i];
+            float4 o;
+            o.x = gv.x * ((v.x - mean) * invVar) + bv.x;
+            o.y = gv.y * ((v.y - mean) * invVar) + bv.y;
+            o.z = gv.z * ((v.z - mean) * invVar) + bv.z;
+            o.w = gv.w * ((v.w - mean) * invVar) + bv.w;
+            out4[i] = o;
+        }
+    }
+}
+
+// Warp-per-row register-cached float4 LayerNorm backward (gradInput, normalizedSize % 4 == 0 && normalizedSize <= 1024)
+extern ""C"" __global__ __launch_bounds__(256) void layernorm_backward_warp_vec4(
+    const float* __restrict__ gradOutput, const float* __restrict__ input,
+    const float* __restrict__ gamma, const float* __restrict__ saveMean, const float* __restrict__ saveInvVar,
+    float* __restrict__ gradInput, int batchSize, int normalizedSize)
+{
+    int warpId = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warpId >= batchSize) return;
+
+    int vecN = normalizedSize >> 2;
+    long long rowOff = (long long)warpId * normalizedSize;
+    const float4* __restrict__ dy4 = reinterpret_cast<const float4*>(gradOutput + rowOff);
+    const float4* __restrict__ in4 = reinterpret_cast<const float4*>(input + rowOff);
+    const float4* __restrict__ g4 = reinterpret_cast<const float4*>(gamma);
+    float4* __restrict__ dx4 = reinterpret_cast<float4*>(gradInput + rowOff);
+
+    float mean = saveMean[warpId];
+    float invVar = saveInvVar[warpId];
+
+    float4 xmuCache[8];
+    float4 dxhatCache[8];
+    float sumDy = 0.0f, sumDyXmu = 0.0f;
+    int count = 0;
+    for (int i = lane; i < vecN; i += 32) {
+        float4 x = in4[i];
+        float4 dy = dy4[i];
+        float4 g = g4[i];
+        float4 xmu = make_float4(x.x - mean, x.y - mean, x.z - mean, x.w - mean);
+        float4 dxh = make_float4(dy.x * g.x, dy.y * g.y, dy.z * g.z, dy.w * g.w);
+        xmuCache[count] = xmu;
+        dxhatCache[count] = dxh;
+        count++;
+        sumDy += (dxh.x + dxh.y) + (dxh.z + dxh.w);
+        sumDyXmu += (dxh.x * xmu.x + dxh.y * xmu.y) + (dxh.z * xmu.z + dxh.w * xmu.w);
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sumDy += __shfl_xor_sync(0xffffffff, sumDy, offset);
+        sumDyXmu += __shfl_xor_sync(0xffffffff, sumDyXmu, offset);
+    }
+
+    float invN = 1.0f / (float)normalizedSize;
+    float c1 = sumDy * invN;
+    float c2 = sumDyXmu * invVar * invVar * invN;
+    for (int k = 0, i = lane; k < count; k++, i += 32) {
+        float4 xmu = xmuCache[k];
+        float4 dxh = dxhatCache[k];
+        float4 o;
+        o.x = invVar * (dxh.x - c1 - xmu.x * c2);
+        o.y = invVar * (dxh.y - c1 - xmu.y * c2);
+        o.z = invVar * (dxh.z - c1 - xmu.z * c2);
+        o.w = invVar * (dxh.w - c1 - xmu.w * c2);
+        dx4[i] = o;
+    }
+}
+
 // Layer Normalization backward pass
-// 1 block per batch element, 256 threads parallel reduce
+// 1 block per batch element, 256 threads parallel reduce with float4 vectorization and warp-shuffle
 extern ""C"" __global__ __launch_bounds__(256) void layernorm_backward(
     const float* __restrict__ gradOutput, const float* __restrict__ input,
     const float* __restrict__ gamma, const float* __restrict__ saveMean, const float* __restrict__ saveInvVar,
     float* __restrict__ gradInput, float* __restrict__ gradGamma, float* __restrict__ gradBeta,
     int batchSize, int normalizedSize, float epsilon)
 {
-    extern __shared__ float smem[];
-    float* smem2 = smem + blockDim.x;
+    __shared__ float warpS0[8];
+    __shared__ float warpS1[8];
     int b = blockIdx.x;
     if (b >= batchSize) return;
     int tid = threadIdx.x;
-    int base = b * normalizedSize;
+    int lane = tid & 31;
+    int warpId = tid >> 5;
+    size_t base = (size_t)b * normalizedSize;
     float mean = saveMean[b];
     float invVar = saveInvVar[b];
+    float invN = 1.0f / (float)normalizedSize;
 
-    // Parallel reduction for sumDy and sumDyXmu
+    const float* dyRow = gradOutput + base;
+    const float* xRow = input + base;
+    float* dxRow = gradInput + base;
+    bool useVec4 = ((normalizedSize & 3) == 0) &&
+                   ((((size_t)dyRow | (size_t)xRow | (size_t)gamma | (size_t)dxRow) & 15) == 0);
+
     float locSumDy = 0.0f, locSumDyXmu = 0.0f;
-    for (int i = tid; i < normalizedSize; i += blockDim.x) {
-        int idx = base + i;
-        float dy = gradOutput[idx] * gamma[i];
-        locSumDy += dy;
-        locSumDyXmu += dy * (input[idx] - mean);
+    if (useVec4) {
+        int vecN = normalizedSize >> 2;
+        const float4* dy4Ptr = reinterpret_cast<const float4*>(dyRow);
+        const float4* x4Ptr = reinterpret_cast<const float4*>(xRow);
+        const float4* g4Ptr = reinterpret_cast<const float4*>(gamma);
+        for (int i = tid; i < vecN; i += 256) {
+            float4 dy4 = dy4Ptr[i];
+            float4 x4 = x4Ptr[i];
+            float4 g4 = g4Ptr[i];
+            float d0 = dy4.x * g4.x, d1 = dy4.y * g4.y, d2 = dy4.z * g4.z, d3 = dy4.w * g4.w;
+            locSumDy += d0 + d1 + d2 + d3;
+            locSumDyXmu += d0 * (x4.x - mean) + d1 * (x4.y - mean) + d2 * (x4.z - mean) + d3 * (x4.w - mean);
+        }
+    } else {
+        for (int i = tid; i < normalizedSize; i += 256) {
+            float dy = dyRow[i] * gamma[i];
+            locSumDy += dy;
+            locSumDyXmu += dy * (xRow[i] - mean);
+        }
     }
-    smem[tid] = locSumDy;
-    smem2[tid] = locSumDyXmu;
-    BLOCK_REDUCE(smem, tid);
-    BLOCK_REDUCE(smem2, tid);
-    float sumDy = smem[0];
-    float sumDyXmu = smem2[0];
 
-    // Parallel gradInput
-    for (int i = tid; i < normalizedSize; i += blockDim.x) {
-        int idx = base + i;
-        float xmu = input[idx] - mean;
-        float dxhat = gradOutput[idx] * gamma[i];
-        gradInput[idx] = invVar * (dxhat - (sumDy + xmu * invVar * invVar * sumDyXmu) / (float)normalizedSize);
+    locSumDy = warpReduceSumNorm(locSumDy);
+    locSumDyXmu = warpReduceSumNorm(locSumDyXmu);
+    if (lane == 0) {
+        warpS0[warpId] = locSumDy;
+        warpS1[warpId] = locSumDyXmu;
+    }
+    __syncthreads();
+    if (warpId == 0) {
+        float v0 = (lane < 8) ? warpS0[lane] : 0.0f;
+        float v1 = (lane < 8) ? warpS1[lane] : 0.0f;
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            v0 += __shfl_down_sync(0xffffffff, v0, offset);
+            v1 += __shfl_down_sync(0xffffffff, v1, offset);
+        }
+        if (lane == 0) {
+            warpS0[0] = v0;
+            warpS1[0] = v1;
+        }
+    }
+    __syncthreads();
+    float sumDy = warpS0[0];
+    float coeff = invVar * invVar * warpS1[0];
+
+    if (useVec4) {
+        int vecN = normalizedSize >> 2;
+        const float4* dy4Ptr = reinterpret_cast<const float4*>(dyRow);
+        const float4* x4Ptr = reinterpret_cast<const float4*>(xRow);
+        const float4* g4Ptr = reinterpret_cast<const float4*>(gamma);
+        float4* dx4Ptr = reinterpret_cast<float4*>(dxRow);
+        for (int i = tid; i < vecN; i += 256) {
+            float4 dy4 = dy4Ptr[i];
+            float4 x4 = x4Ptr[i];
+            float4 g4 = g4Ptr[i];
+            float4 dx4;
+            dx4.x = invVar * (dy4.x * g4.x - (sumDy + (x4.x - mean) * coeff) * invN);
+            dx4.y = invVar * (dy4.y * g4.y - (sumDy + (x4.y - mean) * coeff) * invN);
+            dx4.z = invVar * (dy4.z * g4.z - (sumDy + (x4.z - mean) * coeff) * invN);
+            dx4.w = invVar * (dy4.w * g4.w - (sumDy + (x4.w - mean) * coeff) * invN);
+            dx4Ptr[i] = dx4;
+        }
+    } else {
+        for (int i = tid; i < normalizedSize; i += 256) {
+            float xmu = xRow[i] - mean;
+            float dxhat = dyRow[i] * gamma[i];
+            dxRow[i] = invVar * (dxhat - (sumDy + xmu * coeff) * invN);
+        }
     }
 }
 
@@ -917,41 +1343,242 @@ extern ""C"" __global__ __launch_bounds__(256) void rmsnorm_forward(
     }
 }
 
+// Vectorized float4 RmsNorm forward with single-pass warp-shuffle reduction.
+// Zero local memory spilling, 128-bit coalesced loads/stores.
+extern ""C"" __global__ __launch_bounds__(256) void rmsnorm_forward_vec4(
+    const float4* __restrict__ input, float4* __restrict__ output,
+    const float4* __restrict__ gamma, float* __restrict__ saveRms,
+    int batchSize, int n4, float epsilon)
+{
+    __shared__ float warpSums[8];
+    int b = blockIdx.x;
+    if (b >= batchSize) return;
+
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warpId = tid >> 5;
+    int numWarps = blockDim.x >> 5;
+    const float4* rowIn = input + (long long)b * n4;
+    float4* rowOut = output + (long long)b * n4;
+
+    float localSumSq = 0.0f;
+    for (int i = tid; i < n4; i += blockDim.x) {
+        float4 v = rowIn[i];
+        localSumSq += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+    }
+
+    localSumSq = warpReduceSumNorm(localSumSq);
+    if (lane == 0) warpSums[warpId] = localSumSq;
+    __syncthreads();
+
+    float totalSumSq = (tid < numWarps) ? warpSums[tid] : 0.0f;
+    if (warpId == 0) {
+        totalSumSq = warpReduceSumNorm(totalSumSq);
+        if (lane == 0) warpSums[0] = totalSumSq;
+    }
+    __syncthreads();
+
+    float meanSq = warpSums[0] / (float)(n4 * 4);
+    float invRms = rsqrtf(meanSq + epsilon);
+    if (tid == 0) {
+        saveRms[b] = sqrtf(meanSq + epsilon);
+    }
+
+    for (int i = tid; i < n4; i += blockDim.x) {
+        float4 v = rowIn[i];
+        float4 g = gamma[i];
+        float4 o;
+        o.x = v.x * invRms * g.x;
+        o.y = v.y * invRms * g.y;
+        o.z = v.z * invRms * g.z;
+        o.w = v.w * invRms * g.w;
+        rowOut[i] = o;
+    }
+}
+
+// Warp-per-row register-cached float4 RMSNorm forward (normalizedSize % 4 == 0 && normalizedSize <= 1024)
+extern ""C"" __global__ __launch_bounds__(256) void rmsnorm_forward_warp_vec4(
+    const float* __restrict__ input, float* __restrict__ output,
+    const float* __restrict__ gamma, float* __restrict__ saveRms,
+    int batchSize, int normalizedSize, float epsilon)
+{
+    int warpId = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warpId >= batchSize) return;
+
+    int vecN = normalizedSize >> 2;
+    long long rowOff = (long long)warpId * normalizedSize;
+    const float4* __restrict__ in4 = reinterpret_cast<const float4*>(input + rowOff);
+    float4* __restrict__ out4 = reinterpret_cast<float4*>(output + rowOff);
+    const float4* __restrict__ g4 = reinterpret_cast<const float4*>(gamma);
+
+    float4 cache[8];
+    float sumSq = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        int i = lane + (k << 5);
+        if (i < vecN) {
+            float4 v = in4[i];
+            cache[k] = v;
+            sumSq += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sumSq += __shfl_xor_sync(0xffffffff, sumSq, offset);
+    float rms = sqrtf(sumSq / (float)normalizedSize + epsilon);
+    float invRms = 1.0f / rms;
+
+    if (lane == 0)
+        saveRms[warpId] = rms;
+
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        int i = lane + (k << 5);
+        if (i < vecN) {
+            float4 v = cache[k];
+            float4 gv = g4[i];
+            float4 o;
+            o.x = v.x * invRms * gv.x;
+            o.y = v.y * invRms * gv.y;
+            o.z = v.z * invRms * gv.z;
+            o.w = v.w * invRms * gv.w;
+            out4[i] = o;
+        }
+    }
+}
+
+// Warp-per-row register-cached float4 RMSNorm backward (gradInput, normalizedSize % 4 == 0 && normalizedSize <= 1024)
+extern ""C"" __global__ __launch_bounds__(256) void rmsnorm_backward_warp_vec4(
+    const float* __restrict__ gradOutput, const float* __restrict__ input,
+    const float* __restrict__ gamma, const float* __restrict__ saveRms,
+    float* __restrict__ gradInput, int batchSize, int normalizedSize)
+{
+    int warpId = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warpId >= batchSize) return;
+
+    int vecN = normalizedSize >> 2;
+    long long rowOff = (long long)warpId * normalizedSize;
+    const float4* __restrict__ dy4 = reinterpret_cast<const float4*>(gradOutput + rowOff);
+    const float4* __restrict__ in4 = reinterpret_cast<const float4*>(input + rowOff);
+    const float4* __restrict__ g4 = reinterpret_cast<const float4*>(gamma);
+    float4* __restrict__ dx4 = reinterpret_cast<float4*>(gradInput + rowOff);
+
+    float rms = saveRms[warpId];
+    float invRms = 1.0f / rms;
+    float invRms3 = invRms * invRms * invRms;
+
+    float4 xCache[8];
+    float4 dygCache[8];
+    float sumGradGammaX = 0.0f;
+    int count = 0;
+    for (int i = lane; i < vecN; i += 32) {
+        float4 x = in4[i];
+        float4 dy = dy4[i];
+        float4 g = g4[i];
+        float4 dyg = make_float4(dy.x * g.x, dy.y * g.y, dy.z * g.z, dy.w * g.w);
+        xCache[count] = x;
+        dygCache[count] = dyg;
+        count++;
+        sumGradGammaX += (dyg.x * x.x + dyg.y * x.y) + (dyg.z * x.z + dyg.w * x.w);
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sumGradGammaX += __shfl_xor_sync(0xffffffff, sumGradGammaX, offset);
+
+    float scale = sumGradGammaX * invRms3 / (float)normalizedSize;
+    for (int k = 0, i = lane; k < count; k++, i += 32) {
+        float4 x = xCache[k];
+        float4 dyg = dygCache[k];
+        float4 o;
+        o.x = dyg.x * invRms - x.x * scale;
+        o.y = dyg.y * invRms - x.y * scale;
+        o.z = dyg.z * invRms - x.z * scale;
+        o.w = dyg.w * invRms - x.w * scale;
+        dx4[i] = o;
+    }
+}
+
 // RMS Normalization backward pass
-// 1 block per batch element, 256 threads parallel reduce
+// 1 block per batch element, 256 threads parallel reduce with float4 vectorization and warp-shuffle
 extern ""C"" __global__ __launch_bounds__(256) void rmsnorm_backward(
     const float* __restrict__ gradOutput, const float* __restrict__ input,
     const float* __restrict__ gamma, const float* __restrict__ saveRms,
     float* __restrict__ gradInput, float* __restrict__ gradGamma,
     int batchSize, int normalizedSize, float epsilon)
 {
-    extern __shared__ float smem[];
+    __shared__ float warpS[8];
     int b = blockIdx.x;
     if (b >= batchSize) return;
     int tid = threadIdx.x;
-    int base = b * normalizedSize;
+    int lane = tid & 31;
+    int warpId = tid >> 5;
+    size_t base = (size_t)b * normalizedSize;
 
     float rms = saveRms[b];
     float invRms = 1.0f / rms;
     float invRms3 = invRms * invRms * invRms;
+    float invN = 1.0f / (float)normalizedSize;
 
-    // Parallel reduction for sumGradGammaX
+    const float* dyRow = gradOutput + base;
+    const float* xRow = input + base;
+    float* dxRow = gradInput + base;
+    bool useVec4 = ((normalizedSize & 3) == 0) &&
+                   ((((size_t)dyRow | (size_t)xRow | (size_t)gamma | (size_t)dxRow) & 15) == 0);
+
     float localSum = 0.0f;
-    for (int i = tid; i < normalizedSize; i += blockDim.x) {
-        int idx = base + i;
-        localSum += gradOutput[idx] * gamma[i] * input[idx];
+    if (useVec4) {
+        int vecN = normalizedSize >> 2;
+        const float4* dy4Ptr = reinterpret_cast<const float4*>(dyRow);
+        const float4* x4Ptr = reinterpret_cast<const float4*>(xRow);
+        const float4* g4Ptr = reinterpret_cast<const float4*>(gamma);
+        for (int i = tid; i < vecN; i += 256) {
+            float4 dy4 = dy4Ptr[i];
+            float4 x4 = x4Ptr[i];
+            float4 g4 = g4Ptr[i];
+            localSum += dy4.x * g4.x * x4.x + dy4.y * g4.y * x4.y + dy4.z * g4.z * x4.z + dy4.w * g4.w * x4.w;
+        }
+    } else {
+        for (int i = tid; i < normalizedSize; i += 256) {
+            localSum += dyRow[i] * gamma[i] * xRow[i];
+        }
     }
-    smem[tid] = localSum;
-    BLOCK_REDUCE(smem, tid);
-    float sumGradGammaX = smem[0];
 
-    // Parallel gradInput
-    for (int i = tid; i < normalizedSize; i += blockDim.x) {
-        int idx = base + i;
-        float x = input[idx];
-        float dy = gradOutput[idx];
-        float g = gamma[i];
-        gradInput[idx] = g * dy * invRms - x * sumGradGammaX * invRms3 / (float)normalizedSize;
+    localSum = warpReduceSumNorm(localSum);
+    if (lane == 0) warpS[warpId] = localSum;
+    __syncthreads();
+    if (warpId == 0) {
+        float v = (lane < 8) ? warpS[lane] : 0.0f;
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1)
+            v += __shfl_down_sync(0xffffffff, v, offset);
+        if (lane == 0) warpS[0] = v;
+    }
+    __syncthreads();
+    float scale = warpS[0] * invRms3 * invN;
+
+    if (useVec4) {
+        int vecN = normalizedSize >> 2;
+        const float4* dy4Ptr = reinterpret_cast<const float4*>(dyRow);
+        const float4* x4Ptr = reinterpret_cast<const float4*>(xRow);
+        const float4* g4Ptr = reinterpret_cast<const float4*>(gamma);
+        float4* dx4Ptr = reinterpret_cast<float4*>(dxRow);
+        for (int i = tid; i < vecN; i += 256) {
+            float4 dy4 = dy4Ptr[i];
+            float4 x4 = x4Ptr[i];
+            float4 g4 = g4Ptr[i];
+            float4 dx4;
+            dx4.x = g4.x * dy4.x * invRms - x4.x * scale;
+            dx4.y = g4.y * dy4.y * invRms - x4.y * scale;
+            dx4.z = g4.z * dy4.z * invRms - x4.z * scale;
+            dx4.w = g4.w * dy4.w * invRms - x4.w * scale;
+            dx4Ptr[i] = dx4;
+        }
+    } else {
+        for (int i = tid; i < normalizedSize; i += 256) {
+            dxRow[i] = gamma[i] * dyRow[i] * invRms - xRow[i] * scale;
+        }
     }
 }
 
@@ -1442,6 +2069,7 @@ extern ""C"" __global__ __launch_bounds__(256) void softmax_xent_backward(
             return new[]
             {
                 "batchnorm_forward",
+                "batchnorm_inference",
                 "batchnorm_backward",
                 "batchnorm_fwd_reg1", "batchnorm_fwd_reg2", "batchnorm_fwd_reg4", "batchnorm_fwd_reg8",
                 "batchnorm_bwd_reg1", "batchnorm_bwd_reg2", "batchnorm_bwd_reg4", "batchnorm_bwd_reg8",
@@ -1464,12 +2092,18 @@ extern ""C"" __global__ __launch_bounds__(256) void softmax_xent_backward(
                 "batchnorm_nhwc_stats", "batchnorm_nhwc_finalize", "batchnorm_nhwc_apply",
                 "batchnorm_nhwc_bwd_reduce", "batchnorm_nhwc_bwd_finalize", "batchnorm_nhwc_bwd_apply",
                 "layernorm_forward",
+                "layernorm_forward_vec4",
+                "layernorm_forward_warp_vec4",
                 "layernorm_backward",
+                "layernorm_backward_warp_vec4",
                 "layernorm_grad_params",
                 "groupnorm_forward",
                 "instancenorm_forward",
                 "rmsnorm_forward",
+                "rmsnorm_forward_vec4",
+                "rmsnorm_forward_warp_vec4",
                 "rmsnorm_backward",
+                "rmsnorm_backward_warp_vec4",
                 "rmsnorm_grad_gamma",
                 "layernorm_inverse_std",
                 "layernorm_variance_from_inverse_std",

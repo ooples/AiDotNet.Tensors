@@ -166,7 +166,76 @@ internal static class FusedKernels
         }
     }
 
-    /// <summary>GELU: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))) — single pass AVX2</summary>
+    /// <summary>GeGLU: a * GELU(b), GELU(b) = b * sigmoid(2 * sqrt(2/pi) * (b + 0.044715 * b^3)) — cancellation-free single pass AVX2</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
+    internal static unsafe void GeGluUnsafe(
+        [AiDotNet.Tensors.Helpers.ReadOnlyOperand] float* a,
+        [AiDotNet.Tensors.Helpers.ReadOnlyOperand] float* b,
+        float* output,
+        int length)
+    {
+        int i = 0;
+#if NET5_0_OR_GREATER
+        if (Avx2.IsSupported && Fma.IsSupported && length >= 8)
+        {
+            var twoSqrt2OverPi = Vector256.Create(2f * 0.7978845608028654f);
+            var coeff = Vector256.Create(0.044715f);
+            var absMask = Vector256.Create(0x7FFFFFFF).AsSingle();
+            var limit = Vector256.Create(87.0f);
+            int simdLen = length & ~7;
+            for (; i < simdLen; i += 8)
+            {
+                var va = Avx.LoadVector256(a + i);
+                var vb = Avx.LoadVector256(b + i);
+                var bCubed = Avx.Multiply(Avx.Multiply(vb, vb), vb);
+                var twoInner = Avx.Multiply(twoSqrt2OverPi, Fma.MultiplyAdd(coeff, bCubed, vb));
+                var oob = Avx.Compare(Avx.And(twoInner, absMask), limit, FloatComparisonMode.UnorderedNotLessThanOrEqualNonSignaling);
+                var geluB = Avx.Multiply(vb, PadeSigmoid.Sigmoid8(twoInner));
+                Avx.Store(output + i, Avx.Multiply(va, geluB));
+                int m = Avx.MoveMask(oob);
+                if (m != 0)
+                {
+                    for (int lane = 0; lane < 8; lane++)
+                    {
+                        if ((m & (1 << lane)) != 0)
+                        {
+                            float bv = b[i + lane];
+                            float ti = 2f * 0.7978845608028654f * (bv + 0.044715f * bv * bv * bv);
+                            output[i + lane] = a[i + lane] * (bv / (1f + MathF.Exp(-ti)));
+                        }
+                    }
+                }
+            }
+        }
+#else
+        int lanes = System.Numerics.Vector<float>.Count;
+        if (length >= lanes)
+        {
+            var vTwoS2P = new System.Numerics.Vector<float>(2f * 0.7978845608028654f);
+            var vCoeff = new System.Numerics.Vector<float>(0.044715f);
+            int simdLen = length - (length % lanes);
+            for (; i < simdLen; i += lanes)
+            {
+                var va = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>((void*)(a + i));
+                var vb = Unsafe.ReadUnaligned<System.Numerics.Vector<float>>((void*)(b + i));
+                var twoInner = vTwoS2P * (vb + vCoeff * vb * vb * vb);
+                Unsafe.WriteUnaligned((void*)(output + i), va * (vb * SystemNumericsVectorBridge.FastSigmoid(twoInner)));
+            }
+        }
+#endif
+        for (; i < length; i++)
+        {
+            float bv = b[i];
+            float twoInner = 2f * 0.7978845608028654f * (bv + 0.044715f * bv * bv * bv);
+#if NET5_0_OR_GREATER
+            float sig = 1f / (1f + MathF.Exp(-twoInner));
+#else
+            float sig = 1f / (1f + (float)Math.Exp(-twoInner));
+#endif
+            output[i] = a[i] * (bv * sig);
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining | Hot)]
     internal static unsafe void GeluUnsafe(float* input, float* output, int length)
     {

@@ -2,6 +2,7 @@
 // Metal GPU backend - Convolution and Pooling operations.
 
 using AiDotNet.Tensors.Helpers.Autotune.TunedKernels;
+using static AiDotNet.Tensors.Engines.DirectGpu.Metal.MetalNativeBindings;
 
 namespace AiDotNet.Tensors.Engines.DirectGpu.Metal;
 
@@ -28,6 +29,57 @@ public sealed partial class MetalBackend
         for (int i = 0; i < buffers.Length; i++) encoder.SetBuffer((MetalGpuBuffer)buffers[i], i);
         for (int i = 0; i < intParams.Length; i++) encoder.SetBytes((uint)intParams[i], (uint)(buffers.Length + i));
         encoder.DispatchThreadgroups(threadgroups, threadsPerGroup);
+        return true;
+    }
+
+    private System.IntPtr _poolingFastLibrary;
+    private bool _poolingFastAttempted;
+
+    private System.IntPtr GetPoolingFastLibrary()
+    {
+        if (!_poolingFastAttempted)
+        {
+            lock (_tunedSlotsLock)
+            {
+                if (!_poolingFastAttempted)
+                {
+                    try
+                    {
+                        _poolingFastLibrary = _shaderLibrary.CompileLibrary(
+                            MetalPoolingFastKernels.LibraryName, MetalPoolingFastKernels.Source);
+                    }
+                    catch
+                    {
+                        _poolingFastLibrary = System.IntPtr.Zero;
+                    }
+                    _poolingFastAttempted = true;
+                }
+            }
+        }
+        return _poolingFastLibrary;
+    }
+
+    // Launches `workgroups` 1D threadgroups with power-of-2 threadsPerGroup <= min(256, maxTotalThreadsPerThreadgroup)
+    // for shared-memory parallel reduction kernels (e.g., global_avgpool2d_wg).
+    private bool TryDispatchConvPoolMetalWorkgroups(System.IntPtr library, string libName, string kernelName,
+        int workgroups, IGpuBuffer[] buffers, int[] intParams)
+    {
+        if (workgroups <= 0) return true;
+        if (library == System.IntPtr.Zero) return false;
+        foreach (var b in buffers)
+        {
+            if (b is not MetalGpuBuffer)
+                throw new ArgumentException("Buffers must be MetalGpuBuffer.", nameof(buffers));
+        }
+        var pipeline = GetPipeline(libName, library, kernelName);
+        int maxTpg = Math.Min(256, pipeline.MaxTotalThreadsPerThreadgroup);
+        int tpg = 1;
+        while ((tpg << 1) <= maxTpg) tpg <<= 1;
+        using var encoder = _commandQueue.CreateScopedComputeEncoder();
+        encoder.SetPipelineState(pipeline.Handle);
+        for (int i = 0; i < buffers.Length; i++) encoder.SetBuffer((MetalGpuBuffer)buffers[i], i);
+        for (int i = 0; i < intParams.Length; i++) encoder.SetBytes((uint)intParams[i], (uint)(buffers.Length + i));
+        encoder.DispatchThreadgroups(new MTLSize((ulong)workgroups, 1, 1), new MTLSize((ulong)tpg, 1, 1));
         return true;
     }
 
@@ -502,6 +554,18 @@ public sealed partial class MetalBackend
         int outputSize = checked(batch * channels * outHeight * outWidth);
         using var unusedIndices = indices is null ? AllocateIntBuffer(outputSize) : null;
         IGpuBuffer effectiveIndices = indices ?? unusedIndices!;
+        if (kernelH == 2 && kernelW == 2 && strideH == 2 && strideW == 2 && padH == 0 && padW == 0
+            && inHeight >= outHeight * 2 && inWidth >= outWidth * 2)
+        {
+            var fastLib = GetPoolingFastLibrary();
+            if (fastLib != System.IntPtr.Zero)
+            {
+                TryDispatchConvPoolMetal(fastLib, MetalPoolingFastKernels.LibraryName, "maxpool2d_2x2s2", outputSize,
+                    new[] { input, output, effectiveIndices },
+                    new[] { batch * channels, inHeight, inWidth, outHeight, outWidth });
+                return;
+            }
+        }
         TryDispatchConvPoolMetal(_convolutionLibrary, "Convolution", "maxpool2d", outputSize,
             new[] { input, output, effectiveIndices },
             new[] { batch, channels, inHeight, inWidth, outHeight, outWidth, kernelH, kernelW,
@@ -542,6 +606,18 @@ public sealed partial class MetalBackend
         bool countIncludePad)
     {
         ThrowIfDisposed();
+        if (kernelH == 2 && kernelW == 2 && strideH == 2 && strideW == 2 && padH == 0 && padW == 0
+            && inHeight >= outHeight * 2 && inWidth >= outWidth * 2)
+        {
+            var fastLib = GetPoolingFastLibrary();
+            if (fastLib != System.IntPtr.Zero)
+            {
+                TryDispatchConvPoolMetal(fastLib, MetalPoolingFastKernels.LibraryName, "avgpool2d_2x2s2",
+                    batch * channels * outHeight * outWidth, new[] { input, output },
+                    new[] { batch * channels, inHeight, inWidth, outHeight, outWidth });
+                return;
+            }
+        }
         try
         {
             if (TryDispatchConvPoolMetal(_convolutionLibrary, "Convolution", "avgpool2d",
@@ -587,6 +663,11 @@ public sealed partial class MetalBackend
         ThrowIfDisposed();
         try
         {
+            var fastLib = GetPoolingFastLibrary();
+            if (fastLib != System.IntPtr.Zero
+                && TryDispatchConvPoolMetalWorkgroups(fastLib, MetalPoolingFastKernels.LibraryName, "global_avgpool2d_wg",
+                    batch * channels, new[] { input, output }, new[] { batch, channels, height, width }))
+                return;
             if (TryDispatchConvPoolMetal(_convolutionLibrary, "Convolution", "global_avgpool2d",
                 batch * channels, new[] { input, output }, new[] { batch, channels, height, width }))
                 return;
@@ -675,6 +756,11 @@ public sealed partial class MetalBackend
     public void AdaptiveAvgPool2D(IGpuBuffer input, IGpuBuffer output, int batch, int channels, int inHeight, int inWidth, int outHeight, int outWidth)
     {
         ThrowIfDisposed();
+        if (outHeight == 1 && outWidth == 1)
+        {
+            GlobalAvgPool2D(input, output, batch, channels, inHeight, inWidth);
+            return;
+        }
         try
         {
             if (TryDispatchConvPoolMetal(_convolutionLibrary, "Convolution", "adaptive_avgpool2d",

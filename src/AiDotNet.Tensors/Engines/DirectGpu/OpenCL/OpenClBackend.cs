@@ -8072,6 +8072,25 @@ KERNEL VARIANTS (A/B testing):
             int strideH, int strideW, int padH, int padW,
             bool countIncludePad)
         {
+            if (kernelH == 2 && kernelW == 2 && strideH == 2 && strideW == 2 && padH == 0 && padW == 0
+                && inWidth % 4 == 0 && inHeight % 2 == 0 && outHeight == inHeight / 2 && outWidth == inWidth / 2
+                && _kernelCache.TryGetValue("avgpool2d_2x2s2", out var pool2))
+            {
+                long pairs = (long)batch * channels * outHeight * (outWidth / 2);
+                uint a2 = 0;
+                pool2.SetArg(a2++, ((DirectOpenClGpuBuffer)input).Buffer.Handle);
+                pool2.SetArg(a2++, ((DirectOpenClGpuBuffer)output).Buffer.Handle);
+                pool2.SetArg(a2++, batch * channels);
+                pool2.SetArg(a2++, inHeight);
+                pool2.SetArg(a2++, inWidth);
+                pool2.SetArg(a2++, outHeight);
+                pool2.SetArg(a2, outWidth);
+                ulong[] itemLimits = _context?.MaxWorkItemSizes ?? Array.Empty<ulong>();
+                ulong xLimit = itemLimits.Length > 0 && itemLimits[0] > 0 ? itemLimits[0] : 256UL;
+                int local = (int)Math.Max(1UL, Math.Min(Math.Min(256UL, pool2.MaxWorkGroupSize), xLimit));
+                pool2.Execute1D(RoundUpToMultiple(checked((int)pairs), local), local);
+                return;
+            }
             var k = _kernelCache["avgpool2d"];
             uint arg = 0;
             k.SetArg(arg++, ((DirectOpenClGpuBuffer)input).Buffer.Handle);
@@ -8125,6 +8144,8 @@ KERNEL VARIANTS (A/B testing):
 
         public void GlobalAvgPool2D(IGpuBuffer input, IGpuBuffer output, int batch, int channels, int height, int width)
         {
+            int planes = batch * channels;
+            if (planes <= 0) return;
             var k = _kernelCache["global_avgpool2d"];
             uint arg = 0;
             k.SetArg(arg++, ((DirectOpenClGpuBuffer)input).Buffer.Handle);
@@ -8134,7 +8155,12 @@ KERNEL VARIANTS (A/B testing):
             k.SetArg(arg++, height);
             k.SetArg(arg++, width);
 
-            k.Execute1D(batch * channels, Math.Min(64, batch * channels));
+            ulong[] itemLimits = _context?.MaxWorkItemSizes ?? Array.Empty<ulong>();
+            ulong xLimit = itemLimits.Length > 0 && itemLimits[0] > 0 ? itemLimits[0] : 256UL;
+            ulong maxLocal = Math.Min(Math.Min(256UL, k.MaxWorkGroupSize), xLimit);
+            int local = 1;
+            while ((ulong)(local << 1) <= maxLocal) local <<= 1;
+            k.Execute1D(checked(planes * local), local);
         }
 
         public void GlobalMaxPool2D(IGpuBuffer input, IGpuBuffer output, int batch, int channels, int height, int width)
@@ -8204,6 +8230,11 @@ KERNEL VARIANTS (A/B testing):
 
         public void AdaptiveAvgPool2D(IGpuBuffer input, IGpuBuffer output, int batch, int channels, int inHeight, int inWidth, int outHeight, int outWidth)
         {
+            if (outHeight == 1 && outWidth == 1)
+            {
+                GlobalAvgPool2D(input, output, batch, channels, inHeight, inWidth);
+                return;
+            }
             var k = _kernelCache["adaptive_avgpool2d"];
             uint arg = 0;
             k.SetArg(arg++, ((DirectOpenClGpuBuffer)input).Buffer.Handle);

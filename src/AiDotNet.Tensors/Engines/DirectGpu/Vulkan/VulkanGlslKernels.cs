@@ -1199,11 +1199,11 @@ void main(){
         if(training!=0u){mean=0.0;for(uint b0=0u;b0<batch;++b0)for(uint s=0u;s<spatial;++s)mean+=inputData[(b0*channels+unit)*spatial+s];mean/=float(batch*spatial);variance=0.0;for(uint b0=0u;b0<batch;++b0)for(uint s=0u;s<spatial;++s){float x=inputData[(b0*channels+unit)*spatial+s]-mean;variance+=x*x;}variance/=float(batch*spatial);runningMeanData[unit]=(1.0-momentum)*runningMeanData[unit]+momentum*mean;runningVarianceData[unit]=(1.0-momentum)*runningVarianceData[unit]+momentum*variance;}else{mean=runningMeanData[unit];variance=runningVarianceData[unit];}
         float inv=1.0/sqrt(variance+epsilon);savedMeanData[unit]=mean;savedScaleData[unit]=inv;for(uint b0=0u;b0<batch;++b0)for(uint s=0u;s<spatial;++s){uint idx=(b0*channels+unit)*spatial+s;outputData[idx]=gammaData[unit]*(inputData[idx]-mean)*inv+betaData[unit];}
     }else if(mode==1u){
-        if(unit>=batch)return;uint offset=unit*channels;float mean=0.0;for(uint i=0u;i<channels;++i)mean+=inputData[offset+i];mean/=float(channels);float variance=0.0;for(uint i=0u;i<channels;++i){float x=inputData[offset+i]-mean;variance+=x*x;}variance/=float(channels);float inv=1.0/sqrt(variance+epsilon);savedMeanData[unit]=mean;savedScaleData[unit]=inv;for(uint i=0u;i<channels;++i)outputData[offset+i]=gammaData[i]*(inputData[offset+i]-mean)*inv+betaData[i];
+        if(unit>=batch)return;uint offset=unit*channels;uint vecEnd=(channels/4u)*4u;vec4 sum4=vec4(0.0);for(uint i=0u;i<vecEnd;i+=4u)sum4+=vec4(inputData[offset+i],inputData[offset+i+1u],inputData[offset+i+2u],inputData[offset+i+3u]);float mean=sum4.x+sum4.y+sum4.z+sum4.w;for(uint i=vecEnd;i<channels;++i)mean+=inputData[offset+i];mean/=float(channels);vec4 mean4=vec4(mean);vec4 var4=vec4(0.0);for(uint i=0u;i<vecEnd;i+=4u){vec4 d=vec4(inputData[offset+i],inputData[offset+i+1u],inputData[offset+i+2u],inputData[offset+i+3u])-mean4;var4+=d*d;}float variance=var4.x+var4.y+var4.z+var4.w;for(uint i=vecEnd;i<channels;++i){float x=inputData[offset+i]-mean;variance+=x*x;}variance/=float(channels);float inv=1.0/sqrt(variance+epsilon);savedMeanData[unit]=mean;savedScaleData[unit]=inv;vec4 inv4=vec4(inv);for(uint i=0u;i<vecEnd;i+=4u){vec4 x4=vec4(inputData[offset+i],inputData[offset+i+1u],inputData[offset+i+2u],inputData[offset+i+3u]);vec4 g4=vec4(gammaData[i],gammaData[i+1u],gammaData[i+2u],gammaData[i+3u]);vec4 b4=vec4(betaData[i],betaData[i+1u],betaData[i+2u],betaData[i+3u]);vec4 y4=g4*((x4-mean4)*inv4)+b4;outputData[offset+i]=y4.x;outputData[offset+i+1u]=y4.y;outputData[offset+i+2u]=y4.z;outputData[offset+i+3u]=y4.w;}for(uint i=vecEnd;i<channels;++i)outputData[offset+i]=gammaData[i]*(inputData[offset+i]-mean)*inv+betaData[i];
     }else if(mode==2u){
         if(unit>=batch*groups)return;uint batchIndex=unit/groups,group=unit%groups,channelsPerGroup=channels/groups,groupSize=channelsPerGroup*spatial;float mean=0.0;for(uint c0=group*channelsPerGroup;c0<(group+1u)*channelsPerGroup;++c0)for(uint s=0u;s<spatial;++s)mean+=inputData[(batchIndex*channels+c0)*spatial+s];mean/=float(groupSize);float variance=0.0;for(uint c0=group*channelsPerGroup;c0<(group+1u)*channelsPerGroup;++c0)for(uint s=0u;s<spatial;++s){float x=inputData[(batchIndex*channels+c0)*spatial+s]-mean;variance+=x*x;}variance/=float(groupSize);float inv=1.0/sqrt(variance+epsilon);savedMeanData[unit]=mean;savedScaleData[unit]=inv;for(uint c0=group*channelsPerGroup;c0<(group+1u)*channelsPerGroup;++c0)for(uint s=0u;s<spatial;++s){uint idx=(batchIndex*channels+c0)*spatial+s;outputData[idx]=gammaData[c0]*(inputData[idx]-mean)*inv+betaData[c0];}
     }else{
-        if(unit>=batch)return;uint offset=unit*channels;float sumSquares=0.0;for(uint i=0u;i<channels;++i)sumSquares+=inputData[offset+i]*inputData[offset+i];float rms=sqrt(sumSquares/float(channels)+epsilon);savedScaleData[unit]=rms;for(uint i=0u;i<channels;++i)outputData[offset+i]=gammaData[i]*inputData[offset+i]/rms;
+        if(unit>=batch)return;uint offset=unit*channels;uint vecEnd=(channels/4u)*4u;vec4 sum4=vec4(0.0);for(uint i=0u;i<vecEnd;i+=4u){vec4 x4=vec4(inputData[offset+i],inputData[offset+i+1u],inputData[offset+i+2u],inputData[offset+i+3u]);sum4+=x4*x4;}float sumSquares=sum4.x+sum4.y+sum4.z+sum4.w;for(uint i=vecEnd;i<channels;++i)sumSquares+=inputData[offset+i]*inputData[offset+i];float rms=sqrt(sumSquares/float(channels)+epsilon);float invRms=1.0/rms;savedScaleData[unit]=rms;vec4 inv4=vec4(invRms);for(uint i=0u;i<vecEnd;i+=4u){vec4 x4=vec4(inputData[offset+i],inputData[offset+i+1u],inputData[offset+i+2u],inputData[offset+i+3u]);vec4 g4=vec4(gammaData[i],gammaData[i+1u],gammaData[i+2u],gammaData[i+3u]);vec4 y4=g4*x4*inv4;outputData[offset+i]=y4.x;outputData[offset+i+1u]=y4.y;outputData[offset+i+2u]=y4.z;outputData[offset+i+3u]=y4.w;}for(uint i=vecEnd;i<channels;++i)outputData[offset+i]=gammaData[i]*inputData[offset+i]*invRms;
     }
 }";
 
@@ -2948,7 +2948,7 @@ void main() {
     uint idx = gl_GlobalInvocationID.x;
     uint total = batch * channels * outH * outW;
     if (idx >= total) return;
-    uint ow = idx % outW; uint oh = (idx / outW) % outH; uint ch = (idx / (outW * outH)) % channels; uint batchIndex = idx / (outW * outH * channels);
+    uint ow = idx % outW; uint t = idx / outW; uint oh = t % outH; uint plane = t / outH;
     // align_corners=False (half-pixel centres), as CpuEngine.TensorUpsampleBilinear and PyTorch's default: the source
     // coordinate clamps at 0 below and the far neighbour at the last row/column.
     float srcH = (float(oh) + 0.5) * float(inH) / float(outH) - 0.5;
@@ -2956,8 +2956,12 @@ void main() {
     uint h0 = uint(max(0, int(floor(srcH)))); uint h1 = min(h0 + 1, inH - 1);
     uint w0 = uint(max(0, int(floor(srcW)))); uint w1 = min(w0 + 1, inW - 1);
     float hd = max(0.0, srcH - float(h0)); float wd = max(0.0, srcW - float(w0));
-    uint base_idx = (batchIndex * channels + ch) * inH * inW;
-    b[idx] = (1-hd)*(1-wd)*a[base_idx+h0*inW+w0] + (1-hd)*wd*a[base_idx+h0*inW+w1] + hd*(1-wd)*a[base_idx+h1*inW+w0] + hd*wd*a[base_idx+h1*inW+w1];
+    uint base_idx = plane * inH * inW;
+    uint row0 = base_idx + h0 * inW;
+    uint row1 = base_idx + h1 * inW;
+    float top = mix(a[row0 + w0], a[row0 + w1], wd);
+    float bot = mix(a[row1 + w0], a[row1 + w1], wd);
+    b[idx] = mix(top, bot, hd);
 }";
 
     // ScatterMean — atomic CAS variant. NON-DETERMINISTIC across runs (issue #382);

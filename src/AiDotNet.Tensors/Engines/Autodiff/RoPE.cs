@@ -1,3 +1,9 @@
+using System.Buffers;
+#if NET8_0_OR_GREATER
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+#endif
+using AiDotNet.Tensors.Helpers;
 using AiDotNet.Tensors.LinearAlgebra;
 
 namespace AiDotNet.Tensors.Engines.Autodiff;
@@ -82,71 +88,168 @@ public static class RoPE
             seqLen = tensor._shape[2];
         }
 
-        using var dataLease = tensor.LeaseArray();
-        var data = dataLease.Array;
-        int innerStride = headDim;
-        int seqStride = heads * headDim; // [B, S, H, D] would differ — but canonical is [B, H, S, D]
+        int total = tensor.Length;
+        if (total == 0) return;
 
-        if (style == RoPEStyle.Interleaved)
+        int halfDim = headDim / 2;
+        int tableLen = seqLen * halfDim;
+        float[] invFreq = ArrayPool<float>.Shared.Rent(halfDim);
+        float[] cosTable = ArrayPool<float>.Shared.Rent(tableLen);
+        float[] sinTable = ArrayPool<float>.Shared.Rent(tableLen);
+        try
         {
-            int halfDim = headDim / 2;
-            for (int b = 0; b < batch; b++)
+            double invHeadDim = 2.0 / headDim;
+            for (int i = 0; i < halfDim; i++)
+                invFreq[i] = (float)(1.0 / Math.Pow(@base, i * invHeadDim));
+
+            for (int s = 0; s < seqLen; s++)
             {
-                for (int h = 0; h < heads; h++)
+                float pos = s + startPosition;
+                int rowOff = s * halfDim;
+                for (int i = 0; i < halfDim; i++)
                 {
-                    for (int s = 0; s < seqLen; s++)
+                    float theta = pos * invFreq[i];
+#if NET8_0_OR_GREATER
+                    (float sinT, float cosT) = MathF.SinCos(theta);
+                    cosTable[rowOff + i] = cosT;
+                    sinTable[rowOff + i] = sinT;
+#else
+                    cosTable[rowOff + i] = (float)Math.Cos(theta);
+                    sinTable[rowOff + i] = (float)Math.Sin(theta);
+#endif
+                }
+            }
+
+            using var keepData = new KeepAliveScope(tensor);
+            using var pinData = tensor.DataUnmarked.Pin();
+            unsafe
+            {
+                fixed (float* pCosFixed = cosTable)
+                fixed (float* pSinFixed = sinTable)
+                {
+                    IntPtr ipData = (IntPtr)pinData.Pointer;
+                    IntPtr ipCos = (IntPtr)pCosFixed;
+                    IntPtr ipSin = (IntPtr)pSinFixed;
+                    int rows = batch * heads * seqLen;
+                    int hd = headDim, half = halfDim, sl = seqLen;
+                    bool interleaved = style == RoPEStyle.Interleaved;
+                    int nChunks = Math.Max(1, Math.Min(rows, CpuParallelSettings.ElementwiseChunkCount(total)));
+                    int rowsPerChunk = (rows + nChunks - 1) / nChunks;
+
+                    void ProcessChunk(int startRow, int endRow)
                     {
-                        int pos = s + startPosition;
-                        int rowBase = HeadRowBase(b, h, s, rank, heads, seqLen, headDim);
-                        for (int i = 0; i < halfDim; i++)
+                        int sIdx = sl == 1 ? 0 : startRow % sl;
+                        for (int row = startRow; row < endRow; row++)
                         {
-                            float theta = pos / (float)Math.Pow(@base, 2.0 * i / headDim);
-                            float cosT = (float)Math.Cos(theta);
-                            float sinT = (float)Math.Sin(theta);
-                            int a = rowBase + 2 * i;
-                            int c = rowBase + 2 * i + 1;
-                            float x = data[a], y = data[c];
-                            data[a] = x * cosT - y * sinT;
-                            data[c] = x * sinT + y * cosT;
+                            float* pRow = (float*)ipData + (long)row * hd;
+                            float* pCos = (float*)ipCos + (long)sIdx * half;
+                            float* pSin = (float*)ipSin + (long)sIdx * half;
+                            if (interleaved)
+                            {
+                                int i = 0;
+#if NET8_0_OR_GREATER
+                                if (Avx2.IsSupported && Fma.IsSupported && half >= 4)
+                                {
+                                    int simd8 = half & ~7;
+                                    for (; i < simd8; i += 8)
+                                    {
+                                        var x0 = Avx.LoadVector256(pRow + (i << 1));
+                                        var x1 = Avx.LoadVector256(pRow + (i << 1) + 8);
+                                        var xSwap0 = Avx.Permute(x0, 0b10_11_00_01);
+                                        var xSwap1 = Avx.Permute(x1, 0b10_11_00_01);
+                                        var c0 = Sse.LoadVector128(pCos + i);
+                                        var s0 = Sse.LoadVector128(pSin + i);
+                                        var c1 = Sse.LoadVector128(pCos + i + 4);
+                                        var s1 = Sse.LoadVector128(pSin + i + 4);
+                                        var cDup0 = Vector256.Create(Sse.UnpackLow(c0, c0), Sse.UnpackHigh(c0, c0));
+                                        var sDup0 = Vector256.Create(Sse.UnpackLow(s0, s0), Sse.UnpackHigh(s0, s0));
+                                        var cDup1 = Vector256.Create(Sse.UnpackLow(c1, c1), Sse.UnpackHigh(c1, c1));
+                                        var sDup1 = Vector256.Create(Sse.UnpackLow(s1, s1), Sse.UnpackHigh(s1, s1));
+                                        Avx.Store(pRow + (i << 1), Fma.MultiplyAddSubtract(x0, cDup0, Avx.Multiply(xSwap0, sDup0)));
+                                        Avx.Store(pRow + (i << 1) + 8, Fma.MultiplyAddSubtract(x1, cDup1, Avx.Multiply(xSwap1, sDup1)));
+                                    }
+                                    int simd4 = half & ~3;
+                                    for (; i < simd4; i += 4)
+                                    {
+                                        var x = Avx.LoadVector256(pRow + (i << 1));
+                                        var xSwap = Avx.Permute(x, 0b10_11_00_01);
+                                        var c4 = Sse.LoadVector128(pCos + i);
+                                        var s4 = Sse.LoadVector128(pSin + i);
+                                        var cDup = Vector256.Create(Sse.UnpackLow(c4, c4), Sse.UnpackHigh(c4, c4));
+                                        var sDup = Vector256.Create(Sse.UnpackLow(s4, s4), Sse.UnpackHigh(s4, s4));
+                                        Avx.Store(pRow + (i << 1), Fma.MultiplyAddSubtract(x, cDup, Avx.Multiply(xSwap, sDup)));
+                                    }
+                                }
+#endif
+                                for (; i < half; i++)
+                                {
+                                    float c = pCos[i];
+                                    float sn = pSin[i];
+                                    float x = pRow[2 * i];
+                                    float y = pRow[2 * i + 1];
+                                    pRow[2 * i] = x * c - y * sn;
+                                    pRow[2 * i + 1] = x * sn + y * c;
+                                }
+                            }
+                            else
+                            {
+                                float* pRowHi = pRow + half;
+                                int i = 0;
+#if NET8_0_OR_GREATER
+                                if (Avx2.IsSupported && Fma.IsSupported && half >= 8)
+                                {
+                                    int simd8 = half & ~7;
+                                    for (; i < simd8; i += 8)
+                                    {
+                                        var x = Avx.LoadVector256(pRow + i);
+                                        var y = Avx.LoadVector256(pRowHi + i);
+                                        var c = Avx.LoadVector256(pCos + i);
+                                        var sn = Avx.LoadVector256(pSin + i);
+                                        Avx.Store(pRow + i, Fma.MultiplySubtract(x, c, Avx.Multiply(y, sn)));
+                                        Avx.Store(pRowHi + i, Fma.MultiplyAdd(x, sn, Avx.Multiply(y, c)));
+                                    }
+                                }
+#endif
+                                for (; i < half; i++)
+                                {
+                                    float c = pCos[i];
+                                    float sn = pSin[i];
+                                    float x = pRow[i];
+                                    float y = pRowHi[i];
+                                    pRow[i] = x * c - y * sn;
+                                    pRowHi[i] = x * sn + y * c;
+                                }
+                            }
+
+                            if (sl != 1)
+                            {
+                                sIdx++;
+                                if (sIdx == sl) sIdx = 0;
+                            }
                         }
+                    }
+
+                    if (nChunks >= 2)
+                    {
+                        PersistentParallelExecutor.Instance.Execute(nChunks, chunk =>
+                        {
+                            int startRow = chunk * rowsPerChunk;
+                            int endRow = Math.Min(startRow + rowsPerChunk, rows);
+                            if (startRow < endRow) ProcessChunk(startRow, endRow);
+                        });
+                    }
+                    else
+                    {
+                        ProcessChunk(0, rows);
                     }
                 }
             }
         }
-        else // HalfRotated
+        finally
         {
-            int halfDim = headDim / 2;
-            for (int b = 0; b < batch; b++)
-            {
-                for (int h = 0; h < heads; h++)
-                {
-                    for (int s = 0; s < seqLen; s++)
-                    {
-                        int pos = s + startPosition;
-                        int rowBase = HeadRowBase(b, h, s, rank, heads, seqLen, headDim);
-                        for (int i = 0; i < halfDim; i++)
-                        {
-                            float theta = pos / (float)Math.Pow(@base, 2.0 * i / headDim);
-                            float cosT = (float)Math.Cos(theta);
-                            float sinT = (float)Math.Sin(theta);
-                            int a = rowBase + i;
-                            int c = rowBase + halfDim + i;
-                            float x = data[a], y = data[c];
-                            data[a] = x * cosT - y * sinT;
-                            data[c] = x * sinT + y * cosT;
-                        }
-                    }
-                }
-            }
+            ArrayPool<float>.Shared.Return(invFreq);
+            ArrayPool<float>.Shared.Return(cosTable);
+            ArrayPool<float>.Shared.Return(sinTable);
         }
-    }
-
-    private static int HeadRowBase(int b, int h, int s, int rank, int heads, int seqLen, int headDim)
-    {
-        // Canonical layouts:
-        //   rank 3: [B, S, D]        → offset = ((b * S) + s) * D
-        //   rank 4: [B, H, S, D]     → offset = (((b * H) + h) * S + s) * D
-        if (rank == 3) return (b * seqLen + s) * headDim;
-        return (((b * heads) + h) * seqLen + s) * headDim;
     }
 }
