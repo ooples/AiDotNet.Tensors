@@ -160,7 +160,7 @@ public partial class CpuEngine
         Func<IEngine, Tensor<T>, Tensor<T>> reapply,
         BackwardFunction<T> backward)
     {
-        if (typeof(T) == typeof(float) == false && typeof(T) == typeof(double) == false)
+        if (typeof(T) != typeof(float) && typeof(T) != typeof(double))
         {
             return InverseTrigUnary(tensor, opName, scalar, reapply, backward);
         }
@@ -190,7 +190,7 @@ public partial class CpuEngine
         }
 
         var tensorOrig = tensor;
-        if (tensor.IsContiguous == false) tensor = tensor.Contiguous();
+        if (!tensor.IsContiguous) tensor = tensor.Contiguous();
 
         var result = AutoTensorCache.RentOrAllocate<T>(tensor._shape);
         int length = tensor.Length;
@@ -198,18 +198,16 @@ public partial class CpuEngine
         if (typeof(T) == typeof(float))
         {
             using var srcLease = tensor.LeaseReadMemory();
-            var src = (float[])(object)ReadOnlyKernelArray.Of(srcLease.Memory);
             using var dstLease = result.LeaseArray();
-            var dst = (float[])(object)dstLease.Array;
-            DispatchRange(length, (start, count) => floatKernel(src, dst, start, count));
+            if (ReadOnlyKernelArray.Of(srcLease.Memory) is float[] src && dstLease.Array is float[] dst)
+                DispatchRange(length, (start, count) => floatKernel(src, dst, start, count));
         }
         else
         {
             using var srcLease = tensor.LeaseReadMemory();
-            var src = (double[])(object)ReadOnlyKernelArray.Of(srcLease.Memory);
             using var dstLease = result.LeaseArray();
-            var dst = (double[])(object)dstLease.Array;
-            DispatchRange(length, (start, count) => doubleKernel(src, dst, start, count));
+            if (ReadOnlyKernelArray.Of(srcLease.Memory) is double[] src && dstLease.Array is double[] dst)
+                DispatchRange(length, (start, count) => doubleKernel(src, dst, start, count));
         }
 
         DifferentiableOps.RecordUnary(opName, result, tensorOrig, backward);
