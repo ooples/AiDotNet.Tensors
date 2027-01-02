@@ -245,4 +245,65 @@ public class ElementwiseExtraOpsTests
             CheckD(Reference("tan", dSmallIn[i]), dTan[i], "tan", i);
         }
     }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(7)]
+    [InlineData(31)]
+    [InlineData(32)]
+    [InlineData(33)]
+    [InlineData(1025)]
+    [InlineData(65537)]
+    public void InverseTrigOps_FloatAndDouble_MatchScalarReferenceAcrossRaggedLengths(int length)
+    {
+        var rng = new Random(10961 + length);
+        var fUnit = new float[length];
+        var dUnit = new double[length];
+        var fOther = new float[length];
+        var dOther = new double[length];
+        for (int i = 0; i < length; i++)
+        {
+            double u = (rng.NextDouble() - 0.5) * 1.9; // [-0.95, 0.95], strictly inside (-1, 1) for asin/acos/atanh
+            fUnit[i] = (float)u;
+            dUnit[i] = u;
+            double v = (rng.NextDouble() - 0.5) * 10.0;
+            fOther[i] = (float)v;
+            dOther[i] = v;
+        }
+
+        var fAsin = _engine.TensorAsin(new Tensor<float>(fUnit, new[] { length })).ToArray();
+        var dAsin = _engine.TensorAsin(new Tensor<double>(dUnit, new[] { length })).ToArray();
+        var fAcos = _engine.TensorAcos(new Tensor<float>(fUnit, new[] { length })).ToArray();
+        var dAcos = _engine.TensorAcos(new Tensor<double>(dUnit, new[] { length })).ToArray();
+        var fAtan = _engine.TensorAtan(new Tensor<float>(fOther, new[] { length })).ToArray();
+        var dAtan = _engine.TensorAtan(new Tensor<double>(dOther, new[] { length })).ToArray();
+        var fAtanh = _engine.TensorAtanh(new Tensor<float>(fUnit, new[] { length })).ToArray();
+        var dAtanh = _engine.TensorAtanh(new Tensor<double>(dUnit, new[] { length })).ToArray();
+        var fAtan2 = _engine.TensorAtan2(new Tensor<float>(fUnit, new[] { length }), new Tensor<float>(fOther, new[] { length })).ToArray();
+        var dAtan2 = _engine.TensorAtan2(new Tensor<double>(dUnit, new[] { length }), new Tensor<double>(dOther, new[] { length })).ToArray();
+
+        static void CheckF(float expected, float actual, string name, int idx) =>
+            Assert.True(Math.Abs(actual - expected) <= 1e-5f * Math.Max(1.0f, Math.Abs(expected)),
+                $"{name}<float> mismatch at {idx}: expected {expected:R}, got {actual:R}");
+        static void CheckD(double expected, double actual, string name, int idx) =>
+            Assert.True(Math.Abs(actual - expected) <= 1e-12 * Math.Max(1.0, Math.Abs(expected)),
+                $"{name}<double> mismatch at {idx}: expected {expected:R}, got {actual:R}");
+
+        for (int i = 0; i < length; i++)
+        {
+            CheckF((float)Math.Asin(fUnit[i]), fAsin[i], "asin", i);
+            CheckD(Math.Asin(dUnit[i]), dAsin[i], "asin", i);
+            CheckF((float)Math.Acos(fUnit[i]), fAcos[i], "acos", i);
+            CheckD(Math.Acos(dUnit[i]), dAcos[i], "acos", i);
+            CheckF((float)Math.Atan(fOther[i]), fAtan[i], "atan", i);
+            CheckD(Math.Atan(dOther[i]), dAtan[i], "atan", i);
+            CheckF((float)(0.5 * Math.Log((1.0 + fUnit[i]) / (1.0 - fUnit[i]))), fAtanh[i], "atanh", i);
+            CheckD(0.5 * Math.Log((1.0 + dUnit[i]) / (1.0 - dUnit[i])), dAtanh[i], "atanh", i);
+            CheckF((float)Math.Atan2(fUnit[i], fOther[i]), fAtan2[i], "atan2", i);
+            CheckD(Math.Atan2(dUnit[i], dOther[i]), dAtan2[i], "atan2", i);
+        }
+    }
 }

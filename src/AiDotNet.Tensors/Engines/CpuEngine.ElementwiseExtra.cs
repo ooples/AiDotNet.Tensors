@@ -39,7 +39,11 @@ public partial class CpuEngine
         Log10,
         Log1p,
         Log2,
-        Tan
+        Tan,
+        Asin,
+        Acos,
+        Atan,
+        Atanh
     }
 
     /// <inheritdoc/>
@@ -177,7 +181,7 @@ public partial class CpuEngine
         }
 
         var tensorOrig = tensor;
-        if (tensor.IsContiguous == false) tensor = tensor.Contiguous();
+        if (!tensor.IsContiguous) tensor = tensor.Contiguous();
 
         var result = AutoTensorCache.RentOrAllocate<T>(tensor._shape);
         int length = tensor.Length;
@@ -190,37 +194,43 @@ public partial class CpuEngine
             if (typeof(T) == typeof(float))
             {
                 using var srcLease = tensor.LeaseReadMemory();
-                var src = (float[])(object)ReadOnlyKernelArray.Of(srcLease.Memory);
+                var srcArr = ReadOnlyKernelArray.Of(srcLease.Memory);
                 using var dstLease = result.LeaseArray();
-                var dst = (float[])(object)dstLease.Array;
-                fixed (float* pSrc = src, pDst = dst)
+                var dstArr = dstLease.Array;
+                if (srcArr is float[] src && dstArr is float[] dst)
                 {
-                    IntPtr ipSrc = (IntPtr)pSrc, ipDst = (IntPtr)pDst;
-                    CpuParallelSettings.ParallelForOrSerial(0, chunks, length, (int chunk) =>
+                    fixed (float* pSrc = src, pDst = dst)
                     {
-                        int start = chunk * chunkSize;
-                        int count = Math.Min(chunkSize, length - start);
-                        if (count <= 0) return;
-                        DispatchExtraUnaryFloat(op, (float*)ipSrc + start, (float*)ipDst + start, count);
-                    }, deterministicSafe: true);
+                        IntPtr ipSrc = (IntPtr)pSrc, ipDst = (IntPtr)pDst;
+                        CpuParallelSettings.ParallelForOrSerial(0, chunks, length, (int chunk) =>
+                        {
+                            int start = chunk * chunkSize;
+                            int count = Math.Min(chunkSize, length - start);
+                            if (count <= 0) return;
+                            DispatchExtraUnaryFloat(op, (float*)ipSrc + start, (float*)ipDst + start, count);
+                        }, deterministicSafe: true);
+                    }
                 }
             }
             else if (typeof(T) == typeof(double))
             {
                 using var srcLease = tensor.LeaseReadMemory();
-                var src = (double[])(object)ReadOnlyKernelArray.Of(srcLease.Memory);
+                var srcArr = ReadOnlyKernelArray.Of(srcLease.Memory);
                 using var dstLease = result.LeaseArray();
-                var dst = (double[])(object)dstLease.Array;
-                fixed (double* pSrc = src, pDst = dst)
+                var dstArr = dstLease.Array;
+                if (srcArr is double[] src && dstArr is double[] dst)
                 {
-                    IntPtr ipSrc = (IntPtr)pSrc, ipDst = (IntPtr)pDst;
-                    CpuParallelSettings.ParallelForOrSerial(0, chunks, length, (int chunk) =>
+                    fixed (double* pSrc = src, pDst = dst)
                     {
-                        int start = chunk * chunkSize;
-                        int count = Math.Min(chunkSize, length - start);
-                        if (count <= 0) return;
-                        DispatchExtraUnaryDouble(op, (double*)ipSrc + start, (double*)ipDst + start, count);
-                    }, deterministicSafe: true);
+                        IntPtr ipSrc = (IntPtr)pSrc, ipDst = (IntPtr)pDst;
+                        CpuParallelSettings.ParallelForOrSerial(0, chunks, length, (int chunk) =>
+                        {
+                            int start = chunk * chunkSize;
+                            int count = Math.Min(chunkSize, length - start);
+                            if (count <= 0) return;
+                            DispatchExtraUnaryDouble(op, (double*)ipSrc + start, (double*)ipDst + start, count);
+                        }, deterministicSafe: true);
+                    }
                 }
             }
         }
@@ -360,6 +370,78 @@ public partial class CpuEngine
 #endif
                 return;
             }
+            case ExtraUnaryOp.Asin:
+            {
+                int i = 0;
+#if NET5_0_OR_GREATER
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    dst[i] = MathF.Asin(src[i]);
+                    dst[i + 1] = MathF.Asin(src[i + 1]);
+                    dst[i + 2] = MathF.Asin(src[i + 2]);
+                    dst[i + 3] = MathF.Asin(src[i + 3]);
+                }
+                for (; i < count; i++) dst[i] = MathF.Asin(src[i]);
+#else
+                for (; i < count; i++) dst[i] = (float)Math.Asin(src[i]);
+#endif
+                return;
+            }
+            case ExtraUnaryOp.Acos:
+            {
+                int i = 0;
+#if NET5_0_OR_GREATER
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    dst[i] = MathF.Acos(src[i]);
+                    dst[i + 1] = MathF.Acos(src[i + 1]);
+                    dst[i + 2] = MathF.Acos(src[i + 2]);
+                    dst[i + 3] = MathF.Acos(src[i + 3]);
+                }
+                for (; i < count; i++) dst[i] = MathF.Acos(src[i]);
+#else
+                for (; i < count; i++) dst[i] = (float)Math.Acos(src[i]);
+#endif
+                return;
+            }
+            case ExtraUnaryOp.Atan:
+            {
+                int i = 0;
+#if NET5_0_OR_GREATER
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    dst[i] = MathF.Atan(src[i]);
+                    dst[i + 1] = MathF.Atan(src[i + 1]);
+                    dst[i + 2] = MathF.Atan(src[i + 2]);
+                    dst[i + 3] = MathF.Atan(src[i + 3]);
+                }
+                for (; i < count; i++) dst[i] = MathF.Atan(src[i]);
+#else
+                for (; i < count; i++) dst[i] = (float)Math.Atan(src[i]);
+#endif
+                return;
+            }
+            case ExtraUnaryOp.Atanh:
+            {
+                int i = 0;
+#if NET5_0_OR_GREATER
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    dst[i] = MathF.Atanh(src[i]);
+                    dst[i + 1] = MathF.Atanh(src[i + 1]);
+                    dst[i + 2] = MathF.Atanh(src[i + 2]);
+                    dst[i + 3] = MathF.Atanh(src[i + 3]);
+                }
+                for (; i < count; i++) dst[i] = MathF.Atanh(src[i]);
+#else
+                for (; i < count; i++) dst[i] = (float)AtanhScalar(src[i]);
+#endif
+                return;
+            }
         }
     }
 
@@ -466,6 +548,62 @@ public partial class CpuEngine
                     dst[i + 3] = Math.Tan(src[i + 3]);
                 }
                 for (; i < count; i++) dst[i] = Math.Tan(src[i]);
+                return;
+            }
+            case ExtraUnaryOp.Asin:
+            {
+                int i = 0;
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    dst[i] = Math.Asin(src[i]);
+                    dst[i + 1] = Math.Asin(src[i + 1]);
+                    dst[i + 2] = Math.Asin(src[i + 2]);
+                    dst[i + 3] = Math.Asin(src[i + 3]);
+                }
+                for (; i < count; i++) dst[i] = Math.Asin(src[i]);
+                return;
+            }
+            case ExtraUnaryOp.Acos:
+            {
+                int i = 0;
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    dst[i] = Math.Acos(src[i]);
+                    dst[i + 1] = Math.Acos(src[i + 1]);
+                    dst[i + 2] = Math.Acos(src[i + 2]);
+                    dst[i + 3] = Math.Acos(src[i + 3]);
+                }
+                for (; i < count; i++) dst[i] = Math.Acos(src[i]);
+                return;
+            }
+            case ExtraUnaryOp.Atan:
+            {
+                int i = 0;
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    dst[i] = Math.Atan(src[i]);
+                    dst[i + 1] = Math.Atan(src[i + 1]);
+                    dst[i + 2] = Math.Atan(src[i + 2]);
+                    dst[i + 3] = Math.Atan(src[i + 3]);
+                }
+                for (; i < count; i++) dst[i] = Math.Atan(src[i]);
+                return;
+            }
+            case ExtraUnaryOp.Atanh:
+            {
+                int i = 0;
+                int unrolled = count & ~3;
+                for (; i < unrolled; i += 4)
+                {
+                    dst[i] = AtanhScalar(src[i]);
+                    dst[i + 1] = AtanhScalar(src[i + 1]);
+                    dst[i + 2] = AtanhScalar(src[i + 2]);
+                    dst[i + 3] = AtanhScalar(src[i + 3]);
+                }
+                for (; i < count; i++) dst[i] = AtanhScalar(src[i]);
                 return;
             }
         }
